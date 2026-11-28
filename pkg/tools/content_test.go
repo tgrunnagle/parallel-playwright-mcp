@@ -1289,3 +1289,52 @@ func testGetLinksPagination(t *testing.T) {
 		t.Errorf("page evaluated %d times, want 1 (invalid call must not touch it)", page.evaluated)
 	}
 }
+
+func TestDetectSuspectedBlock(t *testing.T) {
+	t.Run("passes every marker and returns the reason", func(t *testing.T) {
+		var gotArg map[string]any
+		page := &mockContentPage{evaluateFunc: func(expression string, arg ...any) (any, error) {
+			if expression != detectSuspectedBlockJS || len(arg) != 1 {
+				t.Fatalf("unexpected evaluate call: %q", expression)
+			}
+			gotArg, _ = arg[0].(map[string]any)
+			return map[string]any{"reason": `title "Just a moment..."`}, nil
+		}}
+		if got := detectSuspectedBlock(page); got != `title "Just a moment..."` {
+			t.Errorf("reason = %q", got)
+		}
+		markers, _ := gotArg["markers"].([]any)
+		if len(markers) != len(suspectedBlockMarkers) || gotArg["maxBodyChars"] != suspectedBlockMaxBodyChars {
+			t.Errorf("evaluate arg = %v, want all %d markers and the body limit", gotArg, len(suspectedBlockMarkers))
+		}
+	})
+
+	t.Run("no match, failure, or an unexpected result is no reason", func(t *testing.T) {
+		for name, eval := range map[string]func(string, ...any) (any, error){
+			"no match":   func(string, ...any) (any, error) { return map[string]any{"reason": ""}, nil },
+			"failure":    func(string, ...any) (any, error) { return nil, fmt.Errorf("execution context was destroyed") },
+			"unexpected": func(string, ...any) (any, error) { return "a string", nil },
+		} {
+			if got := detectSuspectedBlock(&mockContentPage{evaluateFunc: eval}); got != "" {
+				t.Errorf("%s: reason = %q, want none", name, got)
+			}
+		}
+	})
+
+	t.Run("extract_text puts the reason in the source block", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(expression string, arg ...any) (any, error) {
+			if expression == detectSuspectedBlockJS {
+				return map[string]any{"reason": "element #px-captcha"}, nil
+			}
+			return "Press and hold", nil
+		}}
+		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"}))
+		if len(blocks) != 2 || blocks[0] != "Press and hold" {
+			t.Fatalf("blocks = %q, want the text and the source block", blocks)
+		}
+		if src := decodeSourceBlock(t, blocks[1]); src.SuspectedBlock != "element #px-captcha" {
+			t.Errorf("suspectedBlock = %q", src.SuspectedBlock)
+		}
+	})
+}

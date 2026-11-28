@@ -345,6 +345,22 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.WriteHeader(http.StatusForbidden)
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>You don't have permission to access this page.</p></body></html>`)
 	})
+	mux.HandleFunc("/challenge", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><h1>Checking your browser before accessing the site.</h1></body></html>`)
+	})
+	mux.HandleFunc("/challenge-form", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Example</title></head><body><form id="challenge-form"><p>Verify you are human</p></form></body></html>`)
+	})
+	mux.HandleFunc("/access-denied-short", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body><p>Reference #18.abc</p></body></html>`)
+	})
+	mux.HandleFunc("/access-denied-long", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body><p>%s</p></body></html>`, strings.Repeat("An article about access control. ", 100))
+	})
 	mux.HandleFunc("/redirect-to-missing", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/missing", http.StatusFound)
 	})
@@ -1671,6 +1687,41 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		}
 		if _, err := time.Parse(time.RFC3339, src.FetchedAt); err != nil {
 			t.Errorf("fetchedAt %q is not RFC 3339: %v", src.FetchedAt, err)
+		}
+	})
+
+	t.Run("challenge title flagged", func(t *testing.T) {
+		ts := startTestHTTPServer(t)
+		for _, tc := range []struct {
+			path       string
+			wantReason string // empty means no suspectedBlock field
+		}{
+			{"/challenge", `title "Just a moment..."`},
+			{"/challenge-form", "element #challenge-form"},
+			{"/access-denied-short", `title "Access Denied" with`},
+			{"/access-denied-long", ""},
+		} {
+			t.Run(tc.path, func(t *testing.T) {
+				id := openSessionAt(t, mgr, ts.URL+tc.path)
+				result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": id})
+				if result.IsError {
+					t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+				}
+				blocks := integrationTextBlocks(t, result)
+				if len(blocks) != 2 || blocks[0] == "" {
+					t.Fatalf("blocks = %q, want the page text and the source block", blocks)
+				}
+				src := decodeSourceBlock(t, blocks[len(blocks)-1])
+				if tc.wantReason == "" {
+					if src.SuspectedBlock != "" {
+						t.Errorf("suspectedBlock = %q, want none", src.SuspectedBlock)
+					}
+					return
+				}
+				if !strings.HasPrefix(src.SuspectedBlock, tc.wantReason) {
+					t.Errorf("suspectedBlock = %q, want a reason starting %q", src.SuspectedBlock, tc.wantReason)
+				}
+			})
 		}
 	})
 }
