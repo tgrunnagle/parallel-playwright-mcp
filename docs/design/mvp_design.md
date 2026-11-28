@@ -431,7 +431,7 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 |------|-------------|----------------|
 | `screenshot` | Capture PNG screenshot | `sessionId`*, `fullPage`, `selector`, `timeout` |
 | `extract_text` | Extract visible text as markdown, with form controls as inline tokens | `sessionId`*, `selector` (optional), `maxChars`, `offset`, `timeout` |
-| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (no session required); a main-document response of HTTP 400 or above returns `[-32004]` naming the status and final URL, e.g. `HTTP 403 from https://example.com/denied` | `url`*, `waitUntil`, `selector`, `browserType`, `maxChars`, `offset`, `timeout` |
+| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (no session required); a main-document response of HTTP 400 or above returns `[-32004]` naming the status and final URL, e.g. `[-32004] Navigation failed (url: https://example.com/denied) (reason: HTTP 403)` | `url`*, `waitUntil`, `selector`, `browserType`, `maxChars`, `offset`, `timeout` |
 | `get_html` | Get page HTML source | `sessionId`*, `selector` (optional), `outer`, `maxChars`, `offset`, `timeout` |
 | `get_accessibility_tree` | Get an ARIA snapshot with element refs | `sessionId`*, `selector`, `depth`, `maxChars`, `offset`, `timeout` |
 | `evaluate` | Execute JavaScript | `sessionId`*, `expression`*, `maxChars`, `timeout` |
@@ -582,7 +582,7 @@ All parameters are optional with sensible defaults:
 }
 ```
 
-**Example extract_text output** (called with `maxChars: 270` on a longer page):
+**Example extract_text output** (called with `maxChars: 270` on a longer page; the last block is the source block):
 
 The page is rendered as markdown. Links and images carry absolute URLs, and form controls appear inline as `[<role> "<label>": <value>]`. Password fields show only `set` or `empty`, and iframes render as `[iframe "<title or src>"]`.
 
@@ -596,6 +596,10 @@ The page is rendered as markdown. Links and images carry absolute URLs, and form
     {
       "type": "text",
       "text": "[truncated: 1840 more characters; call again with offset=270]"
+    },
+    {
+      "type": "text",
+      "text": "{\"url\":\"https://example.com/\",\"title\":\"Example\",\"fetchedAt\":\"2026-11-28T15:04:05Z\",\"totalChars\":2110,\"contentHash\":\"sha256:3f2a9c1e7b4d8a60\"}"
     }
   ]
 }
