@@ -136,7 +136,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 | `get_links` | Get all hyperlinks from the page with IDs and labels |
 | `get_console_logs` | Retrieve browser console log messages |
 | `get_network_logs` | Retrieve captured network request/response logs |
-| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session) |
+| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session); a page answering HTTP 400 or above returns a `[-32004]` error naming the status and final URL |
 
 Tools can be restricted at startup with the `enabled_tools` config option or `MCP_ENABLED_TOOLS` environment variable. Every tool takes an optional `timeout` in milliseconds and sets the MCP annotation hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`); the tools that can submit forms or run scripts are marked destructive.
 

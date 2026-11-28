@@ -431,7 +431,7 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 |------|-------------|----------------|
 | `screenshot` | Capture PNG screenshot | `sessionId`*, `fullPage`, `selector`, `timeout` |
 | `extract_text` | Extract visible text as markdown, with form controls as inline tokens | `sessionId`*, `selector` (optional), `maxChars`, `offset`, `timeout` |
-| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (no session required) | `url`*, `waitUntil`, `selector`, `browserType`, `maxChars`, `offset`, `timeout` |
+| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (no session required); a main-document response of HTTP 400 or above returns `[-32004]` naming the status and final URL, e.g. `HTTP 403 from https://example.com/denied` | `url`*, `waitUntil`, `selector`, `browserType`, `maxChars`, `offset`, `timeout` |
 | `get_html` | Get page HTML source | `sessionId`*, `selector` (optional), `outer`, `maxChars`, `offset`, `timeout` |
 | `get_accessibility_tree` | Get an ARIA snapshot with element refs | `sessionId`*, `selector`, `depth`, `maxChars`, `offset`, `timeout` |
 | `evaluate` | Execute JavaScript | `sessionId`*, `expression`*, `maxChars`, `timeout` |

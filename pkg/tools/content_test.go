@@ -875,13 +875,83 @@ func testGetHTMLPagination(t *testing.T) {
 	})
 }
 
-// mockNavPage is a mockContentPage that also accepts navigation.
+// mockNavPage is a mockContentPage that also accepts navigation. Goto returns
+// response, which is nil unless a test sets it.
 type mockNavPage struct {
 	mockContentPage
+	response playwright.Response
 }
 
 func (m *mockNavPage) Goto(url string, options ...playwright.PageGotoOptions) (playwright.Response, error) {
-	return nil, nil
+	return m.response, nil
+}
+
+// TestNavigateAndExtractTextHTTPStatus checks that navigate_and_extract_text
+// refuses HTTP error pages with [-32004] and reports other statuses in the
+// source block, closing the temporary session either way.
+func TestNavigateAndExtractTextHTTPStatus(t *testing.T) {
+	run := func(t *testing.T, status int) (*mcp.CallToolResult, bool) {
+		t.Helper()
+		page := &mockNavPage{
+			mockContentPage: mockContentPage{
+				evaluateFunc: func(string, ...any) (any, error) { return "Access Denied", nil },
+				url:          "https://example.com/final",
+			},
+			response: &mockResponse{statusFunc: func() int { return status }},
+		}
+		closed := false
+		mgr := &mockSessionManager{
+			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return &session.BrowserSession{
+					ID:          "sess-temp",
+					Pages:       map[string]playwright.Page{"tab-1": page},
+					ActiveTabID: "tab-1",
+				}, nil
+			},
+			closeSessionFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error {
+				closed = true
+				return nil
+			},
+		}
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+		return callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/start"}), closed
+	}
+
+	for _, status := range []int{400, 403, 404, 500, 503} {
+		t.Run(fmt.Sprintf("HTTP %d is refused", status), func(t *testing.T) {
+			result, closed := run(t, status)
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") {
+				t.Fatalf("result = %q, want a [-32004] error", text)
+			}
+			if !strings.Contains(text, fmt.Sprintf("HTTP %d from https://example.com/final", status)) {
+				t.Errorf("error %q does not name the status and final URL", text)
+			}
+			if strings.Contains(text, "/start") {
+				t.Errorf("error %q names the requested URL, not the final one", text)
+			}
+			if !closed {
+				t.Error("temporary session was not closed")
+			}
+		})
+	}
+
+	for _, status := range []int{200, 204, 304, 399} {
+		t.Run(fmt.Sprintf("HTTP %d is read", status), func(t *testing.T) {
+			result, closed := run(t, status)
+			if result.IsError {
+				t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+			}
+			blocks := textBlocks(t, result)
+			src := decodeSourceBlock(t, blocks[len(blocks)-1])
+			if src.HTTPStatus == nil || *src.HTTPStatus != status || src.URL != "https://example.com/final" {
+				t.Errorf("source block = %+v, want httpStatus %d at the final URL", src, status)
+			}
+			if !closed {
+				t.Error("temporary session was not closed")
+			}
+		})
+	}
 }
 
 // testNavigateAndExtractTextPagination checks that navigate_and_extract_text
@@ -892,7 +962,7 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 	longText := strings.Repeat("0123456789", 30) // 300 runes
 	tempSession := func() (*mockSessionManager, *bool) {
 		closed := false
-		page := &mockNavPage{mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return longText, nil }}}
+		page := &mockNavPage{mockContentPage: mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return longText, nil }}}
 		return &mockSessionManager{
 			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return &session.BrowserSession{

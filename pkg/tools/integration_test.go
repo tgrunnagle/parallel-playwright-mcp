@@ -340,6 +340,19 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/redirect-to-titled", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/titled", http.StatusFound)
 	})
+	mux.HandleFunc("/denied", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>You don't have permission to access this page.</p></body></html>`)
+	})
+	mux.HandleFunc("/redirect-to-missing", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/missing", http.StatusFound)
+	})
+	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `<!DOCTYPE html><html><body><h1>Not Found</h1></body></html>`)
+	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return ts
@@ -4341,6 +4354,67 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if strings.Contains(text, "Footer text") {
 			t.Error("Content outside selector (#content) should not appear")
+		}
+	})
+}
+
+// TestNavigateAndExtractTextHTTPErrorIntegration checks that
+// navigate_and_extract_text refuses pages that answer HTTP 400 or above,
+// naming the status and the final URL, and leaves no temporary session behind.
+func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
+	pool, mgr := setupPoolAndManager(t)
+	defer pool.Stop(context.Background())
+
+	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	ts := startTestHTTPServer(t)
+
+	// refused calls the tool on url and returns its error text, failing the
+	// test unless it is a [-32004] error and no session is left open.
+	refused := func(t *testing.T, url string) string {
+		t.Helper()
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url})
+		text := extractTextContent(result.Content)
+		if !result.IsError {
+			t.Fatalf("Expected an error result, got: %s", text)
+		}
+		skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+		if !strings.HasPrefix(text, "[-32004]") {
+			t.Errorf("error = %q, want it to start with [-32004]", text)
+		}
+		if sessions := mgr.ListSessions(""); len(sessions) != 0 {
+			t.Errorf("ListSessions after an HTTP error = %d sessions, want none left over", len(sessions))
+		}
+		return text
+	}
+
+	t.Run("403 with an HTML body", func(t *testing.T) {
+		text := refused(t, ts.URL+"/denied")
+		if !strings.Contains(text, "403") || !strings.Contains(text, ts.URL+"/denied") {
+			t.Errorf("error = %q, want it to name 403 and %s", text, ts.URL+"/denied")
+		}
+		if strings.Contains(text, "permission to access") {
+			t.Errorf("error = %q, should not carry the block page's text", text)
+		}
+	})
+
+	t.Run("redirect to 404", func(t *testing.T) {
+		text := refused(t, ts.URL+"/redirect-to-missing")
+		if !strings.Contains(text, "404") || !strings.Contains(text, ts.URL+"/missing") {
+			t.Errorf("error = %q, want it to name 404 and the redirect target %s", text, ts.URL+"/missing")
+		}
+		if strings.Contains(text, "/redirect-to-missing") {
+			t.Errorf("error = %q names the original URL, want only the redirect target", text)
+		}
+	})
+
+	t.Run("session_list shows no temporary session", func(t *testing.T) {
+		refused(t, ts.URL+"/denied")
+		list := callIntegrationTool(t, SessionListHandler(mgr, DefaultTimeoutConfig()), "session_list", map[string]any{})
+		if list.IsError {
+			t.Fatalf("session_list failed: %s", extractTextContent(list.Content))
+		}
+		if strings.Contains(extractTextContent(list.Content), "sess-") {
+			t.Errorf("session_list after an HTTP error = %s, want no sessions", extractTextContent(list.Content))
 		}
 	})
 }

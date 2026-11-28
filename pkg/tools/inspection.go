@@ -1408,7 +1408,7 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a URL in a temporary browser session, return its visible text as markdown in the extract_text format, and close the session. "+
 			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
-			"Each call starts fresh, without the cookies of earlier calls, and output over the response budget is cut; read the rest with offset. "+
+			"Each call starts fresh, without the cookies of earlier calls; a page answering HTTP 400 or above returns [-32004] naming the status and final URL instead of its text, and output over the response budget is cut; read the rest with offset. "+
 			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
@@ -1521,11 +1521,17 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		}
 
 		// A nil response (data: URLs, about:blank, same-document navigation) has
-		// no status to report.
+		// no status to report. An HTTP error page is refused rather than returned
+		// as content, so a block or error page is never read as the page asked for.
 		var status *int
 		if resp != nil {
 			code := resp.Status()
 			status = &code
+			if code >= 400 {
+				finalURL := page.URL()
+				slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", code)
+				return errorResult(errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d from %s", code, finalURL))), nil
+			}
 		}
 
 		// Extract from the selector's first match, or from the body
