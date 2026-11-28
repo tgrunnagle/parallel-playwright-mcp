@@ -361,6 +361,28 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body><p>%s</p></body></html>`, strings.Repeat("An article about access control. ", 100))
 	})
+	mux.HandleFunc("/attention-required", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1></body></html>`)
+	})
+	for path, markup := range map[string]string{
+		"/cf-challenge-running": `<div id="cf-challenge-running">Checking</div>`,
+		"/px-captcha":           `<div id="px-captcha">Press and hold</div>`,
+		"/captcha-iframe":       `<p>Verify you are human</p><iframe src="/captcha-widget"></iframe>`,
+	} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Example</title></head><body>%s</body></html>`, markup)
+		})
+	}
+	// The boundary pages carry exactly n code points of body text, four of them
+	// outside the BMP, so counting UTF-16 units would put both over the limit.
+	for path, n := range map[string]int{"/access-denied-1999": 1999, "/access-denied-2000": 2000} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body>%s%s</body></html>`, strings.Repeat("🔒", 4), strings.Repeat("x", n-4))
+		})
+	}
 	mux.HandleFunc("/redirect-to-missing", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/missing", http.StatusFound)
 	})
@@ -1697,8 +1719,14 @@ func TestExtractTextToolIntegration(t *testing.T) {
 			wantReason string // empty means no suspectedBlock field
 		}{
 			{"/challenge", `title "Just a moment..."`},
+			{"/attention-required", `title starts with "Attention Required!"`},
 			{"/challenge-form", "element #challenge-form"},
+			{"/cf-challenge-running", "element #cf-challenge-running"},
+			{"/px-captcha", "element #px-captcha"},
+			{"/captcha-iframe", `element iframe[src*="captcha"]`},
 			{"/access-denied-short", `title "Access Denied" with`},
+			{"/access-denied-1999", `title "Access Denied" with 1999 characters`},
+			{"/access-denied-2000", ""},
 			{"/access-denied-long", ""},
 		} {
 			t.Run(tc.path, func(t *testing.T) {
@@ -4033,6 +4061,17 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if src.Title == nil || *src.Title != "Quarterly Report" {
 			t.Errorf("title = %v", src.Title)
+		}
+	})
+
+	t.Run("challenge page flagged", func(t *testing.T) {
+		_, raw := sourceOf(t, ts.URL+"/challenge")
+		src := decodeSourceBlock(t, raw)
+		if src.SuspectedBlock != `title "Just a moment..."` {
+			t.Errorf("suspectedBlock = %q, want the challenge title", src.SuspectedBlock)
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusOK {
+			t.Errorf("httpStatus = %v, want 200", src.HTTPStatus)
 		}
 	})
 

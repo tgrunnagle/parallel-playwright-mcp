@@ -363,7 +363,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		}
 
 		// Check the whole page for block-page markers before extracting
-		suspected := detectSuspectedBlock(page)
+		suspected := detectSuspectedBlock(ctx, page)
 
 		// Extract from the selector's first match, or from the body
 		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
@@ -461,19 +461,45 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars}) => {
 }`
 
 // detectSuspectedBlock returns a short reason when page looks like a bot
-// challenge or block page, and the empty string otherwise. A check that fails
-// is logged and treated as no match; it never fails the read.
-func detectSuspectedBlock(page playwright.Page) string {
+// challenge or block page, and the empty string otherwise. A check that fails,
+// or that ctx ends before it finishes, is logged and treated as no match; it
+// never fails the read.
+func detectSuspectedBlock(ctx context.Context, page playwright.Page) string {
+	if ctx.Err() != nil {
+		slog.Debug("suspected-block check skipped", "error", ctx.Err())
+		return ""
+	}
 	markers := make([]any, 0, len(suspectedBlockMarkers))
 	for _, m := range suspectedBlockMarkers {
 		markers = append(markers, map[string]any{"kind": string(m.kind), "value": m.value})
 	}
-	result, err := page.Evaluate(detectSuspectedBlockJS, map[string]any{
-		"markers":      markers,
-		"maxBodyChars": suspectedBlockMaxBodyChars,
-	})
-	if err != nil {
-		slog.Debug("suspected-block check failed", "error", err)
+
+	// page.Evaluate takes no timeout, so it runs in a goroutine bounded by ctx,
+	// as in EvaluateHandler. On cancellation the goroutine runs on until
+	// Playwright returns.
+	type evalResult struct {
+		value any
+		err   error
+	}
+	ch := make(chan evalResult, 1)
+	go func() {
+		v, err := page.Evaluate(detectSuspectedBlockJS, map[string]any{
+			"markers":      markers,
+			"maxBodyChars": suspectedBlockMaxBodyChars,
+		})
+		ch <- evalResult{v, err}
+	}()
+
+	var result any
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			slog.Debug("suspected-block check failed", "error", r.err)
+			return ""
+		}
+		result = r.value
+	case <-ctx.Done():
+		slog.Debug("suspected-block check abandoned", "error", ctx.Err())
 		return ""
 	}
 	obj, ok := result.(map[string]any)
@@ -1497,9 +1523,9 @@ func NavigateAndExtractTextTool() mcp.Tool {
 	return mcp.NewTool("navigate_and_extract_text",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Open a URL in a temporary browser session, return its visible text as markdown in the extract_text format, and close the session. "+
+		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session. "+
 			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
-			"Each call starts fresh, without the cookies of earlier calls; a page answering HTTP 400 or above returns [-32004] naming the status and final URL instead of its text, and output over the response budget is cut; read the rest with offset. "+
+			"A page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text. "+
 			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
@@ -1621,12 +1647,12 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			if code >= 400 {
 				finalURL := page.URL()
 				slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", code)
-				return errorResult(errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d from %s", code, finalURL))), nil
+				return errorResult(errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", code))), nil
 			}
 		}
 
 		// Check the whole page for block-page markers before extracting
-		suspected := detectSuspectedBlock(page)
+		suspected := detectSuspectedBlock(ctx, page)
 
 		// Extract from the selector's first match, or from the body
 		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))

@@ -230,12 +230,7 @@ func newSourceBlock(page playwright.Page, content string, status *int, suspected
 
 // withSourceBlock appends src as the last content block of result.
 func withSourceBlock(result *mcp.CallToolResult, src sourceBlock) *mcp.CallToolResult {
-	raw, err := json.Marshal(src)
-	if err != nil {
-		// sourceBlock holds only strings and ints; marshaling cannot fail.
-		slog.Error("failed to marshal source block", "error", err)
-		return result
-	}
+	raw, _ := json.Marshal(src) // sourceBlock holds only strings and ints; marshaling cannot fail
 	result.Content = append(result.Content, mcp.NewTextContent(string(raw)))
 	return result
 }

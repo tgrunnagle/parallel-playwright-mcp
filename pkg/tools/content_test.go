@@ -924,7 +924,7 @@ func TestNavigateAndExtractTextHTTPStatus(t *testing.T) {
 			if !result.IsError || !strings.HasPrefix(text, "[-32004]") {
 				t.Fatalf("result = %q, want a [-32004] error", text)
 			}
-			if !strings.Contains(text, fmt.Sprintf("HTTP %d from https://example.com/final", status)) {
+			if !strings.Contains(text, fmt.Sprintf("HTTP %d", status)) || strings.Count(text, "https://example.com/final") != 1 {
 				t.Errorf("error %q does not name the status and final URL", text)
 			}
 			if strings.Contains(text, "/start") {
@@ -1300,7 +1300,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			gotArg, _ = arg[0].(map[string]any)
 			return map[string]any{"reason": `title "Just a moment..."`}, nil
 		}}
-		if got := detectSuspectedBlock(page); got != `title "Just a moment..."` {
+		if got := detectSuspectedBlock(context.Background(), page); got != `title "Just a moment..."` {
 			t.Errorf("reason = %q", got)
 		}
 		markers, _ := gotArg["markers"].([]any)
@@ -1315,9 +1315,71 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			"failure":    func(string, ...any) (any, error) { return nil, fmt.Errorf("execution context was destroyed") },
 			"unexpected": func(string, ...any) (any, error) { return "a string", nil },
 		} {
-			if got := detectSuspectedBlock(&mockContentPage{evaluateFunc: eval}); got != "" {
+			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}); got != "" {
 				t.Errorf("%s: reason = %q, want none", name, got)
 			}
+		}
+	})
+
+	t.Run("an ended context skips the check", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return map[string]any{"reason": "element #px-captcha"}, nil
+		}}
+		if got := detectSuspectedBlock(ctx, page); got != "" || page.evaluated != 0 {
+			t.Errorf("reason = %q after %d evaluations, want none and no evaluation", got, page.evaluated)
+		}
+	})
+
+	t.Run("a check that outlasts the context is abandoned", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		release := make(chan struct{})
+		defer close(release)
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			<-release
+			return map[string]any{"reason": "element #px-captcha"}, nil
+		}}
+		if got := detectSuspectedBlock(ctx, page); got != "" {
+			t.Errorf("reason = %q, want none once the context ends", got)
+		}
+	})
+
+	t.Run("navigate_and_extract_text puts the reason in the source block", func(t *testing.T) {
+		page := &mockNavPage{
+			mockContentPage: mockContentPage{
+				evaluateFunc: func(expression string, arg ...any) (any, error) {
+					if expression == detectSuspectedBlockJS {
+						return map[string]any{"reason": `title "Just a moment..."`}, nil
+					}
+					return "Checking your browser", nil
+				},
+				url: "https://example.com/",
+			},
+			response: &mockResponse{statusFunc: func() int { return 200 }},
+		}
+		mgr := &mockSessionManager{
+			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return &session.BrowserSession{
+					ID:          "sess-temp",
+					Pages:       map[string]playwright.Page{"tab-1": page},
+					ActiveTabID: "tab-1",
+				}, nil
+			},
+			closeSessionFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error { return nil },
+		}
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/"}))
+		if len(blocks) != 2 || blocks[0] != "Checking your browser" {
+			t.Fatalf("blocks = %q, want the text and the source block", blocks)
+		}
+		src := decodeSourceBlock(t, blocks[1])
+		if src.SuspectedBlock != `title "Just a moment..."` {
+			t.Errorf("suspectedBlock = %q", src.SuspectedBlock)
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != 200 {
+			t.Errorf("httpStatus = %v, want 200", src.HTTPStatus)
 		}
 	})
 
