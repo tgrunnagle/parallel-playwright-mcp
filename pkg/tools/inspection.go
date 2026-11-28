@@ -295,6 +295,9 @@ func parseClipRegion(vp map[string]any) *playwright.Rect {
 	}
 }
 
+// sourceBlockDescription describes the source block in the text tools' descriptions.
+const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (navigate_and_extract_text only), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), and contentHash, which changes between paging calls when the page changed."
+
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
 	return mcp.NewTool("extract_text",
@@ -302,7 +305,8 @@ func ExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, tables, and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
-			"Output over the response budget is cut; read the rest with offset."),
+			"Output over the response budget is cut; read the rest with offset. "+
+			sourceBlockDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -364,13 +368,8 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 			return errResult, nil
 		}
 
-		// An empty page reports itself only on the first call; at a non-zero offset
-		// it falls through so the caller gets the usual end-of-content notice.
-		if text == "" && offset == 0 {
-			return mcp.NewToolResultText("No visible text found on the page."), nil
-		}
-
-		return textPageResult(text, offset, maxChars), nil
+		// The source block goes last, after any pagination notice.
+		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, nil, "")), nil
 	}
 }
 
@@ -393,6 +392,16 @@ func extractMarkdown(page playwright.Page, selector string, timeout *float64) (s
 		return "", internalErrorResult("Failed to extract text: unexpected result type")
 	}
 	return strings.TrimSpace(text), nil
+}
+
+// textToolResult builds the paged result of a text tool from its full extraction.
+// An empty page reports itself only on the first call; at a non-zero offset it
+// falls through so the caller gets the usual end-of-content notice.
+func textToolResult(text string, offset, maxChars int) *mcp.CallToolResult {
+	if text == "" && offset == 0 {
+		return mcp.NewToolResultText("No visible text found on the page.")
+	}
+	return textPageResult(text, offset, maxChars)
 }
 
 // extractTextAsMarkdownJS is the JavaScript code that extracts visible text from the DOM
@@ -1399,7 +1408,8 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a URL in a temporary browser session, return its visible text as markdown in the extract_text format, and close the session. "+
 			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
-			"Each call starts fresh, without the cookies of earlier calls."),
+			"Each call starts fresh, without the cookies of earlier calls, and output over the response budget is cut; read the rest with offset. "+
+			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
 			mcp.Description("URL to navigate to"),
@@ -1498,7 +1508,8 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		}
 
 		// Navigate to URL
-		if _, err := page.Goto(url, gotoOpts); err != nil {
+		resp, err := page.Goto(url, gotoOpts)
+		if err != nil {
 			if isTimeoutError(err) {
 				slog.Error("navigation timeout", "tool", "navigate_and_extract_text", "url", url, "error", err)
 				return mcp.NewToolResultError(errors.FormatErrorForTool(
@@ -1509,18 +1520,21 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 				errors.WrapNavigationError(url, "", err))), nil
 		}
 
+		// A nil response (data: URLs, about:blank, same-document navigation) has
+		// no status to report.
+		var status *int
+		if resp != nil {
+			code := resp.Status()
+			status = &code
+		}
+
 		// Extract from the selector's first match, or from the body
 		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
 		if errResult != nil {
 			return errResult, nil
 		}
 
-		// An empty page reports itself only on the first call; at a non-zero offset
-		// it falls through so the caller gets the usual end-of-content notice.
-		if text == "" && offset == 0 {
-			return mcp.NewToolResultText("No visible text found on the page."), nil
-		}
-
-		return textPageResult(text, offset, maxChars), nil
+		// The source block goes last, after any pagination notice.
+		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, status, "")), nil
 	}
 }

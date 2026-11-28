@@ -3,13 +3,18 @@ package tools
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 )
 
@@ -168,6 +173,71 @@ func pagedResult(content, notice string) *mcp.CallToolResult {
 func textPageResult(text string, offset, maxChars int) *mcp.CallToolResult {
 	page, notice := truncateContent(text, offset, maxChars)
 	return pagedResult(page, notice)
+}
+
+// sourceBlock is the trailing content block of a text tool's result. It says
+// where the content came from, so a caller can cite the page, see how fresh it
+// is, and tell from contentHash whether the page changed between paging calls.
+// Like the pagination block, it is a separate text content, so page content can
+// never write into it.
+type sourceBlock struct {
+	// URL is the page's final URL, after any redirects.
+	URL string `json:"url"`
+	// Title is the page title; nil when it could not be read.
+	Title *string `json:"title,omitempty"`
+	// HTTPStatus is the main document's response status; nil when the tool did
+	// not navigate or the navigation had no response (data: URLs, about:blank).
+	HTTPStatus *int `json:"httpStatus,omitempty"`
+	// FetchedAt is when the content was extracted, in RFC 3339 UTC.
+	FetchedAt string `json:"fetchedAt"`
+	// TotalChars is the rune count of the full extraction, before slicing.
+	TotalChars int `json:"totalChars"`
+	// ContentHash is "sha256:" plus the first 16 hex characters of the SHA-256
+	// of the full extraction.
+	ContentHash string `json:"contentHash"`
+	// SuspectedBlock is a short reason when the page looks like a bot challenge
+	// or block page rather than the content asked for; empty otherwise.
+	SuspectedBlock string `json:"suspectedBlock,omitempty"`
+}
+
+// contentHash returns "sha256:" plus the first 16 hex characters of the SHA-256
+// of content.
+func contentHash(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return "sha256:" + hex.EncodeToString(sum[:])[:16]
+}
+
+// newSourceBlock describes the source of content, the full extraction read from
+// page. status is the navigation response status, or nil when there is none;
+// suspected is the suspected-block reason, or empty. A title that cannot be read
+// is omitted; it never fails the read.
+func newSourceBlock(page playwright.Page, content string, status *int, suspected string) sourceBlock {
+	src := sourceBlock{
+		URL:            page.URL(),
+		HTTPStatus:     status,
+		FetchedAt:      time.Now().UTC().Format(time.RFC3339),
+		TotalChars:     utf8.RuneCountInString(content),
+		ContentHash:    contentHash(content),
+		SuspectedBlock: suspected,
+	}
+	if title, err := page.Title(); err == nil {
+		src.Title = &title
+	} else {
+		slog.Debug("could not read page title for source block", "error", err)
+	}
+	return src
+}
+
+// withSourceBlock appends src as the last content block of result.
+func withSourceBlock(result *mcp.CallToolResult, src sourceBlock) *mcp.CallToolResult {
+	raw, err := json.Marshal(src)
+	if err != nil {
+		// sourceBlock holds only strings and ints; marshaling cannot fail.
+		slog.Error("failed to marshal source block", "error", err)
+		return result
+	}
+	result.Content = append(result.Content, mcp.NewTextContent(string(raw)))
+	return result
 }
 
 // listPageMeta is the pagination block of a list content tool.

@@ -5,6 +5,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -478,5 +479,63 @@ func TestFixtureServerServesPages(t *testing.T) {
 
 	if resp2.StatusCode != http.StatusOK {
 		t.Errorf("expected status 200 for form.html, got %d", resp2.StatusCode)
+	}
+}
+
+// TestNavigateAndExtractTextSourceBlock verifies over the real HTTP server that
+// navigate_and_extract_text ends its result with the source block, naming the
+// page it read.
+func TestNavigateAndExtractTextSourceBlock(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	fixture := helpers.NewInlineFixtureServer(`<!DOCTYPE html><html><head><title>Source Page</title></head><body><h1>Filing</h1><p>Net income rose.</p></body></html>`)
+	defer fixture.Close()
+
+	result, err := client.CallTool(ctx, "navigate_and_extract_text", map[string]any{"url": fixture.URL() + "/filing"})
+	if err != nil {
+		t.Fatalf("navigate_and_extract_text call failed: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("navigate_and_extract_text returned error: %v", result.Content)
+	}
+	if len(result.Content) < 2 {
+		t.Fatalf("got %d content blocks, want the text and the source block", len(result.Content))
+	}
+	if !strings.Contains(result.Content[0].Text, "Net income rose.") {
+		t.Errorf("first block is not the page text: %q", result.Content[0].Text)
+	}
+
+	last := result.Content[len(result.Content)-1]
+	var src struct {
+		URL         string `json:"url"`
+		Title       string `json:"title"`
+		HTTPStatus  int    `json:"httpStatus"`
+		FetchedAt   string `json:"fetchedAt"`
+		TotalChars  int    `json:"totalChars"`
+		ContentHash string `json:"contentHash"`
+	}
+	if err := json.Unmarshal([]byte(last.Text), &src); err != nil {
+		t.Fatalf("last block is not the JSON source block: %v: %q", err, last.Text)
+	}
+	if src.URL != fixture.URL()+"/filing" || src.Title != "Source Page" || src.HTTPStatus != http.StatusOK {
+		t.Errorf("source block = %+v, want the fixture URL, its title, and status 200", src)
+	}
+	if src.FetchedAt == "" || src.TotalChars == 0 || !strings.HasPrefix(src.ContentHash, "sha256:") {
+		t.Errorf("source block = %+v, want fetchedAt, totalChars, and a sha256 contentHash", src)
 	}
 }

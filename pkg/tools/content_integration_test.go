@@ -109,18 +109,35 @@ func TestExtractTextPaginationIntegration(t *testing.T) {
 	handler := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 
 	full := integrationTextBlocks(t, callIntegrationTool(t, handler, "extract_text", map[string]any{"sessionId": sessionID}))
-	if len(full) != 1 || full[0] != longPageText {
-		t.Fatalf("unpaged extract = %d blocks, want the page text in one block", len(full))
+	if len(full) != 2 || full[0] != longPageText {
+		t.Fatalf("unpaged extract = %d blocks, want the page text in one block plus the source block", len(full))
 	}
 	total := utf8.RuneCountInString(longPageText)
+	fullSrc := decodeSourceBlock(t, full[1])
+	if fullSrc.TotalChars != total {
+		t.Errorf("unpaged totalChars = %d, want %d", fullSrc.TotalChars, total)
+	}
 
 	const maxChars = 1000
 	first := integrationTextBlocks(t, callIntegrationTool(t, handler, "extract_text", map[string]any{
 		"sessionId": sessionID,
 		"maxChars":  float64(maxChars),
 	}))
-	if len(first) != 2 {
-		t.Fatalf("got %d blocks, want content and pagination block", len(first))
+	if len(first) != 3 {
+		t.Fatalf("got %d blocks, want content, pagination block, and source block", len(first))
+	}
+	// totalChars is the returned slice plus the remaining count in the notice.
+	firstSrc := decodeSourceBlock(t, first[2])
+	remaining := regexp.MustCompile(`^\[truncated: (\d+) more characters`).FindStringSubmatch(first[1])
+	if remaining == nil {
+		t.Fatalf("second block is not a truncation notice: %q", first[1])
+	}
+	more, _ := strconv.Atoi(remaining[1])
+	if want := utf8.RuneCountInString(first[0]) + more; firstSrc.TotalChars != want {
+		t.Errorf("totalChars = %d, want slice length plus remaining = %d", firstSrc.TotalChars, want)
+	}
+	if firstSrc.ContentHash != fullSrc.ContentHash {
+		t.Errorf("paged contentHash %s differs from unpaged %s on an unchanged page", firstSrc.ContentHash, fullSrc.ContentHash)
 	}
 	if n := utf8.RuneCountInString(first[0]); n != maxChars {
 		t.Errorf("first block is %d runes, want %d", n, maxChars)
@@ -140,8 +157,8 @@ func TestExtractTextPaginationIntegration(t *testing.T) {
 		"maxChars":  float64(maxChars),
 		"offset":    float64(nextOffset),
 	}))
-	if len(second) != 2 {
-		t.Fatalf("second call returned %d blocks, want slice and notice", len(second))
+	if len(second) != 3 {
+		t.Fatalf("second call returned %d blocks, want slice, notice, and source block", len(second))
 	}
 	if second[0] != longPageText[maxChars:2*maxChars] {
 		t.Errorf("second slice is not the next %d characters", maxChars)
@@ -158,9 +175,39 @@ func TestExtractTextPaginationIntegration(t *testing.T) {
 		"sessionId": sessionID,
 		"offset":    float64(total),
 	}))
-	if len(past) != 2 || past[0] != "" || past[1] != fmt.Sprintf("[end of content: %d characters]", total) {
+	if len(past) != 3 || past[0] != "" || past[1] != fmt.Sprintf("[end of content: %d characters]", total) {
 		t.Errorf("offset at end = %q", past)
 	}
+
+	t.Run("hash tracks page change", func(t *testing.T) {
+		page := map[string]any{"sessionId": sessionID, "maxChars": float64(maxChars)}
+		hashAt := func(t *testing.T, offset int) string {
+			t.Helper()
+			args := map[string]any{"offset": float64(offset)}
+			for k, v := range page {
+				args[k] = v
+			}
+			blocks := integrationTextBlocks(t, callIntegrationTool(t, handler, "extract_text", args))
+			return decodeSourceBlock(t, blocks[len(blocks)-1]).ContentHash
+		}
+
+		before, next := hashAt(t, 0), hashAt(t, maxChars)
+		if before != next {
+			t.Fatalf("paging calls on an unchanged page report %s then %s", before, next)
+		}
+
+		evalResult := callIntegrationTool(t, EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "evaluate", map[string]any{
+			"sessionId":  sessionID,
+			"expression": "document.querySelector('p').textContent += ' changed'",
+		})
+		if evalResult.IsError {
+			t.Fatalf("evaluate failed: %s", extractTextContent(evalResult.Content))
+		}
+
+		if after := hashAt(t, maxChars); after == before {
+			t.Errorf("contentHash %s did not change after the page text changed", after)
+		}
+	})
 }
 
 func TestGetLinksPaginationIntegration(t *testing.T) {

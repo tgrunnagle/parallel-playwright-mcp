@@ -506,7 +506,15 @@ type mockContentPage struct {
 	playwright.Page
 	evaluateFunc func(expression string, arg ...any) (any, error)
 	evaluated    int
+	// url and title are what URL and Title return; titleErr makes Title fail.
+	url      string
+	title    string
+	titleErr error
 }
+
+func (m *mockContentPage) URL() string { return m.url }
+
+func (m *mockContentPage) Title() (string, error) { return m.title, m.titleErr }
 
 func (m *mockContentPage) Evaluate(expression string, arg ...any) (any, error) {
 	m.evaluated++
@@ -616,8 +624,8 @@ func testExtractTextPagination(t *testing.T) {
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 100})
 		result := callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test", "maxChars": float64(5000)})
 		blocks := textBlocks(t, result)
-		if len(blocks) != 2 {
-			t.Fatalf("got %d blocks, want 2", len(blocks))
+		if len(blocks) != 3 {
+			t.Fatalf("got %d blocks, want content, notice, and source block", len(blocks))
 		}
 		if n := utf8.RuneCountInString(blocks[0]); n != 100 {
 			t.Errorf("first block is %d runes, want 100 (the budget)", n)
@@ -637,12 +645,103 @@ func testExtractTextPagination(t *testing.T) {
 		}
 	})
 
-	t.Run("text within budget is one block", func(t *testing.T) {
+	t.Run("text within budget is one block plus the source block", func(t *testing.T) {
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return "short text", nil }}
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), nil)
 		result := callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"})
-		if blocks := textBlocks(t, result); len(blocks) != 1 || blocks[0] != "short text" {
-			t.Errorf("blocks = %q", blocks)
+		blocks := textBlocks(t, result)
+		if len(blocks) != 2 || blocks[0] != "short text" {
+			t.Fatalf("blocks = %q, want the text and the source block", blocks)
+		}
+		src := decodeSourceBlock(t, blocks[1])
+		if src.TotalChars != len("short text") || src.ContentHash != contentHash("short text") {
+			t.Errorf("source block = %+v", src)
+		}
+	})
+
+	t.Run("empty page still ends with the source block", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return "  ", nil }, url: "https://example.com/empty"}
+		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"}))
+		if len(blocks) != 2 || blocks[0] != "No visible text found on the page." {
+			t.Fatalf("blocks = %q", blocks)
+		}
+		if src := decodeSourceBlock(t, blocks[1]); src.URL != "https://example.com/empty" || src.TotalChars != 0 {
+			t.Errorf("source block = %+v", src)
+		}
+	})
+}
+
+// decodeSourceBlock parses a source block, failing the test when it is not one.
+func decodeSourceBlock(t *testing.T, block string) sourceBlock {
+	t.Helper()
+	var src sourceBlock
+	dec := json.NewDecoder(strings.NewReader(block))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&src); err != nil {
+		t.Fatalf("not a source block: %v\n%s", err, block)
+	}
+	return src
+}
+
+func TestSourceBlock(t *testing.T) {
+	t.Run("fields", func(t *testing.T) {
+		page := &mockContentPage{url: "https://example.com/final", title: "Quote page"}
+		status := 200
+		before := time.Now().UTC().Truncate(time.Second)
+		src := newSourceBlock(page, "héllo", &status, "")
+		if src.URL != "https://example.com/final" || src.Title == nil || *src.Title != "Quote page" {
+			t.Errorf("url/title = %q/%v", src.URL, src.Title)
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != 200 {
+			t.Errorf("httpStatus = %v, want 200", src.HTTPStatus)
+		}
+		if src.TotalChars != 5 {
+			t.Errorf("totalChars = %d, want 5 runes", src.TotalChars)
+		}
+		fetched, err := time.Parse(time.RFC3339, src.FetchedAt)
+		if err != nil || !strings.HasSuffix(src.FetchedAt, "Z") || fetched.Before(before) {
+			t.Errorf("fetchedAt = %q, want RFC 3339 UTC at or after %v", src.FetchedAt, before)
+		}
+	})
+
+	t.Run("content hash", func(t *testing.T) {
+		// SHA-256 of "abc" is ba7816bf8f01cfea414140de5dae2223...
+		if got := contentHash("abc"); got != "sha256:ba7816bf8f01cfea" {
+			t.Errorf("contentHash(abc) = %q", got)
+		}
+		if contentHash("a") == contentHash("b") {
+			t.Error("different content has the same hash")
+		}
+	})
+
+	t.Run("unreadable title and missing status are omitted", func(t *testing.T) {
+		page := &mockContentPage{url: "data:text/html,x", titleErr: fmt.Errorf("page closed")}
+		result := withSourceBlock(mcp.NewToolResultText("x"), newSourceBlock(page, "x", nil, ""))
+		blocks := textBlocks(t, result)
+		if len(blocks) != 2 || blocks[0] != "x" {
+			t.Fatalf("blocks = %q", blocks)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(blocks[1]), &fields); err != nil {
+			t.Fatalf("source block is not JSON: %v", err)
+		}
+		for _, absent := range []string{"title", "httpStatus", "suspectedBlock"} {
+			if _, ok := fields[absent]; ok {
+				t.Errorf("%s present in %s", absent, blocks[1])
+			}
+		}
+		for _, present := range []string{"url", "fetchedAt", "totalChars", "contentHash"} {
+			if _, ok := fields[present]; !ok {
+				t.Errorf("%s missing from %s", present, blocks[1])
+			}
+		}
+	})
+
+	t.Run("empty title is kept", func(t *testing.T) {
+		src := newSourceBlock(&mockContentPage{}, "", nil, "")
+		if src.Title == nil || *src.Title != "" {
+			t.Errorf("title = %v, want an empty title, not an omitted one", src.Title)
 		}
 	})
 }
@@ -848,8 +947,11 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 			if blocks[0] != tc.wantSlice {
 				t.Errorf("slice = %q, want %q", blocks[0], tc.wantSlice)
 			}
-			if len(blocks) != 2 || blocks[1] != tc.wantNotice {
-				t.Errorf("blocks = %q, want notice %q", blocks, tc.wantNotice)
+			if len(blocks) != 3 || blocks[1] != tc.wantNotice {
+				t.Fatalf("blocks = %q, want slice, notice %q, and source block", blocks, tc.wantNotice)
+			}
+			if src := decodeSourceBlock(t, blocks[2]); src.TotalChars != 300 || src.HTTPStatus != nil {
+				t.Errorf("source block = %+v, want totalChars 300 and no httpStatus for a nil response", src)
 			}
 			if !*closed {
 				t.Error("temporary session was not closed")

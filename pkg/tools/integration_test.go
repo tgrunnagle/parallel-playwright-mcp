@@ -333,6 +333,13 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			<footer>Footer text</footer>
 		</body></html>`)
 	})
+	mux.HandleFunc("/titled", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Quarterly Report</title></head><body><h1>Revenue</h1><p>Up 4%</p></body></html>`)
+	})
+	mux.HandleFunc("/redirect-to-titled", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/titled", http.StatusFound)
+	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return ts
@@ -1611,6 +1618,46 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		}
 		if strings.Contains(text, "Site menu") || strings.Contains(text, "Site footer") {
 			t.Errorf("Expected only the main landmark, got: %s", text)
+		}
+	})
+
+	t.Run("source block", func(t *testing.T) {
+		ts := startTestHTTPServer(t)
+		titledID := openSessionAt(t, mgr, ts.URL+"/titled")
+		result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": titledID})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		blocks := integrationTextBlocks(t, result)
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want markdown and source block: %q", len(blocks), blocks)
+		}
+		if !strings.Contains(blocks[0], "# Revenue") || !strings.Contains(blocks[0], "Up 4%") {
+			t.Errorf("first block is not the page markdown: %q", blocks[0])
+		}
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(blocks[1]), &fields); err != nil {
+			t.Fatalf("last block is not JSON: %v\n%s", err, blocks[1])
+		}
+		for _, key := range []string{"url", "title", "fetchedAt", "totalChars", "contentHash"} {
+			if _, ok := fields[key]; !ok {
+				t.Errorf("source block lacks %s: %s", key, blocks[1])
+			}
+		}
+		for _, key := range []string{"httpStatus", "suspectedBlock"} {
+			if _, ok := fields[key]; ok {
+				t.Errorf("source block has %s on a normal extract_text page: %s", key, blocks[1])
+			}
+		}
+		src := decodeSourceBlock(t, blocks[1])
+		if src.URL != ts.URL+"/titled" || src.Title == nil || *src.Title != "Quarterly Report" {
+			t.Errorf("url/title = %q/%v", src.URL, src.Title)
+		}
+		if src.TotalChars != len([]rune(blocks[0])) || src.ContentHash != contentHash(blocks[0]) {
+			t.Errorf("totalChars/contentHash = %d/%s, want %d/%s", src.TotalChars, src.ContentHash, len([]rune(blocks[0])), contentHash(blocks[0]))
+		}
+		if _, err := time.Parse(time.RFC3339, src.FetchedAt); err != nil {
+			t.Errorf("fetchedAt %q is not RFC 3339: %v", src.FetchedAt, err)
 		}
 	})
 }
@@ -3891,6 +3938,56 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		return extractTextContent(result.Content)
 	}
+
+	// sourceOf calls navigate_and_extract_text and returns its first and last
+	// blocks: the markdown and the source block's raw JSON.
+	sourceOf := func(t *testing.T, url string) (string, string) {
+		t.Helper()
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url})
+		if result.IsError {
+			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		blocks := integrationTextBlocks(t, result)
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want markdown and source block: %q", len(blocks), blocks)
+		}
+		return blocks[0], blocks[1]
+	}
+
+	t.Run("source block after redirect", func(t *testing.T) {
+		text, raw := sourceOf(t, ts.URL+"/redirect-to-titled")
+		if !strings.Contains(text, "# Revenue") {
+			t.Errorf("Expected the redirect target's text, got:\n%s", text)
+		}
+		src := decodeSourceBlock(t, raw)
+		if src.URL != ts.URL+"/titled" {
+			t.Errorf("url = %q, want the redirect target %q", src.URL, ts.URL+"/titled")
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusOK {
+			t.Errorf("httpStatus = %v, want the target's 200", src.HTTPStatus)
+		}
+		if src.Title == nil || *src.Title != "Quarterly Report" {
+			t.Errorf("title = %v", src.Title)
+		}
+	})
+
+	t.Run("data url has no status", func(t *testing.T) {
+		text, raw := sourceOf(t, "data:text/html,<html><body><p>Inline data</p></body></html>")
+		if text != "Inline data" {
+			t.Errorf("text = %q, want the data URL's text", text)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+			t.Fatalf("source block is not JSON: %v\n%s", err, raw)
+		}
+		if _, ok := fields["httpStatus"]; ok {
+			t.Errorf("data URL source block has httpStatus: %s", raw)
+		}
+		if url, _ := fields["url"].(string); !strings.HasPrefix(url, "data:text/html") {
+			t.Errorf("url = %q, want the data URL", url)
+		}
+	})
 
 	t.Run("headings render as markdown", func(t *testing.T) {
 		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-headings"})
