@@ -333,6 +333,64 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			<footer>Footer text</footer>
 		</body></html>`)
 	})
+	mux.HandleFunc("/titled", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Quarterly Report</title></head><body><h1>Revenue</h1><p>Up 4%</p></body></html>`)
+	})
+	mux.HandleFunc("/redirect-to-titled", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/titled", http.StatusFound)
+	})
+	mux.HandleFunc("/denied", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>You don't have permission to access this page.</p></body></html>`)
+	})
+	mux.HandleFunc("/challenge", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><h1>Checking your browser before accessing the site.</h1></body></html>`)
+	})
+	mux.HandleFunc("/challenge-form", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Example</title></head><body><form id="challenge-form"><p>Verify you are human</p></form></body></html>`)
+	})
+	mux.HandleFunc("/access-denied-short", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body><p>Reference #18.abc</p></body></html>`)
+	})
+	mux.HandleFunc("/access-denied-long", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body><p>%s</p></body></html>`, strings.Repeat("An article about access control. ", 100))
+	})
+	mux.HandleFunc("/attention-required", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1></body></html>`)
+	})
+	for path, markup := range map[string]string{
+		"/cf-challenge-running": `<div id="cf-challenge-running">Checking</div>`,
+		"/px-captcha":           `<div id="px-captcha">Press and hold</div>`,
+		"/captcha-iframe":       `<p>Verify you are human</p><iframe src="/captcha-widget"></iframe>`,
+	} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Example</title></head><body>%s</body></html>`, markup)
+		})
+	}
+	// The boundary pages carry exactly n code points of body text, four of them
+	// outside the BMP, so counting UTF-16 units would put both over the limit.
+	for path, n := range map[string]int{"/access-denied-1999": 1999, "/access-denied-2000": 2000} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Access Denied</title></head><body>%s%s</body></html>`, strings.Repeat("🔒", 4), strings.Repeat("x", n-4))
+		})
+	}
+	mux.HandleFunc("/redirect-to-missing", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/missing", http.StatusFound)
+	})
+	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `<!DOCTYPE html><html><body><h1>Not Found</h1></body></html>`)
+	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return ts
@@ -1611,6 +1669,87 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		}
 		if strings.Contains(text, "Site menu") || strings.Contains(text, "Site footer") {
 			t.Errorf("Expected only the main landmark, got: %s", text)
+		}
+	})
+
+	t.Run("source block", func(t *testing.T) {
+		ts := startTestHTTPServer(t)
+		titledID := openSessionAt(t, mgr, ts.URL+"/titled")
+		result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": titledID})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		blocks := integrationTextBlocks(t, result)
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want markdown and source block: %q", len(blocks), blocks)
+		}
+		if !strings.Contains(blocks[0], "# Revenue") || !strings.Contains(blocks[0], "Up 4%") {
+			t.Errorf("first block is not the page markdown: %q", blocks[0])
+		}
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(blocks[1]), &fields); err != nil {
+			t.Fatalf("last block is not JSON: %v\n%s", err, blocks[1])
+		}
+		for _, key := range []string{"url", "title", "fetchedAt", "totalChars", "contentHash"} {
+			if _, ok := fields[key]; !ok {
+				t.Errorf("source block lacks %s: %s", key, blocks[1])
+			}
+		}
+		for _, key := range []string{"httpStatus", "suspectedBlock"} {
+			if _, ok := fields[key]; ok {
+				t.Errorf("source block has %s on a normal extract_text page: %s", key, blocks[1])
+			}
+		}
+		src := decodeSourceBlock(t, blocks[1])
+		if src.URL != ts.URL+"/titled" || src.Title == nil || *src.Title != "Quarterly Report" {
+			t.Errorf("url/title = %q/%v", src.URL, src.Title)
+		}
+		if src.TotalChars != len([]rune(blocks[0])) || src.ContentHash != contentHash(blocks[0]) {
+			t.Errorf("totalChars/contentHash = %d/%s, want %d/%s", src.TotalChars, src.ContentHash, len([]rune(blocks[0])), contentHash(blocks[0]))
+		}
+		if _, err := time.Parse(time.RFC3339, src.FetchedAt); err != nil {
+			t.Errorf("fetchedAt %q is not RFC 3339: %v", src.FetchedAt, err)
+		}
+	})
+
+	t.Run("challenge title flagged", func(t *testing.T) {
+		ts := startTestHTTPServer(t)
+		for _, tc := range []struct {
+			path       string
+			wantReason string // empty means no suspectedBlock field
+		}{
+			{"/challenge", `title "Just a moment..."`},
+			{"/attention-required", `title starts with "Attention Required!"`},
+			{"/challenge-form", "element #challenge-form"},
+			{"/cf-challenge-running", "element #cf-challenge-running"},
+			{"/px-captcha", "element #px-captcha"},
+			{"/captcha-iframe", `element iframe[src*="captcha"]`},
+			{"/access-denied-short", `title "Access Denied" with`},
+			{"/access-denied-1999", `title "Access Denied" with 1999 characters`},
+			{"/access-denied-2000", ""},
+			{"/access-denied-long", ""},
+		} {
+			t.Run(tc.path, func(t *testing.T) {
+				id := openSessionAt(t, mgr, ts.URL+tc.path)
+				result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": id})
+				if result.IsError {
+					t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+				}
+				blocks := integrationTextBlocks(t, result)
+				if len(blocks) != 2 || blocks[0] == "" {
+					t.Fatalf("blocks = %q, want the page text and the source block", blocks)
+				}
+				src := decodeSourceBlock(t, blocks[len(blocks)-1])
+				if tc.wantReason == "" {
+					if src.SuspectedBlock != "" {
+						t.Errorf("suspectedBlock = %q, want none", src.SuspectedBlock)
+					}
+					return
+				}
+				if !strings.HasPrefix(src.SuspectedBlock, tc.wantReason) {
+					t.Errorf("suspectedBlock = %q, want a reason starting %q", src.SuspectedBlock, tc.wantReason)
+				}
+			})
 		}
 	})
 }
@@ -3892,6 +4031,67 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		return extractTextContent(result.Content)
 	}
 
+	// sourceOf calls navigate_and_extract_text and returns its first and last
+	// blocks: the markdown and the source block's raw JSON.
+	sourceOf := func(t *testing.T, url string) (string, string) {
+		t.Helper()
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url})
+		if result.IsError {
+			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		blocks := integrationTextBlocks(t, result)
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want markdown and source block: %q", len(blocks), blocks)
+		}
+		return blocks[0], blocks[1]
+	}
+
+	t.Run("source block after redirect", func(t *testing.T) {
+		text, raw := sourceOf(t, ts.URL+"/redirect-to-titled")
+		if !strings.Contains(text, "# Revenue") {
+			t.Errorf("Expected the redirect target's text, got:\n%s", text)
+		}
+		src := decodeSourceBlock(t, raw)
+		if src.URL != ts.URL+"/titled" {
+			t.Errorf("url = %q, want the redirect target %q", src.URL, ts.URL+"/titled")
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusOK {
+			t.Errorf("httpStatus = %v, want the target's 200", src.HTTPStatus)
+		}
+		if src.Title == nil || *src.Title != "Quarterly Report" {
+			t.Errorf("title = %v", src.Title)
+		}
+	})
+
+	t.Run("challenge page flagged", func(t *testing.T) {
+		_, raw := sourceOf(t, ts.URL+"/challenge")
+		src := decodeSourceBlock(t, raw)
+		if src.SuspectedBlock != `title "Just a moment..."` {
+			t.Errorf("suspectedBlock = %q, want the challenge title", src.SuspectedBlock)
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusOK {
+			t.Errorf("httpStatus = %v, want 200", src.HTTPStatus)
+		}
+	})
+
+	t.Run("data url has no status", func(t *testing.T) {
+		text, raw := sourceOf(t, "data:text/html,<html><body><p>Inline data</p></body></html>")
+		if text != "Inline data" {
+			t.Errorf("text = %q, want the data URL's text", text)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+			t.Fatalf("source block is not JSON: %v\n%s", err, raw)
+		}
+		if _, ok := fields["httpStatus"]; ok {
+			t.Errorf("data URL source block has httpStatus: %s", raw)
+		}
+		if url, _ := fields["url"].(string); !strings.HasPrefix(url, "data:text/html") {
+			t.Errorf("url = %q, want the data URL", url)
+		}
+	})
+
 	t.Run("headings render as markdown", func(t *testing.T) {
 		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-headings"})
 
@@ -4244,6 +4444,67 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if strings.Contains(text, "Footer text") {
 			t.Error("Content outside selector (#content) should not appear")
+		}
+	})
+}
+
+// TestNavigateAndExtractTextHTTPErrorIntegration checks that
+// navigate_and_extract_text refuses pages that answer HTTP 400 or above,
+// naming the status and the final URL, and leaves no temporary session behind.
+func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
+	pool, mgr := setupPoolAndManager(t)
+	defer pool.Stop(context.Background())
+
+	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	ts := startTestHTTPServer(t)
+
+	// refused calls the tool on url and returns its error text, failing the
+	// test unless it is a [-32004] error and no session is left open.
+	refused := func(t *testing.T, url string) string {
+		t.Helper()
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url})
+		text := extractTextContent(result.Content)
+		if !result.IsError {
+			t.Fatalf("Expected an error result, got: %s", text)
+		}
+		skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+		if !strings.HasPrefix(text, "[-32004]") {
+			t.Errorf("error = %q, want it to start with [-32004]", text)
+		}
+		if sessions := mgr.ListSessions(""); len(sessions) != 0 {
+			t.Errorf("ListSessions after an HTTP error = %d sessions, want none left over", len(sessions))
+		}
+		return text
+	}
+
+	t.Run("403 with an HTML body", func(t *testing.T) {
+		text := refused(t, ts.URL+"/denied")
+		if !strings.Contains(text, "403") || !strings.Contains(text, ts.URL+"/denied") {
+			t.Errorf("error = %q, want it to name 403 and %s", text, ts.URL+"/denied")
+		}
+		if strings.Contains(text, "permission to access") {
+			t.Errorf("error = %q, should not carry the block page's text", text)
+		}
+	})
+
+	t.Run("redirect to 404", func(t *testing.T) {
+		text := refused(t, ts.URL+"/redirect-to-missing")
+		if !strings.Contains(text, "404") || !strings.Contains(text, ts.URL+"/missing") {
+			t.Errorf("error = %q, want it to name 404 and the redirect target %s", text, ts.URL+"/missing")
+		}
+		if strings.Contains(text, "/redirect-to-missing") {
+			t.Errorf("error = %q names the original URL, want only the redirect target", text)
+		}
+	})
+
+	t.Run("session_list shows no temporary session", func(t *testing.T) {
+		refused(t, ts.URL+"/denied")
+		list := callIntegrationTool(t, SessionListHandler(mgr, DefaultTimeoutConfig()), "session_list", map[string]any{})
+		if list.IsError {
+			t.Fatalf("session_list failed: %s", extractTextContent(list.Content))
+		}
+		if strings.Contains(extractTextContent(list.Content), "sess-") {
+			t.Errorf("session_list after an HTTP error = %s, want no sessions", extractTextContent(list.Content))
 		}
 	})
 }

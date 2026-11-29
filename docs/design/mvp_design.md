@@ -431,7 +431,7 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 |------|-------------|----------------|
 | `screenshot` | Capture PNG screenshot | `sessionId`*, `fullPage`, `selector`, `timeout` |
 | `extract_text` | Extract visible text as markdown, with form controls as inline tokens | `sessionId`*, `selector` (optional), `maxChars`, `offset`, `timeout` |
-| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (no session required) | `url`*, `waitUntil`, `selector`, `browserType`, `maxChars`, `offset`, `timeout` |
+| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (no session required); a main-document response of HTTP 400 or above returns `[-32004]` naming the status and final URL, e.g. `[-32004] Navigation failed (url: https://example.com/denied) (reason: HTTP 403)` | `url`*, `waitUntil`, `selector`, `browserType`, `maxChars`, `offset`, `timeout` |
 | `get_html` | Get page HTML source | `sessionId`*, `selector` (optional), `outer`, `maxChars`, `offset`, `timeout` |
 | `get_accessibility_tree` | Get an ARIA snapshot with element refs | `sessionId`*, `selector`, `depth`, `maxChars`, `offset`, `timeout` |
 | `evaluate` | Execute JavaScript | `sessionId`*, `expression`*, `maxChars`, `timeout` |
@@ -460,7 +460,12 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 
 **Response budget and pagination.** Content tools return at most `tools.maxResponseChars` characters (Unicode code points, default 40000) in their content block per call. A second text content block, the pagination block, carries truncation notices or list metadata, so page content can never write into it.
 
-- Text tools (`extract_text`, `navigate_and_extract_text`, `get_html`, `get_accessibility_tree`) take `maxChars` and `offset` in characters. Output within the budget is returned unchanged as one block. Cut output adds `[truncated: <n> more characters; call again with offset=<k>]`; an `offset` at or past the end returns an empty block and `[end of content: <total> characters]`.
+- Text tools (`extract_text`, `navigate_and_extract_text`, `get_html`, `get_accessibility_tree`) take `maxChars` and `offset` in characters. Output within the budget is returned unchanged as one block (plus the source block below, for the two extract tools). Cut output adds `[truncated: <n> more characters; call again with offset=<k>]`; an `offset` at or past the end returns an empty block and `[end of content: <total> characters]`.
+- **Source block.** Every successful `extract_text` and `navigate_and_extract_text` result, the "No visible text found on the page." result included, ends with a source block: a last text content block, after the pagination block when there is one, holding one JSON object that says where the content came from. Like the pagination block it is separate, so page content can never write into it. Fields: `url` (the final page URL), `title` (omitted when it cannot be read), `httpStatus` (`navigate_and_extract_text` only; omitted when the navigation had no response, as for `data:` URLs), `fetchedAt` (RFC 3339 UTC), `totalChars` (rune count of the full extraction before slicing), and `contentHash` (`sha256:` plus the first 16 hex characters of the SHA-256 of the full extraction). `extract_text` has no `httpStatus`, because the session does not keep the last response; `navigate` reports it. A `contentHash` that changes between paging calls means the page changed between them. `suspectedBlock` is set to a short reason when the page looks like a bot challenge or block page, which often answer 200, and omitted otherwise. The markers, checked on the whole page before extraction and listed once in `pkg/tools/inspection.go`, are: title equal to `Just a moment...` or starting with `Attention Required!`; an element matching `#challenge-form`, `#cf-challenge-running`, `#px-captcha`, or `iframe[src*="captcha"]`; title equal to `Access Denied` with fewer than 2,000 characters of body text.
+
+  ```
+  [content] [pagination notice, when cut] {"url":"https://example.com/q","title":"Quote","httpStatus":200,"fetchedAt":"2026-11-28T15:04:05Z","totalChars":51234,"contentHash":"sha256:9f86d081884c7d65"}
+  ```
 - `evaluate` takes `maxChars` only, because paging would re-run the script. Cut output adds `[truncated: result JSON is incomplete; narrow the expression]`.
 - `query_selector` without `all` returns one element object, with its string fields cut the same way when it exceeds the budget.
 - List tools (`query_selector` with `all: true`, `get_links`, `get_console_logs`, `get_network_logs`) take `limit` (default 50) and `offset` in items. The first block stays the bare JSON array; the second is `{"total": <n>, "offset": <k>, "returned": <m>, "hasMore": <bool>}`. Trailing items that do not fit the budget are dropped, so continue with `offset + returned` while `hasMore` is true. A single item larger than the budget is returned alone with its string fields cut, or as `{"truncated": true}` when its keys alone exceed the budget, so `offset` always advances.
@@ -577,7 +582,7 @@ All parameters are optional with sensible defaults:
 }
 ```
 
-**Example extract_text output** (called with `maxChars: 270` on a longer page):
+**Example extract_text output** (called with `maxChars: 270` on a longer page; the last block is the source block):
 
 The page is rendered as markdown. Links and images carry absolute URLs, and form controls appear inline as `[<role> "<label>": <value>]`. Password fields show only `set` or `empty`, and iframes render as `[iframe "<title or src>"]`.
 
@@ -591,6 +596,10 @@ The page is rendered as markdown. Links and images carry absolute URLs, and form
     {
       "type": "text",
       "text": "[truncated: 1840 more characters; call again with offset=270]"
+    },
+    {
+      "type": "text",
+      "text": "{\"url\":\"https://example.com/\",\"title\":\"Example\",\"fetchedAt\":\"2026-11-28T15:04:05Z\",\"totalChars\":2110,\"contentHash\":\"sha256:3f2a9c1e7b4d8a60\"}"
     }
   ]
 }

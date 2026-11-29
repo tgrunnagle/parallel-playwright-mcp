@@ -295,6 +295,9 @@ func parseClipRegion(vp map[string]any) *playwright.Rect {
 	}
 }
 
+// sourceBlockDescription describes the source block in the text tools' descriptions.
+const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (navigate_and_extract_text only), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."
+
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
 	return mcp.NewTool("extract_text",
@@ -302,7 +305,8 @@ func ExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, tables, and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
-			"Output over the response budget is cut; read the rest with offset."),
+			"Output over the response budget is cut; read the rest with offset. "+
+			sourceBlockDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -358,19 +362,17 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 			return noActivePageResult(), nil
 		}
 
+		// Check the whole page for block-page markers before extracting
+		suspected := detectSuspectedBlock(ctx, page)
+
 		// Extract from the selector's first match, or from the body
 		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
 		if errResult != nil {
 			return errResult, nil
 		}
 
-		// An empty page reports itself only on the first call; at a non-zero offset
-		// it falls through so the caller gets the usual end-of-content notice.
-		if text == "" && offset == 0 {
-			return mcp.NewToolResultText("No visible text found on the page."), nil
-		}
-
-		return textPageResult(text, offset, maxChars), nil
+		// The source block goes last, after any pagination notice.
+		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, nil, suspected)), nil
 	}
 }
 
@@ -393,6 +395,130 @@ func extractMarkdown(page playwright.Page, selector string, timeout *float64) (s
 		return "", internalErrorResult("Failed to extract text: unexpected result type")
 	}
 	return strings.TrimSpace(text), nil
+}
+
+// blockMarkerKind says how a suspected-block marker is matched against a page.
+type blockMarkerKind string
+
+const (
+	// markerTitle matches a page whose title equals the value.
+	markerTitle blockMarkerKind = "title"
+	// markerTitlePrefix matches a page whose title starts with the value.
+	markerTitlePrefix blockMarkerKind = "titlePrefix"
+	// markerSelector matches a page with an element matching the CSS selector value.
+	markerSelector blockMarkerKind = "selector"
+	// markerShortPageTitle matches a page whose title equals the value and whose
+	// body has fewer than suspectedBlockMaxBodyChars characters of text.
+	markerShortPageTitle blockMarkerKind = "shortPageTitle"
+)
+
+// suspectedBlockMaxBodyChars is the body text length under which a
+// markerShortPageTitle page is taken for a block page.
+const suspectedBlockMaxBodyChars = 2000
+
+// suspectedBlockMarkers are the signs that a page is a bot challenge or block
+// page rather than the content asked for. Such pages often answer 200, so the
+// HTTP status alone does not catch them. The first marker that matches gives the
+// source block's suspectedBlock reason.
+var suspectedBlockMarkers = []struct {
+	kind  blockMarkerKind
+	value string
+}{
+	{markerTitle, "Just a moment..."},
+	{markerTitlePrefix, "Attention Required!"},
+	{markerSelector, "#challenge-form"},
+	{markerSelector, "#cf-challenge-running"},
+	{markerSelector, "#px-captcha"},
+	{markerSelector, `iframe[src*="captcha"]`},
+	{markerShortPageTitle, "Access Denied"},
+}
+
+// detectSuspectedBlockJS checks the page against the markers it receives and
+// returns {reason}, where reason names the first marker that matched, or is
+// empty when none did.
+const detectSuspectedBlockJS = `({markers, maxBodyChars}) => {
+	const title = document.title || '';
+	for (const m of markers) {
+		switch (m.kind) {
+		case 'title':
+			if (title === m.value) return {reason: 'title "' + m.value + '"'};
+			break;
+		case 'titlePrefix':
+			if (title.startsWith(m.value)) return {reason: 'title starts with "' + m.value + '"'};
+			break;
+		case 'selector':
+			if (document.querySelector(m.value)) return {reason: 'element ' + m.value};
+			break;
+		case 'shortPageTitle':
+			if (title === m.value) {
+				const n = document.body ? Array.from(document.body.innerText || '').length : 0;
+				if (n < maxBodyChars) return {reason: 'title "' + m.value + '" with ' + n + ' characters of body text'};
+			}
+			break;
+		}
+	}
+	return {reason: ''};
+}`
+
+// detectSuspectedBlock returns a short reason when page looks like a bot
+// challenge or block page, and the empty string otherwise. A check that fails,
+// or that ctx ends before it finishes, is logged and treated as no match; it
+// never fails the read.
+func detectSuspectedBlock(ctx context.Context, page playwright.Page) string {
+	if ctx.Err() != nil {
+		slog.Debug("suspected-block check skipped", "error", ctx.Err())
+		return ""
+	}
+	markers := make([]any, 0, len(suspectedBlockMarkers))
+	for _, m := range suspectedBlockMarkers {
+		markers = append(markers, map[string]any{"kind": string(m.kind), "value": m.value})
+	}
+
+	// page.Evaluate takes no timeout, so it runs in a goroutine bounded by ctx,
+	// as in EvaluateHandler. On cancellation the goroutine runs on until
+	// Playwright returns.
+	type evalResult struct {
+		value any
+		err   error
+	}
+	ch := make(chan evalResult, 1)
+	go func() {
+		v, err := page.Evaluate(detectSuspectedBlockJS, map[string]any{
+			"markers":      markers,
+			"maxBodyChars": suspectedBlockMaxBodyChars,
+		})
+		ch <- evalResult{v, err}
+	}()
+
+	var result any
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			slog.Debug("suspected-block check failed", "error", r.err)
+			return ""
+		}
+		result = r.value
+	case <-ctx.Done():
+		slog.Debug("suspected-block check abandoned", "error", ctx.Err())
+		return ""
+	}
+	obj, ok := result.(map[string]any)
+	if !ok {
+		slog.Debug("suspected-block check returned an unexpected result", "type", fmt.Sprintf("%T", result))
+		return ""
+	}
+	reason, _ := obj["reason"].(string)
+	return reason
+}
+
+// textToolResult builds the paged result of a text tool from its full extraction.
+// An empty page reports itself only on the first call; at a non-zero offset it
+// falls through so the caller gets the usual end-of-content notice.
+func textToolResult(text string, offset, maxChars int) *mcp.CallToolResult {
+	if text == "" && offset == 0 {
+		return mcp.NewToolResultText("No visible text found on the page.")
+	}
+	return textPageResult(text, offset, maxChars)
 }
 
 // extractTextAsMarkdownJS is the JavaScript code that extracts visible text from the DOM
@@ -1397,9 +1523,10 @@ func NavigateAndExtractTextTool() mcp.Tool {
 	return mcp.NewTool("navigate_and_extract_text",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Open a URL in a temporary browser session, return its visible text as markdown in the extract_text format, and close the session. "+
+		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session. "+
 			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
-			"Each call starts fresh, without the cookies of earlier calls."),
+			"A page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text. "+
+			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
 			mcp.Description("URL to navigate to"),
@@ -1498,7 +1625,8 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		}
 
 		// Navigate to URL
-		if _, err := page.Goto(url, gotoOpts); err != nil {
+		resp, err := page.Goto(url, gotoOpts)
+		if err != nil {
 			if isTimeoutError(err) {
 				slog.Error("navigation timeout", "tool", "navigate_and_extract_text", "url", url, "error", err)
 				return mcp.NewToolResultError(errors.FormatErrorForTool(
@@ -1509,18 +1637,30 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 				errors.WrapNavigationError(url, "", err))), nil
 		}
 
+		// A nil response (data: URLs, about:blank, same-document navigation) has
+		// no status to report. An HTTP error page is refused rather than returned
+		// as content, so a block or error page is never read as the page asked for.
+		var status *int
+		if resp != nil {
+			code := resp.Status()
+			status = &code
+			if code >= 400 {
+				finalURL := page.URL()
+				slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", code)
+				return errorResult(errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", code))), nil
+			}
+		}
+
+		// Check the whole page for block-page markers before extracting
+		suspected := detectSuspectedBlock(ctx, page)
+
 		// Extract from the selector's first match, or from the body
 		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
 		if errResult != nil {
 			return errResult, nil
 		}
 
-		// An empty page reports itself only on the first call; at a non-zero offset
-		// it falls through so the caller gets the usual end-of-content notice.
-		if text == "" && offset == 0 {
-			return mcp.NewToolResultText("No visible text found on the page."), nil
-		}
-
-		return textPageResult(text, offset, maxChars), nil
+		// The source block goes last, after any pagination notice.
+		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, status, suspected)), nil
 	}
 }

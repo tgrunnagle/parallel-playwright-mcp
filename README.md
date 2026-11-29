@@ -136,7 +136,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 | `get_links` | Get all hyperlinks from the page with IDs and labels |
 | `get_console_logs` | Retrieve browser console log messages |
 | `get_network_logs` | Retrieve captured network request/response logs |
-| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session) |
+| `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session); a page answering HTTP 400 or above returns a `[-32004]` error naming the status and final URL |
 
 Tools can be restricted at startup with the `enabled_tools` config option or `MCP_ENABLED_TOOLS` environment variable. Every tool takes an optional `timeout` in milliseconds and sets the MCP annotation hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`); the tools that can submit forms or run scripts are marked destructive.
 
@@ -145,6 +145,7 @@ Tools can be restricted at startup with the `enabled_tools` config option or `MC
 Content tools return at most `tools.maxResponseChars` characters (default 40000) per call:
 
 - **Text tools** (`extract_text`, `navigate_and_extract_text`, `get_html`, `get_accessibility_tree`) take `maxChars` and `offset`, both in characters. When output is cut, a second content block reads `[truncated: <n> more characters; call again with offset=<k>]`; an `offset` at or past the end returns `[end of content: <total> characters]`. `evaluate` takes `maxChars` only and marks cut output as incomplete JSON.
+- **Source block.** `extract_text` and `navigate_and_extract_text` end every successful result with a source block, a last content block holding one JSON object: `url` (final page URL), `title` (omitted when it cannot be read), `httpStatus` (`navigate_and_extract_text` only, omitted for `data:` URLs), `fetchedAt` (RFC 3339 UTC), `totalChars` (length of the full text before slicing), and `contentHash` (`sha256:` plus 16 hex characters). A `contentHash` that changes between paging calls means the page changed. `suspectedBlock` holds a short reason, such as `title "Just a moment..."`, when the page looks like a bot challenge or block page.
 - **List tools** (`query_selector` with `all: true`, `get_links`, `get_console_logs`, `get_network_logs`) take `limit` (default 50) and `offset`, both in items. The first block is the bare JSON array; a second block holds `{"total", "offset", "returned", "hasMore"}`. Continue with `offset + returned` while `hasMore` is true: fewer than `limit` items come back when the budget is reached. The log tools select the newest entries first (`offset` k skips the k newest) and return them oldest first.
 
 `maxChars` above the budget is clamped to it. A non-positive `maxChars` or `limit`, or a negative `offset`, returns a `[-32602]` error naming the parameter.

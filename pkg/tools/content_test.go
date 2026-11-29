@@ -506,7 +506,15 @@ type mockContentPage struct {
 	playwright.Page
 	evaluateFunc func(expression string, arg ...any) (any, error)
 	evaluated    int
+	// url and title are what URL and Title return; titleErr makes Title fail.
+	url      string
+	title    string
+	titleErr error
 }
+
+func (m *mockContentPage) URL() string { return m.url }
+
+func (m *mockContentPage) Title() (string, error) { return m.title, m.titleErr }
 
 func (m *mockContentPage) Evaluate(expression string, arg ...any) (any, error) {
 	m.evaluated++
@@ -616,8 +624,8 @@ func testExtractTextPagination(t *testing.T) {
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 100})
 		result := callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test", "maxChars": float64(5000)})
 		blocks := textBlocks(t, result)
-		if len(blocks) != 2 {
-			t.Fatalf("got %d blocks, want 2", len(blocks))
+		if len(blocks) != 3 {
+			t.Fatalf("got %d blocks, want content, notice, and source block", len(blocks))
 		}
 		if n := utf8.RuneCountInString(blocks[0]); n != 100 {
 			t.Errorf("first block is %d runes, want 100 (the budget)", n)
@@ -637,12 +645,103 @@ func testExtractTextPagination(t *testing.T) {
 		}
 	})
 
-	t.Run("text within budget is one block", func(t *testing.T) {
+	t.Run("text within budget is one block plus the source block", func(t *testing.T) {
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return "short text", nil }}
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), nil)
 		result := callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"})
-		if blocks := textBlocks(t, result); len(blocks) != 1 || blocks[0] != "short text" {
-			t.Errorf("blocks = %q", blocks)
+		blocks := textBlocks(t, result)
+		if len(blocks) != 2 || blocks[0] != "short text" {
+			t.Fatalf("blocks = %q, want the text and the source block", blocks)
+		}
+		src := decodeSourceBlock(t, blocks[1])
+		if src.TotalChars != len("short text") || src.ContentHash != contentHash("short text") {
+			t.Errorf("source block = %+v", src)
+		}
+	})
+
+	t.Run("empty page still ends with the source block", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return "  ", nil }, url: "https://example.com/empty"}
+		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"}))
+		if len(blocks) != 2 || blocks[0] != "No visible text found on the page." {
+			t.Fatalf("blocks = %q", blocks)
+		}
+		if src := decodeSourceBlock(t, blocks[1]); src.URL != "https://example.com/empty" || src.TotalChars != 0 {
+			t.Errorf("source block = %+v", src)
+		}
+	})
+}
+
+// decodeSourceBlock parses a source block, failing the test when it is not one.
+func decodeSourceBlock(t *testing.T, block string) sourceBlock {
+	t.Helper()
+	var src sourceBlock
+	dec := json.NewDecoder(strings.NewReader(block))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&src); err != nil {
+		t.Fatalf("not a source block: %v\n%s", err, block)
+	}
+	return src
+}
+
+func TestSourceBlock(t *testing.T) {
+	t.Run("fields", func(t *testing.T) {
+		page := &mockContentPage{url: "https://example.com/final", title: "Quote page"}
+		status := 200
+		before := time.Now().UTC().Truncate(time.Second)
+		src := newSourceBlock(page, "héllo", &status, "")
+		if src.URL != "https://example.com/final" || src.Title == nil || *src.Title != "Quote page" {
+			t.Errorf("url/title = %q/%v", src.URL, src.Title)
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != 200 {
+			t.Errorf("httpStatus = %v, want 200", src.HTTPStatus)
+		}
+		if src.TotalChars != 5 {
+			t.Errorf("totalChars = %d, want 5 runes", src.TotalChars)
+		}
+		fetched, err := time.Parse(time.RFC3339, src.FetchedAt)
+		if err != nil || !strings.HasSuffix(src.FetchedAt, "Z") || fetched.Before(before) {
+			t.Errorf("fetchedAt = %q, want RFC 3339 UTC at or after %v", src.FetchedAt, before)
+		}
+	})
+
+	t.Run("content hash", func(t *testing.T) {
+		// SHA-256 of "abc" is ba7816bf8f01cfea414140de5dae2223...
+		if got := contentHash("abc"); got != "sha256:ba7816bf8f01cfea" {
+			t.Errorf("contentHash(abc) = %q", got)
+		}
+		if contentHash("a") == contentHash("b") {
+			t.Error("different content has the same hash")
+		}
+	})
+
+	t.Run("unreadable title and missing status are omitted", func(t *testing.T) {
+		page := &mockContentPage{url: "data:text/html,x", titleErr: fmt.Errorf("page closed")}
+		result := withSourceBlock(mcp.NewToolResultText("x"), newSourceBlock(page, "x", nil, ""))
+		blocks := textBlocks(t, result)
+		if len(blocks) != 2 || blocks[0] != "x" {
+			t.Fatalf("blocks = %q", blocks)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(blocks[1]), &fields); err != nil {
+			t.Fatalf("source block is not JSON: %v", err)
+		}
+		for _, absent := range []string{"title", "httpStatus", "suspectedBlock"} {
+			if _, ok := fields[absent]; ok {
+				t.Errorf("%s present in %s", absent, blocks[1])
+			}
+		}
+		for _, present := range []string{"url", "fetchedAt", "totalChars", "contentHash"} {
+			if _, ok := fields[present]; !ok {
+				t.Errorf("%s missing from %s", present, blocks[1])
+			}
+		}
+	})
+
+	t.Run("empty title is kept", func(t *testing.T) {
+		src := newSourceBlock(&mockContentPage{}, "", nil, "")
+		if src.Title == nil || *src.Title != "" {
+			t.Errorf("title = %v, want an empty title, not an omitted one", src.Title)
 		}
 	})
 }
@@ -776,13 +875,83 @@ func testGetHTMLPagination(t *testing.T) {
 	})
 }
 
-// mockNavPage is a mockContentPage that also accepts navigation.
+// mockNavPage is a mockContentPage that also accepts navigation. Goto returns
+// response, which is nil unless a test sets it.
 type mockNavPage struct {
 	mockContentPage
+	response playwright.Response
 }
 
 func (m *mockNavPage) Goto(url string, options ...playwright.PageGotoOptions) (playwright.Response, error) {
-	return nil, nil
+	return m.response, nil
+}
+
+// TestNavigateAndExtractTextHTTPStatus checks that navigate_and_extract_text
+// refuses HTTP error pages with [-32004] and reports other statuses in the
+// source block, closing the temporary session either way.
+func TestNavigateAndExtractTextHTTPStatus(t *testing.T) {
+	run := func(t *testing.T, status int) (*mcp.CallToolResult, bool) {
+		t.Helper()
+		page := &mockNavPage{
+			mockContentPage: mockContentPage{
+				evaluateFunc: func(string, ...any) (any, error) { return "Access Denied", nil },
+				url:          "https://example.com/final",
+			},
+			response: &mockResponse{statusFunc: func() int { return status }},
+		}
+		closed := false
+		mgr := &mockSessionManager{
+			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return &session.BrowserSession{
+					ID:          "sess-temp",
+					Pages:       map[string]playwright.Page{"tab-1": page},
+					ActiveTabID: "tab-1",
+				}, nil
+			},
+			closeSessionFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error {
+				closed = true
+				return nil
+			},
+		}
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+		return callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/start"}), closed
+	}
+
+	for _, status := range []int{400, 403, 404, 500, 503} {
+		t.Run(fmt.Sprintf("HTTP %d is refused", status), func(t *testing.T) {
+			result, closed := run(t, status)
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") {
+				t.Fatalf("result = %q, want a [-32004] error", text)
+			}
+			if !strings.Contains(text, fmt.Sprintf("HTTP %d", status)) || strings.Count(text, "https://example.com/final") != 1 {
+				t.Errorf("error %q does not name the status and final URL", text)
+			}
+			if strings.Contains(text, "/start") {
+				t.Errorf("error %q names the requested URL, not the final one", text)
+			}
+			if !closed {
+				t.Error("temporary session was not closed")
+			}
+		})
+	}
+
+	for _, status := range []int{200, 204, 304, 399} {
+		t.Run(fmt.Sprintf("HTTP %d is read", status), func(t *testing.T) {
+			result, closed := run(t, status)
+			if result.IsError {
+				t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+			}
+			blocks := textBlocks(t, result)
+			src := decodeSourceBlock(t, blocks[len(blocks)-1])
+			if src.HTTPStatus == nil || *src.HTTPStatus != status || src.URL != "https://example.com/final" {
+				t.Errorf("source block = %+v, want httpStatus %d at the final URL", src, status)
+			}
+			if !closed {
+				t.Error("temporary session was not closed")
+			}
+		})
+	}
 }
 
 // testNavigateAndExtractTextPagination checks that navigate_and_extract_text
@@ -793,7 +962,7 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 	longText := strings.Repeat("0123456789", 30) // 300 runes
 	tempSession := func() (*mockSessionManager, *bool) {
 		closed := false
-		page := &mockNavPage{mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return longText, nil }}}
+		page := &mockNavPage{mockContentPage: mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return longText, nil }}}
 		return &mockSessionManager{
 			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return &session.BrowserSession{
@@ -848,8 +1017,11 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 			if blocks[0] != tc.wantSlice {
 				t.Errorf("slice = %q, want %q", blocks[0], tc.wantSlice)
 			}
-			if len(blocks) != 2 || blocks[1] != tc.wantNotice {
-				t.Errorf("blocks = %q, want notice %q", blocks, tc.wantNotice)
+			if len(blocks) != 3 || blocks[1] != tc.wantNotice {
+				t.Fatalf("blocks = %q, want slice, notice %q, and source block", blocks, tc.wantNotice)
+			}
+			if src := decodeSourceBlock(t, blocks[2]); src.TotalChars != 300 || src.HTTPStatus != nil {
+				t.Errorf("source block = %+v, want totalChars 300 and no httpStatus for a nil response", src)
 			}
 			if !*closed {
 				t.Error("temporary session was not closed")
@@ -1116,4 +1288,115 @@ func testGetLinksPagination(t *testing.T) {
 	if page.evaluated != 1 {
 		t.Errorf("page evaluated %d times, want 1 (invalid call must not touch it)", page.evaluated)
 	}
+}
+
+func TestDetectSuspectedBlock(t *testing.T) {
+	t.Run("passes every marker and returns the reason", func(t *testing.T) {
+		var gotArg map[string]any
+		page := &mockContentPage{evaluateFunc: func(expression string, arg ...any) (any, error) {
+			if expression != detectSuspectedBlockJS || len(arg) != 1 {
+				t.Fatalf("unexpected evaluate call: %q", expression)
+			}
+			gotArg, _ = arg[0].(map[string]any)
+			return map[string]any{"reason": `title "Just a moment..."`}, nil
+		}}
+		if got := detectSuspectedBlock(context.Background(), page); got != `title "Just a moment..."` {
+			t.Errorf("reason = %q", got)
+		}
+		markers, _ := gotArg["markers"].([]any)
+		if len(markers) != len(suspectedBlockMarkers) || gotArg["maxBodyChars"] != suspectedBlockMaxBodyChars {
+			t.Errorf("evaluate arg = %v, want all %d markers and the body limit", gotArg, len(suspectedBlockMarkers))
+		}
+	})
+
+	t.Run("no match, failure, or an unexpected result is no reason", func(t *testing.T) {
+		for name, eval := range map[string]func(string, ...any) (any, error){
+			"no match":   func(string, ...any) (any, error) { return map[string]any{"reason": ""}, nil },
+			"failure":    func(string, ...any) (any, error) { return nil, fmt.Errorf("execution context was destroyed") },
+			"unexpected": func(string, ...any) (any, error) { return "a string", nil },
+		} {
+			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}); got != "" {
+				t.Errorf("%s: reason = %q, want none", name, got)
+			}
+		}
+	})
+
+	t.Run("an ended context skips the check", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return map[string]any{"reason": "element #px-captcha"}, nil
+		}}
+		if got := detectSuspectedBlock(ctx, page); got != "" || page.evaluated != 0 {
+			t.Errorf("reason = %q after %d evaluations, want none and no evaluation", got, page.evaluated)
+		}
+	})
+
+	t.Run("a check that outlasts the context is abandoned", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		release := make(chan struct{})
+		defer close(release)
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			<-release
+			return map[string]any{"reason": "element #px-captcha"}, nil
+		}}
+		if got := detectSuspectedBlock(ctx, page); got != "" {
+			t.Errorf("reason = %q, want none once the context ends", got)
+		}
+	})
+
+	t.Run("navigate_and_extract_text puts the reason in the source block", func(t *testing.T) {
+		page := &mockNavPage{
+			mockContentPage: mockContentPage{
+				evaluateFunc: func(expression string, arg ...any) (any, error) {
+					if expression == detectSuspectedBlockJS {
+						return map[string]any{"reason": `title "Just a moment..."`}, nil
+					}
+					return "Checking your browser", nil
+				},
+				url: "https://example.com/",
+			},
+			response: &mockResponse{statusFunc: func() int { return 200 }},
+		}
+		mgr := &mockSessionManager{
+			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return &session.BrowserSession{
+					ID:          "sess-temp",
+					Pages:       map[string]playwright.Page{"tab-1": page},
+					ActiveTabID: "tab-1",
+				}, nil
+			},
+			closeSessionFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error { return nil },
+		}
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/"}))
+		if len(blocks) != 2 || blocks[0] != "Checking your browser" {
+			t.Fatalf("blocks = %q, want the text and the source block", blocks)
+		}
+		src := decodeSourceBlock(t, blocks[1])
+		if src.SuspectedBlock != `title "Just a moment..."` {
+			t.Errorf("suspectedBlock = %q", src.SuspectedBlock)
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != 200 {
+			t.Errorf("httpStatus = %v, want 200", src.HTTPStatus)
+		}
+	})
+
+	t.Run("extract_text puts the reason in the source block", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(expression string, arg ...any) (any, error) {
+			if expression == detectSuspectedBlockJS {
+				return map[string]any{"reason": "element #px-captcha"}, nil
+			}
+			return "Press and hold", nil
+		}}
+		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"}))
+		if len(blocks) != 2 || blocks[0] != "Press and hold" {
+			t.Fatalf("blocks = %q, want the text and the source block", blocks)
+		}
+		if src := decodeSourceBlock(t, blocks[1]); src.SuspectedBlock != "element #px-captcha" {
+			t.Errorf("suspectedBlock = %q", src.SuspectedBlock)
+		}
+	})
 }
