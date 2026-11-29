@@ -333,6 +333,31 @@ func (c *MCPClient) CreateSession(ctx context.Context, browserType string, headl
 	return sessionID, nil
 }
 
+// ListSessions calls session_list and returns the IDs of the listed sessions.
+func (c *MCPClient) ListSessions(ctx context.Context) ([]string, error) {
+	result, err := c.CallTool(ctx, "session_list", nil)
+	if err != nil {
+		return nil, err
+	}
+	if result.IsError || len(result.Content) == 0 {
+		return nil, fmt.Errorf("session_list failed: %v", result.Content)
+	}
+
+	var listed struct {
+		Sessions []struct {
+			SessionID string `json:"sessionId"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &listed); err != nil {
+		return nil, fmt.Errorf("failed to parse session_list: %w", err)
+	}
+	ids := make([]string, 0, len(listed.Sessions))
+	for _, s := range listed.Sessions {
+		ids = append(ids, s.SessionID)
+	}
+	return ids, nil
+}
+
 // Navigate is a convenience method to navigate to a URL.
 // Uses domcontentloaded wait condition for faster navigation.
 func (c *MCPClient) Navigate(ctx context.Context, sessionID, url string) error {

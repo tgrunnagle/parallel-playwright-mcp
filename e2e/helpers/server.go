@@ -38,6 +38,8 @@ type TestServer struct {
 	healthURL  string
 	mcpURL     string
 
+	env []string
+
 	mu      sync.Mutex
 	started bool
 	stopped bool
@@ -52,6 +54,14 @@ type TestServerOption func(*TestServer)
 func WithBinaryPath(path string) TestServerOption {
 	return func(s *TestServer) {
 		s.binaryPath = path
+	}
+}
+
+// WithEnv adds environment variables, as KEY=value strings, to the server
+// process. They are applied after the defaults, so they override them.
+func WithEnv(kv ...string) TestServerOption {
+	return func(s *TestServer) {
+		s.env = append(s.env, kv...)
 	}
 }
 
@@ -102,6 +112,7 @@ func (s *TestServer) Start(ctx context.Context) error {
 		"MCP_BROWSER_HEADLESS=true",
 		"MCP_LOG_LEVEL=info", // Use info level for cleaner test output
 	)
+	s.cmd.Env = append(s.cmd.Env, s.env...)
 
 	// Capture stdout/stderr for debugging
 	var err error

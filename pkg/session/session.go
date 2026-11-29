@@ -37,7 +37,10 @@ type BrowserSession struct {
 	Metadata map[string]any
 	// networkCleanups holds cleanup functions for each page's network logging.
 	networkCleanups map[string]func()
-	// mu protects concurrent access to Pages and ActiveTabID.
+	// temporary marks a session one tool call opens and closes. It counts
+	// toward the manager's MaxTotal limit only.
+	temporary bool
+	// mu protects concurrent access to Pages, ActiveTabID, and LastAccess.
 	mu sync.RWMutex
 }
 
@@ -78,6 +81,24 @@ func (s *BrowserSession) UpdateLastAccess() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.LastAccess = time.Now()
+}
+
+// LastAccessTime returns the LastAccess timestamp, read under the session's lock.
+func (s *BrowserSession) LastAccessTime() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.LastAccess
+}
+
+// pageSnapshot returns the session's pages, copied under the session's lock.
+func (s *BrowserSession) pageSnapshot() []playwright.Page {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pages := make([]playwright.Page, 0, len(s.Pages))
+	for _, page := range s.Pages {
+		pages = append(pages, page)
+	}
+	return pages
 }
 
 // AddPage adds a new page to the session with the given tab ID.

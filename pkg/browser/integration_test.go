@@ -501,3 +501,64 @@ func TestStopCleansUpAllResources(t *testing.T) {
 		}
 	})
 }
+
+// TestNewContextConcurrent checks that concurrent NewContext calls on one
+// launched browser all succeed and are all counted, now that browser.NewContext
+// runs outside the pool lock. Run it under -race where cgo is available.
+func TestNewContextConcurrent(t *testing.T) {
+	pool := NewBrowserPool()
+	ctx := context.Background()
+
+	if err := pool.Start(ctx); err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer pool.Stop(ctx)
+
+	// Launch the browser first, so the concurrent calls share it.
+	warm, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{Headless: true})
+	if err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("warm-up NewContext failed: %v", err)
+	}
+	if err := pool.CloseContext(ctx, warm); err != nil {
+		t.Fatalf("CloseContext failed: %v", err)
+	}
+	before := pool.Stats().Browsers[BrowserChromium].TotalCreated
+
+	const n = 10
+	var wg sync.WaitGroup
+	contexts := make(chan playwright.BrowserContext, n)
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{Headless: true})
+			if err != nil {
+				errs <- err
+				return
+			}
+			contexts <- c
+		}()
+	}
+	wg.Wait()
+	close(contexts)
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("NewContext failed: %v", err)
+	}
+	stats := pool.Stats().Browsers[BrowserChromium]
+	if got := stats.TotalCreated - before; got != n {
+		t.Errorf("TotalCreated grew by %d, want %d", got, n)
+	}
+	if stats.ActiveContexts != n {
+		t.Errorf("ActiveContexts = %d, want %d", stats.ActiveContexts, n)
+	}
+	for c := range contexts {
+		if err := pool.CloseContext(ctx, c); err != nil {
+			t.Errorf("CloseContext failed: %v", err)
+		}
+	}
+}

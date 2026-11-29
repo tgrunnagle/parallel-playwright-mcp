@@ -1595,12 +1595,17 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		opts := session.SessionOptions{
 			BrowserType: browserType,
 			Headless:    true,
+			Temporary:   true,
 		}
 
 		slog.Debug("creating temporary session", "tool", "navigate_and_extract_text", "url", url, "browserType", browserType)
 
 		sess, err := mgr.CreateSession(ctx, mcpSessionID, opts)
 		if err != nil {
+			if result, ok := sessionLimitResult(err); ok {
+				slog.Warn("session limit reached", "tool", "navigate_and_extract_text", "mcpSessionID", mcpSessionID, "error", err)
+				return result, nil
+			}
 			slog.Error("failed to create temporary session", "tool", "navigate_and_extract_text", "error", err)
 			return internalErrorResult("Failed to create temporary session: %v", err), nil
 		}

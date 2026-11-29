@@ -25,7 +25,7 @@ const (
 	DefaultMaxPerConnection = 10
 	DefaultMaxTotal         = 50
 	DefaultTimeout          = 30 * time.Second
-	DefaultIdleTimeout      = 5 * time.Minute
+	DefaultIdleTimeout      = 15 * time.Minute
 	DefaultLogLevel         = "info"
 	DefaultLogFormat        = "json"
 	DefaultMaxAttempts      = 3

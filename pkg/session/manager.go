@@ -14,13 +14,60 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
+// closeTimeout is how long a close path waits for one session's pages and
+// browser context to close. A close still running then finishes in the
+// background, so the pool's statistics stay accurate, and the caller moves on.
+//
+// The session's slot is released before its close starts, so a close stalled
+// past closeTimeout no longer counts against MaxTotal. That is deliberate:
+// holding the slot until a close that may never finish would shrink capacity
+// for good.
+const closeTimeout = 10 * time.Second
+
 // Error definitions for session operations.
 var (
 	// ErrSessionNotFound indicates the browser session ID does not exist.
 	ErrSessionNotFound = errors.New("session not found")
 	// ErrUnauthorized indicates the MCP session does not own the browser session.
 	ErrUnauthorized = errors.New("unauthorized: MCP session does not own this browser session")
+	// ErrSessionLimit indicates a session limit is reached. The error returned by
+	// CreateSession is a *LimitError naming the limit; errors.Is matches it.
+	ErrSessionLimit = errors.New("session limit reached")
 )
+
+// Names of the session limits, as the configuration spells them.
+const (
+	LimitMaxPerConnection = "maxPerConnection"
+	LimitMaxTotal         = "maxTotal"
+)
+
+// LimitError reports which session limit CreateSession hit and its value.
+type LimitError struct {
+	// Limit is LimitMaxPerConnection or LimitMaxTotal.
+	Limit string
+	// Value is the configured value of the limit.
+	Value int
+}
+
+// Error implements error.
+func (e *LimitError) Error() string {
+	return fmt.Sprintf("%s: %s is %d", ErrSessionLimit, e.Limit, e.Value)
+}
+
+// Is reports whether target is ErrSessionLimit.
+func (e *LimitError) Is(target error) bool {
+	return target == ErrSessionLimit
+}
+
+// ManagerOptions configures the session limits. Zero means unlimited.
+type ManagerOptions struct {
+	// MaxPerConnection caps the sessions one MCP connection holds at once.
+	// Temporary sessions do not count toward it.
+	MaxPerConnection int
+	// MaxTotal caps the sessions held across all connections, temporary
+	// sessions included.
+	MaxTotal int
+}
 
 // SessionOptions configures a new browser session.
 type SessionOptions struct {
@@ -42,6 +89,9 @@ type SessionOptions struct {
 	ExtraHeaders map[string]string
 	// Timeout sets the default timeout for operations in this session.
 	Timeout time.Duration
+	// Temporary marks a session a single tool call opens and closes, such as
+	// navigate_and_extract_text's. It counts toward MaxTotal only.
+	Temporary bool
 }
 
 // SessionInfo provides metadata about a browser session for listing.
@@ -66,6 +116,7 @@ type SessionInfo struct {
 type BrowserSessionManager interface {
 	// CreateSession creates a new browser session for an MCP connection.
 	// The session is associated with the given mcpSessionID for ownership tracking.
+	// Over a session limit it returns a *LimitError matching ErrSessionLimit.
 	CreateSession(ctx context.Context, mcpSessionID string, opts SessionOptions) (*BrowserSession, error)
 
 	// GetSession retrieves a browser session by ID.
@@ -97,30 +148,119 @@ type BrowserSessionManager interface {
 type manager struct {
 	// pool provides browser context creation capabilities.
 	pool browser.BrowserPool
+	// opts holds the session limits.
+	opts ManagerOptions
 	// sessions maps browser session ID to BrowserSession.
 	sessions map[string]*BrowserSession
 	// mcpSessions maps MCP session ID to list of owned browser session IDs.
 	mcpSessions map[string][]string
-	// mu protects sessions and mcpSessions maps.
+	// total counts the sessions held plus the slots reserved by creates in flight.
+	total int
+	// perConnection counts, per MCP session ID, the non-temporary sessions held
+	// plus the non-temporary slots reserved by creates in flight.
+	perConnection map[string]int
+	// closeWait bounds how long a close path waits for one session to close.
+	closeWait time.Duration
+	// afterCleanupScan, when set, runs between Cleanup's scan and its closes.
+	// Tests use it to touch a session in that window.
+	afterCleanupScan func()
+	// mu protects sessions, mcpSessions, total, and perConnection.
 	mu sync.RWMutex
 }
 
-// NewManager creates a new browser session manager.
+// NewManager creates a new browser session manager with no session limits.
 // The pool parameter provides browser context creation capabilities.
 func NewManager(pool browser.BrowserPool) BrowserSessionManager {
+	return NewManagerWithOptions(pool, ManagerOptions{})
+}
+
+// NewManagerWithOptions creates a new browser session manager that enforces
+// the given session limits.
+func NewManagerWithOptions(pool browser.BrowserPool, opts ManagerOptions) BrowserSessionManager {
 	return &manager{
-		pool:        pool,
-		sessions:    make(map[string]*BrowserSession),
-		mcpSessions: make(map[string][]string),
+		pool:          pool,
+		opts:          opts,
+		closeWait:     closeTimeout,
+		sessions:      make(map[string]*BrowserSession),
+		mcpSessions:   make(map[string][]string),
+		perConnection: make(map[string]int),
 	}
 }
 
+// reserve takes a slot for a session about to be created, or returns a
+// *LimitError when a limit is reached.
+func (m *manager) reserve(mcpSessionID string, temporary bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !temporary && m.opts.MaxPerConnection > 0 && m.perConnection[mcpSessionID] >= m.opts.MaxPerConnection {
+		return &LimitError{Limit: LimitMaxPerConnection, Value: m.opts.MaxPerConnection}
+	}
+	if m.opts.MaxTotal > 0 && m.total >= m.opts.MaxTotal {
+		return &LimitError{Limit: LimitMaxTotal, Value: m.opts.MaxTotal}
+	}
+
+	m.total++
+	if !temporary {
+		m.perConnection[mcpSessionID]++
+	}
+	return nil
+}
+
+// releaseLocked gives back a slot taken by reserve, or held by a session that has
+// been removed from the maps. Caller must hold the write lock.
+func (m *manager) releaseLocked(mcpSessionID string, temporary bool) {
+	m.total--
+	if temporary {
+		return
+	}
+	m.perConnection[mcpSessionID]--
+	if m.perConnection[mcpSessionID] <= 0 {
+		delete(m.perConnection, mcpSessionID)
+	}
+}
+
+// release is releaseLocked for callers that do not hold the lock.
+func (m *manager) release(mcpSessionID string, temporary bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releaseLocked(mcpSessionID, temporary)
+}
+
 // CreateSession creates a new browser session for an MCP connection.
-// It generates a unique session ID, creates an isolated browser context via the pool,
-// and establishes MCP ownership tracking.
+// It reserves a slot under the session limits, generates a unique session ID,
+// creates an isolated browser context via the pool, and establishes MCP
+// ownership tracking. The slot is released if creation fails.
 func (m *manager) CreateSession(ctx context.Context, mcpSessionID string, opts SessionOptions) (*BrowserSession, error) {
 	slog.Debug("creating browser session", "mcpSessionID", mcpSessionID, "browserType", opts.BrowserType)
 
+	if err := m.reserve(mcpSessionID, opts.Temporary); err != nil {
+		slog.Warn("session limit reached", "mcpSessionID", mcpSessionID, "error", err)
+		return nil, err
+	}
+
+	session, err := m.newSession(ctx, mcpSessionID, opts)
+	if err != nil {
+		m.release(mcpSessionID, opts.Temporary)
+		return nil, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// Store session in sessions map
+	m.sessions[session.ID] = session
+
+	// Update MCP session ownership index
+	m.mcpSessions[mcpSessionID] = append(m.mcpSessions[mcpSessionID], session.ID)
+
+	slog.Info("browser session created", "sessionID", session.ID, "mcpSessionID", mcpSessionID, "browserType", session.BrowserType)
+	return session, nil
+}
+
+// newSession creates the browser context and initial page for a session. It
+// does not touch the manager's maps.
+func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts SessionOptions) (*BrowserSession, error) {
 	// Apply default browser type if not specified
 	browserType := opts.BrowserType
 	if browserType == "" {
@@ -153,7 +293,8 @@ func (m *manager) CreateSession(ctx context.Context, mcpSessionID string, opts S
 	if err != nil {
 		slog.Error("failed to create initial page", "sessionID", sessionID, "error", err)
 		// Clean up context if page creation fails - use pool.CloseContext to maintain proper tracking
-		_ = m.pool.CloseContext(ctx, browserContext)
+		// The call's context may have expired; the pool refuses an expired one.
+		_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
 		return nil, fmt.Errorf("failed to create initial page: %w", err)
 	}
 
@@ -172,9 +313,8 @@ func (m *manager) CreateSession(ctx context.Context, mcpSessionID string, opts S
 	// Setup network logging for initial page
 	networkCleanup := SetupNetworkLogging(page, networkLogs)
 
-	// Create the browser session
 	now := time.Now()
-	session := &BrowserSession{
+	return &BrowserSession{
 		ID:              sessionID,
 		MCPSessionID:    mcpSessionID,
 		BrowserType:     browserType,
@@ -187,20 +327,8 @@ func (m *manager) CreateSession(ctx context.Context, mcpSessionID string, opts S
 		LastAccess:      now,
 		Metadata:        make(map[string]any),
 		networkCleanups: map[string]func(){initialTabID: networkCleanup},
-	}
-
-	// Store session with write lock
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Store session in sessions map
-	m.sessions[sessionID] = session
-
-	// Update MCP session ownership index
-	m.mcpSessions[mcpSessionID] = append(m.mcpSessions[mcpSessionID], sessionID)
-
-	slog.Info("browser session created", "sessionID", sessionID, "mcpSessionID", mcpSessionID, "browserType", browserType)
-	return session, nil
+		temporary:       opts.Temporary,
+	}, nil
 }
 
 // GetSession retrieves a browser session by ID.
@@ -224,57 +352,38 @@ func (m *manager) GetSession(mcpSessionID, browserSessionID string) (*BrowserSes
 		return nil, false
 	}
 
-	// Update last access time for idle timeout tracking
+	// Update last access time for idle timeout tracking. Cleanup re-reads it
+	// under the write lock, so a touch here cannot race a close decision.
 	session.UpdateLastAccess()
 
 	return session, true
 }
 
 // CloseSession terminates a specific browser session.
-// It validates MCP ownership, closes all pages and the browser context,
-// and removes the session from tracking maps.
+// It validates MCP ownership and removes the session from the tracking maps
+// under the lock, then closes its pages and browser context through the pool
+// after releasing the lock, so other sessions' tools are not blocked.
 func (m *manager) CloseSession(ctx context.Context, mcpSessionID, browserSessionID string) error {
 	slog.Debug("closing session", "sessionID", browserSessionID, "mcpSessionID", mcpSessionID)
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Look up session
 	session, exists := m.sessions[browserSessionID]
 	if !exists {
+		m.mu.Unlock()
 		slog.Error("cannot close session: not found", "sessionID", browserSessionID)
 		return ErrSessionNotFound
 	}
-
-	// Validate MCP ownership
 	if session.MCPSessionID != mcpSessionID {
+		m.mu.Unlock()
 		slog.Warn("unauthorized session close attempt", "sessionID", browserSessionID, "mcpSessionID", mcpSessionID, "ownerMCPSessionID", session.MCPSessionID)
 		return ErrUnauthorized
 	}
+	m.removeLocked(session)
+	m.mu.Unlock()
 
-	// Clean up network event listeners
-	session.CleanupNetworkListeners()
-
-	// Close all pages in the session
-	for _, page := range session.Pages {
-		err := page.Close()
-		if err != nil {
-			// Log but continue - we still want to close the context
-			slog.Error("failed to close page", "sessionID", browserSessionID, "error", err)
-		}
+	if err := m.closeSessionResources(ctx, session); err != nil {
+		return err
 	}
-
-	// Close the browser context
-	if err := session.Context.Close(); err != nil {
-		slog.Error("failed to close browser context during session close", "sessionID", browserSessionID, "error", err)
-		return fmt.Errorf("failed to close browser context: %w", err)
-	}
-
-	// Remove from sessions map
-	delete(m.sessions, browserSessionID)
-
-	// Remove from mcpSessions index
-	m.removeFromMCPIndex(mcpSessionID, browserSessionID)
 
 	slog.Info("session closed", "sessionID", browserSessionID, "mcpSessionID", mcpSessionID)
 	return nil
@@ -283,152 +392,107 @@ func (m *manager) CloseSession(ctx context.Context, mcpSessionID, browserSession
 // ListSessions returns metadata for all browser sessions owned by an MCP connection.
 // Returns an empty slice if the MCP session has no browser sessions or does not exist.
 // This method provides a point-in-time snapshot; session state may change after return.
+// Page URLs and titles are read after the lock is released, so a slow page
+// cannot hold up other sessions.
 func (m *manager) ListSessions(mcpSessionID string) []*SessionInfo {
 	slog.Debug("listing sessions", "mcpSessionID", mcpSessionID)
 
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	// Get list of browser session IDs for this MCP connection
-	sessionIDs, exists := m.mcpSessions[mcpSessionID]
-	if !exists || len(sessionIDs) == 0 {
-		slog.Debug("no sessions found for MCP connection", "mcpSessionID", mcpSessionID)
-		return []*SessionInfo{}
-	}
-
-	// Collect metadata for each session
-	result := make([]*SessionInfo, 0, len(sessionIDs))
+	sessionIDs := m.mcpSessions[mcpSessionID]
+	owned := make([]*BrowserSession, 0, len(sessionIDs))
 	for _, sessionID := range sessionIDs {
-		session, exists := m.sessions[sessionID]
-		if !exists {
-			// Session was removed but mcpSessions not yet updated (shouldn't happen)
-			continue
+		if session, exists := m.sessions[sessionID]; exists {
+			owned = append(owned, session)
 		}
+	}
+	m.mu.RUnlock()
 
+	result := make([]*SessionInfo, 0, len(owned))
+	for _, session := range owned {
 		// Get URL and title safely using ActivePageInfo to avoid data races
 		url, title := session.ActivePageInfo()
 
-		info := &SessionInfo{
+		result = append(result, &SessionInfo{
 			ID:          session.ID,
 			BrowserType: session.BrowserType,
 			URL:         url,
 			Title:       title,
 			CreatedAt:   session.CreatedAt,
-			LastAccess:  session.LastAccess,
-		}
-
-		result = append(result, info)
+			LastAccess:  session.LastAccessTime(),
+		})
 	}
 
 	return result
 }
 
 // CloseAllForMCP closes all browser sessions when an MCP connection ends.
-// It continues closing remaining sessions even if some fail.
+// The sessions leave the maps under the lock and are closed after it is
+// released. It continues closing remaining sessions even if some fail.
 func (m *manager) CloseAllForMCP(ctx context.Context, mcpSessionID string) error {
 	slog.Debug("closing all sessions for MCP connection", "mcpSessionID", mcpSessionID)
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	sessionIDs := m.mcpSessions[mcpSessionID]
+	toClose := make([]*BrowserSession, 0, len(sessionIDs))
+	for _, sessionID := range sessionIDs {
+		if session, exists := m.sessions[sessionID]; exists {
+			toClose = append(toClose, session)
+		}
+	}
+	for _, session := range toClose {
+		m.removeLocked(session)
+	}
+	m.mu.Unlock()
 
-	sessionIDs, exists := m.mcpSessions[mcpSessionID]
-	if !exists || len(sessionIDs) == 0 {
+	if len(toClose) == 0 {
 		// No sessions to close - not an error
 		return nil
 	}
 
-	slog.Info("closing sessions for MCP disconnect", "mcpSessionID", mcpSessionID, "sessionCount", len(sessionIDs))
+	errs := m.closeAllResources(ctx, toClose)
 
-	// Collect errors but continue closing all sessions
-	var errs []error
-
-	// Make a copy of session IDs since we'll be modifying the slice
-	sessionIDsCopy := make([]string, len(sessionIDs))
-	copy(sessionIDsCopy, sessionIDs)
-
-	for _, sessionID := range sessionIDsCopy {
-		session, exists := m.sessions[sessionID]
-		if !exists {
-			continue // Session already removed somehow
-		}
-
-		// Clean up network event listeners
-		session.CleanupNetworkListeners()
-
-		// Close all pages in the session
-		for _, page := range session.Pages {
-			_ = page.Close()
-		}
-
-		// Close the browser context
-		if err := session.Context.Close(); err != nil {
-			slog.Error("failed to close session during MCP cleanup", "sessionID", sessionID, "mcpSessionID", mcpSessionID, "error", err)
-			errs = append(errs, fmt.Errorf("failed to close session %s: %w", sessionID, err))
-		}
-
-		// Remove from sessions map
-		delete(m.sessions, sessionID)
-	}
-
-	// Remove MCP session entry entirely
-	delete(m.mcpSessions, mcpSessionID)
-
-	// Return combined error if any closures failed
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-
-	slog.Info("all sessions closed for MCP connection", "mcpSessionID", mcpSessionID)
-	return nil
+	slog.Info("closed browser sessions for ended MCP session", "mcpSessionID", mcpSessionID, "count", len(toClose))
+	return errors.Join(errs...)
 }
 
 // CloseAll closes all browser sessions regardless of MCP connection.
-// It continues closing remaining sessions even if some fail.
+// The sessions leave the maps under the lock and are closed after it is
+// released. It continues closing remaining sessions even if some fail.
 // This is used during server shutdown to ensure all resources are released.
 func (m *manager) CloseAll(ctx context.Context) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	toClose := make([]*BrowserSession, 0, len(m.sessions))
+	for _, session := range m.sessions {
+		toClose = append(toClose, session)
+	}
+	for _, session := range toClose {
+		m.removeLocked(session)
+	}
+	m.mu.Unlock()
 
-	if len(m.sessions) == 0 {
+	if len(toClose) == 0 {
 		slog.Debug("no sessions to close")
 		return nil
 	}
 
-	slog.Info("closing all browser sessions", "sessionCount", len(m.sessions))
+	slog.Info("closing all browser sessions", "sessionCount", len(toClose))
 
-	// Collect errors but continue closing all sessions
+	// This loop, unlike closeAllResources, stops on cancellation: at shutdown
+	// the pool's Stop closes the contexts left over. CloseAllForMCP has no such
+	// backstop, so it closes every session whatever the context.
 	var errs []error
-
-	for sessionID, session := range m.sessions {
-		// Check for context cancellation
-		select {
-		case <-ctx.Done():
-			slog.Warn("context cancelled during CloseAll", "error", ctx.Err())
-			errs = append(errs, ctx.Err())
+	for i, session := range toClose {
+		// The sessions not yet closed are already out of the maps.
+		if err := ctx.Err(); err != nil {
+			slog.Warn("context cancelled during CloseAll", "error", err, "remaining", len(toClose)-i)
+			errs = append(errs, err)
 			return errors.Join(errs...)
-		default:
 		}
-
-		slog.Debug("closing session", "sessionID", sessionID)
-
-		// Clean up network event listeners
-		session.CleanupNetworkListeners()
-
-		// Close all pages in the session
-		for _, page := range session.Pages {
-			_ = page.Close()
-		}
-
-		// Close the browser context
-		if err := session.Context.Close(); err != nil {
-			slog.Error("failed to close session during shutdown", "sessionID", sessionID, "error", err)
-			errs = append(errs, fmt.Errorf("failed to close session %s: %w", sessionID, err))
+		slog.Debug("closing session", "sessionID", session.ID)
+		if err := m.closeSessionResources(ctx, session); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close session %s: %w", session.ID, err))
 		}
 	}
-
-	// Clear all tracking maps
-	m.sessions = make(map[string]*BrowserSession)
-	m.mcpSessions = make(map[string][]string)
 
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -439,8 +503,9 @@ func (m *manager) CloseAll(ctx context.Context) error {
 }
 
 // Cleanup removes expired/orphaned sessions based on idle timeout.
-// It returns the number of sessions cleaned up and any errors encountered.
+// It returns the number of sessions closed and any errors encountered.
 // Sessions with LastAccess older than idleTimeout are considered expired.
+// A session touched after the scan, before it is closed, stays open.
 // A zero idleTimeout means no cleanup will be performed.
 func (m *manager) Cleanup(ctx context.Context, idleTimeout time.Duration) (int, error) {
 	slog.Debug("running session cleanup", "idleTimeout", idleTimeout)
@@ -451,80 +516,143 @@ func (m *manager) Cleanup(ctx context.Context, idleTimeout time.Duration) (int, 
 	}
 
 	// Check for context cancellation
-	select {
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 
 	// Calculate cutoff time
 	cutoff := time.Now().Add(-idleTimeout)
 
-	// Identify expired sessions under read lock
+	// Identify expired sessions under read lock. LastAccess is read under the
+	// session's own lock, since GetSession writes it holding only the read lock.
 	m.mu.RLock()
-	var expiredSessions []struct {
-		mcpSessionID     string
-		browserSessionID string
-	}
+	var expired []string
 	for sessionID, session := range m.sessions {
-		if session.LastAccess.Before(cutoff) {
-			expiredSessions = append(expiredSessions, struct {
-				mcpSessionID     string
-				browserSessionID string
-			}{
-				mcpSessionID:     session.MCPSessionID,
-				browserSessionID: sessionID,
-			})
+		if session.LastAccessTime().Before(cutoff) {
+			expired = append(expired, sessionID)
 		}
 	}
 	m.mu.RUnlock()
 
+	if m.afterCleanupScan != nil {
+		m.afterCleanupScan()
+	}
+
 	// No expired sessions found
-	if len(expiredSessions) == 0 {
+	if len(expired) == 0 {
 		slog.Debug("no expired sessions found during cleanup")
 		return 0, nil
 	}
 
-	slog.Info("found expired sessions for cleanup", "count", len(expiredSessions))
-
-	// Close each expired session
 	var errs []error
 	cleanedCount := 0
 
-	for _, expired := range expiredSessions {
+	for _, sessionID := range expired {
 		// Check for context cancellation between operations
-		select {
-		case <-ctx.Done():
-			if len(errs) > 0 {
-				errs = append(errs, ctx.Err())
-				return cleanedCount, errors.Join(errs...)
-			}
-			return cleanedCount, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			return cleanedCount, errors.Join(errs...)
 		}
 
-		// Close the session (CloseSession handles its own locking)
-		err := m.CloseSession(ctx, expired.mcpSessionID, expired.browserSessionID)
-		if err != nil {
-			// Session may have been closed/removed between identification and cleanup
-			// ErrSessionNotFound is acceptable, other errors should be tracked
-			if !errors.Is(err, ErrSessionNotFound) {
-				slog.Error("failed to cleanup expired session", "sessionID", expired.browserSessionID, "error", err)
-				errs = append(errs, fmt.Errorf("cleanup session %s: %w", expired.browserSessionID, err))
-			}
-			// Still count as "cleaned" if it no longer exists
-			cleanedCount++
-		} else {
-			cleanedCount++
+		// Re-check under the write lock: GetSession touches LastAccess under
+		// the read lock, so no touch can land between this check and removal.
+		m.mu.Lock()
+		session, exists := m.sessions[sessionID]
+		if !exists || !session.LastAccessTime().Before(cutoff) {
+			m.mu.Unlock()
+			continue
 		}
+		m.removeLocked(session)
+		m.mu.Unlock()
+
+		if err := m.closeSessionResources(ctx, session); err != nil {
+			errs = append(errs, fmt.Errorf("cleanup session %s: %w", sessionID, err))
+		}
+		cleanedCount++
 	}
 
 	if len(errs) > 0 {
 		return cleanedCount, errors.Join(errs...)
 	}
 
-	slog.Info("session cleanup completed", "cleanedCount", cleanedCount)
+	slog.Debug("session cleanup completed", "cleanedCount", cleanedCount)
 	return cleanedCount, nil
+}
+
+// removeLocked removes a session from the tracking maps and releases its slot.
+// Caller must hold the write lock.
+func (m *manager) removeLocked(session *BrowserSession) {
+	delete(m.sessions, session.ID)
+	m.removeFromMCPIndex(session.MCPSessionID, session.ID)
+	m.releaseLocked(session.MCPSessionID, session.temporary)
+}
+
+// closeAllResources closes each session's resources and collects the errors.
+func (m *manager) closeAllResources(ctx context.Context, sessions []*BrowserSession) []error {
+	var errs []error
+	for _, session := range sessions {
+		if err := m.closeSessionResources(ctx, session); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close session %s: %w", session.ID, err))
+		}
+	}
+	return errs
+}
+
+// closeSessionResources closes a session's pages and browser context through
+// the pool, so the pool's statistics stay accurate. The session must already
+// be out of the maps, and the caller must not hold the manager's lock.
+//
+// The close runs on a context detached from ctx's cancellation: the pool
+// refuses an expired context, and a navigate_and_extract_text call that timed
+// out closes its temporary session with one. Playwright's close calls take no
+// context, so the wait is bounded here instead: after m.closeWait, or when a
+// ctx that was live at the start ends, the caller gets an error and the close
+// finishes in the background. Ending with ctx keeps CloseAll within the
+// shutdown phase's deadline. A ctx already done at the start gets the full
+// closeWait, so a timed-out tool call still waits for its close.
+func (m *manager) closeSessionResources(ctx context.Context, session *BrowserSession) error {
+	detached := context.WithoutCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- m.closeSessionNow(detached, session) }()
+
+	var ctxDone <-chan struct{} // nil, so never ready, when ctx is already done
+	if ctx.Err() == nil {
+		ctxDone = ctx.Done()
+	}
+	timer := time.NewTimer(m.closeWait)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-ctxDone:
+		slog.Warn("context ended while closing session; finishing in the background", "sessionID", session.ID, "error", ctx.Err())
+		return fmt.Errorf("closing session %s: %w", session.ID, ctx.Err())
+	case <-timer.C:
+		slog.Warn("session close is taking longer than the close timeout; finishing in the background", "sessionID", session.ID, "timeout", m.closeWait)
+		return fmt.Errorf("closing session %s did not finish within %v", session.ID, m.closeWait)
+	}
+}
+
+// closeSessionNow closes a session's network listeners, pages, and browser
+// context, waiting for each.
+func (m *manager) closeSessionNow(ctx context.Context, session *BrowserSession) error {
+	// Clean up network event listeners
+	session.CleanupNetworkListeners()
+
+	// Close all pages in the session
+	for _, page := range session.pageSnapshot() {
+		if err := page.Close(); err != nil {
+			// Log but continue - we still want to close the context
+			slog.Error("failed to close page", "sessionID", session.ID, "error", err)
+		}
+	}
+
+	// Close the browser context
+	if err := m.pool.CloseContext(ctx, session.Context); err != nil {
+		slog.Error("failed to close browser context", "sessionID", session.ID, "error", err)
+		return fmt.Errorf("failed to close browser context: %w", err)
+	}
+	return nil
 }
 
 // removeFromMCPIndex removes a browser session ID from the MCP session's list.
@@ -533,7 +661,6 @@ func (m *manager) removeFromMCPIndex(mcpSessionID, browserSessionID string) {
 	sessionIDs := m.mcpSessions[mcpSessionID]
 	for i, id := range sessionIDs {
 		if id == browserSessionID {
-			// Remove by replacing with last element and truncating
 			m.mcpSessions[mcpSessionID] = append(sessionIDs[:i], sessionIDs[i+1:]...)
 			break
 		}

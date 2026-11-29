@@ -21,6 +21,7 @@ type Coordinator struct {
 	sessionMgr     session.BrowserSessionManager
 	browserPool    browser.BrowserPool
 	requestTracker *RequestTracker
+	idleSweeper    *IdleSweeper
 
 	mu          sync.RWMutex
 	mcpSessions []string
@@ -48,6 +49,14 @@ func NewCoordinator(
 		requestTracker: requestTracker,
 		mcpSessions:    make([]string, 0),
 	}
+}
+
+// SetIdleSweeper registers the idle session sweeper. Shutdown stops it, and
+// waits for a sweep in progress to return, before closing browser sessions.
+func (c *Coordinator) SetIdleSweeper(s *IdleSweeper) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.idleSweeper = s
 }
 
 // RegisterMCPSession adds an MCP session ID for tracking.
@@ -126,6 +135,12 @@ func (c *Coordinator) Shutdown(ctx context.Context) error {
 		)
 	}
 
+	// Stop the idle sweeper so no sweep runs alongside or after CloseAll
+	if err := c.stopIdleSweeper(shutdownCtx); err != nil {
+		slog.Error("shutdown: idle sweeper stop failed", "error", err)
+		errs = append(errs, fmt.Errorf("idle sweeper: %w", err))
+	}
+
 	// Phase 2: Close all browser sessions
 	slog.Info("shutdown: phase 2 - closing browser sessions")
 	if err := c.closeBrowserSessions(shutdownCtx); err != nil {
@@ -179,6 +194,23 @@ func (c *Coordinator) drainHTTPConnections(ctx context.Context) error {
 	}
 
 	return err
+}
+
+// stopIdleSweeper stops the idle sweeper, if one is registered, and waits for
+// a sweep in progress to return, bounded by the phase timeout.
+func (c *Coordinator) stopIdleSweeper(ctx context.Context) error {
+	c.mu.RLock()
+	sweeper := c.idleSweeper
+	c.mu.RUnlock()
+	if sweeper == nil {
+		return nil
+	}
+
+	phaseCtx, cancel := context.WithTimeout(ctx, c.config.PhaseTimeout)
+	defer cancel()
+
+	slog.Info("shutdown: stopping idle session sweeper")
+	return sweeper.Stop(phaseCtx)
 }
 
 // closeBrowserSessions closes all browser sessions using the session manager's CloseAll method.

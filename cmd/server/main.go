@@ -171,8 +171,11 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		return fmt.Errorf("failed to start browser pool: %w", err)
 	}
 
-	// Create session manager
-	sessionMgr := session.NewManager(pool)
+	// Create session manager with the configured session limits
+	sessionMgr := session.NewManagerWithOptions(pool, session.ManagerOptions{
+		MaxPerConnection: cfg.Session.MaxPerConnection,
+		MaxTotal:         cfg.Session.MaxTotal,
+	})
 
 	// Create timeout config from loaded configuration
 	timeoutConfig := cfg.Session.Timeout.ToTimeoutConfig()
@@ -211,7 +214,8 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler(serverVersion))
-	mux.Handle("/mcp", mcpHandler)
+	// Ending an MCP session with DELETE closes the browser sessions it owns
+	mux.Handle("/mcp", middleware.SessionEnd(sessionMgr, mcpHandler))
 
 	// Wrap with middleware: CORS -> panic recovery -> request tracking -> mux
 	handler := middleware.CORS(middleware.PanicRecovery(requestTracker.Middleware(mux)))
@@ -230,6 +234,12 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		pool,
 		requestTracker,
 	)
+
+	// Close idle sessions in the background. The coordinator stops the sweeper
+	// before it closes all sessions on shutdown.
+	idleSweeper := shutdown.NewIdleSweeper(sessionMgr, cfg.Session.IdleTimeout)
+	shutdownCoord.SetIdleSweeper(idleSweeper)
+	idleSweeper.Start()
 
 	// Set up emergency cleanup now that we have the coordinator
 	*emergencyCleanup = shutdown.NewEmergencyCleanup(shutdownCoord, pool)

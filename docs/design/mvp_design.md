@@ -674,10 +674,10 @@ browser:
     args: []
 
 session:
-  maxPerConnection: 10    # Max browser sessions per MCP connection
-  maxTotal: 50            # Max total browser sessions across all connections
+  maxPerConnection: 10    # Max browser sessions per MCP connection (temporary sessions excluded)
+  maxTotal: 50            # Max total browser sessions across all connections (temporary sessions included)
   defaultTimeout: 30s
-  idleTimeout: 5m         # Auto-close idle sessions
+  idleTimeout: 15m        # Auto-close sessions idle this long
 
 logging:
   level: "info"
@@ -686,6 +686,13 @@ logging:
 tools:
   maxResponseChars: 40000  # Response budget for content tools, in characters
 ```
+
+Session limits and lifecycle:
+
+- `maxPerConnection` and `maxTotal` are enforced when a session is created; a slot is reserved before the browser context is created, so concurrent creates cannot exceed a limit. Over a limit, `session_create` (and, at `maxTotal`, `navigate_and_extract_text`) returns a `[-32603]` error naming the limit and its value.
+- The temporary session `navigate_and_extract_text` opens counts toward `maxTotal` only, so a connection at `maxPerConnection` can still use it.
+- `idleTimeout` (default `15m`) is enforced by a sweep every `min(idleTimeout/2, 1m)`; a session with no tool call for that long is closed. The shutdown coordinator stops the sweep before it closes all sessions.
+- A `DELETE /mcp` carrying `Mcp-Session-Id` closes the browser sessions that MCP session owns (FR-2.5, MCP disconnect).
 
 ### 7.1 Environment Variable Overrides
 

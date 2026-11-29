@@ -3,7 +3,10 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1118,22 +1121,674 @@ func TestCloseAll(t *testing.T) {
 	})
 
 	t.Run("continues closing sessions even if some fail", func(t *testing.T) {
-		pool := &mockBrowserPool{}
+		closeErr := errors.New("context close failed")
+		var contexts []*mockBrowserContext
+		pool := &mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				c := &mockBrowserContext{}
+				if len(contexts) == 0 {
+					c.closeErr = closeErr
+				}
+				contexts = append(contexts, c)
+				return c, nil
+			},
+		}
 		mgr := NewManager(pool)
 		ctx := context.Background()
+		for i := 0; i < 3; i++ {
+			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+				t.Fatalf("CreateSession %d failed: %v", i+1, err)
+			}
+		}
 
-		// Create sessions
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-
-		// CloseAll should close all sessions despite mock context close behavior
-		err := mgr.CloseAll(ctx)
-		// Error may or may not occur depending on mock behavior
-		_ = err
-
-		// Verify tracking maps are cleared
+		if err := mgr.CloseAll(ctx); !errors.Is(err, closeErr) {
+			t.Errorf("CloseAll error = %v, want it to wrap %v", err, closeErr)
+		}
+		for i, c := range contexts {
+			if !c.closed {
+				t.Errorf("context %d was not closed", i+1)
+			}
+		}
 		if len(mgr.ListSessions("mcp-1")) != 0 {
 			t.Error("expected 0 sessions for mcp-1 after CloseAll")
 		}
 	})
+}
+
+// TestCreateSessionLimits covers the per-connection and total limits.
+func TestCreateSessionLimits(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("third session for one connection is refused", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 2})
+
+		for i := 0; i < 2; i++ {
+			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+				t.Fatalf("CreateSession %d failed: %v", i+1, err)
+			}
+		}
+		_, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		if !errors.Is(err, ErrSessionLimit) {
+			t.Fatalf("third CreateSession error = %v, want ErrSessionLimit", err)
+		}
+		var limitErr *LimitError
+		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxPerConnection || limitErr.Value != 2 {
+			t.Errorf("error = %#v, want LimitError{maxPerConnection, 2}", err)
+		}
+
+		if _, err := mgr.CreateSession(ctx, "mcp-2", SessionOptions{}); err != nil {
+			t.Errorf("another connection's CreateSession failed: %v", err)
+		}
+	})
+
+	t.Run("closing a session frees its slot", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 1})
+
+		first, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession failed: %v", err)
+		}
+		if err := mgr.CloseSession(ctx, "mcp-1", first.ID); err != nil {
+			t.Fatalf("CloseSession failed: %v", err)
+		}
+		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+			t.Errorf("CreateSession after close failed: %v", err)
+		}
+	})
+
+	t.Run("total limit applies across connections", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 5, MaxTotal: 2})
+
+		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateSession(ctx, "mcp-2", SessionOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := mgr.CreateSession(ctx, "mcp-3", SessionOptions{})
+		var limitErr *LimitError
+		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxTotal || limitErr.Value != 2 {
+			t.Errorf("error = %v, want LimitError{maxTotal, 2}", err)
+		}
+	})
+
+	t.Run("temporary sessions count toward maxTotal only", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 1, MaxTotal: 3})
+
+		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// At the per-connection limit, temporary sessions still fit under maxTotal.
+		for i := 0; i < 2; i++ {
+			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{Temporary: true}); err != nil {
+				t.Fatalf("temporary CreateSession %d failed: %v", i+1, err)
+			}
+		}
+		_, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{Temporary: true})
+		var limitErr *LimitError
+		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxTotal {
+			t.Errorf("error = %v, want LimitError{maxTotal}", err)
+		}
+	})
+
+	t.Run("failed create releases slot", func(t *testing.T) {
+		fail := true
+		pool := &mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				if fail {
+					return nil, errors.New("launch failed")
+				}
+				return &mockBrowserContext{}, nil
+			},
+		}
+		mgr := NewManagerWithOptions(pool, ManagerOptions{MaxPerConnection: 1, MaxTotal: 1})
+
+		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err == nil || errors.Is(err, ErrSessionLimit) {
+			t.Fatalf("CreateSession error = %v, want the pool's error", err)
+		}
+		fail = false
+		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+			t.Errorf("CreateSession after failed create = %v, want success", err)
+		}
+	})
+
+	t.Run("failed initial page releases slot", func(t *testing.T) {
+		fail := true
+		pool := &mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				if fail {
+					return &mockBrowserContext{newPageErr: errors.New("no page")}, nil
+				}
+				return &mockBrowserContext{}, nil
+			},
+		}
+		mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1})
+
+		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err == nil {
+			t.Fatal("CreateSession should fail when the initial page cannot be created")
+		}
+		fail = false
+		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+			t.Errorf("CreateSession after failed page = %v, want success", err)
+		}
+	})
+
+	t.Run("zero means unlimited", func(t *testing.T) {
+		mgr := NewManager(&mockBrowserPool{})
+		for i := 0; i < 60; i++ {
+			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+				t.Fatalf("CreateSession %d failed: %v", i+1, err)
+			}
+		}
+	})
+
+	t.Run("CloseAllForMCP and Cleanup free slots", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 2, MaxTotal: 2}).(*manager)
+
+		for i := 0; i < 2; i++ {
+			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+				t.Fatalf("CreateSession %d failed: %v", i+1, err)
+			}
+		}
+		if err := mgr.CloseAllForMCP(ctx, "mcp-1"); err != nil {
+			t.Fatal(err)
+		}
+		s, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession after CloseAllForMCP failed: %v", err)
+		}
+		s.mu.Lock()
+		s.LastAccess = time.Now().Add(-time.Hour)
+		s.mu.Unlock()
+		if n, err := mgr.Cleanup(ctx, time.Minute); err != nil || n != 1 {
+			t.Fatalf("Cleanup = %d, %v; want 1, nil", n, err)
+		}
+		if mgr.total != 0 || len(mgr.perConnection) != 0 {
+			t.Errorf("counters after cleanup: total=%d perConnection=%v, want 0 and empty", mgr.total, mgr.perConnection)
+		}
+	})
+}
+
+// TestCreateSessionLimitsConcurrent checks that concurrent creates never
+// exceed maxTotal and that the pool is not asked for more contexts than fit.
+// Run it under -race where cgo is available.
+func TestCreateSessionLimitsConcurrent(t *testing.T) {
+	var newContextCalls atomic.Int32
+	pool := &mockBrowserPool{
+		newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+			newContextCalls.Add(1)
+			// Widen the window between reserving a slot and storing the session.
+			time.Sleep(5 * time.Millisecond)
+			return &mockBrowserContext{}, nil
+		},
+	}
+	mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 3})
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	var created, limited atomic.Int32
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := mgr.CreateSession(ctx, fmt.Sprintf("mcp-%d", i), SessionOptions{})
+			switch {
+			case err == nil:
+				created.Add(1)
+			case errors.Is(err, ErrSessionLimit):
+				limited.Add(1)
+			default:
+				t.Errorf("CreateSession error = %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if created.Load() != 3 {
+		t.Errorf("created %d sessions, want 3", created.Load())
+	}
+	if limited.Load() != 7 {
+		t.Errorf("%d creates hit the limit, want 7", limited.Load())
+	}
+	if n := newContextCalls.Load(); n > 3 {
+		t.Errorf("pool.NewContext called %d times, want at most 3", n)
+	}
+}
+
+// TestCleanupConcurrentAccess checks that Cleanup and GetSession on the same
+// session do not race (run under -race where cgo is available), and that a
+// session touched between Cleanup's scan and its close stays open.
+func TestCleanupConcurrentAccess(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("concurrent GetSession and Cleanup", func(t *testing.T) {
+		mgr := NewManager(&mockBrowserPool{})
+		s, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					mgr.GetSession("mcp-1", s.ID)
+				}
+			}
+		}()
+		for i := 0; i < 200; i++ {
+			if _, err := mgr.Cleanup(ctx, time.Hour); err != nil {
+				t.Errorf("Cleanup failed: %v", err)
+			}
+			mgr.ListSessions("mcp-1")
+		}
+		close(stop)
+		wg.Wait()
+
+		if _, ok := mgr.GetSession("mcp-1", s.ID); !ok {
+			t.Error("session in use should not have been cleaned up")
+		}
+	})
+
+	t.Run("session touched after scan stays open", func(t *testing.T) {
+		mgr := NewManager(&mockBrowserPool{}).(*manager)
+		touched, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		idle, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []*BrowserSession{touched, idle} {
+			s.mu.Lock()
+			s.LastAccess = time.Now().Add(-time.Hour)
+			s.mu.Unlock()
+		}
+
+		// Both sessions are expired at the scan; one is used before the close.
+		mgr.afterCleanupScan = func() {
+			if _, ok := mgr.GetSession("mcp-1", touched.ID); !ok {
+				t.Error("GetSession failed between scan and close")
+			}
+		}
+
+		n, err := mgr.Cleanup(ctx, time.Minute)
+		if err != nil {
+			t.Fatalf("Cleanup failed: %v", err)
+		}
+		if n != 1 {
+			t.Errorf("Cleanup closed %d sessions, want 1", n)
+		}
+		if _, ok := mgr.sessions[touched.ID]; !ok {
+			t.Error("session touched after the scan was closed")
+		}
+		if _, ok := mgr.sessions[idle.ID]; ok {
+			t.Error("idle session was not closed")
+		}
+	})
+}
+
+// blockingBrowserContext is a mock context whose Close blocks until released.
+type blockingBrowserContext struct {
+	mockBrowserContext
+	closing chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingBrowserContext) Close(...playwright.BrowserContextCloseOptions) error {
+	close(b.closing)
+	<-b.release
+	return nil
+}
+
+// TestCloseSessionDoesNotBlockOthers checks that closing one session's browser
+// context does not hold the manager lock, and that the closing session is gone
+// from the maps as soon as the close starts.
+func TestCloseSessionDoesNotBlockOthers(t *testing.T) {
+	ctx := context.Background()
+	blocking := &blockingBrowserContext{closing: make(chan struct{}), release: make(chan struct{})}
+	first := true
+	pool := &mockBrowserPool{
+		newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+			if first {
+				first = false
+				return blocking, nil
+			}
+			return &mockBrowserContext{}, nil
+		},
+	}
+	mgr := NewManager(pool)
+	slow, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- mgr.CloseSession(ctx, "mcp-1", slow.ID) }()
+	<-blocking.closing
+	defer func() {
+		close(blocking.release)
+		if err := <-closed; err != nil {
+			t.Errorf("CloseSession failed: %v", err)
+		}
+	}()
+
+	t.Run("other session is not blocked", func(t *testing.T) {
+		got := make(chan bool, 1)
+		go func() {
+			_, ok := mgr.GetSession("mcp-1", other.ID)
+			got <- ok
+		}()
+		select {
+		case ok := <-got:
+			if !ok {
+				t.Error("GetSession for the other session returned not found")
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("GetSession for another session blocked behind a closing context")
+		}
+
+		listed := make(chan int, 1)
+		go func() { listed <- len(mgr.ListSessions("mcp-1")) }()
+		select {
+		case n := <-listed:
+			if n != 1 {
+				t.Errorf("ListSessions returned %d sessions, want 1", n)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("ListSessions blocked behind a closing context")
+		}
+	})
+
+	t.Run("closing session is gone", func(t *testing.T) {
+		if _, ok := mgr.GetSession("mcp-1", slow.ID); ok {
+			t.Error("GetSession found a session whose close has started")
+		}
+	})
+}
+
+// countingClosePool is a mock pool whose CloseContext, like the real pool's,
+// refuses an expired context, and counts the closes it performs.
+type countingClosePool struct {
+	mockBrowserPool
+	closed atomic.Int32
+}
+
+func (p *countingClosePool) CloseContext(ctx context.Context, c playwright.BrowserContext) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.Close(); err != nil {
+		return err
+	}
+	p.closed.Add(1)
+	return nil
+}
+
+// TestCloseUsesDetachedContext checks that a session closed with an expired
+// context, as navigate_and_extract_text does after a timeout, still has its
+// browser context closed through the pool.
+func TestCloseUsesDetachedContext(t *testing.T) {
+	pool := &countingClosePool{}
+	mgr := NewManager(pool)
+
+	s, err := mgr.CreateSession(context.Background(), "mcp-1", SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := mgr.CloseSession(expired, "mcp-1", s.ID); err != nil {
+		t.Fatalf("CloseSession with expired context failed: %v", err)
+	}
+	if n := pool.closed.Load(); n != 1 {
+		t.Errorf("pool.CloseContext closed %d contexts, want 1", n)
+	}
+}
+
+// TestCloseSessionTimeout checks that a close path stops waiting for a hung
+// browser context after closeWait, and that the close still completes in the
+// background.
+func TestCloseSessionTimeout(t *testing.T) {
+	blocking := &blockingBrowserContext{closing: make(chan struct{}), release: make(chan struct{})}
+	pool := &countingClosePool{}
+	pool.newContextFunc = func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+		return blocking, nil
+	}
+	mgr := NewManager(pool).(*manager)
+	mgr.closeWait = 20 * time.Millisecond
+
+	s, err := mgr.CreateSession(context.Background(), "mcp-1", SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	err = mgr.CloseSession(context.Background(), "mcp-1", s.ID)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("CloseSession waited %v for a hung context, want about %v", elapsed, mgr.closeWait)
+	}
+	if err == nil {
+		t.Error("CloseSession returned nil for a close that did not finish")
+	}
+	if _, ok := mgr.GetSession("mcp-1", s.ID); ok {
+		t.Error("session still listed after its close timed out")
+	}
+
+	close(blocking.release)
+	deadline := time.Now().Add(5 * time.Second)
+	for pool.closed.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the background close never went through the pool")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// createIdleSessions creates n sessions for mcp-1 and marks them idle for an
+// hour, so that Cleanup with a shorter timeout closes them all.
+func createIdleSessions(t *testing.T, mgr *manager, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		s, err := mgr.CreateSession(context.Background(), "mcp-1", SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession %d failed: %v", i+1, err)
+		}
+		s.mu.Lock()
+		s.LastAccess = time.Now().Add(-time.Hour)
+		s.mu.Unlock()
+	}
+}
+
+// assertNoSessions checks that the maps are empty and every slot was released.
+func assertNoSessions(t *testing.T, mgr *manager) {
+	t.Helper()
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+	if len(mgr.sessions) != 0 || len(mgr.mcpSessions) != 0 {
+		t.Errorf("maps after close: %d sessions, %d MCP entries, want none", len(mgr.sessions), len(mgr.mcpSessions))
+	}
+	if mgr.total != 0 || len(mgr.perConnection) != 0 {
+		t.Errorf("counters after close: total=%d perConnection=%v, want 0 and empty", mgr.total, mgr.perConnection)
+	}
+}
+
+// multiClosePaths are the close paths that close several sessions at once.
+var multiClosePaths = map[string]func(ctx context.Context, mgr *manager) error{
+	"CloseAllForMCP": func(ctx context.Context, mgr *manager) error { return mgr.CloseAllForMCP(ctx, "mcp-1") },
+	"CloseAll":       func(ctx context.Context, mgr *manager) error { return mgr.CloseAll(ctx) },
+	"Cleanup": func(ctx context.Context, mgr *manager) error {
+		_, err := mgr.Cleanup(ctx, time.Minute)
+		return err
+	},
+}
+
+// TestClosePathsFailures checks that a failed close is reported by every
+// multi-session close path, joined with the others, and that the sessions are
+// still removed and their slots released.
+func TestClosePathsFailures(t *testing.T) {
+	closeErr := errors.New("context close failed")
+	for name, closeAll := range multiClosePaths {
+		t.Run(name, func(t *testing.T) {
+			pool := &mockBrowserPool{
+				newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+					return &mockBrowserContext{closeErr: closeErr}, nil
+				},
+			}
+			mgr := NewManagerWithOptions(pool, ManagerOptions{MaxPerConnection: 2, MaxTotal: 2}).(*manager)
+			createIdleSessions(t, mgr, 2)
+
+			err := closeAll(context.Background(), mgr)
+			if !errors.Is(err, closeErr) {
+				t.Fatalf("error = %v, want it to wrap %v", err, closeErr)
+			}
+			if n := strings.Count(err.Error(), closeErr.Error()); n != 2 {
+				t.Errorf("error reports %d failed closes, want 2: %v", n, err)
+			}
+			assertNoSessions(t, mgr)
+		})
+	}
+}
+
+// cancellingBrowserContext is a mock context whose Close cancels a context,
+// as a shutdown deadline expiring partway through a close loop would.
+type cancellingBrowserContext struct {
+	mockBrowserContext
+	cancel context.CancelFunc
+	closes *atomic.Int32
+}
+
+func (c *cancellingBrowserContext) Close(...playwright.BrowserContextCloseOptions) error {
+	c.closes.Add(1)
+	c.cancel()
+	return nil
+}
+
+// TestClosePathsCancellation checks that CloseAll and Cleanup stop closing
+// once their context is cancelled, and what each leaves behind: CloseAll has
+// already removed every session (the pool's Stop closes the rest), while
+// Cleanup leaves the unclosed sessions tracked for the next sweep.
+func TestClosePathsCancellation(t *testing.T) {
+	setup := func(t *testing.T) (*manager, context.Context, *atomic.Int32) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		closes := &atomic.Int32{}
+		pool := &mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				return &cancellingBrowserContext{cancel: cancel, closes: closes}, nil
+			},
+		}
+		mgr := NewManager(pool).(*manager)
+		createIdleSessions(t, mgr, 3)
+		return mgr, ctx, closes
+	}
+
+	t.Run("CloseAll", func(t *testing.T) {
+		mgr, ctx, closes := setup(t)
+		if err := mgr.CloseAll(ctx); !errors.Is(err, context.Canceled) {
+			t.Errorf("CloseAll error = %v, want context.Canceled", err)
+		}
+		if n := closes.Load(); n != 1 {
+			t.Errorf("closed %d contexts, want 1 before the cancellation stopped the loop", n)
+		}
+		assertNoSessions(t, mgr)
+	})
+
+	t.Run("Cleanup", func(t *testing.T) {
+		mgr, ctx, closes := setup(t)
+		n, err := mgr.Cleanup(ctx, time.Minute)
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Cleanup error = %v, want context.Canceled", err)
+		}
+		if n != 1 || closes.Load() != 1 {
+			t.Errorf("Cleanup reported %d and closed %d contexts, want 1 and 1", n, closes.Load())
+		}
+		mgr.mu.RLock()
+		defer mgr.mu.RUnlock()
+		if len(mgr.sessions) != 2 || mgr.total != 2 {
+			t.Errorf("after cancelled cleanup: %d sessions, total=%d; want 2 and 2", len(mgr.sessions), mgr.total)
+		}
+	})
+}
+
+// newBlockingManager returns a manager whose sessions each get their own
+// blocking context, and a function that releases every one of them.
+func newBlockingManager(t *testing.T) (*manager, func()) {
+	var mu sync.Mutex
+	var contexts []*blockingBrowserContext
+	pool := &mockBrowserPool{
+		newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+			c := &blockingBrowserContext{closing: make(chan struct{}), release: make(chan struct{})}
+			mu.Lock()
+			contexts = append(contexts, c)
+			mu.Unlock()
+			return c, nil
+		},
+	}
+	release := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range contexts {
+			close(c.release)
+		}
+		contexts = nil
+	}
+	t.Cleanup(release)
+	return NewManager(pool).(*manager), release
+}
+
+// TestClosePathsTimeout checks that every multi-session close path stops
+// waiting for hung contexts after closeWait, and still removes the sessions
+// and releases their slots.
+func TestClosePathsTimeout(t *testing.T) {
+	for name, closeAll := range multiClosePaths {
+		t.Run(name, func(t *testing.T) {
+			mgr, _ := newBlockingManager(t)
+			mgr.closeWait = 20 * time.Millisecond
+			createIdleSessions(t, mgr, 2)
+
+			start := time.Now()
+			err := closeAll(context.Background(), mgr)
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("waited %v for two hung contexts, want about %v", elapsed, 2*mgr.closeWait)
+			}
+			if err == nil {
+				t.Error("returned nil for closes that did not finish")
+			}
+			assertNoSessions(t, mgr)
+		})
+	}
+}
+
+// TestCloseAllHonoursDeadline checks that CloseAll stops waiting for a hung
+// close when its context ends, rather than running on to closeWait, so that
+// shutdown keeps its phase deadline and leaves time for the pool's Stop.
+func TestCloseAllHonoursDeadline(t *testing.T) {
+	mgr, _ := newBlockingManager(t)
+	mgr.closeWait = time.Hour
+	createIdleSessions(t, mgr, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := mgr.CloseAll(ctx)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("CloseAll waited %v past a 50ms deadline", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("CloseAll error = %v, want context.DeadlineExceeded", err)
+	}
+	assertNoSessions(t, mgr)
 }

@@ -1030,6 +1030,20 @@ func TestLoadWithDefaults_RetryableErrors(t *testing.T) {
 }
 
 func TestLoadConfig(t *testing.T) {
+	t.Run("defaults: idle timeout is 15m", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("session:\n  maxPerConnection: 3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Session.IdleTimeout != 15*time.Minute {
+			t.Errorf("Session.IdleTimeout = %v, want 15m", cfg.Session.IdleTimeout)
+		}
+	})
+
 	t.Run("default response budget is 40000", func(t *testing.T) {
 		cfg, err := Load("/nonexistent/path/config.yaml")
 		if err != nil {

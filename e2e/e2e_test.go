@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -538,4 +541,152 @@ func TestNavigateAndExtractTextSourceBlock(t *testing.T) {
 	if src.FetchedAt == "" || src.TotalChars == 0 || !strings.HasPrefix(src.ContentHash, "sha256:") {
 		t.Errorf("source block = %+v, want fetchedAt, totalChars, and a sha256 contentHash", src)
 	}
+}
+
+// TestIdleSessionsAreClosed verifies that the idle sweeper closes a session
+// left untouched past idleTimeout, and leaves a session in use open.
+func TestIdleSessionsAreClosed(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte("session:\n  idleTimeout: 2s\n"), 0o600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_CONFIG_PATH="+configPath))
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	idle, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("failed to create idle session: %v", err)
+	}
+	active, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("failed to create active session: %v", err)
+	}
+
+	// Use the active session every 250ms for longer than idleTimeout, and
+	// leave the idle one untouched for more than 3s. Touching well inside
+	// idleTimeout keeps a slow call on a loaded runner from expiring it.
+	const touchInterval = 250 * time.Millisecond
+	for i := 1; i <= 16; i++ {
+		time.Sleep(touchInterval)
+		result, err := client.CallTool(ctx, "get_console_logs", map[string]any{"sessionId": active})
+		if err != nil {
+			t.Fatalf("get_console_logs failed: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("active session was closed after %v: %v", time.Duration(i)*touchInterval, result.Content)
+		}
+	}
+
+	listed, err := client.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("session_list failed: %v", err)
+	}
+
+	t.Run("idle session is closed", func(t *testing.T) {
+		if slices.Contains(listed, idle) {
+			t.Errorf("session_list still shows the idle session %s: %v", idle, listed)
+		}
+		result, err := client.CallTool(ctx, "get_console_logs", map[string]any{"sessionId": idle})
+		if err != nil {
+			t.Fatalf("get_console_logs failed: %v", err)
+		}
+		if !result.IsError || !strings.HasPrefix(getErrorText(result), "[-32001]") {
+			t.Errorf("idle session call = %v, want a [-32001] session-not-found error", result.Content)
+		}
+	})
+
+	t.Run("active session survives", func(t *testing.T) {
+		if !slices.Contains(listed, active) {
+			t.Errorf("session_list does not show the active session %s: %v", active, listed)
+		}
+	})
+}
+
+// TestMCPSessionDeleteClosesBrowserSessions verifies that ending an MCP
+// session with DELETE closes the browser sessions it owns, and only those.
+func TestMCPSessionDeleteClosesBrowserSessions(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	t.Run("delete closes the client's sessions", func(t *testing.T) {
+		client := helpers.NewMCPClient(server.MCPURL())
+		if _, err := client.Initialize(ctx); err != nil {
+			t.Fatalf("failed to initialize: %v", err)
+		}
+		for i := 0; i < 2; i++ {
+			if _, err := client.CreateSession(ctx, "chromium", true); err != nil {
+				t.Fatalf("failed to create session %d: %v", i+1, err)
+			}
+		}
+		if listed, err := client.ListSessions(ctx); err != nil || len(listed) != 2 {
+			t.Fatalf("session_list before DELETE = %v, %v; want 2 sessions", listed, err)
+		}
+
+		if err := client.Close(ctx); err != nil {
+			t.Fatalf("DELETE failed: %v", err)
+		}
+
+		// mcp-go still accepts the ended session's ID; its sessions are gone.
+		listed, err := client.ListSessions(ctx)
+		if err != nil {
+			t.Fatalf("session_list after DELETE failed: %v", err)
+		}
+		if len(listed) != 0 {
+			t.Errorf("session_list after DELETE = %v, want none", listed)
+		}
+	})
+
+	t.Run("other id", func(t *testing.T) {
+		client := helpers.NewMCPClient(server.MCPURL())
+		if _, err := client.Initialize(ctx); err != nil {
+			t.Fatalf("failed to initialize: %v", err)
+		}
+		defer client.Close(ctx)
+		sessionID, err := client.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			t.Fatalf("failed to create session: %v", err)
+		}
+
+		// A second client ends its own MCP session.
+		other := helpers.NewMCPClient(server.MCPURL())
+		if _, err := other.Initialize(ctx); err != nil {
+			t.Fatalf("failed to initialize other client: %v", err)
+		}
+		if other.SessionID() == client.SessionID() {
+			t.Fatal("the two clients share an MCP session ID")
+		}
+		if err := other.Close(ctx); err != nil {
+			t.Fatalf("other client's DELETE failed: %v", err)
+		}
+
+		listed, err := client.ListSessions(ctx)
+		if err != nil {
+			t.Fatalf("session_list failed: %v", err)
+		}
+		if !slices.Contains(listed, sessionID) {
+			t.Errorf("session_list = %v, want it to still show %s", listed, sessionID)
+		}
+	})
 }

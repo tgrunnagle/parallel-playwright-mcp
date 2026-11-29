@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -290,6 +291,52 @@ func TestSessionCreateHandler(t *testing.T) {
 				if tt.checkOpts != nil {
 					tt.checkOpts(t, mgr.lastCreateOpts)
 				}
+			}
+		})
+	}
+
+	limitCases := []struct {
+		name       string
+		err        error
+		wantNames  []string
+		wantAbsent string
+	}{
+		{
+			name:      "limit reached: maxPerConnection",
+			err:       fmt.Errorf("wrapped: %w", &session.LimitError{Limit: session.LimitMaxPerConnection, Value: 2}),
+			wantNames: []string{"maxPerConnection", "(2)", "session_close"},
+		},
+		{
+			name:       "limit reached: maxTotal",
+			err:        &session.LimitError{Limit: session.LimitMaxTotal, Value: 50},
+			wantNames:  []string{"maxTotal", "(50)", "Retry later"},
+			wantAbsent: "session_close",
+		},
+	}
+	for _, tc := range limitCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := &mockSessionManager{
+				createSessionFunc: func(context.Context, string, session.SessionOptions) (*session.BrowserSession, error) {
+					return nil, tc.err
+				},
+			}
+			result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig())(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
+			})
+			if err != nil {
+				t.Fatalf("handler returned error: %v", err)
+			}
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32603]") {
+				t.Fatalf("result = %q (error %v), want a [-32603] error", text, result.IsError)
+			}
+			for _, want := range tc.wantNames {
+				if !strings.Contains(text, want) {
+					t.Errorf("error %q does not contain %q", text, want)
+				}
+			}
+			if tc.wantAbsent != "" && strings.Contains(text, tc.wantAbsent) {
+				t.Errorf("error %q should not mention %q", text, tc.wantAbsent)
 			}
 		})
 	}

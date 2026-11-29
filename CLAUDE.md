@@ -42,8 +42,8 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 | Package | Purpose |
 |---------|---------|
-| [pkg/shutdown/](pkg/shutdown/) | Graceful shutdown coordination, request draining |
-| [pkg/middleware/](pkg/middleware/) | HTTP middleware (panic recovery) |
+| [pkg/shutdown/](pkg/shutdown/) | Graceful shutdown coordination, request draining, idle session sweeper (`sweeper.go`) |
+| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS, closing an MCP session's browser sessions on `DELETE /mcp` (`session_end.go`) |
 | [pkg/errors/](pkg/errors/) | Standardized MCP error formatting |
 
 ## Validation Commands

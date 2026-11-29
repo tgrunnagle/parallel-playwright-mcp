@@ -26,10 +26,10 @@ browser:
 
 # Session Management Configuration
 session:
-  maxPerConnection: 10  # Maximum browser sessions per MCP connection
-  maxTotal: 50          # Maximum total browser sessions across all connections
+  maxPerConnection: 10  # Maximum browser sessions per MCP connection (temporary sessions excluded)
+  maxTotal: 50          # Maximum total browser sessions across all connections (temporary sessions included)
   defaultTimeout: 30s   # Default timeout for session operations
-  idleTimeout: 5m       # Time before idle sessions are cleaned up
+  idleTimeout: 15m      # Idle sessions are closed after this long without a tool call
 
   # Fine-grained timeout settings (in milliseconds)
   timeout:
