@@ -17,6 +17,9 @@ env:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # The arm64 stage runs under QEMU; stop a hung emulated step well before
+    # GitHub's 6-hour default.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -70,6 +73,13 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # Reuse layers from earlier releases and from the PR arm64 build
+          # (image-build.yml), so the emulated browser install is not redone
+          # every time.
+          cache-from: |
+            type=gha,scope=release
+            type=gha,scope=image-arm64
+          cache-to: type=gha,scope=release,mode=max
 
       - name: Sign image with cosign
         env:
