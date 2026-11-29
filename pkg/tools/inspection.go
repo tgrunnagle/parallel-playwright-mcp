@@ -574,8 +574,12 @@ const extractTextAsMarkdownJS = `(el) => {
 	// grow past MAX_COLS * MAX_ROWS cells however many spanning cells it has.
 	const MAX_COLS = 100;
 	const MAX_ROWS = 5000;
+	// Column-span copies repeat their cell's text, so one table's markdown is cut
+	// at MAX_TABLE_CHARS, keeping its output linear in the page's text.
+	const MAX_TABLE_CHARS = 1000000;
 	const ARIA_TABLE_ROLES = new Set(['table','grid','treegrid']);
 	const ARIA_CELL_ROLES = new Set(['cell','gridcell','columnheader','rowheader']);
+	const CURRENCY_SYMBOLS = new Set(['$','€','£']);
 	const PREFIX_SYMBOLS = new Set(['$','€','£','(']);
 	const SUFFIX_SYMBOLS = new Set([')','%',')%']);
 	let cellDepth = 0;
@@ -740,10 +744,21 @@ const extractTextAsMarkdownJS = `(el) => {
 		return token('password', controlLabel(node), node.textContent.trim() ? 'set' : 'empty');
 	}
 
-	function renderCell(cell) {
+	// cellContent renders a cell element's own content. A form control used as a
+	// cell goes through md, so its secret check runs; a masked contenteditable
+	// reports only whether it holds text.
+	function cellContent(el) {
+		if (/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(el.tagName)) return md(el);
+		if (el.isContentEditable && isMasked(el)) return editableSecretToken(el);
+		return kids(el).map(md).join('');
+	}
+
+	// renderCell renders a cell unit {el, before, after} on one line: the cell
+	// element's content, if it has one, between the loose nodes attached to it.
+	function renderCell(unit) {
 		cellDepth++;
 		try {
-			const t = cell.isContentEditable && isMasked(cell) ? editableSecretToken(cell) : kids(cell).map(md).join('');
+			const t = [...unit.before.map(md), unit.el ? cellContent(unit.el) : '', ...unit.after.map(md)].join(' ');
 			return oneLine(t).replace(/\|/g, '\\|');
 		} finally {
 			cellDepth--;
@@ -759,38 +774,70 @@ const extractTextAsMarkdownJS = `(el) => {
 		return el.tagName === 'TABLE' || ARIA_TABLE_ROLES.has(roleOf(el));
 	}
 
-	// ariaParts collects root's visible descendants that match, in document order,
-	// without descending into a match, a hidden or skipped element, or a nested
-	// HTML or ARIA table. It finds an ARIA table's rows and a row's cells.
-	function ariaParts(root, match) {
-		const found = [];
+	// ariaParts walks root's children in document order and splits them into the
+	// visible descendants that match and the loose nodes around them: text, and
+	// elements with no match inside. It does not descend into a match, a hidden or
+	// skipped element, or a nested HTML or ARIA table, which is loose. onMatch and
+	// onLoose receive each in order. It finds an ARIA table's rows and a row's cells.
+	function ariaParts(root, match, onMatch, onLoose) {
+		// contains is memoized, so the walk stays linear however deep the wrappers.
+		const seen = new Map();
+		const contains = node => {
+			if (!seen.has(node)) {
+				seen.set(node, kids(node).some(k => k.nodeType === Node.ELEMENT_NODE &&
+					!SKIP.has(k.tagName.toLowerCase()) && !isTable(k) && !isHidden(k) && (match(k) || contains(k))));
+			}
+			return seen.get(node);
+		};
 		const walk = node => {
 			for (const k of kids(node)) {
-				if (k.nodeType !== Node.ELEMENT_NODE || SKIP.has(k.tagName.toLowerCase()) || isTable(k) || isHidden(k)) continue;
-				if (match(k)) found.push(k);
-				else walk(k);
+				if (k.nodeType === Node.ELEMENT_NODE) {
+					if (SKIP.has(k.tagName.toLowerCase()) || isHidden(k)) continue;
+					if (!isTable(k) && match(k)) { onMatch(k); continue; }
+					if (!isTable(k) && contains(k)) { walk(k); continue; }
+				} else if (k.nodeType !== Node.TEXT_NODE || !k.textContent.trim()) {
+					continue;
+				}
+				onLoose(k);
 			}
 		};
 		walk(root);
-		return found;
 	}
 
 	const isAriaRow = el => roleOf(el) === 'row';
 	const isAriaCell = el => ARIA_CELL_ROLES.has(roleOf(el));
 
-	// span reads a cell's column or row span from attr; a missing, zero, or invalid
-	// value is 1.
-	function span(cell, attr) {
-		const n = parseInt(cell.getAttribute(attr), 10);
+	// ariaRowCells returns a row's cell units. Loose content in the row joins the
+	// cell before it, or the first cell when none comes before it; a row with no
+	// cells is one unit holding all its content.
+	function ariaRowCells(row) {
+		const units = [];
+		const leading = [];
+		ariaParts(row, isAriaCell, el => units.push({el, before: [], after: []}),
+			n => (units.length ? units[units.length - 1].after : leading).push(n));
+		if (!units.length) return leading.length ? [{el: null, before: leading, after: []}] : [];
+		units[0].before = leading;
+		return units;
+	}
+
+	// span reads a cell element's column or row span from attr; a missing, zero, or
+	// invalid value, or a unit with no cell element, is 1.
+	function span(el, attr) {
+		const n = el ? parseInt(el.getAttribute(attr), 10) : 1;
 		return n >= 1 ? n : 1;
 	}
 
-	// buildGrid places the visible cells of rows in a grid at most MAX_COLS wide
-	// and MAX_ROWS long. Each position is a cell's origin ({origin: true, text, at},
-	// where at lists the columns it fills), a copy made by a column span
-	// ({copy: 'col', src}) or a row span ({copy: 'row', src}), or undefined. Spans
-	// reaching past the edge are clipped there; rows past MAX_ROWS are dropped and
-	// counted in truncated. Only placed cells are rendered.
+	function isHeaderCell(el) {
+		return !!el && (el.tagName === 'TH' || roleOf(el) === 'columnheader' || roleOf(el) === 'rowheader');
+	}
+
+	// buildGrid places the visible cell units of rows in a grid at most MAX_COLS
+	// wide and MAX_ROWS long. Each position is a cell's origin ({origin: true, text,
+	// orig, header, at}, where orig is the rendered text before symbol merging and
+	// at lists the columns it fills), a copy made by a column span ({copy: 'col',
+	// src}) or a row span ({copy: 'row', src}), or undefined. Spans reaching past
+	// the edge are clipped there; rows past MAX_ROWS are dropped and counted in
+	// truncated. Only placed cells are rendered.
 	function buildGrid(rows, cellsOf, colAttr, rowAttr) {
 		const grid = [];
 		const carry = [];
@@ -804,13 +851,14 @@ const extractTextAsMarkdownJS = `(el) => {
 				}
 			});
 			let col = 0;
-			for (const cell of cellsOf(rows[r])) {
-				if (isHidden(cell)) continue;
+			for (const unit of cellsOf(rows[r])) {
+				if (unit.el && isHidden(unit.el)) continue;
 				while (col < MAX_COLS && line[col] !== undefined) col++;
 				if (col >= MAX_COLS) break;
-				const colSpan = span(cell, colAttr);
-				const rowSpan = span(cell, rowAttr);
-				const origin = {origin: true, text: renderCell(cell), at: []};
+				const colSpan = span(unit.el, colAttr);
+				const rowSpan = span(unit.el, rowAttr);
+				const text = renderCell(unit);
+				const origin = {origin: true, text, orig: text, header: isHeaderCell(unit.el), at: []};
 				for (let c = col; c < Math.min(col + colSpan, MAX_COLS); c++) {
 					if (line[c] !== undefined) continue;
 					line[c] = origin.at.length ? {copy: 'col', src: origin} : origin;
@@ -834,23 +882,29 @@ const extractTextAsMarkdownJS = `(el) => {
 	// mergeSymbols joins each symbol cell to its neighbour in the same row: $, €,
 	// £, and ( prefix the next non-empty cell; ), %, and )% suffix the previous
 	// one. The symbol cell becomes empty. Prefixes join right to left and suffixes
-	// left to right, so cells "$", "(", "56", ")" become "$(56)".
+	// left to right, so cells "$", "(", "56", ")" become "$(56)". A symbol never
+	// passes another period's symbol on the way: a prefix stops at an earlier
+	// currency cell, and a suffix at a suffix cell other than the one just before
+	// it, so a blank value keeps its symbol in its own column. Header cells
+	// neither merge nor take a symbol, so a "%" column header stays a header. A
+	// symbol with no neighbour to join stays where it is.
 	function mergeSymbols(grid) {
 		for (const line of grid) {
 			const cells = line.filter(p => p && p.origin);
 			for (let i = cells.length - 1; i >= 0; i--) {
-				if (!PREFIX_SYMBOLS.has(cells[i].text)) continue;
-				const next = cells.slice(i + 1).find(c => c.text);
-				if (next) {
-					next.text = cells[i].text + next.text;
+				if (cells[i].header || !PREFIX_SYMBOLS.has(cells[i].text)) continue;
+				let j = i + 1;
+				while (j < cells.length && !cells[j].text && !CURRENCY_SYMBOLS.has(cells[j].orig)) j++;
+				if (j < cells.length && cells[j].text && !cells[j].header) {
+					cells[j].text = cells[i].text + cells[j].text;
 					cells[i].text = '';
 				}
 			}
 			for (let i = 0; i < cells.length; i++) {
-				if (!SUFFIX_SYMBOLS.has(cells[i].text)) continue;
+				if (cells[i].header || !SUFFIX_SYMBOLS.has(cells[i].text)) continue;
 				let j = i - 1;
-				while (j >= 0 && !cells[j].text) j--;
-				if (j >= 0) {
+				while (j >= 0 && !cells[j].text && (j === i - 1 || !SUFFIX_SYMBOLS.has(cells[j].orig))) j--;
+				if (j >= 0 && cells[j].text && !cells[j].header) {
 					cells[j].text += cells[i].text;
 					cells[i].text = '';
 				}
@@ -883,27 +937,42 @@ const extractTextAsMarkdownJS = `(el) => {
 			.map(line => cols.map(c => positionText(line[c])));
 	}
 
+	// truncationNote names the rows a table dropped, or is empty when it dropped none.
+	function truncationNote(n) {
+		return n ? '[table truncated: ' + n + ' more rows]' : '';
+	}
+
 	// renderTable renders a table's visible rows through the grid as a markdown
 	// table, or flattened onto one line when the table sits inside a cell. Symbol
 	// cells are merged into their neighbours, and empty columns and rows dropped.
-	function renderTable(rows, cellsOf, colAttr, rowAttr) {
+	// caption is rendered text from outside the rows, emitted ahead of the table.
+	// Column-span copies repeat text, so the markdown stops at MAX_TABLE_CHARS and
+	// the rows left out are counted in the truncation row.
+	function renderTable(rows, cellsOf, colAttr, rowAttr, caption) {
 		const {grid, truncated} = buildGrid(rows.filter(r => !isHidden(r)), cellsOf, colAttr, rowAttr);
-		const note = truncated ? '[table truncated: ' + truncated + ' more rows]' : '';
 		mergeSymbols(grid);
+		const head = oneLine(caption || '');
 		if (cellDepth > 0) {
 			// A table nested in a cell flattens into that cell's text, each cell once.
 			const flat = grid.map(line => line.filter(p => p && p.origin && p.text).map(p => p.text).join(' ')).filter(Boolean);
-			if (note) flat.push(note);
+			if (head) flat.unshift(head);
+			if (truncated) flat.push(truncationNote(truncated));
 			return flat.length ? ' ' + flat.join(' ') + ' ' : '';
 		}
 		const lines = compactGrid(grid);
-		if (!lines.length) return note ? '\n\n' + note + '\n\n' : '';
-		if (note) lines.push([note, ...Array(lines[0].length - 1).fill('')]);
-		let out = '\n\n';
-		lines.forEach((cells, i) => {
-			out += '| ' + cells.join(' | ') + ' |\n';
-			if (i === 0) out += '| ' + cells.map(() => '---').join(' | ') + ' |\n';
-		});
+		let out = '\n\n' + (head ? head + '\n\n' : '');
+		if (!lines.length) return truncated ? out + truncationNote(truncated) + '\n\n' : (head ? out : '');
+		const row = cells => '| ' + cells.join(' | ') + ' |\n';
+		let dropped = truncated;
+		for (let i = 0; i < lines.length; i++) {
+			const text = row(lines[i]) + (i === 0 ? row(lines[i].map(() => '---')) : '');
+			if (i > 0 && out.length + text.length > MAX_TABLE_CHARS) {
+				dropped += lines.length - i;
+				break;
+			}
+			out += text;
+		}
+		if (dropped) out += row([truncationNote(dropped), ...Array(lines[0].length - 1).fill('')]);
 		return out + '\n';
 	}
 
@@ -919,12 +988,17 @@ const extractTextAsMarkdownJS = `(el) => {
 		// A masked contenteditable is a custom secret field: report only whether it
 		// holds text, without walking its children.
 		if (node.isContentEditable && isMasked(node)) return editableSecretToken(node);
-		// An ARIA table renders through the same grid as <table>. One without rows
+		// An ARIA table renders through the same grid as <table>, with its content
+		// outside rows, such as a caption or toolbar, ahead of it. One without rows
 		// holding cells renders as an ordinary element, so its text is not lost.
 		if (tag !== 'table' && ARIA_TABLE_ROLES.has(roleOf(node))) {
-			const rows = ariaParts(node, isAriaRow);
-			const cells = new Map(rows.map(r => [r, ariaParts(r, isAriaCell)]));
-			if (rows.some(r => cells.get(r).length)) return renderTable(rows, r => cells.get(r), 'aria-colspan', 'aria-rowspan');
+			const rows = [];
+			const loose = [];
+			ariaParts(node, isAriaRow, r => rows.push(r), n => loose.push(n));
+			const cells = new Map(rows.map(r => [r, ariaRowCells(r)]));
+			if (rows.some(r => cells.get(r).some(u => u.el))) {
+				return renderTable(rows, r => cells.get(r), 'aria-colspan', 'aria-rowspan', loose.map(md).join(''));
+			}
 		}
 
 		const inner = () => kids(node).map(md).join('');
@@ -1004,7 +1078,7 @@ const extractTextAsMarkdownJS = `(el) => {
 			return marker + t.split('\n').map((l, k) => k ? pad + l : l).join('\n') + '\n';
 		}
 		case 'table':
-			return renderTable(Array.from(node.rows), r => Array.from(r.cells), 'colspan', 'rowspan');
+			return renderTable(Array.from(node.rows), r => Array.from(r.cells, el => ({el, before: [], after: []})), 'colspan', 'rowspan');
 		case 'thead': case 'tbody': case 'tfoot': case 'tr': case 'th': case 'td':
 			return '';
 		default: {

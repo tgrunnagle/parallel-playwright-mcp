@@ -255,6 +255,44 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			</div>
 		</body></html>`)
 	})
+	mux.HandleFunc("/md-table-edges", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><style>[role=row] { display: flex; }</style></head><body>
+			<div role="grid" id="textarea-cell">
+				<div role="row"><div role="columnheader">Field</div><div role="columnheader">Value</div></div>
+				<div role="row"><div role="rowheader">Code</div><textarea role="gridcell" aria-label="Grid code" autocomplete="one-time-code">123456</textarea></div>
+			</div>
+			<div role="grid" id="mixed-grid">
+				<div>Q3 results</div>
+				<div role="row"><div role="columnheader">Item</div><div role="columnheader">Value</div></div>
+				<div role="row"><div role="rowheader">A</div><div role="gridcell">1</div><span>note</span></div>
+				<div role="row"><span>Subtotal 42</span></div>
+			</div>
+			<table id="stacked">
+				<tr><td>Item</td><td></td><td>2024</td><td></td><td></td><td>2023</td><td></td></tr>
+				<tr><td>Revenue</td><td>$</td><td></td><td></td><td>$</td><td>56</td><td></td></tr>
+				<tr><td>Margin</td><td></td><td>12.5</td><td>%</td><td></td><td></td><td>%</td></tr>
+			</table>
+			<table id="pct-header">
+				<tr><th>Item</th><th>2024</th><th>2023</th><th>%</th></tr>
+				<tr><td>Revenue</td><td>110</td><td>100</td><td>10</td></tr>
+			</table>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-amplified", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		var b strings.Builder
+		b.WriteString(`<!DOCTYPE html><html><body><table id="amplified"><tr>`)
+		for i := 0; i < 100; i++ {
+			fmt.Fprintf(&b, `<td>H%d</td>`, i)
+		}
+		b.WriteString(`</tr>`)
+		for i := 0; i < 400; i++ {
+			fmt.Fprintf(&b, `<tr><td colspan="100">%s%d</td></tr>`, strings.Repeat("x", 40), i)
+		}
+		b.WriteString(`</table></body></html>`)
+		fmt.Fprint(w, b.String())
+	})
 	mux.HandleFunc("/md-grid-cap", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		var b strings.Builder
@@ -4507,6 +4545,68 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 			if !strings.Contains(noCells, want) {
 				t.Errorf("Expected %q from an ARIA table whose rows have no cells, got:\n%s", want, noCells)
 			}
+		}
+	})
+
+	t.Run("secret textarea as gridcell", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#textarea-cell"})
+		if want := `| Code | [password "Grid code": set] |`; !strings.Contains(text, want) {
+			t.Errorf("Expected %s in output, got:\n%s", want, text)
+		}
+		if strings.Contains(text, "123456") {
+			t.Errorf("Secret textarea value must never appear in output, got:\n%s", text)
+		}
+	})
+
+	t.Run("aria table keeps text outside cells", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#mixed-grid"})
+		want := "Q3 results\n\n" +
+			"| Item | Value |\n" +
+			"| --- | --- |\n" +
+			"| A | 1 note |\n" +
+			"| Subtotal 42 | |"
+		if text != want {
+			t.Errorf("Expected the caption ahead, loose row text in the previous cell, and the cell-less row as one cell, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("symbols stay in their period", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#stacked"})
+		want := "| Item | | 2024 | 2023 | |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| Revenue | $ | | $56 | |\n" +
+			"| Margin | | 12.5% | | % |"
+		if text != want {
+			t.Errorf("Expected a blank value's symbol to stay in its own column, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("symbol header stays a header", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#pct-header"})
+		want := "| Item | 2024 | 2023 | % |\n| --- | --- | --- | --- |\n| Revenue | 110 | 100 | 10 |"
+		if text != want {
+			t.Errorf("Expected the %% header kept over its column, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("span copies bounded", func(t *testing.T) {
+		bigHandler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 1 << 22})
+		result := callIntegrationTool(t, bigHandler, "navigate_and_extract_text", map[string]any{
+			"url": ts.URL + "/md-amplified", "selector": "#amplified",
+		})
+		if result.IsError {
+			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		text := extractTextContent(result.Content)
+		// Uncapped, 400 rows of a 41-character cell repeated over 100 columns is
+		// about 1.7 million characters.
+		if len(text) > 1000000+10000 {
+			t.Errorf("Expected the table's markdown cut near 1,000,000 characters, got %d", len(text))
+		}
+		lines := strings.Split(text, "\n")
+		if last := lines[len(lines)-1]; !strings.HasPrefix(last, "| [table truncated: ") {
+			t.Errorf("Expected a truncation row at the end, got %q", last)
 		}
 	})
 
