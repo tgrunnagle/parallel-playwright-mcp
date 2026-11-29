@@ -196,6 +196,39 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			</table>
 		</body></html>`)
 	})
+	mux.HandleFunc("/md-aria-table", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><style>[role=row] { display: flex; }</style></head><body>
+			<div role="grid" id="grouped">
+				<div role="rowgroup">
+					<div role="row"><div role="columnheader">Item</div><div role="columnheader">2024</div><div role="columnheader">2023</div></div>
+				</div>
+				<div role="rowgroup">
+					<div role="row"><div role="rowheader">Revenue</div><div role="gridcell">1,000</div><div role="gridcell">900</div></div>
+					<div role="row" style="display:none"><div role="rowheader">Hidden row</div><div role="gridcell">1</div><div role="gridcell">2</div></div>
+					<div role="row"><div role="rowheader">Net income</div><div role="gridcell"><span>200</span></div><div role="gridcell" style="display:none">hidden cell</div><div role="gridcell">180</div></div>
+				</div>
+			</div>
+			<div role="table" id="flat">
+				<div role="row"><div role="columnheader">Item</div><div role="columnheader">2024</div><div role="columnheader">2023</div></div>
+				<div role="row"><div role="rowheader">Revenue</div><div role="cell">1,000</div><div role="cell">900</div></div>
+				<div role="row"><div role="rowheader">Net income</div><div role="cell">200</div><div role="cell">180</div></div>
+			</div>
+			<div role="table" id="nested">
+				<div role="row"><div role="columnheader">Key</div><div role="columnheader">Detail</div></div>
+				<div role="row"><div role="cell">Outer</div><div role="cell"><div role="table"><div role="row"><div role="cell">Inner A</div><div role="cell">Inner B</div></div></div></div></div>
+			</div>
+			<table id="mixed">
+				<tr><th>Key</th><th>Detail</th></tr>
+				<tr><td>Mixed</td><td><div role="grid"><div role="row"><div role="gridcell">G1</div><div role="gridcell">G2</div></div></div></td></tr>
+			</table>
+			<div role="grid" id="secret">
+				<div role="row"><div role="columnheader">Field</div><div role="columnheader">Value</div></div>
+				<div role="row"><div role="rowheader">PIN</div><div role="gridcell"><span id="gridpin">Grid PIN</span> <div contenteditable="true" aria-labelledby="gridpin" style="-webkit-text-security: disc">grid-secret</div></div></div>
+				<div role="row"><div role="rowheader">Code</div><div role="gridcell" contenteditable="true" aria-label="Cell code" style="-webkit-text-security: disc">cell-secret</div></div>
+			</div>
+		</body></html>`)
+	})
 	mux.HandleFunc("/md-grid-cap", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		var b strings.Builder
@@ -4396,6 +4429,48 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if !strings.Contains(text, "| Bob | 25 |") {
 			t.Errorf("Expected table data row in output, got:\n%s", text)
+		}
+	})
+
+	t.Run("aria table", func(t *testing.T) {
+		want := "| Item | 2024 | 2023 |\n" +
+			"| --- | --- | --- |\n" +
+			"| Revenue | 1,000 | 900 |\n" +
+			"| Net income | 200 | 180 |"
+		grouped := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#grouped"})
+		if grouped != want {
+			t.Errorf("Expected the rowgroup grid as a markdown table, got:\n%s\nwant:\n%s", grouped, want)
+		}
+		flat := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#flat"})
+		if flat != want {
+			t.Errorf("Expected rows directly under the table to render the same, got:\n%s\nwant:\n%s", flat, want)
+		}
+	})
+
+	t.Run("nested aria table", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#nested"})
+		want := "| Key | Detail |\n| --- | --- |\n| Outer | Inner A Inner B |"
+		if text != want {
+			t.Errorf("Expected the nested ARIA table flattened into its cell, got:\n%s\nwant:\n%s", text, want)
+		}
+
+		mixed := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#mixed"})
+		if want := "| Mixed | G1 G2 |"; !strings.Contains(mixed, want) {
+			t.Errorf("Expected an ARIA table in a <td> flattened into it, got:\n%s", mixed)
+		}
+	})
+
+	t.Run("secret in aria cell", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#secret"})
+		for _, want := range []string{`| PIN | Grid PIN [password "Grid PIN": set] |`, `| Code | [password "Cell code": set] |`} {
+			if !strings.Contains(text, want) {
+				t.Errorf("Expected %s in output, got:\n%s", want, text)
+			}
+		}
+		for _, secret := range []string{"grid-secret", "cell-secret"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("Secret value %q must never appear in output, got:\n%s", secret, text)
+			}
 		}
 	})
 

@@ -556,6 +556,8 @@ const extractTextAsMarkdownJS = `(el) => {
 	// grow past MAX_COLS * MAX_ROWS cells however many spanning cells it has.
 	const MAX_COLS = 100;
 	const MAX_ROWS = 5000;
+	const ARIA_TABLE_ROLES = new Set(['table','grid','treegrid']);
+	const ARIA_CELL_ROLES = new Set(['cell','gridcell','columnheader','rowheader']);
 	let cellDepth = 0;
 
 	function isHidden(node) {
@@ -712,14 +714,49 @@ const extractTextAsMarkdownJS = `(el) => {
 		return s.replace(/\s*\n\s*/g, ' ').replace(/[ \t]+/g, ' ').trim();
 	}
 
+	// editableSecretToken renders a masked contenteditable, a custom secret field,
+	// with only whether it holds text.
+	function editableSecretToken(node) {
+		return token('password', controlLabel(node), node.textContent.trim() ? 'set' : 'empty');
+	}
+
 	function renderCell(cell) {
 		cellDepth++;
 		try {
-			return oneLine(kids(cell).map(md).join('')).replace(/\|/g, '\\|');
+			const t = cell.isContentEditable && isMasked(cell) ? editableSecretToken(cell) : kids(cell).map(md).join('');
+			return oneLine(t).replace(/\|/g, '\\|');
 		} finally {
 			cellDepth--;
 		}
 	}
+
+	// roleOf returns an element's first role token, lowercased.
+	function roleOf(el) {
+		return (el.getAttribute('role') || '').trim().split(/\s+/)[0].toLowerCase();
+	}
+
+	function isTable(el) {
+		return el.tagName === 'TABLE' || ARIA_TABLE_ROLES.has(roleOf(el));
+	}
+
+	// ariaParts collects root's visible descendants that match, in document order,
+	// without descending into a match, a hidden or skipped element, or a nested
+	// HTML or ARIA table. It finds an ARIA table's rows and a row's cells.
+	function ariaParts(root, match) {
+		const found = [];
+		const walk = node => {
+			for (const k of kids(node)) {
+				if (k.nodeType !== Node.ELEMENT_NODE || SKIP.has(k.tagName.toLowerCase()) || isTable(k) || isHidden(k)) continue;
+				if (match(k)) found.push(k);
+				else walk(k);
+			}
+		};
+		walk(root);
+		return found;
+	}
+
+	const isAriaRow = el => roleOf(el) === 'row';
+	const isAriaCell = el => ARIA_CELL_ROLES.has(roleOf(el));
 
 	// span reads a cell's column or row span from attr; a missing, zero, or invalid
 	// value is 1.
@@ -808,8 +845,12 @@ const extractTextAsMarkdownJS = `(el) => {
 		if (isHidden(node)) return '';
 		// A masked contenteditable is a custom secret field: report only whether it
 		// holds text, without walking its children.
-		if (node.isContentEditable && isMasked(node)) {
-			return token('password', controlLabel(node), node.textContent.trim() ? 'set' : 'empty');
+		if (node.isContentEditable && isMasked(node)) return editableSecretToken(node);
+		// An ARIA table renders through the same grid as <table>. One without rows
+		// renders as an ordinary element, so its text is not lost.
+		if (tag !== 'table' && ARIA_TABLE_ROLES.has(roleOf(node))) {
+			const rows = ariaParts(node, isAriaRow);
+			if (rows.length) return renderTable(rows, r => ariaParts(r, isAriaCell), 'aria-colspan', 'aria-rowspan');
 		}
 
 		const inner = () => kids(node).map(md).join('');
