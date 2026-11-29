@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -257,7 +258,7 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 	})
 	mux.HandleFunc("/md-table-edges", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprint(w, `<!DOCTYPE html><html><head><style>[role=row] { display: flex; }</style></head><body>
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><meta charset="utf-8"><style>[role=row] { display: flex; }</style></head><body>
 			<div role="grid" id="textarea-cell">
 				<div role="row"><div role="columnheader">Field</div><div role="columnheader">Value</div></div>
 				<div role="row"><div role="rowheader">Code</div><textarea role="gridcell" aria-label="Grid code" autocomplete="one-time-code">123456</textarea></div>
@@ -277,6 +278,40 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				<tr><th>Item</th><th>2024</th><th>2023</th><th>%</th></tr>
 				<tr><td>Revenue</td><td>110</td><td>100</td><td>10</td></tr>
 			</table>
+			<table id="symbols">
+				<tr><td>Item</td><td></td><td>Value</td><td></td></tr>
+				<tr><td>Lone</td><td>$</td><td></td><td></td></tr>
+				<tr><td>Euro</td><td>€</td><td>12</td><td></td></tr>
+				<tr><td>Pound</td><td>£</td><td>7</td><td></td></tr>
+				<tr><td>Change</td><td></td><td>(3.1</td><td>)%</td></tr>
+			</table>
+			<table id="paren">
+				<tr><td>Loss</td><td>$</td><td>(</td><td>56</td><td>)</td></tr>
+			</table>
+			<table id="combined">
+				<tr><td colspan="2" rowspan="2">Block</td><td>C</td></tr>
+				<tr><td>D</td></tr>
+				<tr><td>E</td><td>F</td><td>G</td></tr>
+			</table>
+			<table id="overrun">
+				<tr><td rowspan="5">X</td><td>1</td></tr>
+				<tr><td>2</td></tr>
+			</table>
+			<table id="overlap">
+				<tr><td>A</td><td rowspan="2">B</td><td>C</td></tr>
+				<tr><td colspan="3">W</td></tr>
+			</table>
+			<div role="treegrid" id="tree">
+				<div role="row"><div role="columnheader">Name</div><div role="columnheader">Size</div></div>
+				<div role="row" aria-level="1"><div role="gridcell">src</div><div role="gridcell">4</div></div>
+				<div role="row" aria-hidden="true"><div role="gridcell">secret-dir</div><div role="gridcell">9</div></div>
+			</div>
+			<div role="Grid" id="caps">
+				<div role="row"><div role="gridcell">Up</div><div role="gridcell">1</div></div>
+			</div>
+			<div role="grid presentation" id="multi">
+				<div role="row"><div role="gridcell">Multi</div><div role="gridcell">2</div></div>
+			</div>
 		</body></html>`)
 	})
 	mux.HandleFunc("/md-amplified", func(w http.ResponseWriter, r *http.Request) {
@@ -304,6 +339,20 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		for i := 1; i <= 6000; i++ {
 			fmt.Fprintf(&b, `<tr><td>R%d</td></tr>`, i)
 		}
+		b.WriteString(`</table><table id="wide150"><tr>`)
+		for i := 0; i < 150; i++ {
+			fmt.Fprintf(&b, `<td>C%d</td>`, i)
+		}
+		b.WriteString(`</tr></table><table id="clip"><tr><td colspan="60">A</td><td colspan="60">B</td></tr><tr>`)
+		for i := 0; i < 150; i++ {
+			fmt.Fprintf(&b, `<td>D%d</td>`, i)
+		}
+		b.WriteString(`</tr></table><table id="nested-long"><tr><td>Outer</td><td><table>`)
+		for i := 1; i <= 5001; i++ {
+			fmt.Fprintf(&b, `<tr><td>n%d</td></tr>`, i)
+		}
+		b.WriteString(`</table></td></tr></table><table id="empty-long">`)
+		b.WriteString(strings.Repeat(`<tr><td></td></tr>`, 5001))
 		b.WriteString(`</table></body></html>`)
 		fmt.Fprint(w, b.String())
 	})
@@ -4589,6 +4638,46 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("symbol merge edge cases", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#symbols"})
+		want := "| Item | | Value |\n" +
+			"| --- | --- | --- |\n" +
+			"| Lone | $ | |\n" +
+			"| Euro | | €12 |\n" +
+			"| Pound | | £7 |\n" +
+			"| Change | | (3.1)% |"
+		if text != want {
+			t.Errorf("Expected a lone symbol kept and €, £, )%% merged, got:\n%s\nwant:\n%s", text, want)
+		}
+		if paren := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#paren"}); paren != "| Loss | $(56) |\n| --- | --- |" {
+			t.Errorf("Expected separate $, (, 56, ) cells to become $(56), got:\n%s", paren)
+		}
+	})
+
+	t.Run("combined and overlapping spans", func(t *testing.T) {
+		for _, tc := range []struct{ selector, want string }{
+			{"#combined", "| Block | Block | C |\n| --- | --- | --- |\n| | | D |\n| E | F | G |"},
+			{"#overrun", "| X | 1 |\n| --- | --- |\n| | 2 |"},
+			{"#overlap", "| A | B | C |\n| --- | --- | --- |\n| W | | W |"},
+		} {
+			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": tc.selector}); text != tc.want {
+				t.Errorf("%s: got:\n%s\nwant:\n%s", tc.selector, text, tc.want)
+			}
+		}
+	})
+
+	t.Run("aria role variants", func(t *testing.T) {
+		for _, tc := range []struct{ selector, want string }{
+			{"#tree", "| Name | Size |\n| --- | --- |\n| src | 4 |"},
+			{"#caps", "| Up | 1 |\n| --- | --- |"},
+			{"#multi", "| Multi | 2 |\n| --- | --- |"},
+		} {
+			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": tc.selector}); text != tc.want {
+				t.Errorf("%s: got:\n%s\nwant:\n%s", tc.selector, text, tc.want)
+			}
+		}
+	})
+
 	t.Run("span copies bounded", func(t *testing.T) {
 		bigHandler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 1 << 22})
 		result := callIntegrationTool(t, bigHandler, "navigate_and_extract_text", map[string]any{
@@ -4702,16 +4791,38 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 			return extractTextContent(result.Content)
 		}
 
-		wide := extract(t, "#wide")
-		lines := strings.Split(wide, "\n")
-		if len(lines) != 2 {
-			t.Fatalf("Expected a header row and separator, got:\n%s", wide)
+		// One spanning cell fills all 100 columns; compaction keeps its first.
+		if wide := extract(t, "#wide"); wide != "| W0 |\n| --- |" {
+			t.Errorf("Expected the first cell over the whole grid and later cells dropped, got:\n%s", wide)
 		}
-		if n := strings.Count(lines[1], "---"); n < 1 || n > 100 {
-			t.Errorf("Expected at most 100 columns, got %d:\n%s", n, lines[1])
+
+		// joinRow renders one markdown row from its cells.
+		joinRow := func(cells []string) string { return "| " + strings.Join(cells, " | ") + " |" }
+		var want150 []string
+		for i := 0; i < 100; i++ {
+			want150 = append(want150, fmt.Sprintf("C%d", i))
 		}
-		if strings.Contains(wide, "W1") {
-			t.Errorf("Cells past the 100-column edge should be dropped, got:\n%s", lines[0])
+		wide150 := strings.Split(extract(t, "#wide150"), "\n")
+		if wide150[0] != joinRow(want150) {
+			t.Errorf("Expected exactly the first 100 of 150 cells, got:\n%s", wide150[0])
+		}
+
+		// B starts at column 60 and its span is clipped at column 100.
+		clipHeader := append(slices.Repeat([]string{"A"}, 60), slices.Repeat([]string{"B"}, 40)...)
+		clip := strings.Split(extract(t, "#clip"), "\n")
+		if clip[0] != joinRow(clipHeader) {
+			t.Errorf("Expected A over 60 columns and B clipped to 40, got:\n%s", clip[0])
+		}
+		if len(clip) < 3 || !strings.HasSuffix(clip[2], "| D99 |") {
+			t.Errorf("Expected the value row clipped at D99, got:\n%v", clip[2:])
+		}
+
+		nested := extract(t, "#nested-long")
+		if !strings.Contains(nested, " n5000 [table truncated: 1 more rows] |\n") || strings.Contains(nested, "n5001") {
+			t.Errorf("Expected the nested table flattened with its truncation note, got tail:\n%s", nested[max(0, len(nested)-200):])
+		}
+		if empty := extract(t, "#empty-long"); empty != "[table truncated: 1 more rows]" {
+			t.Errorf("Expected only the truncation note for a table of empty rows, got:\n%s", empty)
 		}
 
 		long := extract(t, "#long")
