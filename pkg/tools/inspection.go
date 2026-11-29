@@ -303,7 +303,7 @@ func ExtractTextTool() mcp.Tool {
 	return mcp.NewTool("extract_text",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, tables (including ARIA tables, with spans aligned, lone $, %, and parenthesis cells joined to their values, and empty columns removed), and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
+		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
 			"Output over the response budget is cut; read the rest with offset. "+
 			sourceBlockDescription),
@@ -532,23 +532,14 @@ func textToolResult(text string, offset, maxChars int) *mcp.CallToolResult {
 // them survive. Tables read table.rows, so a nested table renders once, flattened
 // into its cell. Subtrees under aria-hidden="true" are treated as hidden.
 //
-// An ARIA table (role table, grid, or treegrid) renders like a <table>: its rows
-// are its role="row" descendants, through role="rowgroup" wrappers, and each row's
-// cells its cell, gridcell, columnheader, and rowheader descendants, neither
-// crossing into a nested HTML or ARIA table. Hidden rows and cells are skipped,
-// and an ARIA table inside a cell flattens into it like a nested <table>.
+// An ARIA table (role table, grid, or treegrid) renders like a <table>, from its
+// role="row" descendants and their cell-role descendants (ariaParts,
+// ariaRowCells); its content outside rows renders ahead of it.
 //
-// Every table is built into a grid before rendering. A cell with colspan (or
-// aria-colspan) n repeats its text over n columns; one with rowspan (or
-// aria-rowspan) m leaves its column empty in the next m-1 rows; short rows are
-// padded. The grid is at most 100 columns wide and 5,000 rows long: spans are
-// clipped at the edge, and rows past the limit are dropped with a final
-// "[table truncated: N more rows]" row. The grid is then compacted, as SEC filings
-// need: a cell that is only $, €, £, or ( prefixes the next non-empty cell in its
-// row, and one that is only ), %, or )% suffixes the previous one; a column
-// survives only when a cell filling just that column has text, or when it is the
-// first column of a spanning cell none of whose columns survive otherwise; rows
-// with no text are dropped, so the first row with text becomes the header.
+// Every table is built into a grid that keeps spanned cells aligned and is capped
+// in size (buildGrid), then compacted for SEC-style statements: lone $, %, and
+// parenthesis cells join their values (mergeSymbols), and empty columns and rows
+// are dropped (compactGrid).
 //
 // Form controls render inline as [<role> "<label>": <value>]; secret values are
 // never emitted, only whether the field is set. A control is secret when it is a
