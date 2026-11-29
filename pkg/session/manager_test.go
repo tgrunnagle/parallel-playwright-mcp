@@ -1496,8 +1496,11 @@ func (p *countingClosePool) CloseContext(ctx context.Context, c playwright.Brows
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := c.Close(); err != nil {
+		return err
+	}
 	p.closed.Add(1)
-	return c.Close()
+	return nil
 }
 
 // TestCloseUsesDetachedContext checks that a session closed with an expired
@@ -1519,5 +1522,44 @@ func TestCloseUsesDetachedContext(t *testing.T) {
 	}
 	if n := pool.closed.Load(); n != 1 {
 		t.Errorf("pool.CloseContext closed %d contexts, want 1", n)
+	}
+}
+
+// TestCloseSessionTimeout checks that a close path stops waiting for a hung
+// browser context after closeWait, and that the close still completes in the
+// background.
+func TestCloseSessionTimeout(t *testing.T) {
+	blocking := &blockingBrowserContext{closing: make(chan struct{}), release: make(chan struct{})}
+	pool := &countingClosePool{}
+	pool.newContextFunc = func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+		return blocking, nil
+	}
+	mgr := NewManager(pool).(*manager)
+	mgr.closeWait = 20 * time.Millisecond
+
+	s, err := mgr.CreateSession(context.Background(), "mcp-1", SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	err = mgr.CloseSession(context.Background(), "mcp-1", s.ID)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("CloseSession waited %v for a hung context, want about %v", elapsed, mgr.closeWait)
+	}
+	if err == nil {
+		t.Error("CloseSession returned nil for a close that did not finish")
+	}
+	if _, ok := mgr.GetSession("mcp-1", s.ID); ok {
+		t.Error("session still listed after its close timed out")
+	}
+
+	close(blocking.release)
+	deadline := time.Now().Add(5 * time.Second)
+	for pool.closed.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the background close never went through the pool")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

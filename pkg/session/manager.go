@@ -14,9 +14,9 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
-// closeTimeout bounds closing one session's pages and browser context. The close
-// runs on its own context so that an expired call context, such as that of a
-// navigate_and_extract_text call that timed out, still releases the context.
+// closeTimeout is how long a close path waits for one session's pages and
+// browser context to close. A close still running then finishes in the
+// background, so the pool's statistics stay accurate, and the caller moves on.
 const closeTimeout = 10 * time.Second
 
 // Error definitions for session operations.
@@ -154,6 +154,8 @@ type manager struct {
 	// perConnection counts, per MCP session ID, the non-temporary sessions held
 	// plus the non-temporary slots reserved by creates in flight.
 	perConnection map[string]int
+	// closeWait bounds how long a close path waits for one session to close.
+	closeWait time.Duration
 	// afterCleanupScan, when set, runs between Cleanup's scan and its closes.
 	// Tests use it to touch a session in that window.
 	afterCleanupScan func()
@@ -173,6 +175,7 @@ func NewManagerWithOptions(pool browser.BrowserPool, opts ManagerOptions) Browse
 	return &manager{
 		pool:          pool,
 		opts:          opts,
+		closeWait:     closeTimeout,
 		sessions:      make(map[string]*BrowserSession),
 		mcpSessions:   make(map[string][]string),
 		perConnection: make(map[string]int),
@@ -285,9 +288,8 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 	if err != nil {
 		slog.Error("failed to create initial page", "sessionID", sessionID, "error", err)
 		// Clean up context if page creation fails - use pool.CloseContext to maintain proper tracking
-		closeCtx, cancel := detachedCloseContext(ctx)
-		defer cancel()
-		_ = m.pool.CloseContext(closeCtx, browserContext)
+		// The call's context may have expired; the pool refuses an expired one.
+		_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
 		return nil, fmt.Errorf("failed to create initial page: %w", err)
 	}
 
@@ -591,12 +593,32 @@ func (m *manager) closeAllResources(ctx context.Context, sessions []*BrowserSess
 
 // closeSessionResources closes a session's pages and browser context through
 // the pool, so the pool's statistics stay accurate. The session must already
-// be out of the maps, and the caller must not hold the manager's lock. It runs
-// on a context detached from ctx's cancellation, bounded by closeTimeout.
+// be out of the maps, and the caller must not hold the manager's lock.
+//
+// The close runs on a context detached from ctx's cancellation: the pool
+// refuses an expired context, and a navigate_and_extract_text call that timed
+// out closes its temporary session with one. Playwright's close calls take no
+// context, so the wait is bounded here instead: after m.closeWait the caller
+// gets an error and the close finishes in the background.
 func (m *manager) closeSessionResources(ctx context.Context, session *BrowserSession) error {
-	closeCtx, cancel := detachedCloseContext(ctx)
-	defer cancel()
+	detached := context.WithoutCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- m.closeSessionNow(detached, session) }()
 
+	timer := time.NewTimer(m.closeWait)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		slog.Warn("session close is taking longer than the close timeout; finishing in the background", "sessionID", session.ID, "timeout", m.closeWait)
+		return fmt.Errorf("closing session %s did not finish within %v", session.ID, m.closeWait)
+	}
+}
+
+// closeSessionNow closes a session's network listeners, pages, and browser
+// context, waiting for each.
+func (m *manager) closeSessionNow(ctx context.Context, session *BrowserSession) error {
 	// Clean up network event listeners
 	session.CleanupNetworkListeners()
 
@@ -609,17 +631,11 @@ func (m *manager) closeSessionResources(ctx context.Context, session *BrowserSes
 	}
 
 	// Close the browser context
-	if err := m.pool.CloseContext(closeCtx, session.Context); err != nil {
+	if err := m.pool.CloseContext(ctx, session.Context); err != nil {
 		slog.Error("failed to close browser context", "sessionID", session.ID, "error", err)
 		return fmt.Errorf("failed to close browser context: %w", err)
 	}
 	return nil
-}
-
-// detachedCloseContext returns a context that keeps ctx's values but not its
-// cancellation, with closeTimeout as its deadline.
-func detachedCloseContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
 }
 
 // removeFromMCPIndex removes a browser session ID from the MCP session's list.
