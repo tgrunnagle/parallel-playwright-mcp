@@ -75,6 +75,8 @@ Two limits cap how many sessions are open at once:
 | `session.maxPerConnection` | `10` | Sessions one MCP connection holds, not counting `navigate_and_extract_text`'s temporary sessions | `session_create` returns a `[-32603]` error naming `maxPerConnection`; close one of the connection's sessions with `session_close` |
 | `session.maxTotal` | `50` | Sessions across all connections, temporary sessions included | `session_create` and `navigate_and_extract_text` return a `[-32603]` error naming `maxTotal`; retry later |
 
+`maxTotal` is the hard bound on browser resources. `maxPerConnection` is a fairness limit for well-behaved agents: it is keyed on the client's `Mcp-Session-Id`, which a client can change.
+
 ### Navigation
 
 | Tool | Description |
