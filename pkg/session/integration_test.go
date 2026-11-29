@@ -699,3 +699,101 @@ func TestNetworkLoggingIntegration(t *testing.T) {
 		}
 	})
 }
+
+// TestPoolStatsAfterSessionClose checks that closing sessions goes through the
+// pool, so its statistics return to zero instead of keeping stale entries.
+func TestPoolStatsAfterSessionClose(t *testing.T) {
+	pool := setupPool(t)
+	defer pool.Stop(context.Background())
+	mgr := NewManager(pool)
+	ctx := context.Background()
+
+	t.Run("create and close cycles", func(t *testing.T) {
+		before := pool.Stats().Browsers[browser.BrowserChromium]
+		const cycles = 20
+		for i := 0; i < cycles; i++ {
+			s, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{BrowserType: browser.BrowserChromium})
+			if err != nil {
+				skipIfPlaywrightNotInstalled(t, err)
+				t.Fatalf("CreateSession %d failed: %v", i+1, err)
+			}
+			if err := mgr.CloseSession(ctx, "mcp-1", s.ID); err != nil {
+				t.Fatalf("CloseSession %d failed: %v", i+1, err)
+			}
+		}
+		stats := pool.Stats().Browsers[browser.BrowserChromium]
+		if stats.ActiveContexts != 0 {
+			t.Errorf("ActiveContexts = %d, want 0", stats.ActiveContexts)
+		}
+		if got := stats.TotalClosed - before.TotalClosed; got != cycles {
+			t.Errorf("TotalClosed grew by %d, want %d", got, cycles)
+		}
+	})
+
+	t.Run("CloseAllForMCP and CloseAll go through the pool", func(t *testing.T) {
+		for _, mcpID := range []string{"mcp-a", "mcp-a", "mcp-b"} {
+			if _, err := mgr.CreateSession(ctx, mcpID, SessionOptions{}); err != nil {
+				skipIfPlaywrightNotInstalled(t, err)
+				t.Fatalf("CreateSession failed: %v", err)
+			}
+		}
+		if err := mgr.CloseAllForMCP(ctx, "mcp-a"); err != nil {
+			t.Fatalf("CloseAllForMCP failed: %v", err)
+		}
+		if got := pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts; got != 1 {
+			t.Errorf("ActiveContexts after CloseAllForMCP = %d, want 1", got)
+		}
+		if err := mgr.CloseAll(ctx); err != nil {
+			t.Fatalf("CloseAll failed: %v", err)
+		}
+		if got := pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts; got != 0 {
+			t.Errorf("ActiveContexts after CloseAll = %d, want 0", got)
+		}
+	})
+
+	t.Run("timed-out temporary session", func(t *testing.T) {
+		// A fixture that never responds, until the test ends.
+		hang := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-hang:
+			case <-r.Context().Done():
+			}
+		}))
+		defer ts.Close()
+		defer close(hang)
+
+		// Warm the browser so the call's budget goes to the navigation.
+		warm, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		if err != nil {
+			skipIfPlaywrightNotInstalled(t, err)
+			t.Fatalf("CreateSession failed: %v", err)
+		}
+		if err := mgr.CloseSession(ctx, "mcp-1", warm.ID); err != nil {
+			t.Fatal(err)
+		}
+		before := pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts
+
+		// The shape of navigate_and_extract_text: a temporary session on the
+		// call's context, a navigation that outlives it, and a close with the
+		// expired context.
+		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		s, err := mgr.CreateSession(callCtx, "mcp-1", SessionOptions{Temporary: true})
+		if err != nil {
+			t.Fatalf("CreateSession failed: %v", err)
+		}
+		_, navErr := s.ActivePage().Goto(ts.URL, playwright.PageGotoOptions{Timeout: playwright.Float(500)})
+		if navErr == nil {
+			t.Fatal("navigation to a fixture that never responds succeeded")
+		}
+		<-callCtx.Done()
+
+		if err := mgr.CloseSession(callCtx, "mcp-1", s.ID); err != nil {
+			t.Errorf("CloseSession with the expired call context failed: %v", err)
+		}
+		if got := pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts; got != before {
+			t.Errorf("ActiveContexts = %d after the timed-out call, want %d", got, before)
+		}
+	})
+}

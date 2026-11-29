@@ -281,6 +281,11 @@ func (p *browserPool) Stop(ctx context.Context) error {
 }
 
 // NewContext creates an isolated browser context for the specified browser type.
+// The pool lock is held to read or launch the browser and to update the
+// tracking maps and statistics, but not across browser.NewContext, so one slow
+// context creation does not block the pool. Launch stays serialized under the
+// lock. If Stop runs while the context is being created, the new context is
+// closed and ErrPoolNotRunning is returned.
 func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, opts ContextOptions) (playwright.BrowserContext, error) {
 	slog.Debug("creating new browser context", "browserType", browserType)
 
@@ -290,17 +295,61 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	default:
 	}
 
+	browser, contextOpts, err := p.prepareContext(browserType, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create the browser context without holding the pool lock
+	browserContext, err := browser.NewContext(contextOpts)
+	if err != nil {
+		slog.Error("failed to create browser context", "browserType", browserType, "error", err)
+		return nil, fmt.Errorf("failed to create browser context: %w", err)
+	}
+
+	p.mu.Lock()
+	if !p.running || p.browsers[browserType] != browser {
+		// Stop ran while the context was being created. Stop did not see this
+		// context, so close it here.
+		p.mu.Unlock()
+		slog.Warn("pool stopped while creating browser context; closing it", "browserType", browserType)
+		if err := browserContext.Close(); err != nil {
+			slog.Error("failed to close browser context created during stop", "browserType", browserType, "error", err)
+		}
+		return nil, ErrPoolNotRunning
+	}
+	defer p.mu.Unlock()
+
+	// Track context ownership
+	p.contextTypes[browserContext] = browserType
+
+	// Update statistics
+	if p.stats[browserType] == nil {
+		p.stats[browserType] = &BrowserStats{Running: true}
+	}
+	p.stats[browserType].TotalCreated++
+	p.stats[browserType].ActiveContexts++
+
+	slog.Debug("browser context created", "browserType", browserType, "activeContexts", p.stats[browserType].ActiveContexts)
+	return browserContext, nil
+}
+
+// prepareContext checks the pool is running, launches the browser if needed,
+// and builds the context options, all under the pool lock.
+func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOptions) (playwright.Browser, playwright.BrowserNewContextOptions, error) {
+	contextOpts := playwright.BrowserNewContextOptions{}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if !p.running {
 		slog.Error("cannot create context: pool not running", "browserType", browserType)
-		return nil, ErrPoolNotRunning
+		return nil, contextOpts, ErrPoolNotRunning
 	}
 
 	if !isValidBrowserType(browserType) {
 		slog.Error("invalid browser type requested", "browserType", browserType)
-		return nil, fmt.Errorf("%w: %s", ErrInvalidBrowserType, browserType)
+		return nil, contextOpts, fmt.Errorf("%w: %s", ErrInvalidBrowserType, browserType)
 	}
 
 	// Lazy launch browser if not already running
@@ -311,7 +360,7 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 		browser, err = p.launchBrowser(browserType)
 		if err != nil {
 			slog.Error("failed to launch browser engine", "browserType", browserType, "error", err)
-			return nil, fmt.Errorf("failed to launch %s: %w", browserType, err)
+			return nil, contextOpts, fmt.Errorf("failed to launch %s: %w", browserType, err)
 		}
 		p.browsers[browserType] = browser
 
@@ -324,7 +373,6 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	}
 
 	// Build context options
-	contextOpts := playwright.BrowserNewContextOptions{}
 	if opts.Viewport != nil {
 		contextOpts.Viewport = &playwright.Size{
 			Width:  opts.Viewport.Width,
@@ -355,25 +403,7 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 		contextOpts.ExtraHttpHeaders = opts.ExtraHeaders
 	}
 
-	// Create the browser context
-	browserContext, err := browser.NewContext(contextOpts)
-	if err != nil {
-		slog.Error("failed to create browser context", "browserType", browserType, "error", err)
-		return nil, fmt.Errorf("failed to create browser context: %w", err)
-	}
-
-	// Track context ownership
-	p.contextTypes[browserContext] = browserType
-
-	// Update statistics
-	if p.stats[browserType] == nil {
-		p.stats[browserType] = &BrowserStats{Running: true}
-	}
-	p.stats[browserType].TotalCreated++
-	p.stats[browserType].ActiveContexts++
-
-	slog.Debug("browser context created", "browserType", browserType, "activeContexts", p.stats[browserType].ActiveContexts)
-	return browserContext, nil
+	return browser, contextOpts, nil
 }
 
 // CloseContext closes a browser context and updates pool statistics.

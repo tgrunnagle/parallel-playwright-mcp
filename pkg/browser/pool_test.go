@@ -2,8 +2,12 @@ package browser
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/mxschmitt/playwright-go"
 )
 
 func TestBrowserTypeConstants(t *testing.T) {
@@ -453,5 +457,110 @@ func TestIsValidBrowserType(t *testing.T) {
 				t.Errorf("isValidBrowserType(%q) = %v, want %v", tt.bt, got, tt.expected)
 			}
 		})
+	}
+}
+
+// fakeBrowserContext is a playwright.BrowserContext that records Close.
+type fakeBrowserContext struct {
+	playwright.BrowserContext
+	mu     sync.Mutex
+	closed bool
+}
+
+func (c *fakeBrowserContext) Close(...playwright.BrowserContextCloseOptions) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	return nil
+}
+
+func (c *fakeBrowserContext) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+// fakeBrowser is a playwright.Browser whose NewContext signals that it started
+// and then blocks until released.
+type fakeBrowser struct {
+	playwright.Browser
+	started chan struct{}
+	release chan struct{}
+	ctx     *fakeBrowserContext
+}
+
+func (b *fakeBrowser) NewContext(...playwright.BrowserNewContextOptions) (playwright.BrowserContext, error) {
+	close(b.started)
+	<-b.release
+	return b.ctx, nil
+}
+
+func (b *fakeBrowser) Close(...playwright.BrowserCloseOptions) error { return nil }
+
+// TestNewContextRacingStop checks that a NewContext whose browser.NewContext
+// is in flight when Stop runs returns ErrPoolNotRunning and closes the context
+// it created, which Stop could not see.
+func TestNewContextRacingStop(t *testing.T) {
+	fb := &fakeBrowser{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		ctx:     &fakeBrowserContext{},
+	}
+	p := NewBrowserPool().(*browserPool)
+	p.running = true
+	p.browsers[BrowserChromium] = fb
+	p.stats[BrowserChromium] = &BrowserStats{Running: true}
+
+	type result struct {
+		ctx playwright.BrowserContext
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{})
+		done <- result{c, err}
+	}()
+
+	select {
+	case <-fb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("browser.NewContext was not called")
+	}
+
+	// Stop must not wait on the context being created: it takes the pool lock
+	// while browser.NewContext is still blocked.
+	stopped := make(chan error, 1)
+	go func() { stopped <- p.Stop(context.Background()) }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("Stop() error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop blocked behind an in-flight browser.NewContext")
+	}
+
+	close(fb.release)
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("NewContext did not return")
+	}
+
+	if !errors.Is(r.err, ErrPoolNotRunning) {
+		t.Errorf("NewContext error = %v, want %v", r.err, ErrPoolNotRunning)
+	}
+	if r.ctx != nil {
+		t.Errorf("NewContext returned context %v, want nil", r.ctx)
+	}
+	if !fb.ctx.isClosed() {
+		t.Error("context created during Stop was left open")
+	}
+	if got := p.Stats().Browsers[BrowserChromium].ActiveContexts; got != 0 {
+		t.Errorf("ActiveContexts = %d, want 0", got)
+	}
+	if len(p.contextTypes) != 0 {
+		t.Errorf("contextTypes has %d entries, want 0", len(p.contextTypes))
 	}
 }
