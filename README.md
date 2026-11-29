@@ -59,6 +59,22 @@ go build -o bin/playwright-mcp-server ./cmd/server
 | `session_list` | List all active browser sessions for this connection |
 | `session_close` | Close a browser session and release its resources |
 
+#### Session lifecycle
+
+A browser session lives until one of these closes it:
+
+- **`session_close`** — the agent closes it explicitly.
+- **Idle timeout** — a session with no tool call for `session.idleTimeout` (default `15m`) is closed by a background sweep, which runs every `min(idleTimeout/2, 1m)`. A later call with its ID returns a `[-32001]` session-not-found error.
+- **End of the MCP session** — when the client ends its MCP session with `DELETE /mcp` and its `Mcp-Session-Id`, every browser session that MCP session owns is closed. A dropped `GET` notification stream does not count as an end.
+- **Server shutdown** — all sessions are closed after in-flight requests drain.
+
+Two limits cap how many sessions are open at once:
+
+| Setting | Default | Counts | Over the limit |
+|---------|---------|--------|----------------|
+| `session.maxPerConnection` | `10` | Sessions one MCP connection holds, not counting `navigate_and_extract_text`'s temporary sessions | `session_create` returns a `[-32603]` error naming `maxPerConnection`; close one of the connection's sessions with `session_close` |
+| `session.maxTotal` | `50` | Sessions across all connections, temporary sessions included | `session_create` and `navigate_and_extract_text` return a `[-32603]` error naming `maxTotal`; retry later |
+
 ### Navigation
 
 | Tool | Description |
@@ -182,5 +198,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
 | `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools | all tools |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; positive integer) | `40000` |
+
+Session limits and the idle timeout are set in `config.yaml` under `session` (`maxPerConnection`, `maxTotal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle).
 
 See [config.yaml](config.yaml) for the full configuration reference.
