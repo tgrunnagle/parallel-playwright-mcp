@@ -303,7 +303,8 @@ func ExtractTextTool() mcp.Tool {
 	return mcp.NewTool("extract_text",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, tables, and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
+		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
+			"Tables, including ARIA tables (role table, grid, or treegrid), render as markdown tables with spanned cells aligned, lone $, %, and parenthesis cells joined to their values, and empty columns and rows removed. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
 			"Output over the response budget is cut; read the rest with offset. "+
 			sourceBlockDescription),
@@ -532,6 +533,24 @@ func textToolResult(text string, offset, maxChars int) *mcp.CallToolResult {
 // them survive. Tables read table.rows, so a nested table renders once, flattened
 // into its cell. Subtrees under aria-hidden="true" are treated as hidden.
 //
+// An ARIA table (role table, grid, or treegrid) renders like a <table>: its rows
+// are its role="row" descendants, through role="rowgroup" wrappers, and each row's
+// cells its cell, gridcell, columnheader, and rowheader descendants, neither
+// crossing into a nested HTML or ARIA table. Hidden rows and cells are skipped,
+// and an ARIA table inside a cell flattens into it like a nested <table>.
+//
+// Every table is built into a grid before rendering. A cell with colspan (or
+// aria-colspan) n repeats its text over n columns; one with rowspan (or
+// aria-rowspan) m leaves its column empty in the next m-1 rows; short rows are
+// padded. The grid is at most 100 columns wide and 5,000 rows long: spans are
+// clipped at the edge, and rows past the limit are dropped with a final
+// "[table truncated: N more rows]" row. The grid is then compacted, as SEC filings
+// need: a cell that is only $, €, £, or ( prefixes the next non-empty cell in its
+// row, and one that is only ), %, or )% suffixes the previous one; a column
+// survives only when a cell filling just that column has text, or when it is the
+// first column of a spanning cell none of whose columns survive otherwise; rows
+// with no text are dropped, so the first row with text becomes the header.
+//
 // Form controls render inline as [<role> "<label>": <value>]; secret values are
 // never emitted, only whether the field is set. A control is secret when it is a
 // password field, its autocomplete names a credential or card field, or its text
@@ -558,6 +577,8 @@ const extractTextAsMarkdownJS = `(el) => {
 	const MAX_ROWS = 5000;
 	const ARIA_TABLE_ROLES = new Set(['table','grid','treegrid']);
 	const ARIA_CELL_ROLES = new Set(['cell','gridcell','columnheader','rowheader']);
+	const PREFIX_SYMBOLS = new Set(['$','€','£','(']);
+	const SUFFIX_SYMBOLS = new Set([')','%',')%']);
 	let cellDepth = 0;
 
 	function isHidden(node) {
@@ -811,21 +832,74 @@ const extractTextAsMarkdownJS = `(el) => {
 		return p.origin ? p.text : p.src.text;
 	}
 
+	// mergeSymbols joins each symbol cell to its neighbour in the same row: $, €,
+	// £, and ( prefix the next non-empty cell; ), %, and )% suffix the previous
+	// one. The symbol cell becomes empty. Prefixes join right to left and suffixes
+	// left to right, so cells "$", "(", "56", ")" become "$(56)".
+	function mergeSymbols(grid) {
+		for (const line of grid) {
+			const cells = line.filter(p => p && p.origin);
+			for (let i = cells.length - 1; i >= 0; i--) {
+				if (!PREFIX_SYMBOLS.has(cells[i].text)) continue;
+				const next = cells.slice(i + 1).find(c => c.text);
+				if (next) {
+					next.text = cells[i].text + next.text;
+					cells[i].text = '';
+				}
+			}
+			for (let i = 0; i < cells.length; i++) {
+				if (!SUFFIX_SYMBOLS.has(cells[i].text)) continue;
+				let j = i - 1;
+				while (j >= 0 && !cells[j].text) j--;
+				if (j >= 0) {
+					cells[j].text += cells[i].text;
+					cells[i].text = '';
+				}
+			}
+		}
+	}
+
+	// compactGrid returns the grid's rows as cell text, without the columns and
+	// rows that hold nothing. A column survives when a cell filling only that
+	// column has text in it. A cell spanning several columns keeps the first of
+	// them only when none survives otherwise, so a header over a $ column and a
+	// spacer column does not keep those columns alive. Column-span copies in the
+	// surviving columns then carry their cell's text.
+	function compactGrid(grid) {
+		const width = Math.max(0, ...grid.map(line => line.length));
+		const keep = new Array(width).fill(false);
+		const spanning = [];
+		for (const line of grid) {
+			for (const p of line) {
+				if (!p || !p.origin || !p.text) continue;
+				if (p.at.length === 1) keep[p.at[0]] = true;
+				else spanning.push(p);
+			}
+		}
+		for (const p of spanning) {
+			if (!p.at.some(c => keep[c])) keep[p.at[0]] = true;
+		}
+		const cols = keep.flatMap((k, c) => k ? [c] : []);
+		return grid.filter(line => line.some(p => p && p.origin && p.text))
+			.map(line => cols.map(c => positionText(line[c])));
+	}
+
 	// renderTable renders a table's visible rows through the grid as a markdown
-	// table, or flattened onto one line when the table sits inside a cell.
+	// table, or flattened onto one line when the table sits inside a cell. Symbol
+	// cells are merged into their neighbours, and empty columns and rows dropped.
 	function renderTable(rows, cellsOf, colAttr, rowAttr) {
 		const {grid, truncated} = buildGrid(rows.filter(r => !isHidden(r)), cellsOf, colAttr, rowAttr);
 		const note = truncated ? '[table truncated: ' + truncated + ' more rows]' : '';
+		mergeSymbols(grid);
 		if (cellDepth > 0) {
 			// A table nested in a cell flattens into that cell's text, each cell once.
 			const flat = grid.map(line => line.filter(p => p && p.origin && p.text).map(p => p.text).join(' ')).filter(Boolean);
 			if (note) flat.push(note);
 			return flat.length ? ' ' + flat.join(' ') + ' ' : '';
 		}
-		const width = Math.max(0, ...grid.map(line => line.length));
-		if (!grid.length || !width) return '';
-		const lines = grid.map(line => Array.from({length: width}, (_, c) => positionText(line[c])));
-		if (note) lines.push([note, ...Array(width - 1).fill('')]);
+		const lines = compactGrid(grid);
+		if (!lines.length) return note ? '\n\n' + note + '\n\n' : '';
+		if (note) lines.push([note, ...Array(lines[0].length - 1).fill('')]);
 		let out = '\n\n';
 		lines.forEach((cells, i) => {
 			out += '| ' + cells.join(' | ') + ' |\n';

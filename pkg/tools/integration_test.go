@@ -194,6 +194,22 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				<tr><td>Margin</td><td>40</td></tr>
 				<tr><td>Devices</td><td>Revenue</td><td>70</td></tr>
 			</table>
+			<table id="sec">
+				<tr><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+				<tr><td>Item</td><td></td><td>2024</td><td></td><td></td><td>2023</td><td></td></tr>
+				<tr><td>Revenue</td><td>$</td><td>1,234</td><td></td><td>$</td><td>(56</td><td>)</td></tr>
+				<tr><td>Margin</td><td></td><td>12.5</td><td>%</td><td></td><td>11.0</td><td>%</td></tr>
+			</table>
+			<table id="edgar">
+				<tr><td></td><td colspan="3">Three Months Ended</td><td colspan="3">Nine Months Ended</td></tr>
+				<tr><td>Net sales</td><td>$</td><td>94,930</td><td>&nbsp;</td><td>$</td><td>296,105</td><td>&nbsp;</td></tr>
+				<tr><td>Net loss</td><td></td><td>(1,200</td><td>)</td><td></td><td>(3,400</td><td>)</td></tr>
+			</table>
+			<table id="secret">
+				<tr><th>Field</th><th></th><th>Value</th></tr>
+				<tr><td>Password</td><td></td><td><input type="password" aria-label="Table password" value="table-secret"></td></tr>
+				<tr><td>Fee</td><td>$</td><td>5</td></tr>
+			</table>
 		</body></html>`)
 	})
 	mux.HandleFunc("/md-aria-table", func(w http.ResponseWriter, r *http.Request) {
@@ -4495,6 +4511,45 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 			"| Devices | Revenue | 70 |"
 		if text != want {
 			t.Errorf("Expected the row-spanned cell to leave an empty cell below it, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("sec table compaction", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#sec"})
+
+		want := "| Item | 2024 | 2023 |\n" +
+			"| --- | --- | --- |\n" +
+			"| Revenue | $1,234 | $(56) |\n" +
+			"| Margin | 12.5% | 11.0% |"
+		if text != want {
+			t.Errorf("Expected symbol cells merged and empty columns and rows dropped, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("edgar header with symbols", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#edgar"})
+
+		want := "| | Three Months Ended | Nine Months Ended |\n" +
+			"| --- | --- | --- |\n" +
+			"| Net sales | $94,930 | $296,105 |\n" +
+			"| Net loss | (1,200) | (3,400) |"
+		if text != want {
+			t.Errorf("Expected one column per period with its header above the value, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("secret field in table", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#secret"})
+
+		want := "| Field | Value |\n" +
+			"| --- | --- |\n" +
+			`| Password | [password "Table password": set] |` + "\n" +
+			"| Fee | $5 |"
+		if text != want {
+			t.Errorf("Expected the password token to survive compaction, got:\n%s\nwant:\n%s", text, want)
+		}
+		if strings.Contains(text, "table-secret") {
+			t.Errorf("Password value must never appear in output, got:\n%s", text)
 		}
 	})
 
