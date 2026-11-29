@@ -3,10 +3,12 @@ package middleware
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 )
 
 // recordingCloser records the MCP session IDs it is asked to close.
@@ -137,6 +139,65 @@ func TestSessionEndMiddleware(t *testing.T) {
 		rec := serve(closer, next, http.MethodDelete, map[string]string{"Mcp-Session-Id": "mcp-abc"})
 		if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
 			t.Errorf("response = %d %q, want 200 \"ok\"", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+// TestSessionEndResponseCompletesBeforeClose checks, over a real server, that
+// a client reading the whole DELETE response gets it before the browser
+// sessions finish closing, and that a response with a body keeps it.
+func TestSessionEndResponseCompletesBeforeClose(t *testing.T) {
+	serve := func(t *testing.T, next http.Handler) (*http.Response, []byte, time.Duration) {
+		t.Helper()
+		release := make(chan struct{})
+		closer := closerFunc(func(context.Context, string) error {
+			<-release
+			return nil
+		})
+		ts := httptest.NewServer(SessionEnd(closer, next))
+		t.Cleanup(ts.Close)
+		t.Cleanup(func() { close(release) })
+
+		req, err := http.NewRequest(http.MethodDelete, ts.URL+"/mcp", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Mcp-Session-Id", "mcp-abc")
+		client := &http.Client{Timeout: 5 * time.Second}
+		start := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("DELETE failed while the close was blocked: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("reading the DELETE body failed while the close was blocked: %v", err)
+		}
+		return resp, body, time.Since(start)
+	}
+
+	t.Run("empty response", func(t *testing.T) {
+		resp, body, elapsed := serve(t, statusHandler(http.StatusOK))
+		if resp.StatusCode != http.StatusOK || len(body) != 0 {
+			t.Errorf("response = %d %q, want 200 and no body", resp.StatusCode, body)
+		}
+		if len(resp.TransferEncoding) != 0 {
+			t.Errorf("TransferEncoding = %v, want none", resp.TransferEncoding)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("reading the response took %v while the close was blocked", elapsed)
+		}
+	})
+
+	t.Run("response with a body", func(t *testing.T) {
+		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		})
+		resp, body, _ := serve(t, next)
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Errorf("response = %d %q, want 200 \"ok\"", resp.StatusCode, body)
 		}
 	})
 }

@@ -1,9 +1,11 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"net/http"
+	"strconv"
 )
 
 // mcpSessionIDHeader is the header that carries the MCP session ID.
@@ -36,13 +38,16 @@ func SessionEnd(closer MCPSessionCloser, next http.Handler) http.Handler {
 		mcpSessionID := r.Header.Get(mcpSessionIDHeader)
 		rec := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
+		rec.finish()
 
 		if mcpSessionID == "" || rec.status() < 200 || rec.status() >= 300 {
 			return
 		}
 		// Send the response before closing: the MCP handler does not flush, and
 		// net/http would otherwise hold it until the close finishes, past the
-		// client's DELETE timeout. The close stays inside the request, so request
+		// client's DELETE timeout. finish gave the response a Content-Length, so the
+		// flush completes it instead of starting a chunked body whose end would
+		// wait for the close. The close stays inside the request, so request
 		// draining at shutdown still waits for it. The client may hang up once it
 		// has the response; finish closing anyway.
 		_ = http.NewResponseController(w).Flush()
@@ -52,24 +57,71 @@ func SessionEnd(closer MCPSessionCloser, next http.Handler) http.Handler {
 	})
 }
 
-// statusRecorder records the status code a handler writes.
+// statusRecorder records the status code a handler writes. It holds the
+// header and body back until the handler flushes or returns, so that finish
+// can send them with an exact Content-Length. A DELETE response is small.
 type statusRecorder struct {
 	http.ResponseWriter
-	code int
+	code int          // the final status, 0 until one is written
+	body bytes.Buffer // body written before the header was sent
+	sent bool         // whether the header went to the underlying writer
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
+	if code < 200 {
+		// Informational headers go straight through; the final one follows.
+		r.ResponseWriter.WriteHeader(code)
+		return
+	}
 	if r.code == 0 {
 		r.code = code
 	}
-	r.ResponseWriter.WriteHeader(code)
 }
 
 func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.sent {
+		return r.ResponseWriter.Write(b)
+	}
 	if r.code == 0 {
 		r.code = http.StatusOK
 	}
-	return r.ResponseWriter.Write(b)
+	return r.body.Write(b)
+}
+
+// Flush sends what is held, then flushes, for handlers that stream. The
+// response is then framed by net/http as usual.
+func (r *statusRecorder) Flush() {
+	r.send()
+	_ = http.NewResponseController(r.ResponseWriter).Flush()
+}
+
+// finish sends what the handler wrote, if it has not been sent yet. Unless the
+// handler set one, it sets Content-Length to the body's length, so that a
+// later flush ends the response rather than starting a chunked body whose end
+// would wait for the handler to return.
+func (r *statusRecorder) finish() {
+	if r.sent {
+		return
+	}
+	if r.Header().Get("Content-Length") == "" {
+		r.Header().Set("Content-Length", strconv.Itoa(r.body.Len()))
+	}
+	r.send()
+}
+
+func (r *statusRecorder) send() {
+	if r.sent {
+		return
+	}
+	r.sent = true
+	if r.code == 0 {
+		r.code = http.StatusOK
+	}
+	r.ResponseWriter.WriteHeader(r.code)
+	if r.body.Len() > 0 {
+		_, _ = r.ResponseWriter.Write(r.body.Bytes())
+		r.body.Reset()
+	}
 }
 
 // status returns the written status, or 200 when the handler wrote nothing,

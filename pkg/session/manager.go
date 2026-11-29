@@ -17,6 +17,11 @@ import (
 // closeTimeout is how long a close path waits for one session's pages and
 // browser context to close. A close still running then finishes in the
 // background, so the pool's statistics stay accurate, and the caller moves on.
+//
+// The session's slot is released before its close starts, so a close stalled
+// past closeTimeout no longer counts against MaxTotal. That is deliberate:
+// holding the slot until a close that may never finish would shrink capacity
+// for good.
 const closeTimeout = 10 * time.Second
 
 // Error definitions for session operations.
