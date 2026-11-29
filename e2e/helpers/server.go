@@ -38,7 +38,7 @@ type TestServer struct {
 	healthURL  string
 	mcpURL     string
 
-	env        []string
+	env []string
 
 	mu      sync.Mutex
 	started bool
