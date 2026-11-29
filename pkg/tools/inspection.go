@@ -552,6 +552,10 @@ const extractTextAsMarkdownJS = `(el) => {
 	const CODE_CLOSE = String.fromCharCode(1);
 	const SENTINELS = /[\u0000\u0001]/g;
 	const clean = s => String(s).replace(SENTINELS, '');
+	// A table grid is at most MAX_COLS wide and MAX_ROWS long, so one table cannot
+	// grow past MAX_COLS * MAX_ROWS cells however many spanning cells it has.
+	const MAX_COLS = 100;
+	const MAX_ROWS = 5000;
 	let cellDepth = 0;
 
 	function isHidden(node) {
@@ -717,6 +721,82 @@ const extractTextAsMarkdownJS = `(el) => {
 		}
 	}
 
+	// span reads a cell's column or row span from attr; a missing, zero, or invalid
+	// value is 1.
+	function span(cell, attr) {
+		const n = parseInt(cell.getAttribute(attr), 10);
+		return n >= 1 ? n : 1;
+	}
+
+	// buildGrid places the visible cells of rows in a grid at most MAX_COLS wide
+	// and MAX_ROWS long. Each position is a cell's origin ({origin: true, text, at},
+	// where at lists the columns it fills), a copy made by a column span
+	// ({copy: 'col', src}) or a row span ({copy: 'row', src}), or undefined. Spans
+	// reaching past the edge are clipped there; rows past MAX_ROWS are dropped and
+	// counted in truncated. Only placed cells are rendered.
+	function buildGrid(rows, cellsOf, colAttr, rowAttr) {
+		const grid = [];
+		const carry = [];
+		const limit = Math.min(rows.length, MAX_ROWS);
+		for (let r = 0; r < limit; r++) {
+			const line = [];
+			carry.forEach((k, c) => {
+				if (k.left > 0) {
+					line[c] = {copy: 'row', src: k.src};
+					k.left--;
+				}
+			});
+			let col = 0;
+			for (const cell of cellsOf(rows[r])) {
+				if (isHidden(cell)) continue;
+				while (col < MAX_COLS && line[col] !== undefined) col++;
+				if (col >= MAX_COLS) break;
+				const colSpan = span(cell, colAttr);
+				const rowSpan = span(cell, rowAttr);
+				const origin = {origin: true, text: renderCell(cell), at: []};
+				for (let c = col; c < Math.min(col + colSpan, MAX_COLS); c++) {
+					if (line[c] !== undefined) continue;
+					line[c] = origin.at.length ? {copy: 'col', src: origin} : origin;
+					origin.at.push(c);
+					if (rowSpan > 1) carry[c] = {left: rowSpan - 1, src: origin};
+				}
+				col += colSpan;
+			}
+			grid.push(line);
+		}
+		return {grid, truncated: rows.length - limit};
+	}
+
+	// positionText is the text a grid position renders: a cell's origin and its
+	// column-span copies carry the cell's text, row-span copies and padding are empty.
+	function positionText(p) {
+		if (!p || p.copy === 'row') return '';
+		return p.origin ? p.text : p.src.text;
+	}
+
+	// renderTable renders a table's visible rows through the grid as a markdown
+	// table, or flattened onto one line when the table sits inside a cell.
+	function renderTable(rows, cellsOf, colAttr, rowAttr) {
+		const {grid, truncated} = buildGrid(rows.filter(r => !isHidden(r)), cellsOf, colAttr, rowAttr);
+		const note = truncated ? '[table truncated: ' + truncated + ' more rows]' : '';
+		if (cellDepth > 0) {
+			// A table nested in a cell flattens into that cell's text, each cell once.
+			const flat = grid.map(line => line.filter(p => p && p.origin && p.text).map(p => p.text).join(' ')).filter(Boolean);
+			if (note) flat.push(note);
+			return flat.length ? ' ' + flat.join(' ') + ' ' : '';
+		}
+		const width = Math.max(0, ...grid.map(line => line.length));
+		if (!grid.length || !width) return '';
+		const lines = grid.map(line => Array.from({length: width}, (_, c) => positionText(line[c])));
+		if (note) lines.push([note, ...Array(width - 1).fill('')]);
+		let out = '\n\n';
+		lines.forEach((cells, i) => {
+			out += '| ' + cells.join(' | ') + ' |\n';
+			if (i === 0) out += '| ' + cells.map(() => '---').join(' | ') + ' |\n';
+		});
+		return out + '\n';
+	}
+
 	function md(node) {
 		if (node.nodeType === Node.TEXT_NODE) {
 			return clean(node.textContent).replace(/[ \t]+/g, ' ');
@@ -808,21 +888,8 @@ const extractTextAsMarkdownJS = `(el) => {
 			const pad = ' '.repeat(marker.length);
 			return marker + t.split('\n').map((l, k) => k ? pad + l : l).join('\n') + '\n';
 		}
-		case 'table': {
-			const rows = Array.from(node.rows).filter(r => !isHidden(r));
-			if (!rows.length) return '';
-			const rendered = rows.map(r => Array.from(r.cells).filter(c => !isHidden(c)).map(renderCell));
-			if (cellDepth > 0) {
-				// A table nested in a cell flattens into that cell's text.
-				return ' ' + rendered.map(cells => cells.filter(Boolean).join(' ')).filter(Boolean).join(' ') + ' ';
-			}
-			let out = '\n\n';
-			rendered.forEach((cells, i) => {
-				out += '| ' + cells.join(' | ') + ' |\n';
-				if (i === 0) out += '| ' + cells.map(() => '---').join(' | ') + ' |\n';
-			});
-			return out + '\n';
-		}
+		case 'table':
+			return renderTable(Array.from(node.rows), r => Array.from(r.cells), 'colspan', 'rowspan');
 		case 'thead': case 'tbody': case 'tfoot': case 'tr': case 'th': case 'td':
 			return '';
 		default: {

@@ -181,6 +181,35 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			</table>
 		</body></html>`)
 	})
+	mux.HandleFunc("/md-financial-table", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<table id="colspan">
+				<tr><th colspan="2">Three Months Ended</th><th colspan="2">Nine Months Ended</th></tr>
+				<tr><td>2024</td><td>2023</td><td>2024</td><td>2023</td></tr>
+			</table>
+			<table id="rowspan">
+				<tr><th>Segment</th><th>Metric</th><th>Value</th></tr>
+				<tr><td rowspan="2">Cloud</td><td>Revenue</td><td>100</td></tr>
+				<tr><td>Margin</td><td>40</td></tr>
+				<tr><td>Devices</td><td>Revenue</td><td>70</td></tr>
+			</table>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-grid-cap", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		var b strings.Builder
+		b.WriteString(`<!DOCTYPE html><html><body><table id="wide"><tr>`)
+		for i := 0; i < 200; i++ {
+			fmt.Fprintf(&b, `<td colspan="100">W%d</td>`, i)
+		}
+		b.WriteString(`</tr></table><table id="long">`)
+		for i := 1; i <= 6000; i++ {
+			fmt.Fprintf(&b, `<tr><td>R%d</td></tr>`, i)
+		}
+		b.WriteString(`</table></body></html>`)
+		fmt.Fprint(w, b.String())
+	})
 	mux.HandleFunc("/md-hidden", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
@@ -4367,6 +4396,75 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if !strings.Contains(text, "| Bob | 25 |") {
 			t.Errorf("Expected table data row in output, got:\n%s", text)
+		}
+	})
+
+	t.Run("colspan headers", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#colspan"})
+
+		want := "| Three Months Ended | Three Months Ended | Nine Months Ended | Nine Months Ended |\n" +
+			"| --- | --- | --- | --- |\n" +
+			"| 2024 | 2023 | 2024 | 2023 |"
+		if text != want {
+			t.Errorf("Expected each header repeated over its two years, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("rowspan", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#rowspan"})
+
+		want := "| Segment | Metric | Value |\n" +
+			"| --- | --- | --- |\n" +
+			"| Cloud | Revenue | 100 |\n" +
+			"| | Margin | 40 |\n" +
+			"| Devices | Revenue | 70 |"
+		if text != want {
+			t.Errorf("Expected the row-spanned cell to leave an empty cell below it, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("grid cap", func(t *testing.T) {
+		// The long table's output is past the default response budget.
+		bigHandler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 1 << 20})
+		extract := func(t *testing.T, selector string) string {
+			t.Helper()
+			result := callIntegrationTool(t, bigHandler, "navigate_and_extract_text", map[string]any{
+				"url": ts.URL + "/md-grid-cap", "selector": selector,
+			})
+			if result.IsError {
+				skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+				t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+			}
+			return extractTextContent(result.Content)
+		}
+
+		wide := extract(t, "#wide")
+		lines := strings.Split(wide, "\n")
+		if len(lines) != 2 {
+			t.Fatalf("Expected a header row and separator, got:\n%s", wide)
+		}
+		if n := strings.Count(lines[1], "---"); n < 1 || n > 100 {
+			t.Errorf("Expected at most 100 columns, got %d:\n%s", n, lines[1])
+		}
+		if strings.Contains(wide, "W1") {
+			t.Errorf("Cells past the 100-column edge should be dropped, got:\n%s", lines[0])
+		}
+
+		long := extract(t, "#long")
+		var rows []string
+		for _, line := range strings.Split(long, "\n") {
+			if strings.HasPrefix(line, "| R") {
+				rows = append(rows, line)
+			}
+		}
+		if len(rows) != 5000 {
+			t.Errorf("Expected 5000 rows, got %d", len(rows))
+		}
+		if len(rows) > 0 && rows[len(rows)-1] != "| R5000 |" {
+			t.Errorf("Expected the last row to be R5000, got %q", rows[len(rows)-1])
+		}
+		if !strings.HasSuffix(long, "| R5000 |\n| [table truncated: 1000 more rows] |") {
+			t.Errorf("Expected the truncation row naming 1000 rows at the end, got tail:\n%s", long[max(0, len(long)-200):])
 		}
 	})
 
