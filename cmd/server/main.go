@@ -234,6 +234,12 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		requestTracker,
 	)
 
+	// Close idle sessions in the background. The coordinator stops the sweeper
+	// before it closes all sessions on shutdown.
+	idleSweeper := shutdown.NewIdleSweeper(sessionMgr, cfg.Session.IdleTimeout)
+	shutdownCoord.SetIdleSweeper(idleSweeper)
+	idleSweeper.Start()
+
 	// Set up emergency cleanup now that we have the coordinator
 	*emergencyCleanup = shutdown.NewEmergencyCleanup(shutdownCoord, pool)
 
