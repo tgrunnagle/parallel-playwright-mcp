@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +181,180 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				</tbody>
 			</table>
 		</body></html>`)
+	})
+	mux.HandleFunc("/md-financial-table", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<table id="colspan">
+				<tr><th colspan="2">Three Months Ended</th><th colspan="2">Nine Months Ended</th></tr>
+				<tr><td>2024</td><td>2023</td><td>2024</td><td>2023</td></tr>
+			</table>
+			<table id="rowspan">
+				<tr><th>Segment</th><th>Metric</th><th>Value</th></tr>
+				<tr><td rowspan="2">Cloud</td><td>Revenue</td><td>100</td></tr>
+				<tr><td>Margin</td><td>40</td></tr>
+				<tr><td>Devices</td><td>Revenue</td><td>70</td></tr>
+			</table>
+			<table id="sec">
+				<tr><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+				<tr><td>Item</td><td></td><td>2024</td><td></td><td></td><td>2023</td><td></td></tr>
+				<tr><td>Revenue</td><td>$</td><td>1,234</td><td></td><td>$</td><td>(56</td><td>)</td></tr>
+				<tr><td>Margin</td><td></td><td>12.5</td><td>%</td><td></td><td>11.0</td><td>%</td></tr>
+			</table>
+			<table id="edgar">
+				<tr><td></td><td colspan="3">Three Months Ended</td><td colspan="3">Nine Months Ended</td></tr>
+				<tr><td>Net sales</td><td>$</td><td>94,930</td><td>&nbsp;</td><td>$</td><td>296,105</td><td>&nbsp;</td></tr>
+				<tr><td>Net loss</td><td></td><td>(1,200</td><td>)</td><td></td><td>(3,400</td><td>)</td></tr>
+			</table>
+			<table id="secret">
+				<tr><th>Field</th><th></th><th>Value</th></tr>
+				<tr><td>Password</td><td></td><td><input type="password" aria-label="Table password" value="table-secret"></td></tr>
+				<tr><td>Fee</td><td>$</td><td>5</td></tr>
+			</table>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-aria-table", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><style>[role=row] { display: flex; }</style></head><body>
+			<div role="grid" id="grouped">
+				<div role="rowgroup">
+					<div role="row"><div role="columnheader">Item</div><div role="columnheader">2024</div><div role="columnheader">2023</div></div>
+				</div>
+				<div role="rowgroup">
+					<div role="row"><div role="rowheader">Revenue</div><div role="gridcell">1,000</div><div role="gridcell">900</div></div>
+					<div role="row" style="display:none"><div role="rowheader">Hidden row</div><div role="gridcell">1</div><div role="gridcell">2</div></div>
+					<div role="row"><div role="rowheader">Net income</div><div role="gridcell"><span>200</span></div><div role="gridcell" style="display:none">hidden cell</div><div role="gridcell">180</div></div>
+				</div>
+			</div>
+			<div role="table" id="flat">
+				<div role="row"><div role="columnheader">Item</div><div role="columnheader">2024</div><div role="columnheader">2023</div></div>
+				<div role="row"><div role="rowheader">Revenue</div><div role="cell">1,000</div><div role="cell">900</div></div>
+				<div role="row"><div role="rowheader">Net income</div><div role="cell">200</div><div role="cell">180</div></div>
+			</div>
+			<div role="table" id="nested">
+				<div role="row"><div role="columnheader">Key</div><div role="columnheader">Detail</div></div>
+				<div role="row"><div role="cell">Outer</div><div role="cell"><div role="table"><div role="row"><div role="cell">Inner A</div><div role="cell">Inner B</div></div></div></div></div>
+			</div>
+			<table id="mixed">
+				<tr><th>Key</th><th>Detail</th></tr>
+				<tr><td>Mixed</td><td><div role="grid"><div role="row"><div role="gridcell">G1</div><div role="gridcell">G2</div></div></div></td></tr>
+			</table>
+			<div role="grid" id="spans">
+				<div role="row"><div role="columnheader" aria-colspan="2">Fiscal</div><div role="columnheader">Note</div></div>
+				<div role="row"><div role="rowheader" aria-rowspan="2">FY24</div><div role="gridcell">Q1</div><div role="gridcell">a</div></div>
+				<div role="row"><div role="gridcell">Q2</div><div role="gridcell">b</div></div>
+			</div>
+			<div role="table" id="no-rows"><span>Loose table text</span> <span>more text</span></div>
+			<div role="table" id="no-cells">
+				<div role="row"><div>Name</div> <div>Age</div></div>
+				<div role="row"><div>Alice</div> <div>30</div></div>
+			</div>
+			<div role="grid" id="secret">
+				<div role="row"><div role="columnheader">Field</div><div role="columnheader">Value</div></div>
+				<div role="row"><div role="rowheader">PIN</div><div role="gridcell"><span id="gridpin">Grid PIN</span> <div contenteditable="true" aria-labelledby="gridpin" style="-webkit-text-security: disc">grid-secret</div></div></div>
+				<div role="row"><div role="rowheader">Code</div><div role="gridcell" contenteditable="true" aria-label="Cell code" style="-webkit-text-security: disc">cell-secret</div></div>
+			</div>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-table-edges", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><meta charset="utf-8"><style>[role=row] { display: flex; }</style></head><body>
+			<div role="grid" id="textarea-cell">
+				<div role="row"><div role="columnheader">Field</div><div role="columnheader">Value</div></div>
+				<div role="row"><div role="rowheader">Code</div><textarea role="gridcell" aria-label="Grid code" autocomplete="one-time-code">123456</textarea></div>
+			</div>
+			<div role="grid" id="mixed-grid">
+				<div>Q3 results</div>
+				<div role="row"><div role="columnheader">Item</div><div role="columnheader">Value</div></div>
+				<div role="row"><div role="rowheader">A</div><div role="gridcell">1</div><span>note</span></div>
+				<div role="row"><span>Subtotal 42</span></div>
+			</div>
+			<table id="stacked">
+				<tr><td>Item</td><td></td><td>2024</td><td></td><td></td><td>2023</td><td></td></tr>
+				<tr><td>Revenue</td><td>$</td><td></td><td></td><td>$</td><td>56</td><td></td></tr>
+				<tr><td>Margin</td><td></td><td>12.5</td><td>%</td><td></td><td></td><td>%</td></tr>
+			</table>
+			<table id="pct-header">
+				<tr><th>Item</th><th>2024</th><th>2023</th><th>%</th></tr>
+				<tr><td>Revenue</td><td>110</td><td>100</td><td>10</td></tr>
+			</table>
+			<table id="symbols">
+				<tr><td>Item</td><td></td><td>Value</td><td></td></tr>
+				<tr><td>Lone</td><td>$</td><td></td><td></td></tr>
+				<tr><td>Euro</td><td>€</td><td>12</td><td></td></tr>
+				<tr><td>Pound</td><td>£</td><td>7</td><td></td></tr>
+				<tr><td>Change</td><td></td><td>(3.1</td><td>)%</td></tr>
+			</table>
+			<table id="paren">
+				<tr><td>Loss</td><td>$</td><td>(</td><td>56</td><td>)</td></tr>
+			</table>
+			<table id="combined">
+				<tr><td colspan="2" rowspan="2">Block</td><td>C</td></tr>
+				<tr><td>D</td></tr>
+				<tr><td>E</td><td>F</td><td>G</td></tr>
+			</table>
+			<table id="overrun">
+				<tr><td rowspan="5">X</td><td>1</td></tr>
+				<tr><td>2</td></tr>
+			</table>
+			<table id="overlap">
+				<tr><td>A</td><td rowspan="2">B</td><td>C</td></tr>
+				<tr><td colspan="3">W</td></tr>
+			</table>
+			<div role="treegrid" id="tree">
+				<div role="row"><div role="columnheader">Name</div><div role="columnheader">Size</div></div>
+				<div role="row" aria-level="1"><div role="gridcell">src</div><div role="gridcell">4</div></div>
+				<div role="row" aria-hidden="true"><div role="gridcell">secret-dir</div><div role="gridcell">9</div></div>
+			</div>
+			<div role="Grid" id="caps">
+				<div role="row"><div role="gridcell">Up</div><div role="gridcell">1</div></div>
+			</div>
+			<div role="grid presentation" id="multi">
+				<div role="row"><div role="gridcell">Multi</div><div role="gridcell">2</div></div>
+			</div>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-amplified", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		var b strings.Builder
+		b.WriteString(`<!DOCTYPE html><html><body><table id="amplified"><tr>`)
+		for i := 0; i < 100; i++ {
+			fmt.Fprintf(&b, `<td>H%d</td>`, i)
+		}
+		b.WriteString(`</tr>`)
+		for i := 0; i < 400; i++ {
+			fmt.Fprintf(&b, `<tr><td colspan="100">%s%d</td></tr>`, strings.Repeat("x", 40), i)
+		}
+		b.WriteString(`</table></body></html>`)
+		fmt.Fprint(w, b.String())
+	})
+	mux.HandleFunc("/md-grid-cap", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		var b strings.Builder
+		b.WriteString(`<!DOCTYPE html><html><body><table id="wide"><tr>`)
+		for i := 0; i < 200; i++ {
+			fmt.Fprintf(&b, `<td colspan="100">W%d</td>`, i)
+		}
+		b.WriteString(`</tr></table><table id="long">`)
+		for i := 1; i <= 6000; i++ {
+			fmt.Fprintf(&b, `<tr><td>R%d</td></tr>`, i)
+		}
+		b.WriteString(`</table><table id="wide150"><tr>`)
+		for i := 0; i < 150; i++ {
+			fmt.Fprintf(&b, `<td>C%d</td>`, i)
+		}
+		b.WriteString(`</tr></table><table id="clip"><tr><td colspan="60">A</td><td colspan="60">B</td></tr><tr>`)
+		for i := 0; i < 150; i++ {
+			fmt.Fprintf(&b, `<td>D%d</td>`, i)
+		}
+		b.WriteString(`</tr></table><table id="nested-long"><tr><td>Outer</td><td><table>`)
+		for i := 1; i <= 5001; i++ {
+			fmt.Fprintf(&b, `<tr><td>n%d</td></tr>`, i)
+		}
+		b.WriteString(`</table></td></tr></table><table id="empty-long">`)
+		b.WriteString(strings.Repeat(`<tr><td></td></tr>`, 5001))
+		b.WriteString(`</table></body></html>`)
+		fmt.Fprint(w, b.String())
 	})
 	mux.HandleFunc("/md-hidden", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -4367,6 +4542,304 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if !strings.Contains(text, "| Bob | 25 |") {
 			t.Errorf("Expected table data row in output, got:\n%s", text)
+		}
+	})
+
+	t.Run("aria table", func(t *testing.T) {
+		want := "| Item | 2024 | 2023 |\n" +
+			"| --- | --- | --- |\n" +
+			"| Revenue | 1,000 | 900 |\n" +
+			"| Net income | 200 | 180 |"
+		grouped := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#grouped"})
+		if grouped != want {
+			t.Errorf("Expected the rowgroup grid as a markdown table, got:\n%s\nwant:\n%s", grouped, want)
+		}
+		flat := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#flat"})
+		if flat != want {
+			t.Errorf("Expected rows directly under the table to render the same, got:\n%s\nwant:\n%s", flat, want)
+		}
+	})
+
+	t.Run("nested aria table", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#nested"})
+		want := "| Key | Detail |\n| --- | --- |\n| Outer | Inner A Inner B |"
+		if text != want {
+			t.Errorf("Expected the nested ARIA table flattened into its cell, got:\n%s\nwant:\n%s", text, want)
+		}
+
+		mixed := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#mixed"})
+		if want := "| Mixed | G1 G2 |"; !strings.Contains(mixed, want) {
+			t.Errorf("Expected an ARIA table in a <td> flattened into it, got:\n%s", mixed)
+		}
+	})
+
+	t.Run("aria spans", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#spans"})
+		want := "| Fiscal | Fiscal | Note |\n" +
+			"| --- | --- | --- |\n" +
+			"| FY24 | Q1 | a |\n" +
+			"| | Q2 | b |"
+		if text != want {
+			t.Errorf("Expected aria-colspan and aria-rowspan read like colspan and rowspan, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("aria table without cells renders as text", func(t *testing.T) {
+		noRows := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#no-rows"})
+		if noRows != "Loose table text more text" {
+			t.Errorf("Expected the text of an ARIA table without rows, got:\n%s", noRows)
+		}
+		noCells := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#no-cells"})
+		for _, want := range []string{"Name", "Age", "Alice", "30"} {
+			if !strings.Contains(noCells, want) {
+				t.Errorf("Expected %q from an ARIA table whose rows have no cells, got:\n%s", want, noCells)
+			}
+		}
+	})
+
+	t.Run("secret textarea as gridcell", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#textarea-cell"})
+		if want := `| Code | [password "Grid code": set] |`; !strings.Contains(text, want) {
+			t.Errorf("Expected %s in output, got:\n%s", want, text)
+		}
+		if strings.Contains(text, "123456") {
+			t.Errorf("Secret textarea value must never appear in output, got:\n%s", text)
+		}
+	})
+
+	t.Run("aria table keeps text outside cells", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#mixed-grid"})
+		want := "Q3 results\n\n" +
+			"| Item | Value |\n" +
+			"| --- | --- |\n" +
+			"| A | 1 note |\n" +
+			"| Subtotal 42 | |"
+		if text != want {
+			t.Errorf("Expected the caption ahead, loose row text in the previous cell, and the cell-less row as one cell, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("symbols stay in their period", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#stacked"})
+		want := "| Item | | 2024 | 2023 | |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| Revenue | $ | | $56 | |\n" +
+			"| Margin | | 12.5% | | % |"
+		if text != want {
+			t.Errorf("Expected a blank value's symbol to stay in its own column, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("symbol header stays a header", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#pct-header"})
+		want := "| Item | 2024 | 2023 | % |\n| --- | --- | --- | --- |\n| Revenue | 110 | 100 | 10 |"
+		if text != want {
+			t.Errorf("Expected the %% header kept over its column, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("symbol merge edge cases", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#symbols"})
+		want := "| Item | | Value |\n" +
+			"| --- | --- | --- |\n" +
+			"| Lone | $ | |\n" +
+			"| Euro | | €12 |\n" +
+			"| Pound | | £7 |\n" +
+			"| Change | | (3.1)% |"
+		if text != want {
+			t.Errorf("Expected a lone symbol kept and €, £, )%% merged, got:\n%s\nwant:\n%s", text, want)
+		}
+		if paren := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": "#paren"}); paren != "| Loss | $(56) |\n| --- | --- |" {
+			t.Errorf("Expected separate $, (, 56, ) cells to become $(56), got:\n%s", paren)
+		}
+	})
+
+	t.Run("combined and overlapping spans", func(t *testing.T) {
+		for _, tc := range []struct{ selector, want string }{
+			{"#combined", "| Block | Block | C |\n| --- | --- | --- |\n| | | D |\n| E | F | G |"},
+			{"#overrun", "| X | 1 |\n| --- | --- |\n| | 2 |"},
+			{"#overlap", "| A | B | C |\n| --- | --- | --- |\n| W | | W |"},
+		} {
+			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": tc.selector}); text != tc.want {
+				t.Errorf("%s: got:\n%s\nwant:\n%s", tc.selector, text, tc.want)
+			}
+		}
+	})
+
+	t.Run("aria role variants", func(t *testing.T) {
+		for _, tc := range []struct{ selector, want string }{
+			{"#tree", "| Name | Size |\n| --- | --- |\n| src | 4 |"},
+			{"#caps", "| Up | 1 |\n| --- | --- |"},
+			{"#multi", "| Multi | 2 |\n| --- | --- |"},
+		} {
+			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-table-edges", "selector": tc.selector}); text != tc.want {
+				t.Errorf("%s: got:\n%s\nwant:\n%s", tc.selector, text, tc.want)
+			}
+		}
+	})
+
+	t.Run("span copies bounded", func(t *testing.T) {
+		bigHandler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 1 << 22})
+		result := callIntegrationTool(t, bigHandler, "navigate_and_extract_text", map[string]any{
+			"url": ts.URL + "/md-amplified", "selector": "#amplified",
+		})
+		if result.IsError {
+			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		text := extractTextContent(result.Content)
+		// Uncapped, 400 rows of a 41-character cell repeated over 100 columns is
+		// about 1.7 million characters.
+		if len(text) > 1000000+10000 {
+			t.Errorf("Expected the table's markdown cut near 1,000,000 characters, got %d", len(text))
+		}
+		lines := strings.Split(text, "\n")
+		if last := lines[len(lines)-1]; !strings.HasPrefix(last, "| [table truncated: ") {
+			t.Errorf("Expected a truncation row at the end, got %q", last)
+		}
+	})
+
+	t.Run("secret in aria cell", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#secret"})
+		for _, want := range []string{`| PIN | Grid PIN [password "Grid PIN": set] |`, `| Code | [password "Cell code": set] |`} {
+			if !strings.Contains(text, want) {
+				t.Errorf("Expected %s in output, got:\n%s", want, text)
+			}
+		}
+		for _, secret := range []string{"grid-secret", "cell-secret"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("Secret value %q must never appear in output, got:\n%s", secret, text)
+			}
+		}
+	})
+
+	t.Run("colspan headers", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#colspan"})
+
+		want := "| Three Months Ended | Three Months Ended | Nine Months Ended | Nine Months Ended |\n" +
+			"| --- | --- | --- | --- |\n" +
+			"| 2024 | 2023 | 2024 | 2023 |"
+		if text != want {
+			t.Errorf("Expected each header repeated over its two years, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("rowspan", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#rowspan"})
+
+		want := "| Segment | Metric | Value |\n" +
+			"| --- | --- | --- |\n" +
+			"| Cloud | Revenue | 100 |\n" +
+			"| | Margin | 40 |\n" +
+			"| Devices | Revenue | 70 |"
+		if text != want {
+			t.Errorf("Expected the row-spanned cell to leave an empty cell below it, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("sec table compaction", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#sec"})
+
+		want := "| Item | 2024 | 2023 |\n" +
+			"| --- | --- | --- |\n" +
+			"| Revenue | $1,234 | $(56) |\n" +
+			"| Margin | 12.5% | 11.0% |"
+		if text != want {
+			t.Errorf("Expected symbol cells merged and empty columns and rows dropped, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("edgar header with symbols", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#edgar"})
+
+		want := "| | Three Months Ended | Nine Months Ended |\n" +
+			"| --- | --- | --- |\n" +
+			"| Net sales | $94,930 | $296,105 |\n" +
+			"| Net loss | (1,200) | (3,400) |"
+		if text != want {
+			t.Errorf("Expected one column per period with its header above the value, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("secret field in table", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-financial-table", "selector": "#secret"})
+
+		want := "| Field | Value |\n" +
+			"| --- | --- |\n" +
+			`| Password | [password "Table password": set] |` + "\n" +
+			"| Fee | $5 |"
+		if text != want {
+			t.Errorf("Expected the password token to survive compaction, got:\n%s\nwant:\n%s", text, want)
+		}
+		if strings.Contains(text, "table-secret") {
+			t.Errorf("Password value must never appear in output, got:\n%s", text)
+		}
+	})
+
+	t.Run("grid cap", func(t *testing.T) {
+		// The long table's output is past the default response budget.
+		bigHandler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 1 << 20})
+		extract := func(t *testing.T, selector string) string {
+			t.Helper()
+			result := callIntegrationTool(t, bigHandler, "navigate_and_extract_text", map[string]any{
+				"url": ts.URL + "/md-grid-cap", "selector": selector,
+			})
+			if result.IsError {
+				skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+				t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+			}
+			return extractTextContent(result.Content)
+		}
+
+		// One spanning cell fills all 100 columns; compaction keeps its first.
+		if wide := extract(t, "#wide"); wide != "| W0 |\n| --- |" {
+			t.Errorf("Expected the first cell over the whole grid and later cells dropped, got:\n%s", wide)
+		}
+
+		// joinRow renders one markdown row from its cells.
+		joinRow := func(cells []string) string { return "| " + strings.Join(cells, " | ") + " |" }
+		var want150 []string
+		for i := 0; i < 100; i++ {
+			want150 = append(want150, fmt.Sprintf("C%d", i))
+		}
+		wide150 := strings.Split(extract(t, "#wide150"), "\n")
+		if wide150[0] != joinRow(want150) {
+			t.Errorf("Expected exactly the first 100 of 150 cells, got:\n%s", wide150[0])
+		}
+
+		// B starts at column 60 and its span is clipped at column 100.
+		clipHeader := append(slices.Repeat([]string{"A"}, 60), slices.Repeat([]string{"B"}, 40)...)
+		clip := strings.Split(extract(t, "#clip"), "\n")
+		if clip[0] != joinRow(clipHeader) {
+			t.Errorf("Expected A over 60 columns and B clipped to 40, got:\n%s", clip[0])
+		}
+		if len(clip) < 3 || !strings.HasSuffix(clip[2], "| D99 |") {
+			t.Errorf("Expected the value row clipped at D99, got:\n%v", clip[2:])
+		}
+
+		nested := extract(t, "#nested-long")
+		if !strings.Contains(nested, " n5000 [table truncated: 1 more rows] |\n") || strings.Contains(nested, "n5001") {
+			t.Errorf("Expected the nested table flattened with its truncation note, got tail:\n%s", nested[max(0, len(nested)-200):])
+		}
+		if empty := extract(t, "#empty-long"); empty != "[table truncated: 1 more rows]" {
+			t.Errorf("Expected only the truncation note for a table of empty rows, got:\n%s", empty)
+		}
+
+		long := extract(t, "#long")
+		var rows []string
+		for _, line := range strings.Split(long, "\n") {
+			if strings.HasPrefix(line, "| R") {
+				rows = append(rows, line)
+			}
+		}
+		if len(rows) != 5000 {
+			t.Errorf("Expected 5000 rows, got %d", len(rows))
+		}
+		if len(rows) > 0 && rows[len(rows)-1] != "| R5000 |" {
+			t.Errorf("Expected the last row to be R5000, got %q", rows[len(rows)-1])
+		}
+		if !strings.HasSuffix(long, "| R5000 |\n| [table truncated: 1000 more rows] |") {
+			t.Errorf("Expected the truncation row naming 1000 rows at the end, got tail:\n%s", long[max(0, len(long)-200):])
 		}
 	})
 
