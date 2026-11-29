@@ -920,10 +920,11 @@ const extractTextAsMarkdownJS = `(el) => {
 		// holds text, without walking its children.
 		if (node.isContentEditable && isMasked(node)) return editableSecretToken(node);
 		// An ARIA table renders through the same grid as <table>. One without rows
-		// renders as an ordinary element, so its text is not lost.
+		// holding cells renders as an ordinary element, so its text is not lost.
 		if (tag !== 'table' && ARIA_TABLE_ROLES.has(roleOf(node))) {
 			const rows = ariaParts(node, isAriaRow);
-			if (rows.length) return renderTable(rows, r => ariaParts(r, isAriaCell), 'aria-colspan', 'aria-rowspan');
+			const cells = new Map(rows.map(r => [r, ariaParts(r, isAriaCell)]));
+			if (rows.some(r => cells.get(r).length)) return renderTable(rows, r => cells.get(r), 'aria-colspan', 'aria-rowspan');
 		}
 
 		const inner = () => kids(node).map(md).join('');

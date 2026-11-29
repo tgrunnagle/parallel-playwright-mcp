@@ -238,6 +238,16 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				<tr><th>Key</th><th>Detail</th></tr>
 				<tr><td>Mixed</td><td><div role="grid"><div role="row"><div role="gridcell">G1</div><div role="gridcell">G2</div></div></div></td></tr>
 			</table>
+			<div role="grid" id="spans">
+				<div role="row"><div role="columnheader" aria-colspan="2">Fiscal</div><div role="columnheader">Note</div></div>
+				<div role="row"><div role="rowheader" aria-rowspan="2">FY24</div><div role="gridcell">Q1</div><div role="gridcell">a</div></div>
+				<div role="row"><div role="gridcell">Q2</div><div role="gridcell">b</div></div>
+			</div>
+			<div role="table" id="no-rows"><span>Loose table text</span> <span>more text</span></div>
+			<div role="table" id="no-cells">
+				<div role="row"><div>Name</div> <div>Age</div></div>
+				<div role="row"><div>Alice</div> <div>30</div></div>
+			</div>
 			<div role="grid" id="secret">
 				<div role="row"><div role="columnheader">Field</div><div role="columnheader">Value</div></div>
 				<div role="row"><div role="rowheader">PIN</div><div role="gridcell"><span id="gridpin">Grid PIN</span> <div contenteditable="true" aria-labelledby="gridpin" style="-webkit-text-security: disc">grid-secret</div></div></div>
@@ -4473,6 +4483,30 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		mixed := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#mixed"})
 		if want := "| Mixed | G1 G2 |"; !strings.Contains(mixed, want) {
 			t.Errorf("Expected an ARIA table in a <td> flattened into it, got:\n%s", mixed)
+		}
+	})
+
+	t.Run("aria spans", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#spans"})
+		want := "| Fiscal | Fiscal | Note |\n" +
+			"| --- | --- | --- |\n" +
+			"| FY24 | Q1 | a |\n" +
+			"| | Q2 | b |"
+		if text != want {
+			t.Errorf("Expected aria-colspan and aria-rowspan read like colspan and rowspan, got:\n%s\nwant:\n%s", text, want)
+		}
+	})
+
+	t.Run("aria table without cells renders as text", func(t *testing.T) {
+		noRows := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#no-rows"})
+		if noRows != "Loose table text more text" {
+			t.Errorf("Expected the text of an ARIA table without rows, got:\n%s", noRows)
+		}
+		noCells := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-aria-table", "selector": "#no-cells"})
+		for _, want := range []string{"Name", "Age", "Alice", "30"} {
+			if !strings.Contains(noCells, want) {
+				t.Errorf("Expected %q from an ARIA table whose rows have no cells, got:\n%s", want, noCells)
+			}
 		}
 	})
 
