@@ -29,6 +29,13 @@ func (c *recordingCloser) calls() []string {
 	return append([]string(nil), c.closed...)
 }
 
+// closerFunc adapts a function to MCPSessionCloser.
+type closerFunc func(ctx context.Context, mcpSessionID string) error
+
+func (f closerFunc) CloseAllForMCP(ctx context.Context, mcpSessionID string) error {
+	return f(ctx, mcpSessionID)
+}
+
 // statusHandler answers every request with the given status.
 func statusHandler(code int) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -56,6 +63,21 @@ func TestSessionEndMiddleware(t *testing.T) {
 		}
 		if got := closer.calls(); len(got) != 1 || got[0] != "mcp-abc" {
 			t.Errorf("CloseAllForMCP calls = %v, want [mcp-abc]", got)
+		}
+	})
+
+	t.Run("response is flushed before the sessions are closed", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		flushedFirst := false
+		closer := closerFunc(func(context.Context, string) error {
+			flushedFirst = rec.Flushed
+			return nil
+		})
+		req := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+		req.Header.Set("Mcp-Session-Id", "mcp-abc")
+		SessionEnd(closer, statusHandler(http.StatusOK)).ServeHTTP(rec, req)
+		if !flushedFirst {
+			t.Error("CloseAllForMCP ran before the response was flushed")
 		}
 	})
 

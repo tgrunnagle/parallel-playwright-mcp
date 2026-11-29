@@ -202,7 +202,7 @@ func (m *manager) reserve(mcpSessionID string, temporary bool) error {
 	return nil
 }
 
-// release gives back a slot taken by reserve, or held by a session that has
+// releaseLocked gives back a slot taken by reserve, or held by a session that has
 // been removed from the maps. Caller must hold the write lock.
 func (m *manager) releaseLocked(mcpSessionID string, temporary bool) {
 	m.total--
@@ -472,10 +472,12 @@ func (m *manager) CloseAll(ctx context.Context) error {
 
 	slog.Info("closing all browser sessions", "sessionCount", len(toClose))
 
+	// This loop, unlike closeAllResources, stops on cancellation: at shutdown
+	// the pool's Stop closes the contexts left over. CloseAllForMCP has no such
+	// backstop, so it closes every session whatever the context.
 	var errs []error
 	for i, session := range toClose {
-		// Stop on cancellation. The sessions not yet closed are already out of
-		// the maps; the pool's Stop closes their contexts.
+		// The sessions not yet closed are already out of the maps.
 		if err := ctx.Err(); err != nil {
 			slog.Warn("context cancelled during CloseAll", "error", err, "remaining", len(toClose)-i)
 			errs = append(errs, err)
@@ -598,18 +600,28 @@ func (m *manager) closeAllResources(ctx context.Context, sessions []*BrowserSess
 // The close runs on a context detached from ctx's cancellation: the pool
 // refuses an expired context, and a navigate_and_extract_text call that timed
 // out closes its temporary session with one. Playwright's close calls take no
-// context, so the wait is bounded here instead: after m.closeWait the caller
-// gets an error and the close finishes in the background.
+// context, so the wait is bounded here instead: after m.closeWait, or when a
+// ctx that was live at the start ends, the caller gets an error and the close
+// finishes in the background. Ending with ctx keeps CloseAll within the
+// shutdown phase's deadline. A ctx already done at the start gets the full
+// closeWait, so a timed-out tool call still waits for its close.
 func (m *manager) closeSessionResources(ctx context.Context, session *BrowserSession) error {
 	detached := context.WithoutCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- m.closeSessionNow(detached, session) }()
 
+	var ctxDone <-chan struct{} // nil, so never ready, when ctx is already done
+	if ctx.Err() == nil {
+		ctxDone = ctx.Done()
+	}
 	timer := time.NewTimer(m.closeWait)
 	defer timer.Stop()
 	select {
 	case err := <-done:
 		return err
+	case <-ctxDone:
+		slog.Warn("context ended while closing session; finishing in the background", "sessionID", session.ID, "error", ctx.Err())
+		return fmt.Errorf("closing session %s: %w", session.ID, ctx.Err())
 	case <-timer.C:
 		slog.Warn("session close is taking longer than the close timeout; finishing in the background", "sessionID", session.ID, "timeout", m.closeWait)
 		return fmt.Errorf("closing session %s did not finish within %v", session.ID, m.closeWait)

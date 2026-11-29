@@ -40,7 +40,12 @@ func SessionEnd(closer MCPSessionCloser, next http.Handler) http.Handler {
 		if mcpSessionID == "" || rec.status() < 200 || rec.status() >= 300 {
 			return
 		}
-		// The client may hang up once it has the response; finish closing anyway.
+		// Send the response before closing: the MCP handler does not flush, and
+		// net/http would otherwise hold it until the close finishes, past the
+		// client's DELETE timeout. The close stays inside the request, so request
+		// draining at shutdown still waits for it. The client may hang up once it
+		// has the response; finish closing anyway.
+		_ = http.NewResponseController(w).Flush()
 		if err := closer.CloseAllForMCP(context.WithoutCancel(r.Context()), mcpSessionID); err != nil {
 			slog.Error("failed to close browser sessions for ended MCP session", "mcpSessionID", mcpSessionID, "error", err)
 		}
