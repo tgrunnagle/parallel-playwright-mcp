@@ -214,7 +214,8 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler(serverVersion))
-	mux.Handle("/mcp", mcpHandler)
+	// Ending an MCP session with DELETE closes the browser sessions it owns
+	mux.Handle("/mcp", middleware.SessionEnd(sessionMgr, mcpHandler))
 
 	// Wrap with middleware: CORS -> panic recovery -> request tracking -> mux
 	handler := middleware.CORS(middleware.PanicRecovery(requestTracker.Middleware(mux)))

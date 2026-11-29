@@ -613,3 +613,78 @@ func TestIdleSessionsAreClosed(t *testing.T) {
 		}
 	})
 }
+
+// TestMCPSessionDeleteClosesBrowserSessions verifies that ending an MCP
+// session with DELETE closes the browser sessions it owns, and only those.
+func TestMCPSessionDeleteClosesBrowserSessions(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	t.Run("delete closes the client's sessions", func(t *testing.T) {
+		client := helpers.NewMCPClient(server.MCPURL())
+		if _, err := client.Initialize(ctx); err != nil {
+			t.Fatalf("failed to initialize: %v", err)
+		}
+		for i := 0; i < 2; i++ {
+			if _, err := client.CreateSession(ctx, "chromium", true); err != nil {
+				t.Fatalf("failed to create session %d: %v", i+1, err)
+			}
+		}
+		if listed, err := client.ListSessions(ctx); err != nil || len(listed) != 2 {
+			t.Fatalf("session_list before DELETE = %v, %v; want 2 sessions", listed, err)
+		}
+
+		if err := client.Close(ctx); err != nil {
+			t.Fatalf("DELETE failed: %v", err)
+		}
+
+		// mcp-go still accepts the ended session's ID; its sessions are gone.
+		listed, err := client.ListSessions(ctx)
+		if err != nil {
+			t.Fatalf("session_list after DELETE failed: %v", err)
+		}
+		if len(listed) != 0 {
+			t.Errorf("session_list after DELETE = %v, want none", listed)
+		}
+	})
+
+	t.Run("other id", func(t *testing.T) {
+		client := helpers.NewMCPClient(server.MCPURL())
+		if _, err := client.Initialize(ctx); err != nil {
+			t.Fatalf("failed to initialize: %v", err)
+		}
+		defer client.Close(ctx)
+		sessionID, err := client.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			t.Fatalf("failed to create session: %v", err)
+		}
+
+		// A second client ends its own MCP session.
+		other := helpers.NewMCPClient(server.MCPURL())
+		if _, err := other.Initialize(ctx); err != nil {
+			t.Fatalf("failed to initialize other client: %v", err)
+		}
+		if other.SessionID() == client.SessionID() {
+			t.Fatal("the two clients share an MCP session ID")
+		}
+		if err := other.Close(ctx); err != nil {
+			t.Fatalf("other client's DELETE failed: %v", err)
+		}
+
+		listed, err := client.ListSessions(ctx)
+		if err != nil {
+			t.Fatalf("session_list failed: %v", err)
+		}
+		if !slices.Contains(listed, sessionID) {
+			t.Errorf("session_list = %v, want it to still show %s", listed, sessionID)
+		}
+	})
+}
