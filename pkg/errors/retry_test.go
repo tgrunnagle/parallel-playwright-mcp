@@ -679,16 +679,21 @@ func TestWithRetry_TimingBetweenRetries(t *testing.T) {
 		t.Fatalf("expected 3 attempts, got %d", len(attemptTimes))
 	}
 
-	// Check delay between attempt 0 and 1 (should be ~50ms)
+	// Sleeps never end early, but on a loaded machine (or with macOS timer
+	// coalescing) they can overrun by tens of milliseconds. So the lower bounds
+	// are tight and the upper bounds only catch gross errors. The last check
+	// confirms the delay actually grows between retries.
 	delay1 := attemptTimes[1].Sub(attemptTimes[0])
-	if delay1 < 40*time.Millisecond || delay1 > 60*time.Millisecond {
-		t.Errorf("expected first retry delay to be ~50ms, got %v", delay1)
+	if delay1 < 45*time.Millisecond || delay1 > 150*time.Millisecond {
+		t.Errorf("expected first retry delay of about 50ms, got %v", delay1)
 	}
 
-	// Check delay between attempt 1 and 2 (should be ~100ms)
 	delay2 := attemptTimes[2].Sub(attemptTimes[1])
-	if delay2 < 90*time.Millisecond || delay2 > 110*time.Millisecond {
-		t.Errorf("expected second retry delay to be ~100ms, got %v", delay2)
+	if delay2 < 95*time.Millisecond || delay2 > 300*time.Millisecond {
+		t.Errorf("expected second retry delay of about 100ms, got %v", delay2)
+	}
+	if delay2 <= delay1 {
+		t.Errorf("expected backoff to grow, got %v then %v", delay1, delay2)
 	}
 }
 

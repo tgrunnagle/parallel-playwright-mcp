@@ -8,7 +8,7 @@ Key capabilities:
 - **Full browser control** — navigate, click, type, screenshot, extract text, evaluate JavaScript, and more
 - **Streamable HTTP transport** — communicates over HTTP using the MCP Streamable HTTP protocol, no stdio piping required
 - **Configurable** — YAML config with environment variable overrides for host, port, timeouts, browser flags, and logging
-- **Docker-ready** — single-stage Dockerfile bundles the server binary and all Playwright browser dependencies
+- **Docker-ready** — multi-stage Dockerfile bundles the server binary and all Playwright browser dependencies; release images are published for `linux/amd64` and `linux/arm64`
 
 ## Prerequisites
 
@@ -25,7 +25,9 @@ task setup
 task run
 ```
 
-The server starts on `http://127.0.0.1:3000` by default.
+The server starts on `http://127.0.0.1:3000` by default. It runs on macOS, Linux, and Windows.
+
+The Playwright driver and browsers must match the pinned `playwright-go` version in `go.mod`. After that version changes, run `task playwright:install` again. Otherwise the server exits at startup with `please install the driver (vX.Y.Z) first`, and the integration tests skip.
 
 ### Docker
 
