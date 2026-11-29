@@ -576,16 +576,18 @@ func TestIdleSessionsAreClosed(t *testing.T) {
 		t.Fatalf("failed to create active session: %v", err)
 	}
 
-	// Use the active session every second for longer than idleTimeout, and
-	// leave the idle one untouched for more than 3s.
-	for i := 0; i < 4; i++ {
-		time.Sleep(time.Second)
+	// Use the active session every 250ms for longer than idleTimeout, and
+	// leave the idle one untouched for more than 3s. Touching well inside
+	// idleTimeout keeps a slow call on a loaded runner from expiring it.
+	const touchInterval = 250 * time.Millisecond
+	for i := 1; i <= 16; i++ {
+		time.Sleep(touchInterval)
 		result, err := client.CallTool(ctx, "get_console_logs", map[string]any{"sessionId": active})
 		if err != nil {
 			t.Fatalf("get_console_logs failed: %v", err)
 		}
 		if result.IsError {
-			t.Fatalf("active session was closed after %ds: %v", i+1, result.Content)
+			t.Fatalf("active session was closed after %v: %v", time.Duration(i)*touchInterval, result.Content)
 		}
 	}
 

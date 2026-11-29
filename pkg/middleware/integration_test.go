@@ -13,6 +13,22 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
+// skipIfPlaywrightNotInstalled skips the test when the Playwright driver or a
+// browser is missing. A missing browser first shows up when a session is
+// created, not when the pool starts.
+func skipIfPlaywrightNotInstalled(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	errStr := err.Error()
+	if strings.Contains(errStr, "please install the driver") ||
+		strings.Contains(errStr, "executable file not found") ||
+		strings.Contains(errStr, "Playwright") {
+		t.Skipf("Playwright not installed. Run 'task playwright:install' to install browsers.\nOriginal error: %v", err)
+	}
+}
+
 // TestSessionEndMiddlewareIntegration checks that a DELETE behind the
 // middleware, with a real manager and pool, closes the browser contexts of the
 // ended MCP session and no others.
@@ -20,9 +36,7 @@ func TestSessionEndMiddlewareIntegration(t *testing.T) {
 	ctx := context.Background()
 	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true})
 	if err := pool.Start(ctx); err != nil {
-		if strings.Contains(err.Error(), "Playwright") || strings.Contains(err.Error(), "please install the driver") {
-			t.Skipf("Playwright not installed: %v", err)
-		}
+		skipIfPlaywrightNotInstalled(t, err)
 		t.Fatalf("Start failed: %v", err)
 	}
 	defer pool.Stop(ctx)
@@ -36,6 +50,7 @@ func TestSessionEndMiddlewareIntegration(t *testing.T) {
 		t.Helper()
 		s, err := mgr.CreateSession(ctx, mcpSessionID, session.SessionOptions{})
 		if err != nil {
+			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession(%q) failed: %v", mcpSessionID, err)
 		}
 		return s.ID

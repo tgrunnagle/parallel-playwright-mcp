@@ -5,8 +5,11 @@ package tools
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
@@ -74,4 +77,69 @@ func TestNavigateAndExtractTextLimitsIntegration(t *testing.T) {
 			t.Errorf("error %q does not name maxTotal", text)
 		}
 	})
+}
+
+// TestNavigateAndExtractTextTimeoutClosesSession checks that a
+// navigate_and_extract_text call that times out still closes its temporary
+// session's browser context through the pool.
+func TestNavigateAndExtractTextTimeoutClosesSession(t *testing.T) {
+	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true})
+	ctx := context.Background()
+	if err := pool.Start(ctx); err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("Failed to start pool: %v", err)
+	}
+	defer pool.Stop(ctx)
+	mgr := session.NewManager(pool)
+	defer mgr.CloseAll(ctx)
+
+	// A fixture that never responds, until the test ends.
+	hang := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-hang:
+		case <-r.Context().Done():
+		}
+	}))
+	defer ts.Close()
+	defer close(hang)
+
+	// Warm the browser so the call's budget goes to the navigation.
+	warm, err := mgr.CreateSession(ctx, "", session.SessionOptions{})
+	if err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	if err := mgr.CloseSession(ctx, "", warm.ID); err != nil {
+		t.Fatal(err)
+	}
+	active := func() int { return pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts }
+	before := active()
+
+	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	result, err := handler(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "navigate_and_extract_text", Arguments: map[string]any{
+			"url":     ts.URL,
+			"timeout": float64(2000), // as JSON decodes it
+		}},
+	})
+	if err != nil {
+		t.Fatalf("handler returned error: %v", err)
+	}
+	if !result.IsError {
+		t.Fatalf("navigate_and_extract_text succeeded against a fixture that never responds: %s", extractTextContent(result.Content))
+	}
+
+	// The close may finish in the background when the call's context ends
+	// during it, so wait for it rather than checking once.
+	deadline := time.Now().Add(15 * time.Second)
+	for active() != before {
+		if time.Now().After(deadline) {
+			t.Fatalf("ActiveContexts = %d after the timed-out call, want %d", active(), before)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := len(mgr.ListSessions("")); n != 0 {
+		t.Errorf("%d sessions still listed after the timed-out call", n)
+	}
 }
