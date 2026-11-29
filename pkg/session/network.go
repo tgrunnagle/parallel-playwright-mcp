@@ -178,9 +178,8 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 	// synchronously: everything it reads (method, URL, resource type, post data)
 	// comes from the request's initializer, with no driver round-trip, so it
 	// cannot deadlock the driver. It must be synchronous because the driver
-	// delivers "request" before "response" on the same loop; recording the
-	// pending entry in a goroutine let the response handler run first, miss
-	// the entry, report Duration=0, and leak the entry.
+	// delivers "request" before "response" on the same loop, and the pending
+	// entry has to exist before the response handler looks it up.
 	requestHandler := func(request playwright.Request) {
 		var requestSize int64
 		if postData, err := request.PostDataBuffer(); err == nil && postData != nil {

@@ -904,9 +904,9 @@ func (m *mockResponse) HeadersArray() ([]playwright.NameValue, error) {
 	return m.headers, nil
 }
 
-// TestSetupNetworkLogging_ResponseRightAfterRequest guards against a race in
-// which the request was recorded in a goroutine: a response delivered right
-// after its request found no pending entry and was logged with Duration=0.
+// TestSetupNetworkLogging_ResponseRightAfterRequest checks that a response
+// delivered right after its request is paired with it and logged with
+// Duration > 0, even when reading the request (PostDataBuffer) is slow.
 func TestSetupNetworkLogging_ResponseRightAfterRequest(t *testing.T) {
 	page := &mockNetworkPage{}
 	buffer := NewNetworkLogBuffer(10)
