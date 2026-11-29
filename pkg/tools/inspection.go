@@ -303,8 +303,7 @@ func ExtractTextTool() mcp.Tool {
 	return mcp.NewTool("extract_text",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
-			"Tables, including ARIA tables (role table, grid, or treegrid), render as markdown tables with spanned cells aligned, lone $, %, and parenthesis cells joined to their values, and empty columns and rows removed. "+
+		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, tables (including ARIA tables, with spans aligned, lone $, %, and parenthesis cells joined to their values, and empty columns removed), and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
 			"Output over the response budget is cut; read the rest with offset. "+
 			sourceBlockDescription),
