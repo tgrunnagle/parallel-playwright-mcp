@@ -27,7 +27,8 @@ func SessionCreateTool() mcp.Tool {
 		sessionCreateHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Create an isolated browser session, with its own cookies and storage, and return 'Created session: <id>'. "+
-			"Pass the ID as sessionId to the other tools, and close the session with session_close when done. "+
+			"Pass the ID as sessionId to the other tools and close the session with session_close when done; a session unused for the server's idle timeout (15 minutes by default) is closed, and its ID then returns a session-not-found error. "+
+			"A connection holds a limited number of sessions, and over the limit this returns an error naming the limit. "+
 			"For a one-off read of a single URL, navigate_and_extract_text needs no session."),
 		mcp.WithString("browserType",
 			mcp.Description("Browser engine to use (chromium, firefox, or webkit)"),
@@ -109,6 +110,10 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		// Create the browser session
 		sess, err := mgr.CreateSession(ctx, mcpSessionID, opts)
 		if err != nil {
+			if result, ok := sessionLimitResult(err); ok {
+				slog.Warn("session limit reached", "tool", "session_create", "mcpSessionID", mcpSessionID, "error", err)
+				return result, nil
+			}
 			slog.Error("failed to create session", "tool", "session_create", "mcpSessionID", mcpSessionID, "error", err)
 			return internalErrorResult("Failed to create session: %v", err), nil
 		}
