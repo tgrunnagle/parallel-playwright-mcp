@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,27 @@ func waitScrollTestPages(t *testing.T) *httptest.Server {
 	page("/spinner", "Spinner", `<div id="spinner">Loading...</div>
 		<script>setTimeout(() => { document.getElementById('spinner').style.display = 'none'; }, 1000);</script>`)
 	page("/several", "Several", `<h2>Revenue</h2><span>revenue   growth</span><p>Net REVENUE</p>`)
+	// The feed starts with 30 rows and appends 30 more, up to 90, whenever the
+	// viewport comes within 200px of the bottom.
+	page("/feed", "Feed", `<div id="rows"></div>
+		<script>
+		let n = 0;
+		const rows = document.getElementById('rows');
+		function add(k) {
+			for (let i = 0; i < k; i++) {
+				const row = document.createElement('div');
+				row.style.height = '100px';
+				row.textContent = 'Row ' + (++n);
+				rows.appendChild(row);
+			}
+		}
+		add(30);
+		window.addEventListener('scroll', () => {
+			if (n < 90 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 200) add(30);
+		});
+		</script>`)
+	page("/short", "Short", `<p>Nothing more to load.</p>`)
+	page("/far", "Far", `<div style="height: 4000px">Spacer</div><button>Far away</button>`)
 	return startPages(t, mux)
 }
 
@@ -97,6 +119,64 @@ func TestWaitForIntegration(t *testing.T) {
 		result := h.call("wait_for", map[string]any{"text": "Revenue", "timeout": float64(2000)})
 		if result.IsError {
 			t.Fatalf("wait_for on three matches failed: %s", extractTextContent(result.Content))
+		}
+	})
+}
+
+// scrollResultOf decodes a scroll result.
+func scrollResultOf(t *testing.T, h *refHarness, args map[string]any) scrollResult {
+	t.Helper()
+	text := extractTextContent(h.mustCall("scroll", args).Content)
+	var got scrollResult
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatalf("scroll result %q is not JSON: %v", text, err)
+	}
+	return got
+}
+
+// TestScrollIntegration checks scroll against a lazy-loading feed, a short
+// page, and an element far down a page.
+func TestScrollIntegration(t *testing.T) {
+	ts := waitScrollTestPages(t)
+	h := newRefHarness(t)
+
+	t.Run("infinite scroll", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/feed"})
+		before := extractTextContent(h.mustCall("extract_text", map[string]any{}).Content)
+		if strings.Contains(before, "Row 31") {
+			t.Fatalf("feed already shows Row 31 before scrolling")
+		}
+		got := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		if !got.HeightGrew {
+			t.Errorf("scroll to bottom = %+v, want heightGrew true", got)
+		}
+		after := extractTextContent(h.mustCall("extract_text", map[string]any{}).Content)
+		if !strings.Contains(after, "Row 60") {
+			t.Errorf("extract_text after scroll does not include the appended rows")
+		}
+	})
+
+	t.Run("short page", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/short"})
+		got := scrollResultOf(t, h, map[string]any{})
+		if !got.AtBottom || got.HeightGrew {
+			t.Errorf("scroll on a short page = %+v, want atBottom true and heightGrew false", got)
+		}
+	})
+
+	t.Run("ref target", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/far"})
+		inView := `(() => { const r = document.querySelector('button').getBoundingClientRect(); return r.top >= 0 && r.bottom <= window.innerHeight; })()`
+		if h.eval(inView) == true {
+			t.Fatal("button is in the viewport before scrolling")
+		}
+		ref := h.mustRefs(h.snapshot(), "button", "Far away", 1)[0]
+		got := scrollResultOf(t, h, map[string]any{"ref": ref})
+		if h.eval(inView) != true {
+			t.Errorf("button not in the viewport after scroll with ref %s (result %+v)", ref, got)
+		}
+		if got.ScrollY == 0 {
+			t.Errorf("scroll with ref %s left scrollY at 0", ref)
 		}
 	})
 }

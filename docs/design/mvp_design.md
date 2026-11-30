@@ -368,7 +368,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `get_console_logs`, `get_network_logs`, `session_list` | true | false | false | false |
 | `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `wait_for` | true | false | false | true |
 | `session_create` | false | false | false | false |
-| `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover` | false | false | false | true |
+| `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover`, `scroll` | false | false | false | true |
 | `click`, `type`, `fill`, `select_option`, `press_key`, `evaluate` | false | true | false | true |
 | `session_close`, `session_save_profile` | false | true | true | false |
 
@@ -417,10 +417,15 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `hover` | Hover over element | `sessionId`*, `selector`† or `ref`†, `includeSnapshot`, `timeout` |
 | `press_key` | Press keyboard key | `sessionId`*, `key`*, `selector` or `ref` (optional), `modifiers`, `includeSnapshot`, `timeout` |
 | `wait_for` | Wait for an element state | `sessionId`*, `selector`‡, `ref`‡, or `text`‡, `state`, `timeout` |
+| `scroll` | Scroll the page or an element into view | `sessionId`*, `selector` or `ref`, or `to`, `timeout` |
 
 ‡Exactly one of `selector`, `ref`, and `text` is required; none or more than one returns `[-32602]` naming all three.
 
 **`wait_for`** waits until the element reaches `state`: `visible` (the default), `hidden` (hidden or removed), `attached`, or `detached`. `text` matches an element whose text contains the string, ignoring case and collapsing whitespace (Playwright's `getByText` without `exact`). The wait acts on the first match, since a finance page usually has several elements containing a word like `Revenue`. A `ref` waiting for `visible` or `attached` must still resolve, so a stale one fails at once; one waiting for `hidden` or `detached` does not. On success it returns `Condition met after <ms>ms: <condition>` and the page URL, not a state summary; running out of `timeout` (element category) returns `[-32003]` naming the condition.
+
+**`scroll`** takes a target (`selector` or `ref`, scrolled into view with Playwright's `scrollIntoViewIfNeeded`) or `to`: `down` (the default) or `up` by one viewport height, `bottom`, or `top`. A target together with `to` returns `[-32602]`. After scrolling it waits up to 1 second, bounded by the call's deadline, for the document's scroll height to change, then returns JSON, as text and structured content: `{"scrollY": 2400, "scrollHeight": 6000, "viewportHeight": 720, "atBottom": false, "heightGrew": true}`. `heightGrew` reports whether the scroll height increased, so an agent loading a feed repeats `to: "bottom"` until it is false. Its annotations are those of `hover` (§5), since scrolling can load more content.
+
+`wait_for` and `scroll` return their own results, not the state summary below.
 
 †Exactly one of `selector` and `ref` is required. JSON Schema cannot express this through mcp-go's builders, so the tool descriptions state it and the handlers enforce it: both or neither returns `[-32602]` naming both parameters. `press_key` takes at most one; with neither, the key goes to the page.
 
@@ -741,7 +746,7 @@ playwright-mcp/
 │   └── tools/
 │       ├── session.go        # session_create, session_close, session_list
 │       ├── navigation.go     # navigate, go_back, go_forward, reload
-│       ├── interaction.go    # click, type, fill, select_option, hover, press_key, wait_for
+│       ├── interaction.go    # click, type, fill, select_option, hover, press_key, wait_for, scroll
 │       ├── inspection.go     # screenshot, extract_text, get_html, evaluate
 │       └── tabs.go           # tab_new, tab_list, tab_switch, tab_close
 ├── config/

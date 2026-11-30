@@ -273,6 +273,14 @@ type mockInteractionPage struct {
 	snapshotFunc func(opts playwright.PageAriaSnapshotOptions) (string, error)
 	waitFunc     func(opts playwright.PageWaitForLoadStateOptions) error
 	getByText    func(text any, opts ...playwright.PageGetByTextOptions) playwright.Locator
+	evaluateFunc func(expression string, arg ...any) (any, error)
+}
+
+func (m *mockInteractionPage) Evaluate(expression string, arg ...any) (any, error) {
+	if m.evaluateFunc != nil {
+		return m.evaluateFunc(expression, arg...)
+	}
+	panic("mockInteractionPage.Evaluate called without evaluateFunc set")
 }
 
 func (m *mockInteractionPage) GetByText(text any, opts ...playwright.PageGetByTextOptions) playwright.Locator {
@@ -2293,6 +2301,92 @@ func TestWaitForHandler(t *testing.T) {
 			}
 			if built != tt.wantBuilt {
 				t.Errorf("locator built as %q, want %q", built, tt.wantBuilt)
+			}
+		})
+	}
+}
+
+// TestScrollHandler tests scroll's validation, the scroll it performs, and the
+// position it reports.
+func TestScrollHandler(t *testing.T) {
+	position := map[string]any{"scrollY": 600, "scrollHeight": 3000, "viewportHeight": 600, "atBottom": false, "heightGrew": true}
+
+	tests := []struct {
+		name       string
+		args       map[string]any
+		wantError  bool
+		want       []string
+		wantScroll string // the to argument of the page scroll, or "into view"
+	}{
+		{name: "target and to", args: map[string]any{"selector": "#a", "to": "bottom"},
+			wantError: true, want: []string{"[-32602]", "to"}},
+		{name: "unknown direction", args: map[string]any{"to": "sideways"},
+			wantError: true, want: []string{"[-32602]", "to"}},
+		{name: "selector and ref", args: map[string]any{"selector": "#a", "ref": "e3"},
+			wantError: true, want: []string{"[-32602]", "selector, ref"}},
+		{name: "default scrolls down", args: map[string]any{},
+			want: []string{`"scrollY":600`, `"heightGrew":true`}, wantScroll: "down"},
+		{name: "to bottom", args: map[string]any{"to": "bottom"},
+			want: []string{`"atBottom":false`}, wantScroll: "bottom"},
+		{name: "selector scrolls into view", args: map[string]any{"selector": "#far"},
+			want: []string{`"viewportHeight":600`}, wantScroll: "into view"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var scrolled string
+			loc := &mockLocator{}
+			page := &mockInteractionPage{
+				locatorFunc: func(string, ...playwright.PageLocatorOptions) playwright.Locator {
+					scrolled = "into view"
+					return loc
+				},
+				evaluateFunc: func(expression string, arg ...any) (any, error) {
+					switch expression {
+					case scrollHeightScript:
+						return 2400, nil
+					case scrollPageScript:
+						scrolled = arg[0].(string)
+						return nil, nil
+					case scrollSettleScript:
+						if before := arg[0].(map[string]any)["before"]; before != 2400 {
+							return nil, fmt.Errorf("before = %v, want 2400", before)
+						}
+						return position, nil
+					}
+					return nil, fmt.Errorf("unexpected script %q", expression)
+				},
+			}
+			mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) {
+				return createInteractionSessionWithMockPage(page), true
+			}}
+			args := map[string]any{"sessionId": "sess-123"}
+			for k, v := range tt.args {
+				args[k] = v
+			}
+			result, err := ScrollHandler(mgr, DefaultTimeoutConfig())(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: "scroll", Arguments: args},
+			})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			text := extractTextContent(result.Content)
+			if result.IsError != tt.wantError {
+				t.Fatalf("IsError = %v, want %v: %s", result.IsError, tt.wantError, text)
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("result %q does not contain %q", text, w)
+				}
+			}
+			if scrolled != tt.wantScroll {
+				t.Errorf("scrolled %q, want %q", scrolled, tt.wantScroll)
+			}
+			if !tt.wantError {
+				var got scrollResult
+				if err := json.Unmarshal([]byte(text), &got); err != nil {
+					t.Errorf("result is not scroll JSON: %v", err)
+				}
 			}
 		})
 	}

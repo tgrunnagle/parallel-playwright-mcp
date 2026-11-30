@@ -126,6 +126,7 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 		"hover",
 		"press_key",
 		"wait_for",
+		"scroll",
 		"get_console_logs",
 		"get_network_logs",
 		"screenshot",

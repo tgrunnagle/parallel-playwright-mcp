@@ -29,6 +29,7 @@ var AllToolNames = []string{
 	"hover",
 	"press_key",
 	"wait_for",
+	"scroll",
 
 	// Inspection
 	"get_console_logs",
@@ -80,5 +81,6 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: HoverTool(), Handler: HoverHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: PressKeyTool(), Handler: PressKeyHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: WaitForTool(), Handler: WaitForHandler(mgr, timeoutConfig)},
+		{Tool: ScrollTool(), Handler: ScrollHandler(mgr, timeoutConfig)},
 	}
 }

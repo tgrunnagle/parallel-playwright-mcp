@@ -115,8 +115,9 @@ Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage st
 | `hover` | Hover over an element |
 | `press_key` | Press a keyboard key or key combination |
 | `wait_for` | Wait until an element, or text, appears or disappears |
+| `scroll` | Scroll the page or an element into view, reporting whether more content loaded |
 
-Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one). `wait_for` takes exactly one of `selector`, `ref`, or `text`.
+Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one). `wait_for` takes exactly one of `selector`, `ref`, or `text`; `scroll` takes a `selector` or `ref`, or `to` (`down`, `up`, `bottom`, `top`).
 
 ### Selectors
 

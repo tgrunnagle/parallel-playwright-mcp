@@ -71,6 +71,7 @@ func TestToolAnnotations(t *testing.T) {
 		"navigate_and_extract_text": pageChange,
 		"get_links":                 pageChange,
 		"hover":                     pageChange,
+		"scroll":                    pageChange,
 		"click":                     pageAction,
 		"type":                      pageAction,
 		"fill":                      pageAction,

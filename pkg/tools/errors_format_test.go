@@ -40,6 +40,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"hover":                     HoverHandler(mgr, tc, rc),
 		"press_key":                 PressKeyHandler(mgr, tc, rc),
 		"wait_for":                  WaitForHandler(mgr, tc),
+		"scroll":                    ScrollHandler(mgr, tc),
 		"get_console_logs":          GetConsoleLogsHandler(mgr, tc, rc),
 		"get_network_logs":          GetNetworkLogsHandler(mgr, tc, rc),
 		"screenshot":                ScreenshotHandler(mgr, tc),
@@ -73,6 +74,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"hover", map[string]any{"selector": "#b"}},
 		{"press_key", map[string]any{"key": "Enter"}},
 		{"wait_for", map[string]any{"text": "Revenue"}},
+		{"scroll", map[string]any{}},
 		{"get_console_logs", map[string]any{}},
 		{"get_network_logs", map[string]any{}},
 		{"screenshot", map[string]any{}},
@@ -99,6 +101,8 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"press_key", map[string]any{"sessionId": sid, "key": "Enter", "selector": "#b", "ref": "e1"}},
 		{"wait_for", map[string]any{"sessionId": sid, "selector": "#b", "text": "x"}},
 		{"wait_for", map[string]any{"sessionId": sid, "text": "x", "state": "gone"}},
+		{"scroll", map[string]any{"sessionId": sid, "selector": "#b", "to": "bottom"}},
+		{"scroll", map[string]any{"sessionId": sid, "to": "sideways"}},
 
 		// Unknown session.
 		{"click", map[string]any{"sessionId": "sess-unknown", "selector": "#b"}},
@@ -116,6 +120,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"hover", map[string]any{"sessionId": sid, "selector": "#b"}},
 		{"press_key", map[string]any{"sessionId": sid, "key": "Enter"}},
 		{"wait_for", map[string]any{"sessionId": sid, "text": "x"}},
+		{"scroll", map[string]any{"sessionId": sid}},
 		{"screenshot", map[string]any{"sessionId": sid}},
 		{"extract_text", map[string]any{"sessionId": sid}},
 		{"get_html", map[string]any{"sessionId": sid}},

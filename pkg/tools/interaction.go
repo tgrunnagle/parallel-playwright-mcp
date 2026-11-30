@@ -3,10 +3,12 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -712,6 +714,202 @@ func waitForLocator(page playwright.Page, target elementTarget, text, state stri
 		return locator.First(), target.Label, nil
 	}
 	return page.Locator(target.Selector).First(), target.Label, nil
+}
+
+// scrollDirections are the page scrolls scroll accepts, down first as the default.
+var scrollDirections = []string{"down", "up", "bottom", "top"}
+
+// scrollGrowthWait bounds how long scroll waits for the document to grow, so a
+// lazy-loading feed has time to append its next rows.
+const scrollGrowthWait = time.Second
+
+// scrollHeightScript reads the document's scroll height.
+const scrollHeightScript = `() => (document.scrollingElement || document.documentElement).scrollHeight`
+
+// scrollPageScript scrolls the page: to the bottom or top, or one viewport
+// height down or up.
+const scrollPageScript = `(to) => {
+	const height = (document.scrollingElement || document.documentElement).scrollHeight;
+	switch (to) {
+	case 'bottom': window.scrollTo(0, height); break;
+	case 'top': window.scrollTo(0, 0); break;
+	case 'up': window.scrollBy(0, -window.innerHeight); break;
+	default: window.scrollBy(0, window.innerHeight);
+	}
+}`
+
+// scrollSettleScript waits up to wait ms for the scroll height to change from
+// before, then reads the scroll position.
+const scrollSettleScript = `async ({before, wait}) => {
+	const doc = () => document.scrollingElement || document.documentElement;
+	const end = Date.now() + wait;
+	while (doc().scrollHeight === before && Date.now() < end) {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+	const scrollHeight = doc().scrollHeight;
+	const scrollY = Math.round(window.scrollY);
+	const viewportHeight = window.innerHeight;
+	return {
+		scrollY,
+		scrollHeight,
+		viewportHeight,
+		atBottom: scrollY + viewportHeight >= scrollHeight - 1,
+		heightGrew: scrollHeight > before,
+	};
+}`
+
+// scrollResult is scroll's result: the scroll position after the scroll and
+// any growth it triggered.
+type scrollResult struct {
+	// ScrollY is the page's vertical scroll offset in CSS pixels.
+	ScrollY int `json:"scrollY"`
+	// ScrollHeight is the document's scroll height in CSS pixels.
+	ScrollHeight int `json:"scrollHeight"`
+	// ViewportHeight is the viewport's height in CSS pixels.
+	ViewportHeight int `json:"viewportHeight"`
+	// AtBottom reports whether the viewport reaches the end of the document.
+	AtBottom bool `json:"atBottom"`
+	// HeightGrew reports whether the scroll height increased, as when a feed
+	// loads more rows.
+	HeightGrew bool `json:"heightGrew"`
+}
+
+// ScrollTool returns the scroll MCP tool definition.
+// Scroll moves the page, or brings an element into view, so lazy content loads.
+func ScrollTool() mcp.Tool {
+	return mcp.NewTool("scroll",
+		pageChangeHints.option(),
+		timeoutParam(TimeoutElement),
+		mcp.WithDescription("Scroll the page, or scroll an element into view, so content that loads on scroll appears. "+
+			"Give a selector or ref to bring that element into view, or to: down or up (one viewport height), bottom, or top; with neither, it scrolls down. "+
+			"It then waits up to 1 second for the page to grow and returns JSON with scrollY, scrollHeight, viewportHeight, atBottom, and heightGrew, not a state summary. "+
+			"Repeat to: bottom until heightGrew is false to load a whole feed."),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID"),
+		),
+		mcp.WithString("selector",
+			mcp.Description("Element to scroll into view. Give at most one of selector or ref, and not with to. "+selectorSyntaxDescription),
+		),
+		mcp.WithString("ref",
+			mcp.Description("Element ref from get_accessibility_tree to scroll into view, such as e3 or f1e2. Use instead of selector"),
+		),
+		mcp.WithString("to",
+			mcp.Description("Where to scroll the page when no element is given: down (default) or up by one viewport height, bottom, or top"),
+			mcp.Enum(scrollDirections...),
+		),
+	)
+}
+
+// ScrollHandler returns the handler function for scroll.
+func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "scroll")
+
+		args := req.GetArguments()
+		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
+		defer cancel()
+
+		mcpSessionID := getMCPSessionID(ctx)
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			slog.Error("missing required sessionId", "tool", "scroll")
+			return requiredParamResult("sessionId"), nil
+		}
+
+		target, errResult := targetFromArgs(args, true, "scroll", sessionID)
+		if errResult != nil {
+			return errResult, nil
+		}
+		to := req.GetString("to", "")
+		if !target.isZero() && to != "" {
+			return paramErrorResult("to", "give either selector or ref, or to, not both"), nil
+		}
+		if target.isZero() {
+			if to == "" {
+				to = "down"
+			}
+			if !slices.Contains(scrollDirections, to) {
+				return paramErrorResult("to", fmt.Sprintf("%q is not one of %s", to, strings.Join(scrollDirections, ", "))), nil
+			}
+		}
+		label := target.Label
+		if target.isZero() {
+			label = "to=" + to
+		}
+
+		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		if !ok {
+			slog.Error("session not found", "tool", "scroll", "sessionID", sessionID)
+			return newInteractionSessionNotFoundError(sessionID), nil
+		}
+		page := sess.ActivePage()
+		if page == nil {
+			slog.Error("no active page in session", "tool", "scroll", "sessionID", sessionID)
+			return noActivePageResult(), nil
+		}
+
+		// scriptError reports a failed page script as a timeout when the call ran
+		// out of time, and as an interaction error otherwise.
+		scriptError := func(step string, err error) *mcp.CallToolResult {
+			if ctxErr := HandleContextError(ctx, "scroll "+label); ctxErr != nil {
+				slog.Error("scroll context error", "tool", "scroll", "sessionID", sessionID, "target", label, "error", ctxErr)
+				return errorResult(ctxErr)
+			}
+			slog.Error("scroll failed", "tool", "scroll", "sessionID", sessionID, "target", label, "step", step, "error", err)
+			return errorResult(errors.WrapInteractionError("scroll", label, err))
+		}
+
+		before, err := page.Evaluate(scrollHeightScript)
+		if err != nil {
+			return scriptError("read height", err), nil
+		}
+
+		if target.isZero() {
+			if _, err := page.Evaluate(scrollPageScript, to); err != nil {
+				return scriptError("scroll page", err), nil
+			}
+		} else {
+			locator, err := target.locate(page)
+			if err != nil {
+				slog.Error("element target did not resolve", "tool", "scroll", "sessionID", sessionID, "target", label, "error", err)
+				return errorResult(err), nil
+			}
+			opts := playwright.LocatorScrollIntoViewIfNeededOptions{Timeout: PlaywrightTimeoutFromContext(ctx)}
+			if err := locator.ScrollIntoViewIfNeeded(opts); err != nil {
+				if ctxErr := HandleContextError(ctx, "scroll to "+label); ctxErr != nil {
+					slog.Error("scroll context error", "tool", "scroll", "sessionID", sessionID, "target", label, "error", ctxErr)
+					return errorResult(ctxErr), nil
+				}
+				return handleInteractionError(err, "scroll", label, locator), nil
+			}
+		}
+
+		wait := scrollGrowthWait
+		if deadline, ok := ctx.Deadline(); ok {
+			wait = max(0, min(wait, time.Until(deadline)-100*time.Millisecond))
+		}
+		raw, err := page.Evaluate(scrollSettleScript, map[string]any{"before": before, "wait": wait.Milliseconds()})
+		if err != nil {
+			return scriptError("read position", err), nil
+		}
+		var result scrollResult
+		data, err := json.Marshal(raw)
+		if err == nil {
+			err = json.Unmarshal(data, &result)
+		}
+		if err == nil {
+			data, err = json.Marshal(result)
+		}
+		if err != nil {
+			slog.Error("failed to read scroll position", "tool", "scroll", "sessionID", sessionID, "result", raw, "error", err)
+			return internalErrorResult("failed to read scroll position: %v", err), nil
+		}
+
+		slog.Debug("scrolled", "tool", "scroll", "sessionID", sessionID, "target", label, "scrollY", result.ScrollY, "heightGrew", result.HeightGrew)
+		return mcp.NewToolResultStructured(result, string(data)), nil
+	}
 }
 
 // buildClickOptions constructs Playwright LocatorClickOptions from tool arguments.
