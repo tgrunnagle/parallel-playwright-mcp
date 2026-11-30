@@ -171,6 +171,23 @@ func TestNewTabIntegration(t *testing.T) {
 		}
 	})
 
+	// An action that fails before its summary must still end its tab watch,
+	// or every tab a page opens afterwards would take over.
+	t.Run("failed action does not leave the watch open", func(t *testing.T) {
+		h := newRefHarness(t)
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/timer"})
+		failed := h.call("click", map[string]any{"selector": "#missing", "timeout": float64(300)})
+		if !failed.IsError {
+			t.Fatalf("click on a missing element succeeded: %s", extractTextContent(failed.Content))
+		}
+		sess := h.session()
+		waitFor(t, 6*time.Second, "the timer to open a tab", func() bool { return sess.PageCount() == 2 })
+		text := extractTextContent(h.mustCall("extract_text", map[string]any{}).Content)
+		if !strings.Contains(text, "Quote page") {
+			t.Errorf("extract_text after a failed click and a script popup = %q, want the original page", text)
+		}
+	})
+
 	t.Run("tab cap", func(t *testing.T) {
 		h := newRefHarness(t)
 		h.mustCall("navigate", map[string]any{"url": ts.URL + "/opener"})
