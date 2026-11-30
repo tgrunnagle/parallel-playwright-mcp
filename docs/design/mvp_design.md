@@ -366,7 +366,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | Tools | readOnly | destructive | idempotent | openWorld |
 |---|---|---|---|---|
 | `get_console_logs`, `get_network_logs`, `session_list` | true | false | false | false |
-| `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree` | true | false | false | true |
+| `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `wait_for` | true | false | false | true |
 | `session_create` | false | false | false | false |
 | `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover` | false | false | false | true |
 | `click`, `type`, `fill`, `select_option`, `press_key`, `evaluate` | false | true | false | true |
@@ -416,6 +416,11 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `select_option` | Select dropdown option | `sessionId`*, `selector`† or `ref`†, `value`*, `includeSnapshot`, `timeout` |
 | `hover` | Hover over element | `sessionId`*, `selector`† or `ref`†, `includeSnapshot`, `timeout` |
 | `press_key` | Press keyboard key | `sessionId`*, `key`*, `selector` or `ref` (optional), `modifiers`, `includeSnapshot`, `timeout` |
+| `wait_for` | Wait for an element state | `sessionId`*, `selector`‡, `ref`‡, or `text`‡, `state`, `timeout` |
+
+‡Exactly one of `selector`, `ref`, and `text` is required; none or more than one returns `[-32602]` naming all three.
+
+**`wait_for`** waits until the element reaches `state`: `visible` (the default), `hidden` (hidden or removed), `attached`, or `detached`. `text` matches an element whose text contains the string, ignoring case and collapsing whitespace (Playwright's `getByText` without `exact`). The wait acts on the first match, since a finance page usually has several elements containing a word like `Revenue`. A `ref` waiting for `visible` or `attached` must still resolve, so a stale one fails at once; one waiting for `hidden` or `detached` does not. On success it returns `Condition met after <ms>ms: <condition>` and the page URL, not a state summary; running out of `timeout` (element category) returns `[-32003]` naming the condition.
 
 †Exactly one of `selector` and `ref` is required. JSON Schema cannot express this through mcp-go's builders, so the tool descriptions state it and the handlers enforce it: both or neither returns `[-32602]` naming both parameters. `press_key` takes at most one; with neither, the key goes to the page.
 
@@ -736,7 +741,7 @@ playwright-mcp/
 │   └── tools/
 │       ├── session.go        # session_create, session_close, session_list
 │       ├── navigation.go     # navigate, go_back, go_forward, reload
-│       ├── interaction.go    # click, type, fill, select_option, hover, press_key
+│       ├── interaction.go    # click, type, fill, select_option, hover, press_key, wait_for
 │       ├── inspection.go     # screenshot, extract_text, get_html, evaluate
 │       └── tabs.go           # tab_new, tab_list, tab_switch, tab_close
 ├── config/

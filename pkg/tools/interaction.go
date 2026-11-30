@@ -3,11 +3,13 @@ package tools
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -547,6 +549,169 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		slog.Debug("key pressed on page", "tool", "press_key", "sessionID", sessionID, "key", keyWithModifiers)
 		return rec.finish(ctx, fmt.Sprintf("Pressed key '%s'", keyWithModifiers)), nil
 	}
+}
+
+// waitForParams names the three condition parameters of wait_for in validation errors.
+const waitForParams = "selector, ref, text"
+
+// waitForStates are the element states wait_for accepts, visible first as the default.
+var waitForStates = []string{"visible", "hidden", "attached", "detached"}
+
+// waitForSelectorStates maps each wait_for state to its Playwright value.
+var waitForSelectorStates = map[string]*playwright.WaitForSelectorState{
+	"visible":  playwright.WaitForSelectorStateVisible,
+	"hidden":   playwright.WaitForSelectorStateHidden,
+	"attached": playwright.WaitForSelectorStateAttached,
+	"detached": playwright.WaitForSelectorStateDetached,
+}
+
+// WaitForTool returns the wait_for MCP tool definition.
+// WaitFor waits until an element reaches a state, for pages that fill in content
+// after they load.
+func WaitForTool() mcp.Tool {
+	return mcp.NewTool("wait_for",
+		readOnlyPageHints.option(),
+		timeoutParam(TimeoutElement),
+		mcp.WithDescription("Wait until an element reaches a state, for pages that fill in data after loading, such as quotes, screeners, and feeds. "+
+			"Give exactly one of selector, ref, or text; text matches an element whose text contains it, ignoring case and extra whitespace. "+
+			"When several elements match, the first one is waited on. "+
+			"Returns how long the wait took and the page URL, not a state summary; running out of time returns [-32003]."),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID"),
+		),
+		mcp.WithString("selector",
+			mcp.Description("Element to wait for. Provide exactly one of selector, ref, or text. "+selectorSyntaxDescription),
+		),
+		mcp.WithString("ref",
+			mcp.Description("Element ref from get_accessibility_tree, such as e3 or f1e2. Use instead of selector or text"),
+		),
+		mcp.WithString("text",
+			mcp.Description("Wait for an element whose text contains this string, ignoring case and collapsing whitespace. Use instead of selector or ref"),
+		),
+		mcp.WithString("state",
+			mcp.Description("State to wait for: visible (default), hidden (hidden or removed), attached (in the DOM), or detached (removed from the DOM)"),
+			mcp.Enum(waitForStates...),
+		),
+	)
+}
+
+// WaitForHandler returns the handler function for wait_for.
+func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "wait_for")
+
+		args := req.GetArguments()
+		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
+		defer cancel()
+
+		mcpSessionID := getMCPSessionID(ctx)
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			slog.Error("missing required sessionId", "tool", "wait_for")
+			return requiredParamResult("sessionId"), nil
+		}
+
+		text, _ := args["text"].(string)
+		selector, _ := args["selector"].(string)
+		ref, _ := args["ref"].(string)
+		given := 0
+		for _, v := range []string{text, selector, ref} {
+			if v != "" {
+				given++
+			}
+		}
+		if given != 1 {
+			slog.Error("wait_for needs exactly one condition", "tool", "wait_for", "sessionID", sessionID, "given", given)
+			return paramErrorResult(waitForParams, "provide exactly one of selector, ref, or text"), nil
+		}
+
+		state := req.GetString("state", "visible")
+		selectorState, ok := waitForSelectorStates[state]
+		if !ok {
+			return paramErrorResult("state", fmt.Sprintf("%q is not one of %s", state, strings.Join(waitForStates, ", "))), nil
+		}
+
+		// A selector or ref goes through the same validation as the
+		// interaction tools; text needs none.
+		var target elementTarget
+		if text == "" {
+			var errResult *mcp.CallToolResult
+			if target, errResult = targetFromArgs(args, false, "wait_for", sessionID); errResult != nil {
+				return errResult, nil
+			}
+		}
+
+		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		if !ok {
+			slog.Error("session not found", "tool", "wait_for", "sessionID", sessionID)
+			return newInteractionSessionNotFoundError(sessionID), nil
+		}
+		page := sess.ActivePage()
+		if page == nil {
+			slog.Error("no active page in session", "tool", "wait_for", "sessionID", sessionID)
+			return noActivePageResult(), nil
+		}
+
+		locator, label, errResult := waitForLocator(page, target, text, state)
+		if errResult != nil {
+			return errResult, nil
+		}
+		condition := fmt.Sprintf("%s to be %s", label, state)
+
+		slog.Debug("waiting for condition", "tool", "wait_for", "sessionID", sessionID, "condition", condition)
+
+		start := time.Now()
+		err := locator.WaitFor(playwright.LocatorWaitForOptions{
+			State:   selectorState,
+			Timeout: PlaywrightTimeoutFromContext(ctx),
+		})
+		if err != nil {
+			timeoutMs := int(elementTimeout(timeoutConfig).Milliseconds())
+			if override := GetTimeoutPtr(args); override != nil {
+				timeoutMs = *override
+			}
+			if ctx.Err() != nil || stderrors.Is(err, playwright.ErrTimeout) {
+				slog.Error("wait_for timed out", "tool", "wait_for", "sessionID", sessionID, "condition", condition, "error", err)
+				return errorResult(errors.WrapTimeoutError("waiting for "+condition, timeoutMs, err)), nil
+			}
+			slog.Error("wait_for failed", "tool", "wait_for", "sessionID", sessionID, "condition", condition, "error", err)
+			return errorResult(errors.WrapInteractionError("wait_for", label, err)), nil
+		}
+
+		elapsed := time.Since(start).Milliseconds()
+		slog.Debug("condition met", "tool", "wait_for", "sessionID", sessionID, "condition", condition, "elapsedMs", elapsed)
+		return mcp.NewToolResultText(fmt.Sprintf("Condition met after %dms: %s is %s\nURL: %s", elapsed, label, state, page.URL())), nil
+	}
+}
+
+// elementTimeout returns the configured element timeout, or the built-in
+// default when config is nil.
+func elementTimeout(config *TimeoutConfig) time.Duration {
+	if config == nil {
+		config = DefaultTimeoutConfig()
+	}
+	return config.Element
+}
+
+// waitForLocator returns the locator wait_for waits on, narrowed to its first
+// match, and the label naming the condition. A ref waiting to appear must still
+// resolve, so a stale one fails at once; a ref waiting to disappear does not,
+// since its element being gone is the condition.
+func waitForLocator(page playwright.Page, target elementTarget, text, state string) (playwright.Locator, string, *mcp.CallToolResult) {
+	if text != "" {
+		return page.GetByText(text).First(), fmt.Sprintf("text %q", text), nil
+	}
+	if target.Ref != "" && (state == "visible" || state == "attached") {
+		locator, err := target.locate(page)
+		if err != nil {
+			slog.Error("element target did not resolve", "tool", "wait_for", "target", target.Label, "error", err)
+			return nil, "", errorResult(err)
+		}
+		return locator.First(), target.Label, nil
+	}
+	return page.Locator(target.Selector).First(), target.Label, nil
 }
 
 // buildClickOptions constructs Playwright LocatorClickOptions from tool arguments.

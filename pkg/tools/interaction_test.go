@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,6 +30,7 @@ type mockLocator struct {
 	ariaSnapshotFunc      func(opts playwright.LocatorAriaSnapshotOptions) (string, error)
 	elementHandleFunc     func() (playwright.ElementHandle, error)
 	elementHandlesFunc    func() ([]playwright.ElementHandle, error)
+	waitForFunc           func(opts playwright.LocatorWaitForOptions) error
 }
 
 func (m *mockLocator) Click(opts ...playwright.LocatorClickOptions) error {
@@ -246,7 +248,16 @@ func (m *mockLocator) TextContent(options ...playwright.LocatorTextContentOption
 }
 func (m *mockLocator) Type(text string, options ...playwright.LocatorTypeOptions) error { return nil }
 func (m *mockLocator) Uncheck(options ...playwright.LocatorUncheckOptions) error        { return nil }
-func (m *mockLocator) WaitFor(options ...playwright.LocatorWaitForOptions) error        { return nil }
+func (m *mockLocator) WaitFor(options ...playwright.LocatorWaitForOptions) error {
+	if m.waitForFunc != nil {
+		opt := playwright.LocatorWaitForOptions{}
+		if len(options) > 0 {
+			opt = options[0]
+		}
+		return m.waitForFunc(opt)
+	}
+	return nil
+}
 func (m *mockLocator) WaitForFunction(expression string, arg any, options ...playwright.LocatorWaitForFunctionOptions) error {
 	return nil
 }
@@ -261,6 +272,14 @@ type mockInteractionPage struct {
 	titleFunc    func() (string, error)
 	snapshotFunc func(opts playwright.PageAriaSnapshotOptions) (string, error)
 	waitFunc     func(opts playwright.PageWaitForLoadStateOptions) error
+	getByText    func(text any, opts ...playwright.PageGetByTextOptions) playwright.Locator
+}
+
+func (m *mockInteractionPage) GetByText(text any, opts ...playwright.PageGetByTextOptions) playwright.Locator {
+	if m.getByText != nil {
+		return m.getByText(text, opts...)
+	}
+	panic("mockInteractionPage.GetByText called without getByText set")
 }
 
 func (m *mockInteractionPage) AriaSnapshot(opts ...playwright.PageAriaSnapshotOptions) (string, error) {
@@ -2177,4 +2196,104 @@ func TestHandleInteractionErrorMultipleMatch(t *testing.T) {
 			t.Errorf("without descriptions the cause should stay: %q", text)
 		}
 	})
+}
+
+// TestWaitForHandler tests wait_for's validation, the locator it waits on, and
+// its success and timeout results.
+func TestWaitForHandler(t *testing.T) {
+	// newPage returns a page whose locators all wait with waitFor, and records
+	// how the locator was built.
+	newPage := func(waitFor func(playwright.LocatorWaitForOptions) error, built *string) *mockInteractionPage {
+		loc := &mockLocator{waitForFunc: waitFor, countFunc: func() (int, error) { return 1, nil }}
+		return &mockInteractionPage{
+			locatorFunc: func(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
+				*built = "locator:" + selector
+				return loc
+			},
+			getByText: func(text any, opts ...playwright.PageGetByTextOptions) playwright.Locator {
+				*built = fmt.Sprintf("text:%v", text)
+				if len(opts) > 0 && opts[0].Exact != nil {
+					*built += " exact"
+				}
+				return loc
+			},
+		}
+	}
+	ok := func(playwright.LocatorWaitForOptions) error { return nil }
+
+	tests := []struct {
+		name      string
+		args      map[string]any
+		waitFor   func(playwright.LocatorWaitForOptions) error
+		wantError bool
+		want      []string
+		wantBuilt string
+	}{
+		{name: "selector and text", args: map[string]any{"selector": "#a", "text": "Revenue"},
+			wantError: true, want: []string{"[-32602]", "selector, ref, text"}},
+		{name: "ref and text", args: map[string]any{"ref": "e3", "text": "Revenue"},
+			wantError: true, want: []string{"[-32602]", "selector, ref, text"}},
+		{name: "selector and ref", args: map[string]any{"selector": "#a", "ref": "e3"},
+			wantError: true, want: []string{"[-32602]", "selector, ref, text"}},
+		{name: "no condition", args: map[string]any{},
+			wantError: true, want: []string{"[-32602]", "selector, ref, text"}},
+		{name: "unknown state", args: map[string]any{"text": "Revenue", "state": "gone"},
+			wantError: true, want: []string{"[-32602]", "state"}},
+		{name: "malformed ref", args: map[string]any{"ref": "css=div"},
+			wantError: true, want: []string{"[-32602]", "ref"}},
+		{name: "text waits on the first match, not exact", args: map[string]any{"text": "Revenue"}, waitFor: ok,
+			want: []string{"Condition met after", `text "Revenue" is visible`, "URL: https://example.com/"}, wantBuilt: "text:Revenue"},
+		{name: "selector with hidden state", args: map[string]any{"selector": "#spinner", "state": "hidden"},
+			waitFor: func(opts playwright.LocatorWaitForOptions) error {
+				if opts.State == nil || *opts.State != *playwright.WaitForSelectorStateHidden {
+					return fmt.Errorf("state = %v, want hidden", opts.State)
+				}
+				return nil
+			},
+			want: []string{"#spinner is hidden"}, wantBuilt: "locator:#spinner"},
+		{name: "ref", args: map[string]any{"ref": "e3"}, waitFor: ok,
+			want: []string{"ref=e3 is visible"}, wantBuilt: "locator:aria-ref=e3"},
+		{name: "timeout names the condition", args: map[string]any{"text": "Never", "timeout": float64(500)},
+			waitFor: func(playwright.LocatorWaitForOptions) error {
+				return fmt.Errorf("%w: Timeout 500ms exceeded", playwright.ErrTimeout)
+			},
+			wantError: true, want: []string{"[-32003]", `waiting for text "Never" to be visible`, "500ms"}, wantBuilt: "text:Never"},
+		{name: "other failure", args: map[string]any{"selector": "#a"},
+			waitFor: func(playwright.LocatorWaitForOptions) error {
+				return errors.New("Target page, context or browser has been closed")
+			},
+			wantError: true, want: []string{"[-32005]"}, wantBuilt: "locator:#a"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var built string
+			page := newPage(tt.waitFor, &built)
+			mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) {
+				return createInteractionSessionWithMockPage(page), true
+			}}
+			args := map[string]any{"sessionId": "sess-123"}
+			for k, v := range tt.args {
+				args[k] = v
+			}
+			result, err := WaitForHandler(mgr, DefaultTimeoutConfig())(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: "wait_for", Arguments: args},
+			})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			text := extractTextContent(result.Content)
+			if result.IsError != tt.wantError {
+				t.Fatalf("IsError = %v, want %v: %s", result.IsError, tt.wantError, text)
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("result %q does not contain %q", text, w)
+				}
+			}
+			if built != tt.wantBuilt {
+				t.Errorf("locator built as %q, want %q", built, tt.wantBuilt)
+			}
+		})
+	}
 }
