@@ -25,9 +25,14 @@ import (
 type fetchMockPage struct {
 	playwright.Page
 	userAgent string
+	// block, when set, makes Evaluate wait until it is closed.
+	block chan struct{}
 }
 
 func (p *fetchMockPage) Evaluate(expression string, arg ...any) (any, error) {
+	if p.block != nil {
+		<-p.block
+	}
 	return p.userAgent, nil
 }
 
@@ -102,6 +107,23 @@ func TestFetchHandler(t *testing.T) {
 	})
 	mux.HandleFunc("/empty", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
+	})
+	release := make(chan struct{})
+	defer close(release)
+	mux.HandleFunc("/slow-headers", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	mux.HandleFunc("/slow-body", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
@@ -231,6 +253,28 @@ func TestFetchHandler(t *testing.T) {
 		text := extractTextContent(result.Content)
 		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "image/png") {
 			t.Fatalf("want [-32004] naming image/png, got %q", text)
+		}
+	})
+
+	for _, path := range []string{"/slow-headers", "/slow-body"} {
+		t.Run("timeout "+path, func(t *testing.T) {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + path, "sessionId": "sess-fetch", "timeout": float64(200)})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+				t.Fatalf("want [-32003], got %q", text)
+			}
+		})
+	}
+
+	t.Run("busy page does not use up the timeout", func(t *testing.T) {
+		block := make(chan struct{})
+		defer close(block)
+		busy := fetchMockManager("", nil)
+		sess, _ := busy.GetSession("", "sess-fetch")
+		sess.Pages["tab-1"] = &fetchMockPage{block: block}
+		result := callFetch(t, busy, map[string]any{"url": ts.URL + "/data.json", "sessionId": "sess-fetch", "timeout": float64(5000)})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
 		}
 	})
 

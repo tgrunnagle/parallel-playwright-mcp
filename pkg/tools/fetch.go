@@ -253,13 +253,17 @@ func (j contextCookieJar) Cookies(u *url.URL) []*http.Cookie {
 	return out
 }
 
+// sessionUserAgentTimeout bounds reading the session's user agent, so a page
+// that is busy or mid-navigation does not use up the call's timeout.
+const sessionUserAgentTimeout = 2 * time.Second
+
 // sessionUserAgentJS reads the user agent the page's context sends.
 const sessionUserAgentJS = `() => navigator.userAgent`
 
 // sessionUserAgent returns the user agent sess's browser sends, read from its
 // active page, so a fetch looks like the session's own requests. When it
-// cannot be read in time it returns the empty string and the request goes out
-// with Go's default user agent.
+// cannot be read within sessionUserAgentTimeout it returns the empty string
+// and the request goes out with Go's default user agent.
 func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) string {
 	page := sess.ActivePage()
 	if page == nil {
@@ -276,9 +280,14 @@ func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) string 
 		ua, _ := v.(string)
 		ch <- ua
 	}()
+	timer := time.NewTimer(sessionUserAgentTimeout)
+	defer timer.Stop()
 	select {
 	case ua := <-ch:
 		return ua
+	case <-timer.C:
+		slog.Debug("reading session user agent timed out", "tool", "fetch")
+		return ""
 	case <-ctx.Done():
 		return ""
 	}
