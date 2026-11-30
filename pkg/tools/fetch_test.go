@@ -85,6 +85,18 @@ func TestFetchHandler(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		fmt.Fprint(w, `{"a":1,"b":[true,null]}`)
 	})
+	mux.HandleFunc("/bom.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, "\xef\xbb\xbf"+`{"a":1}`)
+	})
+	mux.HandleFunc("/invalid.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"a":1,`)
+	})
+	mux.HandleFunc("/bad-param.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset")
+		fmt.Fprint(w, `{"a":1}`)
+	})
 	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		fmt.Fprintf(w, "ua=%s x=%s", r.UserAgent(), r.Header.Get("X-Test"))
@@ -225,6 +237,29 @@ func TestFetchHandler(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name, path, want, contentType string
+	}{
+		{"json byte order mark stripped", "/bom.json", "{\n  \"a\": 1\n}", "application/json"},
+		{"invalid json returned as served", "/invalid.json", `{"a":1,`, "application/json"},
+		{"malformed content type parameter keeps the type", "/bad-param.json", "{\n  \"a\": 1\n}", "application/json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
+			if result.IsError {
+				t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+			}
+			texts := resultTexts(result)
+			if texts[0] != tc.want {
+				t.Errorf("content = %q, want %q", texts[0], tc.want)
+			}
+			var src sourceBlock
+			if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil || src.ContentType != tc.contentType {
+				t.Errorf("source block %q: want contentType %q (%v)", texts[len(texts)-1], tc.contentType, err)
+			}
+		})
+	}
+
 	t.Run("session user agent and headers", func(t *testing.T) {
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/echo", "sessionId": "sess-fetch"})
 		if got := resultTexts(result)[0]; got != "ua=TestAgent/1.0 x=extra" {
@@ -330,39 +365,16 @@ func TestFetchBodyLimit(t *testing.T) {
 	mgr := fetchMockManager("", nil)
 	for _, path := range []string{"/big", "/big-declared", "/bomb"} {
 		t.Run(path, func(t *testing.T) {
-			runtime.GC()
-			var start runtime.MemStats
-			runtime.ReadMemStats(&start)
-
-			var peak atomic.Uint64
-			done := make(chan struct{})
-			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				var m runtime.MemStats
-				for {
-					runtime.ReadMemStats(&m)
-					if m.HeapAlloc > peak.Load() {
-						peak.Store(m.HeapAlloc)
-					}
-					select {
-					case <-done:
-						return
-					case <-time.After(time.Millisecond):
-					}
-				}
-			}()
-
-			result := callFetch(t, mgr, map[string]any{"url": ts.URL + path, "sessionId": "sess-fetch"})
-			close(done)
-			wg.Wait()
+			var result *mcp.CallToolResult
+			growth := peakHeapGrowth(func() {
+				result = callFetch(t, mgr, map[string]any{"url": ts.URL + path, "sessionId": "sess-fetch"})
+			})
 
 			text := extractTextContent(result.Content)
 			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "20 MB limit") {
 				t.Fatalf("want [-32004] naming the limit, got %q", text)
 			}
-			if growth := int64(peak.Load()) - int64(start.HeapAlloc); growth >= 64<<20 {
+			if growth >= 64<<20 {
 				t.Errorf("heap grew by %d MB during the call, want under 64 MB", growth>>20)
 			}
 		})
@@ -377,6 +389,93 @@ func TestFetchBodyLimit(t *testing.T) {
 			t.Errorf("body is %d bytes, want %d", len(resp.body), fetchMaxBodyBytes)
 		}
 	})
+}
+
+// peakHeapGrowth runs fn and returns how far the heap grew above its starting
+// size while fn ran, sampled every millisecond.
+func peakHeapGrowth(fn func()) int64 {
+	runtime.GC()
+	var start runtime.MemStats
+	runtime.ReadMemStats(&start)
+
+	var peak atomic.Uint64
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var m runtime.MemStats
+		for {
+			runtime.ReadMemStats(&m)
+			if m.HeapAlloc > peak.Load() {
+				peak.Store(m.HeapAlloc)
+			}
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+
+	fn()
+	close(done)
+	wg.Wait()
+	return int64(peak.Load()) - int64(start.HeapAlloc)
+}
+
+// TestFetchNestedJSON checks that a deeply nested JSON body, whose indented
+// form would be around a gigabyte, is returned as served without the heap
+// growing past the bound the body limit is held to.
+func TestFetchNestedJSON(t *testing.T) {
+	const depth = 10000
+	body := strings.Repeat("[", depth) + strings.Repeat("0,", 5000) + "0" + strings.Repeat("]", depth)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}))
+	defer ts.Close()
+
+	mgr := fetchMockManager("", nil)
+	var result *mcp.CallToolResult
+	growth := peakHeapGrowth(func() {
+		result = callFetch(t, mgr, map[string]any{"url": ts.URL, "sessionId": "sess-fetch", "maxChars": 100})
+	})
+	if result.IsError {
+		t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+	}
+	if got := resultTexts(result)[0]; got != body[:100] {
+		t.Errorf("content = %q, want the body as served", got)
+	}
+	if growth >= 64<<20 {
+		t.Errorf("heap grew by %d MB during the call, want under 64 MB", growth>>20)
+	}
+}
+
+// TestIndentedSizeExceeds checks the bound against json.Indent's real output.
+func TestIndentedSizeExceeds(t *testing.T) {
+	for _, body := range []string{
+		`{}`, `[]`, `0`, `"a,b:{[\"]"`,
+		`{"a":1,"b":[true,null,{"c":"x,y"}]}`,
+		` { "a" : [ 1 , 2 ] } `,
+		`[[[[[1,2],[3]]]]]`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := json.Indent(&out, []byte(body), "", "  "); err != nil {
+				t.Fatal(err)
+			}
+			// An upper bound: a limit one under the real size is passed.
+			if !indentedSizeExceeds([]byte(body), out.Len()-1) {
+				t.Errorf("bound is under the real size %d", out.Len())
+			}
+		})
+	}
+
+	nested := strings.Repeat("[", 10000) + "0" + strings.Repeat("]", 10000)
+	if !indentedSizeExceeds([]byte(nested), fetchMaxIndentedBytes) {
+		t.Error("deeply nested body is not caught")
+	}
 }
 
 func mustParseURL(t *testing.T, raw string) *url.URL {

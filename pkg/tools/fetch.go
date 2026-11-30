@@ -32,6 +32,19 @@ const fetchMaxBodyBytes = 20 << 20
 // fetchMaxBodyDescription names fetchMaxBodyBytes in messages.
 const fetchMaxBodyDescription = "20 MB"
 
+// fetchMaxTextChars is the most text fetch extracts from a PDF. Extraction
+// stops there and the text ends with a truncation notice, so a small,
+// well-compressed PDF cannot fill the server's memory with its text.
+const fetchMaxTextChars = 20 << 20
+
+// fetchMaxTextDescription names fetchMaxTextChars in messages.
+const fetchMaxTextDescription = "20M character"
+
+// fetchMaxIndentedBytes is the most re-indenting a JSON body may produce. A
+// body whose indented form could be larger, such as a deeply nested one, is
+// returned as served.
+const fetchMaxIndentedBytes = fetchMaxBodyBytes
+
 // fetchMaxRedirects is the most redirect hops fetch follows.
 const fetchMaxRedirects = 10
 
@@ -70,7 +83,7 @@ func FetchTool() mcp.Tool {
 	return mcp.NewTool("fetch",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page, JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset). "+
+		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+fetchMaxTextDescription+"s with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset). "+
 			"With sessionId the request carries that session's cookies, user agent, and extra headers, and the response's Set-Cookie headers are not saved to the session; without it the request is made from a temporary session that starts without cookies. "+
 			"Use it for PDFs, JSON APIs, and other documents a browser downloads instead of rendering; use navigate and extract_text to read a rendered web page. "+
 			"A status of 400 or above, a body over "+fetchMaxBodyDescription+", or an unsupported binary type returns a [-32004] error, and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
@@ -356,7 +369,8 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 
 	mediaType := ""
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		if mt, _, err := mime.ParseMediaType(ct); err == nil {
+		// A malformed parameter still yields the media type.
+		if mt, _, err := mime.ParseMediaType(ct); err == nil || stderrors.Is(err, mime.ErrInvalidMediaParameter) {
 			mediaType = strings.ToLower(mt)
 		}
 	}
@@ -410,15 +424,9 @@ func fetchRequestError(ctx context.Context, target string, err error) error {
 func fetchedText(ctx context.Context, bctx playwright.BrowserContext, resp *fetchResponse) (string, error) {
 	switch fetchedKind(resp.mediaType, resp.body) {
 	case kindPDF:
-		return extractPDFText(ctx, bctx, resp.body)
+		return extractPDFText(ctx, bctx, resp.body, fetchMaxTextChars)
 	case kindJSON:
-		body := bytes.TrimPrefix(resp.body, []byte("\xef\xbb\xbf"))
-		var out bytes.Buffer
-		if err := json.Indent(&out, body, "", "  "); err != nil {
-			// Not valid JSON despite its type: return it as served.
-			return strings.ToValidUTF8(string(body), "�"), nil
-		}
-		return out.String(), nil
+		return indentedJSON(resp.body), nil
 	case kindText:
 		return strings.ToValidUTF8(string(resp.body), "�"), nil
 	default:
@@ -428,6 +436,68 @@ func fetchedText(ctx context.Context, bctx playwright.BrowserContext, resp *fetc
 		}
 		return "", errors.NewNavigationError(resp.finalURL, fmt.Sprintf("unsupported content type %s; fetch reads PDF, JSON, and text", contentType))
 	}
+}
+
+// indentedJSON returns body without a leading byte order mark, re-indented.
+// A body that is not valid JSON, or whose indented form could pass
+// fetchMaxIndentedBytes, is returned as served.
+func indentedJSON(body []byte) string {
+	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
+	if indentedSizeExceeds(body, fetchMaxIndentedBytes) {
+		slog.Debug("JSON body returned as served: its indented form is too large", "tool", "fetch", "bytes", len(body))
+		return strings.ToValidUTF8(string(body), "�")
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, body, "", "  "); err != nil {
+		// Not valid JSON despite its type: return it as served.
+		return strings.ToValidUTF8(string(body), "�")
+	}
+	return out.String()
+}
+
+// indentedSizeExceeds reports whether json.Indent with a two-space indent
+// could write more than limit bytes for body. It adds, to the body's length,
+// a newline and the indent after each opening bracket, comma, and closing
+// bracket outside strings, and a space after each colon. That is an upper
+// bound: Indent writes less for empty containers and drops the body's own
+// whitespace. The scan stops as soon as the bound passes limit.
+func indentedSizeExceeds(body []byte, limit int) bool {
+	size := len(body)
+	depth := 0
+	inString, escaped := false, false
+	for _, c := range body {
+		if size > limit {
+			return true
+		}
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			size += 1 + 2*depth
+		case ',':
+			size += 1 + 2*depth
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+			size += 1 + 2*depth
+		case ':':
+			size++
+		}
+	}
+	return size > limit
 }
 
 // bodyKind is how fetch turns a body into text.

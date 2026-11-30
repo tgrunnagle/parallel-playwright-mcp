@@ -33,12 +33,15 @@ const pdfDocumentPath = "/document.pdf"
 const pdfExtractPage = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>pdf</title></head><body></body></html>`
 
 // pdfExtractJS extracts each page's text with pdf.js and returns
-// {total, pages}, pages holding one string per page. pdf.js runs its parser in
+// {total, pages, truncated}, pages holding one string per page read. It stops
+// once the text plus an allowance for each page marker reaches maxChars,
+// cutting the last page's text there and setting truncated, so a PDF never
+// sends more than about maxChars characters back. pdf.js runs its parser in
 // a module worker built from the worker script's text, because the page's
 // routes do not reliably cover worker requests in every engine. Character maps
 // are fetched by the main thread (useWorkerFetch false) for the same reason.
 // A PDF pdf.js cannot open rejects with its error.
-const pdfExtractJS = `async ({origin, documentPath}) => {
+const pdfExtractJS = `async ({origin, documentPath, maxChars}) => {
 	const pdfjs = await import(origin + '/pdf.min.mjs');
 	const workerSource = await (await fetch(origin + '/pdf.worker.min.mjs')).text();
 	const workerURL = URL.createObjectURL(new Blob([workerSource], {type: 'text/javascript'}));
@@ -65,19 +68,34 @@ const pdfExtractJS = `async ({origin, documentPath}) => {
 	}
 	try {
 		const pages = [];
-		for (let n = 1; n <= doc.numPages; n++) {
+		let used = 0;
+		let truncated = false;
+		for (let n = 1; n <= doc.numPages && !truncated; n++) {
+			// The page marker and the blank line before it.
+			const marker = 20 + String(n).length + String(doc.numPages).length;
+			if (used + marker > maxChars) {
+				truncated = true;
+				break;
+			}
+			used += marker;
 			const page = await doc.getPage(n);
 			const content = await page.getTextContent();
 			let text = '';
 			for (const item of content.items) {
 				if (typeof item.str !== 'string') continue;
-				text += item.str;
-				if (item.hasEOL) text += '\n';
+				let s = item.hasEOL ? item.str + '\n' : item.str;
+				if (used + s.length > maxChars) {
+					s = s.slice(0, maxChars - used);
+					truncated = true;
+				}
+				text += s;
+				used += s.length;
+				if (truncated) break;
 			}
 			pages.push(text);
 			page.cleanup();
 		}
-		return {total: doc.numPages, pages};
+		return {total: doc.numPages, pages, truncated};
 	} finally {
 		await task.destroy();
 	}
@@ -85,12 +103,14 @@ const pdfExtractJS = `async ({origin, documentPath}) => {
 
 // extractPDFText returns the text of the PDF in data, each page's text after a
 // "--- page <n> of <total> ---" line. It runs pdf.js in a new page of bctx, so
-// a hostile PDF that exhausts memory or loops takes down a sandboxed renderer
-// rather than the server, and ctx's deadline stops it. The page is closed on
-// every path. A PDF with no text gets the page markers and noTextLayerNotice.
-// Errors: [-32003] when ctx ends, [-32603] when the PDF cannot be parsed or the
-// page cannot be set up.
-func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []byte) (string, error) {
+// a hostile PDF that exhausts memory or loops while parsing takes down a
+// sandboxed renderer rather than the server, and ctx's deadline stops it.
+// Extraction stops at about maxChars characters, so the text the renderer
+// sends back is bounded too; cut text ends with a truncation notice naming
+// the page it stopped in. The page is closed on every path. A PDF with no text
+// gets the page markers and noTextLayerNotice. Errors: [-32003] when ctx
+// ends, [-32603] when the PDF cannot be parsed or the page cannot be set up.
+func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []byte, maxChars int) (string, error) {
 	if bctx == nil {
 		return "", fmt.Errorf("PDF extraction needs a browser session")
 	}
@@ -122,7 +142,7 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 	}
 	ch := make(chan evalResult, 1)
 	go func() {
-		v, err := page.Evaluate(pdfExtractJS, map[string]any{"origin": pdfOrigin, "documentPath": pdfDocumentPath})
+		v, err := page.Evaluate(pdfExtractJS, map[string]any{"origin": pdfOrigin, "documentPath": pdfDocumentPath, "maxChars": maxChars})
 		ch <- evalResult{v, err}
 	}()
 
@@ -162,7 +182,18 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 	if total == 0 {
 		total = len(pages)
 	}
-	return formatPDFText(pages, total), nil
+	text := formatPDFText(pages, total)
+	if truncated, _ := obj["truncated"].(bool); truncated {
+		slog.Warn("PDF text truncated", "tool", "fetch", "pagesRead", len(pages), "totalPages", total)
+		text += "\n\n" + pdfTruncatedNotice(len(pages), total)
+	}
+	return text, nil
+}
+
+// pdfTruncatedNotice ends the text of a PDF whose extraction stopped at the
+// character limit in page n of total.
+func pdfTruncatedNotice(n, total int) string {
+	return fmt.Sprintf("[text truncated in page %d of %d: the extracted text reached the %s limit, so later pages were not read]", n, total, fetchMaxTextDescription)
 }
 
 // formatPDFText joins the pages' text, each after its page marker. When no

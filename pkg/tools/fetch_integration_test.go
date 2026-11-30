@@ -181,6 +181,31 @@ func TestFetchIntegration(t *testing.T) {
 		assertExtractionPageClosed(t, mgr, sessionID)
 	})
 
+	t.Run("pdf text truncated at the limit", func(t *testing.T) {
+		twoPage, err := os.ReadFile(filepath.Join("testdata", "two-page.pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess, ok := mgr.GetSession("", sessionID)
+		if !ok {
+			t.Fatal("session is gone")
+		}
+		text, err := extractPDFText(ctx, sess.Context, twoPage, 40)
+		if err != nil {
+			t.Fatalf("extractPDFText: %v", err)
+		}
+		if !strings.HasPrefix(text, "--- page 1 of 2 ---\nQuarterly") || strings.Contains(text, "page 2 of 2 ---") {
+			t.Errorf("text = %q, want only the start of page 1", text)
+		}
+		if !strings.HasSuffix(text, "\n\n"+pdfTruncatedNotice(1, 2)) {
+			t.Errorf("text = %q, want it to end with the truncation notice", text)
+		}
+		if n := len(text) - len(pdfTruncatedNotice(1, 2)); n > 40 {
+			t.Errorf("%d characters before the notice, want at most 40", n)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
 	t.Run("pdf in temporary session", func(t *testing.T) {
 		result := call(t, map[string]any{"url": ts.URL + "/report.pdf"})
 		if result.IsError || !strings.Contains(resultTexts(result)[0], "--- page 2 of 2 ---") {
