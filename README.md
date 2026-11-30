@@ -6,7 +6,7 @@ Key capabilities:
 
 - **Parallel sessions** — one MCP connection can manage many independent browser sessions across Chromium, Firefox, and WebKit
 - **Full browser control** — navigate, click, type, screenshot, extract text, evaluate JavaScript, and more
-- **Streamable HTTP transport** — communicates over HTTP using the MCP Streamable HTTP protocol, no stdio piping required
+- **Streamable HTTP transport** — communicates over HTTP using the MCP Streamable HTTP protocol, no stdio piping required; see [Protocol versions](#protocol-versions)
 - **Configurable** — YAML config with environment variable overrides for host, port, timeouts, browser flags, and logging
 - **Docker-ready** — multi-stage Dockerfile bundles the server binary and all Playwright browser dependencies; release images are published for `linux/amd64` and `linux/arm64`
 
@@ -223,3 +223,11 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 Session limits and the idle timeout are set in `config.yaml` under `session` (`maxPerConnection`, `maxTotal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle).
 
 See [config.yaml](config.yaml) for the full configuration reference.
+
+### Protocol versions
+
+The server speaks MCP protocol versions 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05, which use the `initialize` handshake and `Mcp-Session-Id`. Browser sessions are owned by the MCP session that created them, so the server does not accept 2026-07-28, which removes protocol-level sessions. A 2026-07-28 request gets HTTP 400 with JSON-RPC error `-32022` listing the supported versions; a client that follows the spec falls back to `initialize`.
+
+### Host header check
+
+When the server listens on a loopback address (the default `127.0.0.1`), it answers 403 to any `/mcp` request whose `Host` header is not a loopback name (`localhost`, `127.0.0.1`, `[::1]`, with or without a port). This guards against DNS rebinding. A reverse proxy on the same host must forward `Host: localhost` (in nginx, `proxy_set_header Host localhost;`) rather than the original `Host`. A server bound to a non-loopback address, such as the Docker image on `0.0.0.0`, does not apply the check.
