@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -142,7 +143,7 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			url:       target,
 			userAgent: sessionUserAgent(ctx, sess),
 			headers:   sess.ExtraHeaders,
-			jar:       contextCookieJar{bctx: sess.Context},
+			cookies:   sess.Context,
 		})
 		if err != nil {
 			return errorResult(err), nil
@@ -237,33 +238,94 @@ func checkFetchURL(u *url.URL) error {
 	return nil
 }
 
-// contextCookieJar is the cookie jar of a fetch request. It reads cookies from
-// a browser context, so each redirect hop carries the session's cookies for
-// that hop's URL, and it drops the response's cookies: Set-Cookie headers are
-// never written back to the session. A nil context has no cookies.
-type contextCookieJar struct {
+// sessionCookieTransport adds a browser context's cookies to each request it
+// sends, so every redirect hop carries the session's cookies for that hop's
+// URL. It writes the Cookie header itself, with the values byte for byte as
+// the browser sends them, rather than through net/http's cookie jar, which
+// rewrites values holding quotes, commas, spaces, or other bytes. The
+// response's Set-Cookie headers are never written back to the session.
+type sessionCookieTransport struct {
+	base http.RoundTripper
 	bctx playwright.BrowserContext
 }
 
-// SetCookies drops the cookies; fetch does not change the session.
-func (contextCookieJar) SetCookies(*url.URL, []*http.Cookie) {}
-
-// Cookies returns the context's cookies for u. A failure to read them is
-// logged and sends none.
-func (j contextCookieJar) Cookies(u *url.URL) []*http.Cookie {
-	if j.bctx == nil {
-		return nil
+// RoundTrip sends req, on a copy carrying the session's cookies for its URL.
+func (t sessionCookieTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	header := sessionCookieHeader(t.bctx, req.URL)
+	if header == "" {
+		return t.base.RoundTrip(req)
 	}
-	cookies, err := j.bctx.Cookies(u.String())
+	// A RoundTripper must not change the request it is given.
+	out := req.Clone(req.Context())
+	out.Header.Set("Cookie", header)
+	return t.base.RoundTrip(out)
+}
+
+// sessionCookieHeader returns the Cookie header the browser would send to u
+// from bctx's cookies, or "" when there are none. A failure to read them is
+// logged and sends none.
+func sessionCookieHeader(bctx playwright.BrowserContext, u *url.URL) string {
+	cookies, err := bctx.Cookies(u.String())
 	if err != nil {
 		slog.Warn("could not read session cookies for fetch", "tool", "fetch", "url", u.Redacted(), "error", err)
-		return nil
+		return ""
 	}
-	out := make([]*http.Cookie, 0, len(cookies))
+	matched := make([]playwright.Cookie, 0, len(cookies))
 	for _, c := range cookies {
-		out = append(out, &http.Cookie{Name: c.Name, Value: c.Value})
+		if cookieMatches(c, u) {
+			matched = append(matched, c)
+		}
 	}
-	return out
+	// Longer paths first, as RFC 6265 §5.4 and the browser order them.
+	sort.SliceStable(matched, func(i, j int) bool { return len(matched[i].Path) > len(matched[j].Path) })
+	var b strings.Builder
+	for _, c := range matched {
+		if b.Len() > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(c.Name)
+		b.WriteString("=")
+		b.WriteString(c.Value)
+	}
+	return b.String()
+}
+
+// cookieMatches applies the domain and path rules of RFC 6265 §5.4 to a
+// cookie Playwright returned for u. Playwright's own filter treats every
+// cookie as a domain cookie and matches paths by bare prefix, so it lets a
+// host-only cookie through to subdomains and a cookie for /app through to
+// /apppublic; the browser sends neither.
+func cookieMatches(c playwright.Cookie, u *url.URL) bool {
+	host := u.Hostname()
+	if domain, ok := strings.CutPrefix(c.Domain, "."); ok {
+		// A domain cookie: the host is the domain or a subdomain of it.
+		if !strings.EqualFold(host, domain) && !hasSuffixFold(host, "."+domain) {
+			return false
+		}
+	} else if !strings.EqualFold(host, c.Domain) {
+		// A host-only cookie, which Chromium reports without the leading dot.
+		return false
+	}
+	return cookiePathMatches(c.Path, u.Path)
+}
+
+// cookiePathMatches is the path-match of RFC 6265 §5.1.4.
+func cookiePathMatches(cookiePath, requestPath string) bool {
+	if requestPath == "" {
+		requestPath = "/"
+	}
+	if cookiePath == "" || cookiePath == requestPath {
+		return true
+	}
+	if !strings.HasPrefix(requestPath, cookiePath) {
+		return false
+	}
+	return strings.HasSuffix(cookiePath, "/") || requestPath[len(cookiePath)] == '/'
+}
+
+// hasSuffixFold reports whether s ends with suffix, ignoring ASCII case.
+func hasSuffixFold(s, suffix string) bool {
+	return len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix)
 }
 
 // sessionUserAgentTimeout bounds reading the session's user agent, so a page
@@ -311,7 +373,9 @@ type fetchRequest struct {
 	url       *url.URL
 	userAgent string
 	headers   map[string]string
-	jar       http.CookieJar
+	// cookies is the browser context whose cookies the request carries; nil
+	// sends none.
+	cookies playwright.BrowserContext
 }
 
 // fetchResponse is a fetched response whose status is below 400 and whose body
@@ -332,9 +396,12 @@ type fetchResponse struct {
 // over the limit.
 func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	target := fr.url.String()
+	transport := fetchTransport
+	if fr.cookies != nil {
+		transport = sessionCookieTransport{base: fetchTransport, bctx: fr.cookies}
+	}
 	client := &http.Client{
-		Transport: fetchTransport,
-		Jar:       fr.jar,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) > fetchMaxRedirects {
 				return errors.NewNavigationError(req.URL.String(), fmt.Sprintf("more than %d redirects", fetchMaxRedirects))
@@ -349,6 +416,12 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	}
 	req.Header.Set("Accept", "*/*")
 	for k, v := range fr.headers {
+		// An Accept-Encoding header would stop the transport decompressing the
+		// body, so the limit would count compressed bytes and the text would
+		// be the compressed body.
+		if strings.EqualFold(k, "Accept-Encoding") {
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	if fr.userAgent != "" {

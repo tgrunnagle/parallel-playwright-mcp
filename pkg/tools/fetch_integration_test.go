@@ -37,6 +37,16 @@ func startFetchTestServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/plain")
 		fmt.Fprintf(w, "cookie=%s", r.Header.Get("Cookie"))
 	})
+	mux.HandleFunc("/raw/set-cookie", func(w http.ResponseWriter, r *http.Request) {
+		// Written by hand: net/http would quote or strip this value.
+		w.Header().Set("Set-Cookie", `raw={"a":1}, b; Path=/raw`)
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><body>cookie set</body></html>`)
+	})
+	mux.HandleFunc("/raw/echo-cookie", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprintf(w, "cookie=%s", r.Header.Get("Cookie"))
+	})
 	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
@@ -118,6 +128,35 @@ func TestFetchIntegration(t *testing.T) {
 		}
 		if sessions := mgr.ListSessions(""); len(sessions) != 1 {
 			t.Errorf("temporary session left open: %d sessions", len(sessions))
+		}
+	})
+
+	t.Run("cookie values sent as the browser sends them", func(t *testing.T) {
+		navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
+		read := func(url string) string {
+			t.Helper()
+			nav, err := navigate(ctx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{"sessionId": sessionID, "url": url}},
+			})
+			if err != nil || nav.IsError {
+				t.Fatalf("navigate to %s failed: %v %s", url, err, extractTextContent(nav.Content))
+			}
+			sess, _ := mgr.GetSession("", sessionID)
+			text, err := sess.ActivePage().InnerText("body")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return text
+		}
+		read(ts.URL + "/raw/set-cookie")
+		browserSent := read(ts.URL + "/raw/echo-cookie")
+
+		result := call(t, map[string]any{"url": ts.URL + "/raw/echo-cookie", "sessionId": sessionID})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if got := resultTexts(result)[0]; got != browserSent || !strings.Contains(got, `raw={"a":1}, b`) {
+			t.Errorf("fetch sent %q, browser sent %q", got, browserSent)
 		}
 	})
 

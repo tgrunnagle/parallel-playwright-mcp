@@ -381,7 +381,7 @@ func TestFetchBodyLimit(t *testing.T) {
 	}
 
 	t.Run("body at the limit is read", func(t *testing.T) {
-		resp, err := doFetch(context.Background(), fetchRequest{url: mustParseURL(t, ts.URL+"/at-limit"), jar: contextCookieJar{}})
+		resp, err := doFetch(context.Background(), fetchRequest{url: mustParseURL(t, ts.URL+"/at-limit")})
 		if err != nil {
 			t.Fatalf("doFetch: %v", err)
 		}
@@ -543,9 +543,93 @@ func TestFetchedKind(t *testing.T) {
 	}
 }
 
-func TestContextCookieJarNilContext(t *testing.T) {
-	jar := contextCookieJar{}
-	if got := jar.Cookies(mustParseURL(t, "https://example.com/")); got != nil {
-		t.Errorf("Cookies = %v, want nil", got)
+// fakeCookieContext is a browser context holding cookies. Like Playwright's
+// driver, Cookies treats every cookie as a domain cookie and matches paths by
+// bare prefix, so the tests see what fetch must filter out again.
+type fakeCookieContext struct {
+	playwright.BrowserContext
+	cookies []playwright.Cookie
+}
+
+func (c *fakeCookieContext) Cookies(urls ...string) ([]playwright.Cookie, error) {
+	u, err := url.Parse(urls[0])
+	if err != nil {
+		return nil, err
+	}
+	var out []playwright.Cookie
+	for _, ck := range c.cookies {
+		domain := "." + strings.TrimPrefix(ck.Domain, ".")
+		if !strings.HasSuffix("."+strings.ToLower(u.Hostname()), domain) || !strings.HasPrefix(u.Path, ck.Path) {
+			continue
+		}
+		out = append(out, ck)
+	}
+	return out, nil
+}
+
+func TestSessionCookieHeader(t *testing.T) {
+	bctx := &fakeCookieContext{cookies: []playwright.Cookie{
+		{Name: "host", Value: "h", Domain: "a.test", Path: "/"},
+		{Name: "dom", Value: "d", Domain: ".a.test", Path: "/"},
+		{Name: "app", Value: "p", Domain: "a.test", Path: "/app"},
+		{Name: "raw", Value: `{"uid":1, "x":"a;b\c"}`, Domain: "a.test", Path: "/"},
+	}}
+	for _, tc := range []struct {
+		url, want string
+	}{
+		{"http://a.test/", `host=h; dom=d; raw={"uid":1, "x":"a;b\c"}`},
+		{"http://A.Test/app/x", `app=p; host=h; dom=d; raw={"uid":1, "x":"a;b\c"}`},
+		{"http://a.test/app", `app=p; host=h; dom=d; raw={"uid":1, "x":"a;b\c"}`},
+		// Host-only cookies stay off subdomains; the domain cookie goes.
+		{"http://sub.a.test/app", "dom=d"},
+		// /app does not path-match /apppublic.
+		{"http://a.test/apppublic", `host=h; dom=d; raw={"uid":1, "x":"a;b\c"}`},
+		{"http://other.test/", ""},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			if got := sessionCookieHeader(bctx, mustParseURL(t, tc.url)); got != tc.want {
+				t.Errorf("Cookie = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFetchSendsSessionCookies checks the Cookie header that reaches the
+// server, on the first request and after a redirect to a subdomain, and that
+// an Accept-Encoding extra header does not stop decompression.
+func TestFetchSendsSessionCookies(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			// localhost resolves like 127.0.0.1 but is a different cookie host.
+			http.Redirect(w, r, strings.Replace("http://"+r.Host, "127.0.0.1", "localhost", 1)+"/echo", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprintf(w, "cookie=%s encoding=%s", r.Header.Get("Cookie"), r.Header.Get("Accept-Encoding"))
+	}))
+	defer ts.Close()
+
+	bctx := &fakeCookieContext{cookies: []playwright.Cookie{
+		{Name: "sid", Value: `{"a":1},b c`, Domain: "127.0.0.1", Path: "/"},
+	}}
+	for _, tc := range []struct {
+		path, want string
+	}{
+		{"/echo", `cookie=sid={"a":1},b c encoding=gzip`},
+		{"/redirect", "cookie= encoding=gzip"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			resp, err := doFetch(context.Background(), fetchRequest{
+				url:     mustParseURL(t, ts.URL+tc.path),
+				headers: map[string]string{"accept-encoding": "br"},
+				cookies: bctx,
+			})
+			if err != nil {
+				t.Fatalf("doFetch: %v", err)
+			}
+			if got := string(resp.body); got != tc.want {
+				t.Errorf("body = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
