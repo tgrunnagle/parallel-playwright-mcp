@@ -1,8 +1,9 @@
 name: Security Scan
 
 # ci.yml calls this on push to main, on workflow_dispatch, and on ready PRs
-# with a dependency change (go.mod, go.sum, or Dockerfile). It also runs on
-# its own daily schedule below. Draft PRs never run it.
+# with a dependency change (go.mod, go.sum, Dockerfile, or this file). It
+# also runs on its own daily schedule below. Draft PRs never run it; ready PRs
+# get a secret-only Trivy scan from ci.yml's secret-scan job.
 on:
   workflow_call:
   schedule:

@@ -4,19 +4,21 @@ name: CI
 #
 # - Draft PR: lint-build and test-unit only. Nothing else takes a runner.
 # - Ready PR (opened, pushed to, reopened, or marked ready for review):
-#   lint-build, test-unit, test-integration, test-e2e, and the changes job.
-#   image-build (amd64 and arm64) runs only when the PR touches an
-#   image-related file; security-scan only when it touches a dependency file.
-#   Converting a PR back to draft starts no run.
-# - Push to main: every job. image-build-arm64 still runs only when the push
-#   touches an image-related file; it writes the image-arm64 cache that
-#   release.yml reads.
-# - workflow_dispatch: every job, with the image builds (both platforms) and
-#   the security scans unconditional.
+#   lint-build, test-unit, test-integration, test-e2e, secret-scan, and the
+#   changes job. image-build (amd64 and arm64) runs only when the PR touches
+#   an image-related file; security-scan only when it touches a dependency
+#   file. Converting a PR back to draft starts no run.
+# - Push to main: every job except secret-scan, since security-scan's Trivy
+#   scan already checks for secrets. image-build-arm64 still runs only when
+#   the push touches an image-related file; it writes the image-arm64 cache
+#   that release.yml reads.
+# - workflow_dispatch: every job except changes and secret-scan, with the
+#   image builds (both platforms) and the security scans unconditional.
 #
 # Image-related files: Dockerfile, .dockerignore, go.mod, go.sum, config.yaml,
 # .github/workflows/image-build.yml, .github/workflows/release.yml.
-# Dependency files: go.mod, go.sum, Dockerfile.
+# Dependency files: go.mod, go.sum, Dockerfile,
+# .github/workflows/security-scan.yml.
 # security-scan.yml also runs on its own daily schedule.
 
 on:
@@ -81,12 +83,32 @@ jobs:
           if grep -qE '^(Dockerfile|\.dockerignore|go\.mod|go\.sum|config\.yaml|\.github/workflows/(image-build|release)\.yml)$' <<< "$files"; then
             image=true
           fi
-          if grep -qE '^(go\.mod|go\.sum|Dockerfile)$' <<< "$files"; then
+          if grep -qE '^(go\.mod|go\.sum|Dockerfile|\.github/workflows/security-scan\.yml)$' <<< "$files"; then
             deps=true
           fi
           echo "Image-related change: $image. Dependency change: $deps."
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "deps=$deps" >> "$GITHUB_OUTPUT"
+
+  # security-scan's Trivy scan also looks for secrets, but it is gated on a
+  # dependency change. This keeps secret detection on every ready PR.
+  secret-scan:
+    name: Trivy Secret Scan
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Run Trivy secret scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'secret'
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'
 
   image-build:
     needs: changes
