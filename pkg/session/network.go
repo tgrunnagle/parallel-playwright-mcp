@@ -1,7 +1,6 @@
 package session
 
 import (
-	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,8 +45,8 @@ type NetworkLogBuffer struct {
 	count   int // Number of valid entries (0 to maxSize)
 	total   int // Entries ever appended; only increases, Clear included
 	// blocked holds requests the resource-blocking route aborted whose
-	// requestfailed event has not been logged yet.
-	blocked map[playwright.Request]struct{}
+	// requestfailed event has not been logged yet, each with its page.
+	blocked map[playwright.Request]playwright.Page
 	// pages are the pages SetupNetworkLogging logs into this buffer. Only their
 	// requests are marked blocked, since only their requestfailed handlers
 	// consume the marks.
@@ -79,86 +78,6 @@ func (b *NetworkLogBuffer) Add(entry NetworkLogEntry) {
 		b.count++
 	}
 	b.total++
-}
-
-// watchPage records that page's network activity is logged into b.
-func (b *NetworkLogBuffer) watchPage(page playwright.Page) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.pages == nil {
-		b.pages = make(map[playwright.Page]struct{})
-	}
-	b.pages[page] = struct{}{}
-}
-
-// unwatchPage undoes watchPage.
-func (b *NetworkLogBuffer) unwatchPage(page playwright.Page) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	delete(b.pages, page)
-}
-
-// markBlocked records that the resource-blocking route is aborting request, so
-// its failure is logged as blocked. A request from a page b does not log, or
-// with no page (a service worker's), is not marked: no handler would ever
-// consume the mark.
-func (b *NetworkLogBuffer) markBlocked(request playwright.Request) {
-	frame := request.Frame()
-	if frame == nil {
-		return
-	}
-	page := frame.Page()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if _, logged := b.pages[page]; !logged {
-		return
-	}
-	if b.blocked == nil {
-		b.blocked = make(map[playwright.Request]struct{})
-	}
-	b.blocked[request] = struct{}{}
-}
-
-// takeBlocked reports whether request was marked blocked, and forgets it.
-func (b *NetworkLogBuffer) takeBlocked(request playwright.Request) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	_, ok := b.blocked[request]
-	delete(b.blocked, request)
-	return ok
-}
-
-// BlockableResourceTypes are the resource types a session may block.
-var BlockableResourceTypes = []string{"image", "media", "font", "stylesheet"}
-
-// BlockResources registers one route on the browser context that aborts every
-// request whose resource type is in types and continues the rest. Each aborted
-// request is marked in buffer, so the network log records it as blocked
-// rather than failed. Callers register it only when types is non-empty, so
-// sessions that block nothing pay no routing cost.
-func BlockResources(browserContext playwright.BrowserContext, types []string, buffer *NetworkLogBuffer) error {
-	block := make(map[string]bool, len(types))
-	for _, t := range types {
-		block[t] = true
-	}
-	return browserContext.Route("**/*", func(route playwright.Route) {
-		request := route.Request()
-		if !block[request.ResourceType()] {
-			if err := route.Continue(); err != nil {
-				slog.Debug("failed to continue routed request", "url", request.URL(), "error", err)
-			}
-			return
-		}
-		if buffer != nil {
-			buffer.markBlocked(request)
-		}
-		if err := route.Abort("blockedbyclient"); err != nil {
-			if buffer != nil {
-				buffer.takeBlocked(request)
-			}
-			slog.Debug("failed to abort blocked request", "url", request.URL(), "error", err)
-		}
-	})
 }
 
 // Total returns the number of entries ever appended to the buffer. It only

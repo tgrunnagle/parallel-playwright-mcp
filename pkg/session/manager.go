@@ -87,8 +87,9 @@ type SessionOptions struct {
 	TimezoneID string
 	// ExtraHeaders adds HTTP headers to all requests.
 	ExtraHeaders map[string]string
-	// StorageStatePath loads cookies and storage from a saved Playwright storage
-	// state file into the new context. Empty starts a clean context.
+	// StorageStatePath loads cookies, local storage, and IndexedDB from a saved
+	// Playwright storage state file into the new context. Empty starts a clean
+	// context.
 	StorageStatePath string
 	// BlockResources lists resource types (see BlockableResourceTypes) whose
 	// requests the session aborts. Empty blocks nothing and adds no route.
