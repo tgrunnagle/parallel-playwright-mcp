@@ -451,6 +451,9 @@ func newNavigationSessionNotFoundError(sessionID string) *mcp.CallToolResult {
 // handleNavigationError classifies navigation errors and returns appropriate error results.
 // Timeout errors get code -32003, other navigation failures get code -32004.
 func handleNavigationError(err error, target string) *mcp.CallToolResult {
+	if result, ok := downloadStartedResult(err, target); ok {
+		return result
+	}
 	if isTimeoutError(err) {
 		slog.Error("navigation timeout", "target", target, "error", err)
 		return mcp.NewToolResultError(errors.FormatErrorForTool(
@@ -459,6 +462,25 @@ func handleNavigationError(err error, target string) *mcp.CallToolResult {
 	slog.Error("navigation failed", "target", target, "error", err)
 	return mcp.NewToolResultError(errors.FormatErrorForTool(
 		errors.WrapNavigationError(target, "", err)))
+}
+
+// downloadStartedMarker is in the error Playwright returns when a navigation
+// starts a download instead of loading a page, as a PDF does in headless
+// Chromium.
+const downloadStartedMarker = "Download is starting"
+
+// downloadStartedReason is the reason given for a navigation that started a
+// download. It names fetch, which reads such URLs.
+const downloadStartedReason = "URL starts a download; use fetch to read it"
+
+// downloadStartedResult returns the [-32004] error pointing to fetch when err
+// is a navigation that started a download, and false otherwise.
+func downloadStartedResult(err error, target string) (*mcp.CallToolResult, bool) {
+	if !strings.Contains(err.Error(), downloadStartedMarker) {
+		return nil, false
+	}
+	slog.Warn("navigation started a download", "target", target)
+	return errorResult(errors.NewNavigationError(target, downloadStartedReason)), true
 }
 
 // isTimeoutError checks if the error is a timeout error based on error message.

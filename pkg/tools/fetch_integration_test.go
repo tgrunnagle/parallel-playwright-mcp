@@ -1,0 +1,454 @@
+//go:build integration
+
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
+)
+
+// startFetchTestServer serves the fixtures fetch reads.
+func startFetchTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/data.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"company":"Example Corp","facts":{"revenue":[100,200]}}`)
+	})
+	mux.HandleFunc("/set-cookie", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "auth", Value: "signed-in", Path: "/"})
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><body>cookie set</body></html>`)
+	})
+	mux.HandleFunc("/echo-cookie", func(w http.ResponseWriter, r *http.Request) {
+		// A Set-Cookie here must not reach the session.
+		http.SetCookie(w, &http.Cookie{Name: "from-fetch", Value: "1", Path: "/"})
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprintf(w, "cookie=%s", r.Header.Get("Cookie"))
+	})
+	mux.HandleFunc("/raw/set-cookie", func(w http.ResponseWriter, r *http.Request) {
+		// Written by hand: net/http would quote or strip this value.
+		w.Header().Set("Set-Cookie", `raw={"a":1}, b; Path=/raw`)
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><body>cookie set</body></html>`)
+	})
+	mux.HandleFunc("/raw/echo-cookie", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprintf(w, "cookie=%s", r.Header.Get("Cookie"))
+	})
+	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+
+	twoPage, err := os.ReadFile(filepath.Join("testdata", "two-page.pdf"))
+	if err != nil {
+		t.Fatalf("reading PDF fixture: %v", err)
+	}
+	servePDF := func(path, contentType string, body func() []byte) {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			w.Write(body())
+		})
+	}
+	servePDF("/report.pdf", "application/pdf", func() []byte { return twoPage })
+	servePDF("/download", "application/octet-stream", func() []byte { return twoPage })
+	// Cut inside the header, before any object: pdf.js finds no document.
+	servePDF("/corrupt.pdf", "application/pdf", func() []byte { return twoPage[:12] })
+	servePDF("/scanned.pdf", "application/pdf", func() []byte { return buildTestPDF([]string{"", ""}, 1) })
+	// Ten thousand pages, so extraction outlasts a two-second timeout.
+	long := sync.OnceValue(func() []byte { return buildTestPDF([]string{"Page text"}, 10000) })
+	servePDF("/long.pdf", "application/pdf", long)
+	servePDF("/image.png", "image/png", func() []byte { return []byte("\x89PNG\r\n\x1a\n") })
+
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func TestFetchIntegration(t *testing.T) {
+	pool, mgr := setupPoolAndManager(t)
+	defer pool.Stop(context.Background())
+	ts := startFetchTestServer(t)
+	ctx := context.Background()
+
+	fetch := FetchHandler(mgr, DefaultTimeoutConfig(), nil)
+	call := func(t *testing.T, args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		result, err := fetch(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fetch", Arguments: args}})
+		if err != nil {
+			t.Fatalf("handler returned error: %v", err)
+		}
+		return result
+	}
+
+	createResult, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
+	})
+	if err != nil {
+		t.Fatalf("create handler returned error: %v", err)
+	}
+	if createResult.IsError {
+		skipIfPlaywrightNotInstalled(t, extractErrorFromResult(createResult))
+		t.Fatalf("create failed: %s", extractTextContent(createResult.Content))
+	}
+	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
+	defer mgr.CloseSession(ctx, "", sessionID)
+
+	t.Run("json", func(t *testing.T) {
+		// No sessionId: the fetch runs in a temporary session.
+		result := call(t, map[string]any{"url": ts.URL + "/data.json"})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		texts := resultTexts(result)
+		if len(texts) != 2 {
+			t.Fatalf("want content and source block, got %q", texts)
+		}
+		want := "{\n  \"company\": \"Example Corp\",\n  \"facts\": {\n    \"revenue\": [\n      100,\n      200\n    ]\n  }\n}"
+		if texts[0] != want {
+			t.Errorf("content = %q, want %q", texts[0], want)
+		}
+		var src sourceBlock
+		if err := json.Unmarshal([]byte(texts[1]), &src); err != nil {
+			t.Fatalf("source block is not JSON: %v", err)
+		}
+		if src.ContentType != "application/json" || src.HTTPStatus == nil || *src.HTTPStatus != 200 {
+			t.Errorf("unexpected source block: %s", texts[1])
+		}
+		if sessions := mgr.ListSessions(""); len(sessions) != 1 {
+			t.Errorf("temporary session left open: %d sessions", len(sessions))
+		}
+	})
+
+	t.Run("cookie values sent as the browser sends them", func(t *testing.T) {
+		navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
+		read := func(url string) string {
+			t.Helper()
+			nav, err := navigate(ctx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{"sessionId": sessionID, "url": url}},
+			})
+			if err != nil || nav.IsError {
+				t.Fatalf("navigate to %s failed: %v %s", url, err, extractTextContent(nav.Content))
+			}
+			sess, _ := mgr.GetSession("", sessionID)
+			text, err := sess.ActivePage().InnerText("body")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return text
+		}
+		read(ts.URL + "/raw/set-cookie")
+		browserSent := read(ts.URL + "/raw/echo-cookie")
+
+		result := call(t, map[string]any{"url": ts.URL + "/raw/echo-cookie", "sessionId": sessionID})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if got := resultTexts(result)[0]; got != browserSent || !strings.Contains(got, `raw={"a":1}, b`) {
+			t.Errorf("fetch sent %q, browser sent %q", got, browserSent)
+		}
+	})
+
+	t.Run("session cookies", func(t *testing.T) {
+		nav, err := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{"sessionId": sessionID, "url": ts.URL + "/set-cookie"}},
+		})
+		if err != nil || nav.IsError {
+			t.Fatalf("navigate failed: %v %s", err, extractTextContent(nav.Content))
+		}
+
+		result := call(t, map[string]any{"url": ts.URL + "/echo-cookie", "sessionId": sessionID})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if got := resultTexts(result)[0]; got != "cookie=auth=signed-in" {
+			t.Errorf("content = %q, want the session's cookie", got)
+		}
+
+		// The response's Set-Cookie was not written back to the session.
+		sess, _ := mgr.GetSession("", sessionID)
+		cookies, err := sess.Context.Cookies(ts.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cookies {
+			if c.Name == "from-fetch" {
+				t.Error("fetch wrote a response cookie back to the session")
+			}
+		}
+
+		// A temporary session starts without the cookie.
+		result = call(t, map[string]any{"url": ts.URL + "/echo-cookie"})
+		if got := resultTexts(result)[0]; got != "cookie=" {
+			t.Errorf("temporary session content = %q, want no cookie", got)
+		}
+	})
+
+	t.Run("http error", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/missing", "sessionId": sessionID})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "404") {
+			t.Fatalf("want [-32004] naming 404, got %q", text)
+		}
+	})
+
+	t.Run("pdf", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/report.pdf", "sessionId": sessionID})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		texts := resultTexts(result)
+		want := "--- page 1 of 2 ---\nQuarterly Results\nRevenue grew 12% to $4.2 billion.\n\n--- page 2 of 2 ---\nOutlook\nGuidance for the full year is unchanged."
+		if texts[0] != want {
+			t.Errorf("content = %q, want %q", texts[0], want)
+		}
+		var src sourceBlock
+		if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil || src.ContentType != "application/pdf" {
+			t.Errorf("unexpected source block %q: %v", texts[len(texts)-1], err)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
+	t.Run("pdf text truncated at the limit", func(t *testing.T) {
+		twoPage, err := os.ReadFile(filepath.Join("testdata", "two-page.pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess, ok := mgr.GetSession("", sessionID)
+		if !ok {
+			t.Fatal("session is gone")
+		}
+		extract := func(t *testing.T, maxBytes int) string {
+			t.Helper()
+			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			text, err := extractPDFText(callCtx, sess.Context, twoPage, maxBytes)
+			if err != nil {
+				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
+			}
+			return text
+		}
+		const page1 = "--- page 1 of 2 ---\nQuarterly Results\nRevenue grew 12% to $4.2 billion."
+		const full = page1 + "\n\n--- page 2 of 2 ---\nOutlook\nGuidance for the full year is unchanged."
+
+		// The smallest limit that reaches page 2's marker: page 1's text and
+		// both markers. One byte less stops between the pages.
+		lo, hi := 1, 1<<10
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if strings.Contains(extract(t, mid), "--- page 2 of 2 ---") {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		page2Marker := lo
+
+		for _, tc := range []struct {
+			name     string
+			maxBytes int
+			want     string
+			// prefix, when set, replaces want with a prefix check.
+			prefix string
+		}{
+			{name: "within the limit", maxBytes: 1 << 20, want: full},
+			{name: "before page 1", maxBytes: 10, want: "[text truncated before page 1 of 2: the extracted text reached the 10-byte limit, so later pages were not read]"},
+			{name: "in page 1", maxBytes: 40, prefix: "--- page 1 of 2 ---\nQuarterly", want: "\n\n[text truncated in page 1 of 2: the extracted text reached the 40-byte limit, so later pages were not read]"},
+			{name: "between pages", maxBytes: page2Marker - 1, want: page1 + "\n\n" + pdfTruncatedNotice(2, 2, false, page2Marker-1)},
+			{name: "in page 2", maxBytes: page2Marker + 10, prefix: page1 + "\n\n--- page 2 of 2 ---\nOutlook", want: "\n\n" + pdfTruncatedNotice(2, 2, true, page2Marker+10)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				text := extract(t, tc.maxBytes)
+				if tc.prefix == "" {
+					if text != tc.want {
+						t.Errorf("text = %q, want %q", text, tc.want)
+					}
+					return
+				}
+				if !strings.HasPrefix(text, tc.prefix) || !strings.HasSuffix(text, tc.want) {
+					t.Errorf("text = %q, want prefix %q and suffix %q", text, tc.prefix, tc.want)
+				}
+				if n := len(text) - len(tc.want); n > tc.maxBytes {
+					t.Errorf("%d bytes before the notice, want at most %d", n, tc.maxBytes)
+				}
+			})
+		}
+		if !strings.Contains(pdfTruncatedNotice(2, 2, false, page2Marker-1), "before page 2 of 2") {
+			t.Error("between-pages notice does not say before page 2")
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
+	t.Run("pdf non-ASCII text truncated at the limit", func(t *testing.T) {
+		sess, ok := mgr.GetSession("", sessionID)
+		if !ok {
+			t.Fatal("session is gone")
+		}
+		extract := func(t *testing.T, data []byte, maxBytes int) string {
+			t.Helper()
+			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			text, err := extractPDFText(callCtx, sess.Context, data, maxBytes)
+			if err != nil {
+				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
+			}
+			return text
+		}
+		// Two-, three- and four-byte characters, and a control character,
+		// which costs 6, the length of its escape.
+		const body = "Café 東京 😀😀 naïve\x07end"
+		const marker = "--- page 1 of 1 ---\n"
+		data := unicodeTestPDF(body)
+		full := extract(t, data, 1<<20)
+		if full != marker+body {
+			t.Fatalf("text = %q, want %q", full, marker+body)
+		}
+
+		// Every limit from just past the marker's budget (22: the marker and
+		// the blank line before it) to the whole text, so the cut falls on
+		// each character, including inside each surrogate pair.
+		for maxBytes := 23; maxBytes < len(marker)+len(body)+5; maxBytes++ {
+			text := extract(t, data, maxBytes)
+			if text == full {
+				continue
+			}
+			notice := "\n\n" + pdfTruncatedNotice(1, 1, true, maxBytes)
+			cut, found := strings.CutSuffix(text, notice)
+			if !found {
+				t.Errorf("maxBytes %d: text = %q, want it to end with %q", maxBytes, text, notice)
+				continue
+			}
+			if !utf8.ValidString(cut) || !strings.HasPrefix(full, cut) {
+				t.Errorf("maxBytes %d: text before the notice %q is not a prefix of %q", maxBytes, cut, full)
+			}
+			if len(cut) > maxBytes {
+				t.Errorf("maxBytes %d: %d bytes before the notice", maxBytes, len(cut))
+			}
+		}
+
+		// An Identity /ToUnicode turns each code into the code unit of the
+		// same value, so this page's text is a run of lone low surrogates.
+		lone := make([]uint16, 1000)
+		for i := range lone {
+			lone[i] = 0xdc00
+		}
+		const loneMax = 100
+		text := extract(t, buildType0TestPDF(lone, "/Identity-H"), loneMax)
+		notice := "\n\n" + pdfTruncatedNotice(1, 1, true, loneMax)
+		if cut, found := strings.CutSuffix(text, notice); !found || len(cut) > loneMax {
+			t.Errorf("lone surrogates: %d bytes, want at most %d before %q", len(text), loneMax, notice)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
+	t.Run("pdf in temporary session", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/report.pdf"})
+		if result.IsError || !strings.Contains(resultTexts(result)[0], "--- page 2 of 2 ---") {
+			t.Fatalf("unexpected result: %s", extractTextContent(result.Content))
+		}
+	})
+
+	t.Run("pdf in other engines", func(t *testing.T) {
+		for _, browserType := range []string{"firefox", "webkit"} {
+			t.Run(browserType, func(t *testing.T) {
+				created, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)(ctx, mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{"browserType": browserType}},
+				})
+				if err != nil {
+					t.Fatalf("create handler returned error: %v", err)
+				}
+				if created.IsError {
+					// Only a missing browser is a skip; any other failure fails.
+					skipIfPlaywrightNotInstalled(t, extractErrorFromResult(created))
+					t.Fatalf("%s session failed: %s", browserType, extractTextContent(created.Content))
+				}
+				id := strings.TrimPrefix(extractTextContent(created.Content), "Created session: ")
+				defer mgr.CloseSession(ctx, "", id)
+
+				result := call(t, map[string]any{"url": ts.URL + "/report.pdf", "sessionId": id})
+				if result.IsError {
+					t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+				}
+				if text := resultTexts(result)[0]; !strings.Contains(text, "--- page 2 of 2 ---\nOutlook") {
+					t.Errorf("content = %q, want both pages' text", text)
+				}
+			})
+		}
+	})
+
+	t.Run("pdf sniffed", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/download", "sessionId": sessionID})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if text := resultTexts(result)[0]; !strings.HasPrefix(text, "--- page 1 of 2 ---\nQuarterly Results") {
+			t.Errorf("content = %q, want the PDF's text", text)
+		}
+	})
+
+	t.Run("scanned pdf", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/scanned.pdf", "sessionId": sessionID})
+		want := "--- page 1 of 2 ---\n\n--- page 2 of 2 ---\n\n" + noTextLayerNotice
+		if got := resultTexts(result)[0]; got != want {
+			t.Errorf("content = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("corrupt pdf", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/corrupt.pdf", "sessionId": sessionID})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "PDF could not be parsed") {
+			t.Fatalf("want [-32603] naming the parse error, got %q", text)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+
+		// The session still serves the next call.
+		next := call(t, map[string]any{"url": ts.URL + "/report.pdf", "sessionId": sessionID})
+		if next.IsError {
+			t.Fatalf("next call failed: %s", extractTextContent(next.Content))
+		}
+	})
+
+	t.Run("pdf timeout", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/long.pdf", "sessionId": sessionID, "timeout": float64(2000)})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Fatalf("want [-32003], got %q", text)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
+	t.Run("unsupported type", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/image.png", "sessionId": sessionID})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "image/png") {
+			t.Fatalf("want [-32004] naming image/png, got %q", text)
+		}
+	})
+}
+
+// assertExtractionPageClosed checks that the session's context holds only the
+// session's own page, so no PDF extraction page was left open.
+func assertExtractionPageClosed(t *testing.T, mgr session.BrowserSessionManager, sessionID string) {
+	t.Helper()
+	sess, ok := mgr.GetSession("", sessionID)
+	if !ok {
+		t.Fatal("session is gone")
+	}
+	if n := len(sess.Context.Pages()); n != 1 {
+		t.Errorf("context has %d pages, want only the session's page", n)
+	}
+}

@@ -1135,6 +1135,15 @@ func TestNavigateToolIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("pdf points to fetch", func(t *testing.T) {
+		ts := startFetchTestServer(t)
+		result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + "/report.pdf"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "use fetch to read it") {
+			t.Fatalf("want [-32004] naming fetch, got %q", text)
+		}
+	})
+
 	t.Run("returns error for invalid session", func(t *testing.T) {
 		req := mcp.CallToolRequest{
 			Params: mcp.CallToolParams{
@@ -4967,6 +4976,13 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 		}
 		if strings.Contains(text, "/redirect-to-missing") {
 			t.Errorf("error = %q names the original URL, want only the redirect target", text)
+		}
+	})
+
+	t.Run("pdf points to fetch", func(t *testing.T) {
+		text := refused(t, startFetchTestServer(t).URL+"/report.pdf")
+		if !strings.Contains(text, "use fetch to read it") {
+			t.Errorf("error = %q, want it to name fetch", text)
 		}
 	})
 

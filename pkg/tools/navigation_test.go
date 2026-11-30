@@ -1311,6 +1311,13 @@ func TestHandleNavigationError(t *testing.T) {
 			expectCode:  "[-32004]",
 			expectInMsg: "Navigation failed",
 		},
+		{
+			name:        "download started",
+			err:         errors.New("playwright: Download is starting\nCall log:\n  - navigating to \"https://example.com/report.pdf\""),
+			target:      "https://example.com/report.pdf",
+			expectCode:  "[-32004]",
+			expectInMsg: "URL starts a download; use fetch to read it",
+		},
 	}
 
 	for _, tt := range tests {

@@ -40,6 +40,7 @@ var AllToolNames = []string{
 	"get_accessibility_tree",
 	"navigate_and_extract_text",
 	"get_links",
+	"fetch",
 }
 
 // Registry returns every MCP tool the server offers, each paired with its
@@ -64,6 +65,7 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: GetAccessibilityTreeTool(), Handler: GetAccessibilityTreeHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: NavigateAndExtractTextTool(), Handler: NavigateAndExtractTextHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: GetLinksTool(), Handler: GetLinksHandler(mgr, timeoutConfig, responseConfig)},
+		{Tool: FetchTool(), Handler: FetchHandler(mgr, timeoutConfig, responseConfig)},
 
 		// Navigation
 		{Tool: NavigateTool(), Handler: NavigateHandler(mgr, timeoutConfig, responseConfig)},
