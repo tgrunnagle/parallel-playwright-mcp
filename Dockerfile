@@ -1,5 +1,11 @@
 # Build stage - compile Go binary and Playwright CLI
-FROM golang:1.25-bookworm AS builder
+# Runs on the build machine's own platform and cross-compiles for the target,
+# so a multi-arch build (linux/amd64 + linux/arm64) only emulates the runtime
+# stage, not the Go compiler.
+FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /build
 
@@ -7,7 +13,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN go build -o playwright-mcp-server ./cmd/server && \
+RUN export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH && \
+    go build -o playwright-mcp-server ./cmd/server && \
     go build -o playwright-cli github.com/mxschmitt/playwright-go/cmd/playwright
 
 # Runtime stage - minimal image with Playwright browsers

@@ -14,6 +14,9 @@ PR_SUMMARY.md
 *.so
 *.dylib
 
+# Build output (`task build`); on macOS/Linux the binary has no .exe suffix
+bin/
+
 # Test binary, built with `go test -c`
 *.test
 
