@@ -86,7 +86,7 @@ Two limits cap how many sessions are open at once:
 | `go_forward` | Go forward in browser history |
 | `reload` | Reload the current page |
 
-A URL the browser downloads instead of rendering, such as a PDF, makes `navigate` and `navigate_and_extract_text` return `[-32004]` with the reason `URL starts a download; use fetch to read it`.
+A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `navigate_and_extract_text`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`.
 
 ### Interaction
 
@@ -210,4 +210,4 @@ See [config.yaml](config.yaml) for the full configuration reference.
 
 ## Third-party notices
 
-`fetch` extracts PDF text with [pdf.js](https://github.com/mozilla/pdf.js) (Mozilla Foundation, Apache License 2.0). Its legacy build and character maps are embedded in the server binary from [pkg/tools/assets/pdfjs/](pkg/tools/assets/pdfjs/), which holds the licence (`LICENSE`) and the vendored version (`VERSION`). To update it, replace `pdf.min.mjs`, `pdf.worker.min.mjs`, `cmaps/`, and `LICENSE` with the files of the same names from the `legacy/build/` and root directories of the `pdfjs-dist` npm package, and update `VERSION`.
+`fetch` extracts PDF text with [pdf.js](https://github.com/mozilla/pdf.js) (Mozilla Foundation, Apache License 2.0). Its legacy build and character maps are embedded in the server binary from [pkg/tools/assets/pdfjs/](pkg/tools/assets/pdfjs/), which holds the licence (`LICENSE`) and the vendored version (`VERSION`). To update it, replace `pdf.min.mjs`, `pdf.worker.min.mjs`, `cmaps/`, and `LICENSE` with the files of the same names from the `legacy/build/` and root directories of the `pdfjs-dist` npm package, and update `VERSION`. Because the files are embedded rather than imported, govulncheck and Dependabot do not see them: check `VERSION` by hand against the [pdf.js security advisories](https://github.com/mozilla/pdf.js/security/advisories) when updating dependencies.

@@ -134,32 +134,15 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 		return "", fmt.Errorf("could not load the PDF extraction page: %w", err)
 	}
 
-	// page.Evaluate takes no timeout, so it runs in a goroutine bounded by ctx.
-	// On cancellation the deferred Close ends the evaluation.
-	type evalResult struct {
-		value any
-		err   error
-	}
-	ch := make(chan evalResult, 1)
-	go func() {
-		v, err := page.Evaluate(pdfExtractJS, map[string]any{"origin": pdfOrigin, "documentPath": pdfDocumentPath, "maxChars": maxChars})
-		ch <- evalResult{v, err}
-	}()
-
-	var result any
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			if ctx.Err() != nil {
-				return "", errors.WrapTimeoutError("PDF extraction", 0, ctx.Err())
-			}
-			slog.Error("PDF could not be parsed", "tool", "fetch", "error", r.err)
-			return "", fmt.Errorf("PDF could not be parsed: %s", pdfErrorMessage(r.err))
+	// When ctx ends first, the deferred Close ends the evaluation.
+	result, err := evaluateWithContext(ctx, page, pdfExtractJS, map[string]any{"origin": pdfOrigin, "documentPath": pdfDocumentPath, "maxChars": maxChars})
+	if err != nil {
+		if ctx.Err() != nil {
+			slog.Error("PDF extraction timed out", "tool", "fetch", "error", ctx.Err())
+			return "", errors.WrapTimeoutError("PDF extraction", 0, ctx.Err())
 		}
-		result = r.value
-	case <-ctx.Done():
-		slog.Error("PDF extraction timed out", "tool", "fetch", "error", ctx.Err())
-		return "", errors.WrapTimeoutError("PDF extraction", 0, ctx.Err())
+		slog.Error("PDF could not be parsed", "tool", "fetch", "error", err)
+		return "", fmt.Errorf("PDF could not be parsed: %s", pdfErrorMessage(err))
 	}
 
 	obj, ok := result.(map[string]any)

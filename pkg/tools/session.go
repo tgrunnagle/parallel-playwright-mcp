@@ -290,3 +290,29 @@ func formatSessionList(sessions []*session.SessionInfo) (string, error) {
 
 	return string(jsonBytes), nil
 }
+
+// createTemporarySession creates the headless temporary session a tool runs
+// in when it is called without a sessionId, and returns it with the function
+// that closes it. The close runs without ctx's deadline, which may have passed
+// by then. When the session cannot be created it returns the error result
+// instead: the session-limit error, or [-32603].
+func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManager, mcpSessionID, tool string, browserType browser.BrowserType) (*session.BrowserSession, func(), *mcp.CallToolResult) {
+	slog.Debug("creating temporary session", "tool", tool, "browserType", browserType)
+	sess, err := mgr.CreateSession(ctx, mcpSessionID, session.SessionOptions{
+		BrowserType: browserType,
+		Headless:    true,
+		Temporary:   true,
+	})
+	if err != nil {
+		if result, ok := sessionLimitResult(err); ok {
+			slog.Warn("session limit reached", "tool", tool, "mcpSessionID", mcpSessionID, "error", err)
+			return nil, nil, result
+		}
+		slog.Error("failed to create temporary session", "tool", tool, "error", err)
+		return nil, nil, internalErrorResult("Failed to create temporary session: %v", err)
+	}
+	release := func() {
+		_ = mgr.CloseSession(context.WithoutCancel(ctx), mcpSessionID, sess.ID)
+	}
+	return sess, release, nil
+}

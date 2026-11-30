@@ -357,7 +357,7 @@ type BrowserStats struct {
 
 ## 5. Tool Definitions
 
-> **Note:** All tools except `session_create` and `session_list` require `sessionId` parameter.
+> **Note:** All tools except `session_create`, `session_list`, `navigate_and_extract_text`, and `fetch` require the `sessionId` parameter. `navigate_and_extract_text` and `fetch` take it optionally and otherwise run in a temporary session.
 
 Every tool takes an optional `timeout` in milliseconds. Its default is the server's timeout for the tool's category (`session.timeout` in config): navigation (30000) for `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `fetch` (download and PDF extraction together); element (5000) for the interaction tools, `extract_text`, `get_html`, and `query_selector`; script (30000) for `evaluate`; and default (30000) for the rest. Each tool's `timeout` description names its category.
 
@@ -395,7 +395,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `go_forward` | Go forward in history | `sessionId`*, `includeSnapshot`, `timeout` |
 | `reload` | Reload current page | `sessionId`*, `waitUntil`, `includeSnapshot`, `timeout` |
 
-A navigation that starts a download instead of loading a page (Playwright's `Download is starting` error, as for a PDF in headless Chromium) returns `[-32004]` with the reason `URL starts a download; use fetch to read it`, from `handleNavigationError` and from `navigate_and_extract_text`'s navigation, so the agent knows to read the URL with `fetch`.
+A navigation that starts a download instead of loading a page (Playwright's `Download is starting` error, as for a PDF in headless Chromium) returns `[-32004]` with the reason `URL starts a download; use fetch to read it`, from every navigation tool: `navigate`, `go_back`, `go_forward`, `reload`, and `get_links` through `handleNavigationError`, and `navigate_and_extract_text`'s own navigation, so the agent knows to read the URL with `fetch`.
 
 ### 5.3 Interaction Tools
 

@@ -258,8 +258,13 @@ func TestFetchIntegration(t *testing.T) {
 				created, err := SessionCreateHandler(mgr, DefaultTimeoutConfig())(ctx, mcp.CallToolRequest{
 					Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{"browserType": browserType}},
 				})
-				if err != nil || created.IsError {
-					t.Skipf("%s session unavailable: %v %s", browserType, err, extractTextContent(created.Content))
+				if err != nil {
+					t.Fatalf("create handler returned error: %v", err)
+				}
+				if created.IsError {
+					// Only a missing browser is a skip; any other failure fails.
+					skipIfPlaywrightNotInstalled(t, extractErrorFromResult(created))
+					t.Fatalf("%s session failed: %s", browserType, extractTextContent(created.Content))
 				}
 				id := strings.TrimPrefix(extractTextContent(created.Content), "Created session: ")
 				defer mgr.CloseSession(ctx, "", id)

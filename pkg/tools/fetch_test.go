@@ -78,10 +78,8 @@ func resultTexts(result *mcp.CallToolResult) []string {
 }
 
 func TestFetchHandler(t *testing.T) {
-	var requests atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/data.json", func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		fmt.Fprint(w, `{"a":1,"b":[true,null]}`)
 	})

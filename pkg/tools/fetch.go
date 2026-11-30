@@ -87,7 +87,7 @@ func FetchTool() mcp.Tool {
 		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+fetchMaxTextDescription+"s with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset). "+
 			"With sessionId the request carries that session's cookies, user agent, and extra headers, and the response's Set-Cookie headers are not saved to the session; without it the request is made from a temporary session that starts without cookies. "+
 			"Use it for PDFs, JSON APIs, and other documents a browser downloads instead of rendering; use navigate and extract_text to read a rendered web page. "+
-			"A status of 400 or above, a body over "+fetchMaxBodyDescription+", or an unsupported binary type returns a [-32004] error, and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
+			"Ports Chromium refuses are refused too and up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked, with a refused URL or redirect returning [-32602]; a status of 400 or above, a body over "+fetchMaxBodyDescription+", or an unsupported binary type returns a [-32004] error, and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
 		mcp.WithString("url",
 			mcp.Required(),
 			mcp.Description("http or https URL to download"),
@@ -185,21 +185,7 @@ func fetchSession(ctx context.Context, mgr session.BrowserSessionManager, mcpSes
 		return sess, func() {}, nil
 	}
 
-	sess, err := mgr.CreateSession(ctx, mcpSessionID, session.SessionOptions{
-		BrowserType: browser.BrowserChromium,
-		Headless:    true,
-		Temporary:   true,
-	})
-	if err != nil {
-		if result, ok := sessionLimitResult(err); ok {
-			slog.Warn("session limit reached", "tool", "fetch", "mcpSessionID", mcpSessionID, "error", err)
-			return nil, nil, result
-		}
-		slog.Error("failed to create temporary session", "tool", "fetch", "error", err)
-		return nil, nil, internalErrorResult("Failed to create temporary session: %v", err)
-	}
-	// The call's context may have expired by the time the session is closed.
-	return sess, func() { _ = mgr.CloseSession(context.WithoutCancel(ctx), mcpSessionID, sess.ID) }, nil
+	return createTemporarySession(ctx, mgr, mcpSessionID, "fetch", browser.BrowserChromium)
 }
 
 // parseFetchURL parses rawURL and checks it against checkFetchURL.
@@ -336,36 +322,26 @@ const sessionUserAgentTimeout = 2 * time.Second
 const sessionUserAgentJS = `() => navigator.userAgent`
 
 // sessionUserAgent returns the user agent sess's browser sends, read from its
-// active page, so a fetch looks like the session's own requests. When it
-// cannot be read within sessionUserAgentTimeout it returns the empty string
-// and the request goes out with Go's default user agent.
+// active page, so a fetch looks like the session's own requests. The read is
+// bounded by sessionUserAgentTimeout as well as ctx. When it fails or times
+// out it returns the empty string, logged at Warn, and the request goes out
+// with Go's default user agent.
 func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) string {
 	page := sess.ActivePage()
 	if page == nil {
 		return ""
 	}
-	// page.Evaluate takes no timeout, so it runs in a goroutine bounded by ctx,
-	// as in detectSuspectedBlock.
-	ch := make(chan string, 1)
-	go func() {
-		v, err := page.Evaluate(sessionUserAgentJS)
-		if err != nil {
-			slog.Debug("could not read session user agent", "tool", "fetch", "error", err)
+	uaCtx, cancel := context.WithTimeout(ctx, sessionUserAgentTimeout)
+	defer cancel()
+	v, err := evaluateWithContext(uaCtx, page, sessionUserAgentJS)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("could not read session user agent; fetching with Go's default user agent", "tool", "fetch", "sessionID", sess.ID, "error", err)
 		}
-		ua, _ := v.(string)
-		ch <- ua
-	}()
-	timer := time.NewTimer(sessionUserAgentTimeout)
-	defer timer.Stop()
-	select {
-	case ua := <-ch:
-		return ua
-	case <-timer.C:
-		slog.Debug("reading session user agent timed out", "tool", "fetch")
-		return ""
-	case <-ctx.Done():
 		return ""
 	}
+	ua, _ := v.(string)
+	return ua
 }
 
 // fetchRequest is one fetch: the URL, and what the session adds to the request.
