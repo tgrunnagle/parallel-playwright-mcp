@@ -48,6 +48,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"get_accessibility_tree":    GetAccessibilityTreeHandler(mgr, tc, rc),
 		"get_links":                 GetLinksHandler(mgr, tc, rc),
 		"navigate_and_extract_text": NavigateAndExtractTextHandler(mgr, tc, rc),
+		"fetch":                     FetchHandler(mgr, tc, rc),
 	}
 }
 
@@ -89,6 +90,9 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"navigate_and_extract_text", map[string]any{}},
 		{"navigate_and_extract_text", map[string]any{"url": "https://example.com", "browserType": "netscape"}},
 		{"session_create", map[string]any{"browserType": "netscape"}},
+		{"fetch", map[string]any{}},
+		{"fetch", map[string]any{"url": "file:///etc/hosts"}},
+		{"fetch", map[string]any{"url": "https://example.com", "sessionId": "sess-unknown"}},
 		{"extract_text", map[string]any{"sessionId": sid, "offset": float64(-1)}},
 		{"click", map[string]any{"sessionId": sid, "selector": "#b", "ref": "e1"}},
 		{"fill", map[string]any{"sessionId": sid, "ref": "css=div", "value": "x"}},

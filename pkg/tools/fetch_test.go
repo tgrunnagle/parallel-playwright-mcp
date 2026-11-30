@@ -1,0 +1,408 @@
+package tools
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
+)
+
+// fetchMockPage is a page whose only use in fetch is reading the user agent.
+type fetchMockPage struct {
+	playwright.Page
+	userAgent string
+}
+
+func (p *fetchMockPage) Evaluate(expression string, arg ...any) (any, error) {
+	return p.userAgent, nil
+}
+
+// fetchMockManager returns a manager holding one session, sess-fetch, with no
+// browser context and a page reporting userAgent.
+func fetchMockManager(userAgent string, headers map[string]string) *mockSessionManager {
+	sess := &session.BrowserSession{
+		ID:           "sess-fetch",
+		ActiveTabID:  "tab-1",
+		Pages:        map[string]playwright.Page{"tab-1": &fetchMockPage{userAgent: userAgent}},
+		ExtraHeaders: headers,
+	}
+	return &mockSessionManager{
+		getSessionFunc: func(_, id string) (*session.BrowserSession, bool) {
+			if id == sess.ID {
+				return sess, true
+			}
+			return nil, false
+		},
+	}
+}
+
+func callFetch(t *testing.T, mgr session.BrowserSessionManager, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil)
+	result, err := handler(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
+	})
+	if err != nil {
+		t.Fatalf("handler returned error: %v", err)
+	}
+	return result
+}
+
+func resultTexts(result *mcp.CallToolResult) []string {
+	var out []string
+	for _, c := range result.Content {
+		if tc, ok := c.(mcp.TextContent); ok {
+			out = append(out, tc.Text)
+		}
+	}
+	return out
+}
+
+func TestFetchHandler(t *testing.T) {
+	var requests atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/data.json", func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		fmt.Fprint(w, `{"a":1,"b":[true,null]}`)
+	})
+	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprintf(w, "ua=%s x=%s", r.UserAgent(), r.Header.Get("X-Test"))
+	})
+	mux.HandleFunc("/to-6000", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:6000/x", http.StatusFound)
+	})
+	mux.HandleFunc("/to-file", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "file:///etc/hosts", http.StatusFound)
+	})
+	mux.HandleFunc("/loop", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/loop", http.StatusFound)
+	})
+	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/image.png", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write([]byte("\x89PNG\r\n\x1a\n"))
+	})
+	mux.HandleFunc("/empty", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	mgr := fetchMockManager("TestAgent/1.0", map[string]string{"X-Test": "extra"})
+
+	t.Run("scheme rejected", func(t *testing.T) {
+		// A manager with no sessions and no create function: reaching either
+		// would fail the test differently, so [-32602] proves no request.
+		created := false
+		m := &mockSessionManager{createSessionFunc: func(context.Context, string, session.SessionOptions) (*session.BrowserSession, error) {
+			created = true
+			return nil, fmt.Errorf("must not be called")
+		}}
+		result := callFetch(t, m, map[string]any{"url": "file:///etc/hosts"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") {
+			t.Fatalf("want [-32602] error, got %q", text)
+		}
+		if !strings.Contains(text, `"file"`) {
+			t.Errorf("error does not name the scheme: %q", text)
+		}
+		if created {
+			t.Error("a session was created for a refused URL")
+		}
+	})
+
+	t.Run("restricted port", func(t *testing.T) {
+		result := callFetch(t, &mockSessionManager{}, map[string]any{"url": "http://127.0.0.1:6000/"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "port 6000") {
+			t.Fatalf("want [-32602] naming port 6000, got %q", text)
+		}
+	})
+
+	t.Run("restricted port after redirect", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/to-6000", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "port 6000") {
+			t.Fatalf("want [-32602] naming port 6000, got %q", text)
+		}
+	})
+
+	t.Run("scheme rejected after redirect", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/to-file", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") {
+			t.Fatalf("want [-32602], got %q", text)
+		}
+	})
+
+	t.Run("redirect cap", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/loop", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "10 redirects") {
+			t.Fatalf("want [-32004] naming the redirect cap, got %q", text)
+		}
+	})
+
+	t.Run("missing url", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32602]") {
+			t.Fatalf("want [-32602], got %q", text)
+		}
+	})
+
+	t.Run("unknown session", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/data.json", "sessionId": "sess-other"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32001]") {
+			t.Fatalf("want [-32001], got %q", text)
+		}
+	})
+
+	t.Run("json reindented with source block", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/data.json", "sessionId": "sess-fetch"})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		texts := resultTexts(result)
+		if len(texts) != 2 {
+			t.Fatalf("want content and source block, got %d blocks: %q", len(texts), texts)
+		}
+		want := "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null\n  ]\n}"
+		if texts[0] != want {
+			t.Errorf("content = %q, want %q", texts[0], want)
+		}
+		var src map[string]any
+		if err := json.Unmarshal([]byte(texts[1]), &src); err != nil {
+			t.Fatalf("source block is not JSON: %v", err)
+		}
+		if src["contentType"] != "application/json" || src["httpStatus"] != float64(200) || src["url"] != ts.URL+"/data.json" {
+			t.Errorf("unexpected source block: %v", src)
+		}
+		if src["totalChars"] != float64(len(want)) || !strings.HasPrefix(src["contentHash"].(string), "sha256:") {
+			t.Errorf("unexpected totals in source block: %v", src)
+		}
+		if _, err := time.Parse(time.RFC3339, src["fetchedAt"].(string)); err != nil {
+			t.Errorf("fetchedAt is not RFC 3339: %v", err)
+		}
+	})
+
+	t.Run("session user agent and headers", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/echo", "sessionId": "sess-fetch"})
+		if got := resultTexts(result)[0]; got != "ua=TestAgent/1.0 x=extra" {
+			t.Errorf("content = %q", got)
+		}
+	})
+
+	t.Run("paging", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/echo", "sessionId": "sess-fetch", "maxChars": 3, "offset": 3})
+		texts := resultTexts(result)
+		if len(texts) != 3 || texts[0] != "TestAgent/1.0"[0:3] || !strings.Contains(texts[1], "offset=6") {
+			t.Errorf("unexpected paged result: %q", texts)
+		}
+	})
+
+	t.Run("http error", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/missing", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "404") || !strings.Contains(text, ts.URL+"/missing") {
+			t.Fatalf("want [-32004] naming 404 and the URL, got %q", text)
+		}
+	})
+
+	t.Run("unsupported type", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/image.png", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "image/png") {
+			t.Fatalf("want [-32004] naming image/png, got %q", text)
+		}
+	})
+
+	t.Run("empty body", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/empty", "sessionId": "sess-fetch"})
+		if got := resultTexts(result)[0]; got != emptyBodyNotice {
+			t.Errorf("content = %q, want %q", got, emptyBodyNotice)
+		}
+	})
+}
+
+// TestFetchBodyLimit checks that bodies over the limit fail with [-32004]
+// naming it, and that reading them never holds much more than the limit.
+func TestFetchBodyLimit(t *testing.T) {
+	// 1 GB of zeros compresses to about 1 MB.
+	var bomb bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&bomb, gzip.BestCompression)
+	chunk := make([]byte, 1<<20)
+	for range 1024 {
+		zw.Write(chunk)
+	}
+	zw.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/big", func(w http.ResponseWriter, r *http.Request) {
+		// Streamed without a Content-Length, so only the read can catch it.
+		w.Header().Set("Content-Type", "text/plain")
+		line := bytes.Repeat([]byte("x"), 1<<20)
+		for range 25 {
+			if _, err := w.Write(line); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+	})
+	mux.HandleFunc("/big-declared", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", fmt.Sprint(25<<20))
+		w.Write(bytes.Repeat([]byte("x"), 1<<20))
+	})
+	mux.HandleFunc("/bomb", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Write(bomb.Bytes())
+	})
+	mux.HandleFunc("/at-limit", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write(make([]byte, fetchMaxBodyBytes))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	mgr := fetchMockManager("", nil)
+	for _, path := range []string{"/big", "/big-declared", "/bomb"} {
+		t.Run(path, func(t *testing.T) {
+			runtime.GC()
+			var start runtime.MemStats
+			runtime.ReadMemStats(&start)
+
+			var peak atomic.Uint64
+			done := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var m runtime.MemStats
+				for {
+					runtime.ReadMemStats(&m)
+					if m.HeapAlloc > peak.Load() {
+						peak.Store(m.HeapAlloc)
+					}
+					select {
+					case <-done:
+						return
+					case <-time.After(time.Millisecond):
+					}
+				}
+			}()
+
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + path, "sessionId": "sess-fetch"})
+			close(done)
+			wg.Wait()
+
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "20 MB limit") {
+				t.Fatalf("want [-32004] naming the limit, got %q", text)
+			}
+			if growth := int64(peak.Load()) - int64(start.HeapAlloc); growth >= 64<<20 {
+				t.Errorf("heap grew by %d MB during the call, want under 64 MB", growth>>20)
+			}
+		})
+	}
+
+	t.Run("body at the limit is read", func(t *testing.T) {
+		resp, err := doFetch(context.Background(), fetchRequest{url: mustParseURL(t, ts.URL+"/at-limit"), jar: contextCookieJar{}})
+		if err != nil {
+			t.Fatalf("doFetch: %v", err)
+		}
+		if len(resp.body) != fetchMaxBodyBytes {
+			t.Errorf("body is %d bytes, want %d", len(resp.body), fetchMaxBodyBytes)
+		}
+	})
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func TestCheckFetchURL(t *testing.T) {
+	for _, tc := range []struct {
+		url  string
+		want string // substring of the error, or "" for accepted
+	}{
+		{"https://example.com/a.pdf", ""},
+		{"http://example.com:8080/", ""},
+		{"http://example.com:80/", ""},
+		{"ftp://example.com/", `scheme "ftp"`},
+		{"javascript:alert(1)", `scheme "javascript"`},
+		{"data:text/plain,hi", `scheme "data"`},
+		{"http:///path", "no host"},
+		{"http://example.com:25/", "port 25"},
+		{"http://example.com:6667/", "port 6667"},
+		{"https://example.com:10080/", "port 10080"},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			_, err := parseFetchURL(tc.url)
+			if tc.want == "" {
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want one containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestFetchedKind(t *testing.T) {
+	for _, tc := range []struct {
+		mediaType string
+		body      string
+		want      bodyKind
+	}{
+		{"application/json", "{}", kindJSON},
+		{"application/ld+json", "{}", kindJSON},
+		{"text/csv", "a,b", kindText},
+		{"text/html", "<p>", kindText},
+		{"application/xml", "<a/>", kindText},
+		{"application/atom+xml", "<a/>", kindText},
+		{"application/octet-stream", "binary", kindUnsupported},
+		{"", "plain text", kindText},
+		{"", "bin\x00ary", kindUnsupported},
+		{"image/png", "\x89PNG", kindUnsupported},
+	} {
+		t.Run(tc.mediaType+" "+tc.body, func(t *testing.T) {
+			if got := fetchedKind(tc.mediaType, []byte(tc.body)); got != tc.want {
+				t.Errorf("fetchedKind = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestContextCookieJarNilContext(t *testing.T) {
+	jar := contextCookieJar{}
+	if got := jar.Cookies(mustParseURL(t, "https://example.com/")); got != nil {
+		t.Errorf("Cookies = %v, want nil", got)
+	}
+}

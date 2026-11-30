@@ -326,6 +326,7 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 		CreatedAt:       now,
 		LastAccess:      now,
 		Metadata:        make(map[string]any),
+		ExtraHeaders:    opts.ExtraHeaders,
 		networkCleanups: map[string]func(){initialTabID: networkCleanup},
 		temporary:       opts.Temporary,
 	}, nil

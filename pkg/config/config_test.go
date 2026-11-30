@@ -1107,6 +1107,31 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("yaml enables fetch alone", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("enabled_tools: [fetch]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if want := []string{"fetch"}; !reflect.DeepEqual(cfg.EnabledTools, want) {
+			t.Errorf("EnabledTools = %v, want %v", cfg.EnabledTools, want)
+		}
+	})
+
+	t.Run("env enables fetch alone", func(t *testing.T) {
+		t.Setenv("MCP_ENABLED_TOOLS", "fetch")
+		cfg, err := Load("/nonexistent/path/config.yaml")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if want := []string{"fetch"}; !reflect.DeepEqual(cfg.EnabledTools, want) {
+			t.Errorf("EnabledTools = %v, want %v", cfg.EnabledTools, want)
+		}
+	})
+
 	for _, value := range []string{"0", "-5", "abc", "1.5"} {
 		t.Run("invalid MCP_MAX_RESPONSE_CHARS "+value, func(t *testing.T) {
 			t.Setenv("MCP_MAX_RESPONSE_CHARS", value)

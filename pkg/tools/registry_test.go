@@ -62,6 +62,7 @@ func TestToolAnnotations(t *testing.T) {
 		"get_html":                  readOnlyPage,
 		"query_selector":            readOnlyPage,
 		"get_accessibility_tree":    readOnlyPage,
+		"fetch":                     readOnlyPage,
 		"session_create":            {},
 		"navigate":                  pageChange,
 		"go_back":                   pageChange,
