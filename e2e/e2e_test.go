@@ -690,3 +690,49 @@ func TestMCPSessionDeleteClosesBrowserSessions(t *testing.T) {
 		}
 	})
 }
+
+// TestSessionCreateWithUserAgent verifies that a userAgent passed to
+// session_create is what the page sees as navigator.userAgent.
+func TestSessionCreateWithUserAgent(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	const ua = "ResearchBot admin@example.com"
+	sessionID, err := client.CreateSessionWithArgs(ctx, map[string]any{"userAgent": ua})
+	if err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
+	defer client.CloseSession(ctx, sessionID)
+
+	result, err := client.CallTool(ctx, "evaluate", map[string]any{
+		"sessionId":  sessionID,
+		"expression": "navigator.userAgent",
+	})
+	if err != nil {
+		t.Fatalf("evaluate failed: %v", err)
+	}
+	if result.IsError || len(result.Content) == 0 {
+		t.Fatalf("evaluate returned error: %v", result.Content)
+	}
+	var got string
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &got); err != nil {
+		t.Fatalf("evaluate result %q is not a JSON string: %v", result.Content[0].Text, err)
+	}
+	if got != ua {
+		t.Errorf("navigator.userAgent = %q, want %q", got, ua)
+	}
+}

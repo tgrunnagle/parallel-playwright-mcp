@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -49,6 +50,20 @@ func SessionCreateTool() mcp.Tool {
 					"description": "Viewport height in pixels",
 				},
 			}),
+		),
+		mcp.WithString("userAgent",
+			mcp.Description("User-Agent header and navigator.userAgent for this session. Some sites, SEC EDGAR among them, require it to name the requester with contact details. Default: a user agent matching the bundled browser"),
+		),
+		mcp.WithObject("extraHeaders",
+			mcp.Description("Extra HTTP headers, as header name to string value, sent with every request the session makes. "+
+				"They go to every origin a page loads from, third-party hosts included, so never put credentials or tokens here"),
+			mcp.AdditionalProperties(map[string]any{"type": "string"}),
+		),
+		mcp.WithString("locale",
+			mcp.Description("Browser locale, such as en-US; sets navigator.language and the Accept-Language header"),
+		),
+		mcp.WithString("timezoneId",
+			mcp.Description("IANA time zone for the page, such as America/New_York"),
 		),
 	)
 }
@@ -105,6 +120,20 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			}
 		}
 
+		var bad *mcp.CallToolResult
+		if opts.UserAgent, bad = optionalString(args, "userAgent"); bad != nil {
+			return bad, nil
+		}
+		if opts.Locale, bad = optionalString(args, "locale"); bad != nil {
+			return bad, nil
+		}
+		if opts.TimezoneID, bad = optionalString(args, "timezoneId"); bad != nil {
+			return bad, nil
+		}
+		if opts.ExtraHeaders, bad = parseExtraHeaders(args); bad != nil {
+			return bad, nil
+		}
+
 		slog.Debug("creating session", "tool", "session_create", "mcpSessionID", mcpSessionID, "browserType", opts.BrowserType)
 
 		// Create the browser session
@@ -113,6 +142,9 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			if result, ok := sessionLimitResult(err); ok {
 				slog.Warn("session limit reached", "tool", "session_create", "mcpSessionID", mcpSessionID, "error", err)
 				return result, nil
+			}
+			if opts.TimezoneID != "" && isInvalidTimezoneError(err) {
+				return paramErrorResult("timezoneId", fmt.Sprintf("Invalid timezoneId %q: %v", opts.TimezoneID, err)), nil
 			}
 			slog.Error("failed to create session", "tool", "session_create", "mcpSessionID", mcpSessionID, "error", err)
 			return internalErrorResult("Failed to create session: %v", err), nil
@@ -218,6 +250,52 @@ func getMCPSessionID(ctx context.Context) string {
 		return clientSession.SessionID()
 	}
 	return ""
+}
+
+// optionalString returns the string argument name, or "" when it is absent or
+// null. A value of another type is a -32602 error.
+func optionalString(args map[string]any, name string) (string, *mcp.CallToolResult) {
+	v, ok := args[name]
+	if !ok || v == nil {
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", paramErrorResult(name, fmt.Sprintf("%s must be a string", name))
+	}
+	return s, nil
+}
+
+// parseExtraHeaders returns the extraHeaders argument as a header map, or nil
+// when it is absent. A value that is not an object, or a header whose value is
+// not a string, is a -32602 error naming the header.
+func parseExtraHeaders(args map[string]any) (map[string]string, *mcp.CallToolResult) {
+	v, ok := args["extraHeaders"]
+	if !ok || v == nil {
+		return nil, nil
+	}
+	raw, ok := v.(map[string]any)
+	if !ok {
+		return nil, paramErrorResult("extraHeaders", "extraHeaders must be an object of header name to string value")
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	headers := make(map[string]string, len(raw))
+	for name, value := range raw {
+		s, ok := value.(string)
+		if !ok {
+			return nil, paramErrorResult("extraHeaders", fmt.Sprintf("extraHeaders value for %q must be a string", name))
+		}
+		headers[name] = s
+	}
+	return headers, nil
+}
+
+// isInvalidTimezoneError reports whether a session creation error is
+// Playwright rejecting the timezoneId.
+func isInvalidTimezoneError(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "invalid timezone")
 }
 
 // parseViewport extracts width and height from a viewport parameter object.

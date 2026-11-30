@@ -380,11 +380,18 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
-| `session_create` | Create new browser session | `browserType`, `headless`, `viewport` (all optional), `timeout` |
+| `session_create` | Create new browser session | `browserType`, `headless`, `viewport`, `userAgent`, `extraHeaders`, `locale`, `timezoneId` (all optional), `timeout` |
 | `session_close` | Close a browser session | `sessionId`*, `timeout` |
 | `session_list` | List active sessions | `timeout` |
 
 *Required parameter
+
+`session_create` context options:
+
+- `userAgent` sets the `User-Agent` header and `navigator.userAgent`. Without it, the session uses `browser.<type>.userAgent` from config, then the server's default for the browser.
+- `extraHeaders` (header name to string value) is sent with every request, to every origin the page loads from, third-party hosts included, so it must not carry credentials. A non-string value returns `[-32602]` naming the header.
+- `locale` (for example `en-US`) sets `navigator.language` and `Accept-Language`.
+- `timezoneId` (for example `America/New_York`) sets the page's time zone. A zone Playwright rejects returns `[-32602]`.
 
 ### 5.2 Navigation Tools
 

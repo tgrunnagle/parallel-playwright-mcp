@@ -239,6 +239,73 @@ func TestSessionCreateHandler(t *testing.T) {
 			expectError:    true,
 		},
 		{
+			name: "context options",
+			arguments: map[string]any{
+				"userAgent":    "ResearchBot admin@example.com",
+				"extraHeaders": map[string]any{"X-Test": "1"},
+				"locale":       "de-DE",
+				"timezoneId":   "America/New_York",
+			},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.UserAgent != "ResearchBot admin@example.com" {
+					t.Errorf("UserAgent = %q", opts.UserAgent)
+				}
+				if opts.ExtraHeaders["X-Test"] != "1" || len(opts.ExtraHeaders) != 1 {
+					t.Errorf("ExtraHeaders = %v", opts.ExtraHeaders)
+				}
+				if opts.Locale != "de-DE" {
+					t.Errorf("Locale = %q", opts.Locale)
+				}
+				if opts.TimezoneID != "America/New_York" {
+					t.Errorf("TimezoneID = %q", opts.TimezoneID)
+				}
+			},
+		},
+		{
+			name:      "context options absent",
+			arguments: map[string]any{},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.UserAgent != "" || opts.Locale != "" || opts.TimezoneID != "" || opts.ExtraHeaders != nil {
+					t.Errorf("expected no context options, got %+v", opts)
+				}
+			},
+		},
+		{
+			name: "non-string header",
+			arguments: map[string]any{
+				"extraHeaders": map[string]any{"X-Test": float64(1)},
+			},
+			expectedResult: `[-32602] Invalid parameters (parameter: extraHeaders) (reason: extraHeaders value for "X-Test" must be a string)`,
+			expectError:    true,
+		},
+		{
+			name: "extraHeaders not an object",
+			arguments: map[string]any{
+				"extraHeaders": "X-Test: 1",
+			},
+			expectedResult: "[-32602]",
+			expectError:    true,
+		},
+		{
+			name: "non-string userAgent",
+			arguments: map[string]any{
+				"userAgent": float64(5),
+			},
+			expectedResult: "[-32602] Invalid parameters (parameter: userAgent)",
+			expectError:    true,
+		},
+		{
+			name: "invalid timezone from playwright",
+			arguments: map[string]any{
+				"timezoneId": "Not/AZone",
+			},
+			createFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return nil, errors.New("failed to create browser context: browser.newContext: Invalid timezone ID: Not/AZone")
+			},
+			expectedResult: "[-32602] Invalid parameters (parameter: timezoneId)",
+			expectError:    true,
+		},
+		{
 			name:      "manager error",
 			arguments: map[string]any{},
 			createFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
