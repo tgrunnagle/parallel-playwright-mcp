@@ -30,6 +30,8 @@ func waitScrollTestPages(t *testing.T) *httptest.Server {
 	page("/spinner", "Spinner", `<div id="spinner">Loading...</div>
 		<script>setTimeout(() => { document.getElementById('spinner').style.display = 'none'; }, 1000);</script>`)
 	page("/several", "Several", `<h2>Revenue</h2><span>revenue   growth</span><p>Net REVENUE</p>`)
+	// The first match is hidden, as in a collapsed menu; a later one is on screen.
+	page("/hidden-first", "Hidden first", `<nav style="display:none">Revenue menu</nav><p>Total Revenue</p>`)
 	// The feed starts with 30 rows and appends 30 more, up to 90, whenever the
 	// viewport comes within 200px of the bottom.
 	page("/feed", "Feed", `<div id="rows"></div>
@@ -108,6 +110,19 @@ func TestWaitForIntegration(t *testing.T) {
 		}
 		if elapsed < 400*time.Millisecond || elapsed > 2*time.Second {
 			t.Errorf("wait_for timed out after %v, want about 500ms", elapsed)
+		}
+	})
+
+	t.Run("hidden first match", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/hidden-first"})
+		result := h.call("wait_for", map[string]any{"text": "Revenue", "timeout": float64(2000)})
+		if result.IsError {
+			t.Fatalf("wait_for visible with a hidden first match failed: %s", extractTextContent(result.Content))
+		}
+		// hidden waits until no match is visible, so the visible one keeps it waiting.
+		result = h.call("wait_for", map[string]any{"text": "Revenue", "state": "hidden", "timeout": float64(500)})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Errorf("wait_for hidden while a match is visible = %q, want a [-32003] timeout", text)
 		}
 	})
 

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
@@ -31,6 +32,8 @@ type mockLocator struct {
 	elementHandleFunc     func() (playwright.ElementHandle, error)
 	elementHandlesFunc    func() ([]playwright.ElementHandle, error)
 	waitForFunc           func(opts playwright.LocatorWaitForOptions) error
+	filterFunc            func(opts playwright.LocatorFilterOptions)
+	scrollIntoViewFunc    func(opts playwright.LocatorScrollIntoViewIfNeededOptions) error
 }
 
 func (m *mockLocator) Click(opts ...playwright.LocatorClickOptions) error {
@@ -166,10 +169,15 @@ func (m *mockLocator) EvaluateAll(expression string, arg ...interface{}) (interf
 func (m *mockLocator) EvaluateHandle(expression string, arg interface{}, options ...playwright.LocatorEvaluateHandleOptions) (playwright.JSHandle, error) {
 	return nil, nil
 }
-func (m *mockLocator) Filter(options ...playwright.LocatorFilterOptions) playwright.Locator { return m }
-func (m *mockLocator) First() playwright.Locator                                            { return m }
-func (m *mockLocator) Focus(options ...playwright.LocatorFocusOptions) error                { return nil }
-func (m *mockLocator) FrameLocator(selector string) playwright.FrameLocator                 { return nil }
+func (m *mockLocator) Filter(options ...playwright.LocatorFilterOptions) playwright.Locator {
+	if m.filterFunc != nil && len(options) > 0 {
+		m.filterFunc(options[0])
+	}
+	return m
+}
+func (m *mockLocator) First() playwright.Locator                             { return m }
+func (m *mockLocator) Focus(options ...playwright.LocatorFocusOptions) error { return nil }
+func (m *mockLocator) FrameLocator(selector string) playwright.FrameLocator  { return nil }
 func (m *mockLocator) GetAttribute(name string, options ...playwright.LocatorGetAttributeOptions) (string, error) {
 	return "", nil
 }
@@ -233,6 +241,13 @@ func (m *mockLocator) Screenshot(options ...playwright.LocatorScreenshotOptions)
 	return nil, nil
 }
 func (m *mockLocator) ScrollIntoViewIfNeeded(options ...playwright.LocatorScrollIntoViewIfNeededOptions) error {
+	if m.scrollIntoViewFunc != nil {
+		opt := playwright.LocatorScrollIntoViewIfNeededOptions{}
+		if len(options) > 0 {
+			opt = options[0]
+		}
+		return m.scrollIntoViewFunc(opt)
+	}
 	return nil
 }
 func (m *mockLocator) SelectText(options ...playwright.LocatorSelectTextOptions) error { return nil }
@@ -2209,10 +2224,19 @@ func TestHandleInteractionErrorMultipleMatch(t *testing.T) {
 // TestWaitForHandler tests wait_for's validation, the locator it waits on, and
 // its success and timeout results.
 func TestWaitForHandler(t *testing.T) {
-	// newPage returns a page whose locators all wait with waitFor, and records
-	// how the locator was built.
-	newPage := func(waitFor func(playwright.LocatorWaitForOptions) error, built *string) *mockInteractionPage {
-		loc := &mockLocator{waitForFunc: waitFor, countFunc: func() (int, error) { return 1, nil }}
+	// newPage returns a page whose locators all wait with waitFor and count
+	// with count, and records how the locator was built: its source, then
+	// " visible" when it keeps only visible matches.
+	newPage := func(waitFor func(playwright.LocatorWaitForOptions) error, count func() (int, error), built *string) *mockInteractionPage {
+		loc := &mockLocator{
+			waitForFunc: waitFor,
+			countFunc:   count,
+			filterFunc: func(opts playwright.LocatorFilterOptions) {
+				if opts.Visible != nil && *opts.Visible {
+					*built += " visible"
+				}
+			},
+		}
 		return &mockInteractionPage{
 			locatorFunc: func(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
 				*built = "locator:" + selector
@@ -2228,11 +2252,22 @@ func TestWaitForHandler(t *testing.T) {
 		}
 	}
 	ok := func(playwright.LocatorWaitForOptions) error { return nil }
+	// wantState returns a waitFor that fails unless it is given state.
+	wantState := func(state *playwright.WaitForSelectorState) func(playwright.LocatorWaitForOptions) error {
+		return func(opts playwright.LocatorWaitForOptions) error {
+			if opts.State == nil || *opts.State != *state {
+				return fmt.Errorf("state = %v, want %v", opts.State, *state)
+			}
+			return nil
+		}
+	}
 
 	tests := []struct {
 		name      string
 		args      map[string]any
 		waitFor   func(playwright.LocatorWaitForOptions) error
+		count     int  // the ref's match count; 1 when zero and noCount is false
+		noCount   bool // the ref must not be resolved before the wait
 		wantError bool
 		want      []string
 		wantBuilt string
@@ -2249,34 +2284,59 @@ func TestWaitForHandler(t *testing.T) {
 			wantError: true, want: []string{"[-32602]", "state"}},
 		{name: "malformed ref", args: map[string]any{"ref": "css=div"},
 			wantError: true, want: []string{"[-32602]", "ref"}},
-		{name: "text waits on the first match, not exact", args: map[string]any{"text": "Revenue"}, waitFor: ok,
-			want: []string{"Condition met after", `text "Revenue" is visible`, "URL: https://example.com/"}, wantBuilt: "text:Revenue"},
-		{name: "selector with hidden state", args: map[string]any{"selector": "#spinner", "state": "hidden"},
-			waitFor: func(opts playwright.LocatorWaitForOptions) error {
-				if opts.State == nil || *opts.State != *playwright.WaitForSelectorStateHidden {
-					return fmt.Errorf("state = %v, want hidden", opts.State)
-				}
-				return nil
-			},
-			want: []string{"#spinner is hidden"}, wantBuilt: "locator:#spinner"},
+		{name: "text waits on any visible match, not exact", args: map[string]any{"text": "Revenue"},
+			waitFor: wantState(playwright.WaitForSelectorStateVisible),
+			want:    []string{"Condition met after", `text "Revenue" is visible`, "URL: https://example.com/"}, wantBuilt: "text:Revenue visible"},
+		{name: "selector with hidden state waits until no match is visible", args: map[string]any{"selector": "#spinner", "state": "hidden"},
+			waitFor: wantState(playwright.WaitForSelectorStateHidden),
+			want:    []string{"#spinner is hidden"}, wantBuilt: "locator:#spinner visible"},
+		{name: "selector with attached state", args: map[string]any{"selector": "#row", "state": "attached"},
+			waitFor: wantState(playwright.WaitForSelectorStateAttached),
+			want:    []string{"#row is attached"}, wantBuilt: "locator:#row"},
+		{name: "selector with detached state", args: map[string]any{"selector": "#row", "state": "detached"},
+			waitFor: wantState(playwright.WaitForSelectorStateDetached),
+			want:    []string{"#row is detached"}, wantBuilt: "locator:#row"},
 		{name: "ref", args: map[string]any{"ref": "e3"}, waitFor: ok,
-			want: []string{"ref=e3 is visible"}, wantBuilt: "locator:aria-ref=e3"},
+			want: []string{"ref=e3 is visible"}, wantBuilt: "locator:aria-ref=e3 visible"},
+		{name: "ref with attached state", args: map[string]any{"ref": "e3", "state": "attached"},
+			waitFor: wantState(playwright.WaitForSelectorStateAttached),
+			want:    []string{"ref=e3 is attached"}, wantBuilt: "locator:aria-ref=e3"},
+		{name: "stale ref waiting to appear fails at once", args: map[string]any{"ref": "e3"}, waitFor: ok, count: -1,
+			wantError: true, want: []string{"[-32002]", "e3"}, wantBuilt: "locator:aria-ref=e3"},
+		{name: "ref with hidden state is not resolved first", args: map[string]any{"ref": "e3", "state": "hidden"}, noCount: true,
+			waitFor: wantState(playwright.WaitForSelectorStateHidden),
+			want:    []string{"ref=e3 is hidden"}, wantBuilt: "locator:aria-ref=e3 visible"},
+		{name: "ref with detached state is not resolved first", args: map[string]any{"ref": "e3", "state": "detached"}, noCount: true,
+			waitFor: wantState(playwright.WaitForSelectorStateDetached),
+			want:    []string{"ref=e3 is detached"}, wantBuilt: "locator:aria-ref=e3"},
 		{name: "timeout names the condition", args: map[string]any{"text": "Never", "timeout": float64(500)},
 			waitFor: func(playwright.LocatorWaitForOptions) error {
 				return fmt.Errorf("%w: Timeout 500ms exceeded", playwright.ErrTimeout)
 			},
-			wantError: true, want: []string{"[-32003]", `waiting for text "Never" to be visible`, "500ms"}, wantBuilt: "text:Never"},
+			wantError: true, want: []string{"[-32003]", `waiting for text "Never" to be visible`}, wantBuilt: "text:Never visible"},
 		{name: "other failure", args: map[string]any{"selector": "#a"},
 			waitFor: func(playwright.LocatorWaitForOptions) error {
 				return errors.New("Target page, context or browser has been closed")
 			},
-			wantError: true, want: []string{"[-32005]"}, wantBuilt: "locator:#a"},
+			wantError: true, want: []string{"[-32005]"}, wantBuilt: "locator:#a visible"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var built string
-			page := newPage(tt.waitFor, &built)
+			count := func() (int, error) {
+				switch {
+				case tt.noCount:
+					t.Error("the ref was resolved before a wait for it to disappear")
+					return 1, nil
+				case tt.count < 0:
+					return 0, nil
+				case tt.count == 0:
+					return 1, nil
+				}
+				return tt.count, nil
+			}
+			page := newPage(tt.waitFor, count, &built)
 			mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) {
 				return createInteractionSessionWithMockPage(page), true
 			}}
@@ -2304,19 +2364,51 @@ func TestWaitForHandler(t *testing.T) {
 			}
 		})
 	}
+
+	// The timeout error reports the timeout Playwright was given, which an
+	// earlier deadline on the incoming context makes shorter than the argument.
+	t.Run("timeout reports the timeout Playwright used", func(t *testing.T) {
+		var given float64
+		var built string
+		page := newPage(func(opts playwright.LocatorWaitForOptions) error {
+			given = *opts.Timeout
+			return fmt.Errorf("%w: Timeout exceeded", playwright.ErrTimeout)
+		}, nil, &built)
+		mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) {
+			return createInteractionSessionWithMockPage(page), true
+		}}
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		result, err := WaitForHandler(mgr, DefaultTimeoutConfig())(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "wait_for", Arguments: map[string]any{"sessionId": "sess-123", "text": "Never", "timeout": float64(5000)}},
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		text := extractTextContent(result.Content)
+		if given <= 0 || given > 300 {
+			t.Fatalf("Playwright timeout = %v, want at most the context's 300ms", given)
+		}
+		if want := fmt.Sprintf("%dms", int(given)); !strings.Contains(text, want) || strings.Contains(text, "5000ms") {
+			t.Errorf("timeout error %q, want it to report %s", text, want)
+		}
+	})
 }
 
-// TestScrollHandler tests scroll's validation, the scroll it performs, and the
-// position it reports.
+// TestScrollHandler tests scroll's validation, the scroll it performs, the
+// position it reports, and its failures.
 func TestScrollHandler(t *testing.T) {
 	position := map[string]any{"scrollY": 600, "scrollHeight": 3000, "viewportHeight": 600, "atBottom": false, "heightGrew": true}
 
 	tests := []struct {
-		name       string
-		args       map[string]any
-		wantError  bool
-		want       []string
-		wantScroll string // the to argument of the page scroll, or "into view"
+		name           string
+		args           map[string]any
+		failScript     string // a page script that fails
+		scrollIntoView error  // what ScrollIntoViewIfNeeded returns
+		wantError      bool
+		want           []string
+		wantScroll     string // the to argument of the page scroll, or "into view"
+		wantShortWait  bool   // the growth wait is cut below scrollGrowthWait
 	}{
 		{name: "target and to", args: map[string]any{"selector": "#a", "to": "bottom"},
 			wantError: true, want: []string{"[-32602]", "to"}},
@@ -2326,22 +2418,41 @@ func TestScrollHandler(t *testing.T) {
 			wantError: true, want: []string{"[-32602]", "selector, ref"}},
 		{name: "default scrolls down", args: map[string]any{},
 			want: []string{`"scrollY":600`, `"heightGrew":true`}, wantScroll: "down"},
+		{name: "to up", args: map[string]any{"to": "up"}, want: []string{`"scrollY":600`}, wantScroll: "up"},
+		{name: "to top", args: map[string]any{"to": "top"}, want: []string{`"scrollY":600`}, wantScroll: "top"},
 		{name: "to bottom", args: map[string]any{"to": "bottom"},
 			want: []string{`"atBottom":false`}, wantScroll: "bottom"},
 		{name: "selector scrolls into view", args: map[string]any{"selector": "#far"},
 			want: []string{`"viewportHeight":600`}, wantScroll: "into view"},
+		{name: "short deadline cuts the growth wait", args: map[string]any{"timeout": float64(300)},
+			want: []string{`"scrollY":600`}, wantScroll: "down", wantShortWait: true},
+		{name: "height read fails", args: map[string]any{}, failScript: scrollHeightScript,
+			wantError: true, want: []string{"[-32005]", "to=down"}},
+		{name: "page scroll fails", args: map[string]any{"to": "bottom"}, failScript: scrollPageScript,
+			wantError: true, want: []string{"[-32005]", "to=bottom"}},
+		{name: "position read fails", args: map[string]any{}, failScript: scrollSettleScript,
+			wantError: true, want: []string{"[-32005]", "to=down"}, wantScroll: "down"},
+		{name: "scroll into view fails", args: map[string]any{"selector": "#far"},
+			scrollIntoView: errors.New("Element is not attached to the DOM"),
+			wantError:      true, want: []string{"[-32002]", "#far"}, wantScroll: "into view"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var scrolled string
-			loc := &mockLocator{}
+			var wait int64 = -1
+			loc := &mockLocator{scrollIntoViewFunc: func(playwright.LocatorScrollIntoViewIfNeededOptions) error {
+				return tt.scrollIntoView
+			}}
 			page := &mockInteractionPage{
 				locatorFunc: func(string, ...playwright.PageLocatorOptions) playwright.Locator {
 					scrolled = "into view"
 					return loc
 				},
 				evaluateFunc: func(expression string, arg ...any) (any, error) {
+					if expression == tt.failScript {
+						return nil, errors.New("script failed")
+					}
 					switch expression {
 					case scrollHeightScript:
 						return 2400, nil
@@ -2349,9 +2460,11 @@ func TestScrollHandler(t *testing.T) {
 						scrolled = arg[0].(string)
 						return nil, nil
 					case scrollSettleScript:
-						if before := arg[0].(map[string]any)["before"]; before != 2400 {
+						settle := arg[0].(map[string]any)
+						if before := settle["before"]; before != 2400 {
 							return nil, fmt.Errorf("before = %v, want 2400", before)
 						}
+						wait = settle["wait"].(int64)
 						return position, nil
 					}
 					return nil, fmt.Errorf("unexpected script %q", expression)
@@ -2382,11 +2495,19 @@ func TestScrollHandler(t *testing.T) {
 			if scrolled != tt.wantScroll {
 				t.Errorf("scrolled %q, want %q", scrolled, tt.wantScroll)
 			}
-			if !tt.wantError {
-				var got scrollResult
-				if err := json.Unmarshal([]byte(text), &got); err != nil {
-					t.Errorf("result is not scroll JSON: %v", err)
-				}
+			if tt.wantError {
+				return
+			}
+			var got scrollResult
+			if err := json.Unmarshal([]byte(text), &got); err != nil {
+				t.Errorf("result is not scroll JSON: %v", err)
+			}
+			full := scrollGrowthWait.Milliseconds()
+			if tt.wantShortWait && (wait < 0 || wait >= full) {
+				t.Errorf("growth wait = %dms under a 300ms timeout, want under %dms", wait, full)
+			}
+			if !tt.wantShortWait && wait != full {
+				t.Errorf("growth wait = %dms, want %dms", wait, full)
 			}
 		})
 	}
