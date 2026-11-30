@@ -73,13 +73,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Reuse layers from earlier releases and from the PR arm64 build
-          # (image-build.yml), so the emulated browser install is not redone
-          # every time.
-          cache-from: |
-            type=gha,scope=release
-            type=gha,scope=image-arm64
-          cache-to: type=gha,scope=release,mode=max
+          # Reuse arm64 layers from the push-to-main build in image-build.yml,
+          # so the emulated browser install is not redone every time. (Caches
+          # written on a tag or a PR ref can't be read by a later release.)
+          cache-from: type=gha,scope=image-arm64
 
       - name: Sign image with cosign
         env:
