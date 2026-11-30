@@ -12,7 +12,9 @@ browser:
   headless: true           # Run browsers in headless mode (no visible window)
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
 
-  # Browser-specific launch arguments and user agent overrides
+  # Browser-specific launch arguments and user agent overrides. Without a
+  # userAgent here or on session_create, Chromium and Firefox sessions use a
+  # default user agent carrying the launched browser's major version.
   chromium:
     channel: "chromium"  # Use full Chromium (new headless mode) instead of headless_shell
     args: ["--no-sandbox", "--disable-dev-shm-usage"]  # Required for Docker/container environments
@@ -30,6 +32,12 @@ session:
   maxTotal: 50          # Maximum total browser sessions across all connections (temporary sessions included)
   defaultTimeout: 30s   # Default timeout for session operations
   idleTimeout: 15m      # Idle sessions are closed after this long without a tool call
+  # Directory for saved sign-ins (profiles) written by session_save_profile and
+  # loaded by session_create's profile parameter. Empty (the default) disables
+  # profiles. Profile files hold live session cookies, and every MCP connection
+  # can load or overwrite any profile, so use a directory only the server can read.
+  # The server refuses a symlink or a directory group or others can write to.
+  profileDir: ""
 
   # Fine-grained timeout settings (in milliseconds)
   timeout:
@@ -70,6 +78,7 @@ tools:
 #   MCP_TIMEOUT_ELEMENT    - Override session.timeout.element (milliseconds)
 #   MCP_TIMEOUT_SCRIPT     - Override session.timeout.script (milliseconds)
 #   MCP_MAX_RESPONSE_CHARS - Override tools.maxResponseChars (positive integer, default 40000)
+#   MCP_PROFILE_DIR        - Override session.profileDir (directory for saved sign-ins; empty disables profiles)
 #
 # Example: Enable debug logging
 #   MCP_LOG_LEVEL=debug task run

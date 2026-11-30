@@ -87,6 +87,13 @@ type SessionOptions struct {
 	TimezoneID string
 	// ExtraHeaders adds HTTP headers to all requests.
 	ExtraHeaders map[string]string
+	// StorageStatePath loads cookies, local storage, and IndexedDB from a saved
+	// Playwright storage state file into the new context. Empty starts a clean
+	// context.
+	StorageStatePath string
+	// BlockResources lists resource types (see BlockableResourceTypes) whose
+	// requests the session aborts. Empty blocks nothing and adds no route.
+	BlockResources []string
 	// Timeout sets the default timeout for operations in this session.
 	Timeout time.Duration
 	// Temporary marks a session a single tool call opens and closes, such as
@@ -273,12 +280,13 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 	// Translate SessionOptions to ContextOptions
 	// Note: Headless is passed but currently ignored by browser.ContextOptions
 	contextOpts := browser.ContextOptions{
-		Headless:     opts.Headless,
-		Viewport:     opts.Viewport,
-		UserAgent:    opts.UserAgent,
-		Locale:       opts.Locale,
-		TimezoneID:   opts.TimezoneID,
-		ExtraHeaders: opts.ExtraHeaders,
+		Headless:         opts.Headless,
+		Viewport:         opts.Viewport,
+		UserAgent:        opts.UserAgent,
+		Locale:           opts.Locale,
+		TimezoneID:       opts.TimezoneID,
+		ExtraHeaders:     opts.ExtraHeaders,
+		StorageStatePath: opts.StorageStatePath,
 	}
 
 	// Create browser context via pool (may trigger lazy browser launch)
@@ -286,6 +294,17 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 	if err != nil {
 		slog.Error("failed to create browser context for session", "mcpSessionID", mcpSessionID, "browserType", browserType, "error", err)
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
+	}
+
+	// Initialize network log buffer before any route can mark a request in it
+	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
+
+	if len(opts.BlockResources) > 0 {
+		if err := BlockResources(browserContext, opts.BlockResources, networkLogs); err != nil {
+			slog.Error("failed to register resource-blocking route", "sessionID", sessionID, "error", err)
+			_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
+			return nil, fmt.Errorf("failed to block resources: %w", err)
+		}
 	}
 
 	// Create initial page in the context
@@ -303,9 +322,6 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 
 	// Initialize console log buffer
 	consoleLogs := NewConsoleLogBuffer(DefaultConsoleLogBufferSize)
-
-	// Initialize network log buffer
-	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
 
 	// Attach console handler to initial page
 	attachConsoleHandler(page, consoleLogs)

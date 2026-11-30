@@ -69,6 +69,19 @@ func TestBuildStateSummary(t *testing.T) {
 		}
 	})
 
+	t.Run("leaves out requests the session blocked", func(t *testing.T) {
+		page := &mockInteractionPage{}
+		sess := summarySession(page)
+		rec := startAction(sess, page, "navigate", "http://h/", nil, nil, nil)
+		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "http://h/ad.png", Status: 0, Blocked: true})
+		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "http://h/down", Status: 0})
+
+		got := buildStateSummary(rec)
+		if strings.Join(got.FailedRequests, "|") != "GET http://h/down (no response)" {
+			t.Errorf("FailedRequests = %v, want only the unblocked failure", got.FailedRequests)
+		}
+	})
+
 	t.Run("strips query strings from failed request URLs", func(t *testing.T) {
 		page := &mockInteractionPage{}
 		sess := summarySession(page)

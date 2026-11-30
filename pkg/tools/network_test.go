@@ -1073,4 +1073,16 @@ func TestNetworkLogOutputSerialization(t *testing.T) {
 	if decoded.ResourceType != output.ResourceType {
 		t.Errorf("ResourceType = %s, want %s", decoded.ResourceType, output.ResourceType)
 	}
+	if strings.Contains(string(jsonBytes), "blocked") {
+		t.Errorf("unblocked entry JSON %s has a blocked field", jsonBytes)
+	}
+
+	output.Blocked = true
+	jsonBytes, err = json.Marshal(output)
+	if err != nil {
+		t.Fatalf("Failed to marshal networkLogOutput: %v", err)
+	}
+	if !strings.Contains(string(jsonBytes), `"blocked":true`) {
+		t.Errorf("blocked entry JSON %s lacks blocked: true", jsonBytes)
+	}
 }

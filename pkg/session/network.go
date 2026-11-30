@@ -30,6 +30,9 @@ type NetworkLogEntry struct {
 	ResponseSize int64 `json:"responseSize"`
 	// ResourceType is the type of resource (document, script, image, etc.).
 	ResourceType string `json:"resourceType,omitempty"`
+	// Blocked is true when the session's resource-blocking route aborted the
+	// request (see BlockResources).
+	Blocked bool `json:"blocked,omitempty"`
 }
 
 // NetworkLogBuffer is a thread-safe circular buffer for network log entries.
@@ -41,7 +44,14 @@ type NetworkLogBuffer struct {
 	head    int // Index where next entry will be written
 	count   int // Number of valid entries (0 to maxSize)
 	total   int // Entries ever appended; only increases, Clear included
-	mu      sync.RWMutex
+	// blocked holds requests the resource-blocking route aborted whose
+	// requestfailed event has not been logged yet, each with its page.
+	blocked map[playwright.Request]playwright.Page
+	// pages are the pages SetupNetworkLogging logs into this buffer. Only their
+	// requests are marked blocked, since only their requestfailed handlers
+	// consume the marks.
+	pages map[playwright.Page]struct{}
+	mu    sync.RWMutex
 }
 
 // NewNetworkLogBuffer creates a new NetworkLogBuffer with the specified maximum size.
@@ -294,6 +304,7 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 				RequestSize:  requestSize,
 				ResponseSize: 0,
 				ResourceType: resourceType,
+				Blocked:      buffer.takeBlocked(request),
 			}
 
 			buffer.Add(entry)
@@ -301,6 +312,7 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 	}
 
 	// Attach event listeners
+	buffer.watchPage(page)
 	page.On("request", requestHandler)
 	page.On("response", responseHandler)
 	page.On("requestfailed", requestFailedHandler)
@@ -310,5 +322,6 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		page.RemoveListener("request", requestHandler)
 		page.RemoveListener("response", responseHandler)
 		page.RemoveListener("requestfailed", requestFailedHandler)
+		buffer.unwatchPage(page)
 	}
 }

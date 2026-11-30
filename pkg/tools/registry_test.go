@@ -11,7 +11,7 @@ import (
 // without dependencies; the tests only read the definitions.
 func registeredTools() []string {
 	var names []string
-	for _, st := range Registry(nil, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil) {
 		names = append(names, st.Tool.Name)
 	}
 	return names
@@ -76,10 +76,11 @@ func TestToolAnnotations(t *testing.T) {
 		"select_option":             pageAction,
 		"press_key":                 pageAction,
 		"session_close":             {destructive: true, idempotent: true},
+		"session_save_profile":      {destructive: true, idempotent: true},
 		"evaluate":                  pageAction,
 	}
 
-	tools := Registry(nil, nil, nil)
+	tools := Registry(nil, nil, nil, nil)
 	if len(tools) != len(want) {
 		t.Errorf("Registry has %d tools, table has %d", len(tools), len(want))
 	}
@@ -145,7 +146,7 @@ func TestCountSentences(t *testing.T) {
 // TestToolDescriptions checks that every description is two to four sentences
 // and that every selector parameter documents the shared selector syntax.
 func TestToolDescriptions(t *testing.T) {
-	for _, st := range Registry(nil, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
 			desc := st.Tool.Description
 			sentences := countSentences(desc)
@@ -167,7 +168,7 @@ func TestToolDescriptions(t *testing.T) {
 // parameter. Every handler calls ApplyTimeout, which reads timeout from the
 // arguments, so a tool added without it accepts an argument it does not declare.
 func TestToolsDeclareTimeout(t *testing.T) {
-	for _, st := range Registry(nil, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
 			prop, ok := st.Tool.InputSchema.Properties["timeout"].(map[string]any)
 			if !ok {

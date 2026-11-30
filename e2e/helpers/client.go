@@ -300,11 +300,15 @@ func (c *MCPClient) sendRequest(ctx context.Context, method string, params any) 
 
 // CreateSession is a convenience method to create a browser session.
 func (c *MCPClient) CreateSession(ctx context.Context, browserType string, headless bool) (string, error) {
-	args := map[string]any{
+	return c.CreateSessionWithArgs(ctx, map[string]any{
 		"browserType": browserType,
 		"headless":    headless,
-	}
+	})
+}
 
+// CreateSessionWithArgs calls session_create with the given arguments and
+// returns the new session's ID.
+func (c *MCPClient) CreateSessionWithArgs(ctx context.Context, args map[string]any) (string, error) {
 	result, err := c.CallTool(ctx, "session_create", args)
 	if err != nil {
 		return "", err
