@@ -33,6 +33,11 @@ const maxSummaryEntryChars = 200
 const includeSnapshotDescription = "When true, append a second content block with the page's ARIA snapshot " +
 	"(the get_accessibility_tree format, with element refs) taken after the action settles, cut to the response budget"
 
+// openedTabDescription ends the description of every tool that returns a state
+// summary, since a tab the action opens changes what later tools act on.
+const openedTabDescription = "If the action opens a new tab, that tab becomes the active tab that later tools act on, " +
+	"and the summary reports it as openedTab, with url and title describing it."
+
 // stateSummary describes the page after an action tool ran.
 type stateSummary struct {
 	// Action is the tool name.
@@ -113,7 +118,7 @@ func startAction(ctx context.Context, sess *session.BrowserSession, page playwri
 	if sess.NetworkLogs != nil {
 		r.networkMark = sess.NetworkLogs.Total()
 	}
-	r.watch = sess.WatchTabs()
+	r.watch = sess.WatchTabs(page)
 	context.AfterFunc(ctx, func() { sess.EndTabWatch(r.watch) })
 	return r
 }
@@ -178,7 +183,9 @@ func (r *actionRecorder) snapshotBlocks(ctx context.Context) []mcp.Content {
 // change seen before or after the settle window waits for the new document, so a
 // navigation that commits during the window is not summarized half-loaded. The
 // tab watch ends after the settle window, so a tab the action opened in it
-// counts; the summary then waits for that tab's document and describes it.
+// counts; the summary then waits for that tab's document and describes it. A
+// watch the deadline already ended still reports the tab it saw, so a tab that
+// became active is never left out of the summary.
 func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 	waited := false
 	if r.page.URL() != r.urlBefore {

@@ -1,7 +1,11 @@
 package session
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -61,7 +65,7 @@ func TestPageOpenedOutsideActionIsTrackedNotActivated(t *testing.T) {
 func TestPageOpenedDuringActionBecomesActive(t *testing.T) {
 	_, sess, ctx, first := newTabSession(t)
 
-	watch := sess.WatchTabs()
+	watch := sess.WatchTabs(first)
 	popup := &mockPage{url: "http://h/popup", opener: first}
 	ctx.openPage(popup)
 	if sess.ActivePage() != popup {
@@ -70,8 +74,13 @@ func TestPageOpenedDuringActionBecomesActive(t *testing.T) {
 	if got := sess.EndTabWatch(watch); got != popup {
 		t.Errorf("EndTabWatch = %v, want the opened page", got)
 	}
-	if got := sess.EndTabWatch(watch); got != nil {
-		t.Errorf("EndTabWatch on an ended watch = %v, want nil", got)
+	if sess.WatchingTabs() {
+		t.Error("WatchingTabs = true after the only watch ended")
+	}
+	// A deadline can end the watch before the summary does; the summary must
+	// still learn which tab the action opened.
+	if got := sess.EndTabWatch(watch); got != popup {
+		t.Errorf("EndTabWatch on an ended watch = %v, want the opened page", got)
 	}
 
 	// After the watch ends, a new tab leaves the active tab alone.
@@ -82,15 +91,15 @@ func TestPageOpenedDuringActionBecomesActive(t *testing.T) {
 }
 
 func TestEndTabWatchWithoutTab(t *testing.T) {
-	_, sess, _, _ := newTabSession(t)
-	if got := sess.EndTabWatch(sess.WatchTabs()); got != nil {
+	_, sess, _, first := newTabSession(t)
+	if got := sess.EndTabWatch(sess.WatchTabs(first)); got != nil {
 		t.Errorf("EndTabWatch with no tab opened = %v, want nil", got)
 	}
 }
 
 func TestEndTabWatchAfterTabClosed(t *testing.T) {
 	_, sess, ctx, first := newTabSession(t)
-	watch := sess.WatchTabs()
+	watch := sess.WatchTabs(first)
 	popup := &mockPage{opener: first}
 	ctx.openPage(popup)
 	popup.fireClose()
@@ -102,7 +111,7 @@ func TestEndTabWatchAfterTabClosed(t *testing.T) {
 func TestClosingActiveTabReturnsToOpener(t *testing.T) {
 	_, sess, ctx, first := newTabSession(t)
 
-	watch := sess.WatchTabs()
+	watch := sess.WatchTabs(first)
 	popup := &mockPage{opener: first}
 	ctx.openPage(popup)
 	sess.EndTabWatch(watch)
@@ -126,7 +135,7 @@ func TestClosingActiveTabFallsBackToMostRecent(t *testing.T) {
 	ctx.openPage(a)
 	c := &mockPage{url: "c", opener: first}
 	ctx.openPage(c)
-	watch := sess.WatchTabs()
+	watch := sess.WatchTabs(a)
 	b := &mockPage{url: "b", opener: a}
 	ctx.openPage(b)
 	sess.EndTabWatch(watch)
@@ -153,7 +162,70 @@ func TestClosingEveryTabLeavesNoActivePage(t *testing.T) {
 	}
 }
 
+// TestConcurrentActionsClaimOnlyTheirTabs runs two actions on one session at
+// once: a click on one tab that opens a popup, and a hover on another. Only
+// the click's watch claims the popup.
+func TestConcurrentActionsClaimOnlyTheirTabs(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+	other := &mockPage{url: "http://h/other", opener: first}
+	ctx.openPage(other)
+
+	click := sess.WatchTabs(first)
+	hover := sess.WatchTabs(other)
+	popup := &mockPage{url: "http://h/popup", opener: first}
+	ctx.openPage(popup)
+
+	if got := sess.EndTabWatch(hover); got != nil {
+		t.Errorf("the hover's watch claimed %v, want no tab", got)
+	}
+	if got := sess.EndTabWatch(click); got != popup {
+		t.Errorf("the click's watch claimed %v, want the popup", got)
+	}
+	if sess.ActivePage() != popup {
+		t.Error("the popup did not become the active tab")
+	}
+}
+
+// TestTabWithoutRunningOpenerClaimedByAll checks that a tab whose opener no
+// action runs on, such as one opened with noopener, is claimed by every
+// running action, so it is never activated without a summary reporting it.
+func TestTabWithoutRunningOpenerClaimedByAll(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+	a := sess.WatchTabs(first)
+	b := sess.WatchTabs(first)
+	popup := &mockPage{url: "http://h/popup"}
+	ctx.openPage(popup)
+	if sess.EndTabWatch(a) != popup || sess.EndTabWatch(b) != popup {
+		t.Error("a tab with no opener was not claimed by every running action")
+	}
+}
+
+// TestPageOrderKeepsOneEntryPerTab checks the bookkeeping pageClosed's
+// fallback depends on: adding a page appends its tab ID once, and replacing
+// the page under the same ID leaves the order alone.
+func TestPageOrderKeepsOneEntryPerTab(t *testing.T) {
+	_, sess, _, first := newTabSession(t)
+	firstID := tabIDOf(sess, first)
+
+	sess.AddPage("tab-plain", &mockPage{})
+	sess.AddPageWithLogging("tab-logged", &mockPage{})
+	sess.AddPageWithLogging("tab-logged", &mockPage{})
+
+	want := []string{firstID, "tab-plain", "tab-logged"}
+	sess.mu.RLock()
+	got := slices.Clone(sess.tabOrder)
+	sess.mu.RUnlock()
+	if !slices.Equal(got, want) {
+		t.Errorf("tabOrder = %v, want %v", got, want)
+	}
+}
+
 func TestTabCap(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
 	_, sess, ctx, first := newTabSession(t)
 
 	for i := sess.PageCount(); i < MaxTabs; i++ {
@@ -178,8 +250,8 @@ func TestTabCap(t *testing.T) {
 	if got := sess.PageCount(); got != MaxTabs {
 		t.Errorf("PageCount after tabs past the cap = %d, want %d", got, MaxTabs)
 	}
-	if !sess.tabCapWarned {
-		t.Error("the tab cap warning was not recorded")
+	if n := strings.Count(logs.String(), "session tab limit reached"); n != 1 {
+		t.Errorf("logged the tab limit warning %d times after 3 tabs past the cap, want once:\n%s", n, logs.String())
 	}
 }
 

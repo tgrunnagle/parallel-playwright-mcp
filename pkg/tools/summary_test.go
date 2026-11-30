@@ -387,9 +387,35 @@ func TestStateSummaryOpenedTab(t *testing.T) {
 		page := &mockInteractionPage{}
 		sess := summarySession(page)
 		rec := startAction(context.Background(), sess, page, "click", "#go", nil, nil, nil)
+		if !sess.WatchingTabs() {
+			t.Fatal("startAction did not start a tab watch")
+		}
 		got := rec.summarize(context.Background())
 		if got.OpenedTab != "" || rec.opened != nil {
 			t.Errorf("summary reports an opened tab %q with none opened", got.OpenedTab)
+		}
+		if sess.WatchingTabs() {
+			t.Error("the tab watch is still running after summarize")
+		}
+	})
+
+	// An action that fails returns without a summary; its ctx ending must end
+	// the watch, or every later popup would take over the session.
+	t.Run("ctx done ends the watch", func(t *testing.T) {
+		page := &mockInteractionPage{}
+		sess := summarySession(page)
+		ctx, cancel := context.WithCancel(context.Background())
+		startAction(ctx, sess, page, "click", "#go", nil, nil, nil)
+		if !sess.WatchingTabs() {
+			t.Fatal("startAction did not start a tab watch")
+		}
+		cancel()
+		deadline := time.Now().Add(2 * time.Second)
+		for sess.WatchingTabs() {
+			if time.Now().After(deadline) {
+				t.Fatal("the tab watch is still running after ctx was cancelled")
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	})
 }

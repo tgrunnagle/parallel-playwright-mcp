@@ -63,16 +63,20 @@ type BrowserSession struct {
 // TabWatch marks an agent action that is running, from WatchTabs until
 // EndTabWatch. A tab opened in that window becomes the session's active tab.
 type TabWatch struct {
-	// openedTabID is the last tab opened while the watch ran.
+	// page is the page the action runs on. A tab that page opens belongs to
+	// this action rather than to another one running at the same time.
+	page playwright.Page
+	// openedTabID is the last tab the action opened. It stops changing once
+	// the watch ends.
 	openedTabID string
 }
 
-// WatchTabs starts a watch for tabs an agent action opens. Until EndTabWatch,
-// a page the context opens becomes the active tab; at any other time a new
-// page is tracked but leaves the active tab alone, so a page script cannot
-// change what the next tool reads.
-func (s *BrowserSession) WatchTabs() *TabWatch {
-	w := &TabWatch{}
+// WatchTabs starts a watch for tabs an agent action on page opens. Until
+// EndTabWatch, a page the context opens becomes the active tab; at any other
+// time a new page is tracked but leaves the active tab alone, so a page script
+// cannot change what the next tool reads.
+func (s *BrowserSession) WatchTabs(page playwright.Page) *TabWatch {
+	w := &TabWatch{page: page}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tabWatches == nil {
@@ -82,17 +86,26 @@ func (s *BrowserSession) WatchTabs() *TabWatch {
 	return w
 }
 
-// EndTabWatch ends w and returns the page of the last tab opened while it ran,
-// or nil when none was or that tab has closed since. Ending a watch that has
-// already ended returns nil.
+// EndTabWatch ends w, if it is still running, and returns the page of the
+// last tab opened while it ran, or nil when none was or that tab has closed
+// since. Ending a watch again returns the same tab, so a caller that finds its
+// watch already ended, as when a deadline ended it, still learns which tab the
+// action opened.
 func (s *BrowserSession) EndTabWatch(w *TabWatch) playwright.Page {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, running := s.tabWatches[w]; !running {
+	delete(s.tabWatches, w)
+	if w.openedTabID == "" {
 		return nil
 	}
-	delete(s.tabWatches, w)
 	return s.Pages[w.openedTabID]
+}
+
+// WatchingTabs reports whether any action's tab watch is running.
+func (s *BrowserSession) WatchingTabs() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.tabWatches) > 0
 }
 
 // trackTabs starts tracking the context's tabs: initialTabID, already in
@@ -129,47 +142,28 @@ func (s *BrowserSession) pageOpened(page playwright.Page) {
 	opener, _ := page.Opener()
 
 	s.mu.Lock()
-	for _, tracked := range s.Pages {
-		if tracked == page {
-			s.mu.Unlock()
-			return
-		}
-	}
-	if len(s.Pages) >= MaxTabs {
-		warn := !s.tabCapWarned
-		s.tabCapWarned = true
+	if _, tracked := s.tabIDForLocked(page); tracked {
 		s.mu.Unlock()
-		if warn {
-			slog.Warn("session tab limit reached; closing tabs opened past it", "sessionID", s.ID, "maxTabs", MaxTabs)
-		}
-		// Close waits for the browser, so it cannot run on the dispatch goroutine.
-		go func() {
-			if err := page.Close(); err != nil {
-				slog.Debug("failed to close tab opened past the limit", "sessionID", s.ID, "error", err)
-			}
-		}()
+		return
+	}
+	if s.atTabCapLocked() {
+		s.mu.Unlock()
+		s.closeTabPastCap(page)
 		return
 	}
 
 	tabID := "tab-" + uuid.New().String()
 	s.addPageWithLoggingLocked(tabID, page)
-	if opener != nil {
-		for id, tracked := range s.Pages {
-			if tracked == opener {
-				if s.tabOpeners == nil {
-					s.tabOpeners = make(map[string]string)
-				}
-				s.tabOpeners[tabID] = id
-				break
-			}
+	if openerID, ok := s.tabIDForLocked(opener); ok {
+		if s.tabOpeners == nil {
+			s.tabOpeners = make(map[string]string)
 		}
+		s.tabOpeners[tabID] = openerID
 	}
 	activate := len(s.tabWatches) > 0
 	if activate {
 		s.ActiveTabID = tabID
-		for w := range s.tabWatches {
-			w.openedTabID = tabID
-		}
+		s.claimTabLocked(tabID, opener)
 	}
 	tabCount := len(s.Pages)
 	s.mu.Unlock()
@@ -178,6 +172,65 @@ func (s *BrowserSession) pageOpened(page playwright.Page) {
 	// run on the dispatch goroutine.
 	page.OnClose(func(playwright.Page) { s.pageClosed(tabID) })
 	slog.Debug("new tab tracked", "sessionID", s.ID, "tabID", tabID, "active", activate, "tabCount", tabCount)
+}
+
+// tabIDForLocked returns the tab ID tracking page. The caller holds the lock.
+func (s *BrowserSession) tabIDForLocked(page playwright.Page) (string, bool) {
+	if page == nil {
+		return "", false
+	}
+	for id, tracked := range s.Pages {
+		if tracked == page {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// atTabCapLocked reports whether the session tracks MaxTabs tabs, and logs
+// the first time it does. The caller holds the write lock.
+func (s *BrowserSession) atTabCapLocked() bool {
+	if len(s.Pages) < MaxTabs {
+		return false
+	}
+	if !s.tabCapWarned {
+		s.tabCapWarned = true
+		slog.Warn("session tab limit reached; closing tabs opened past it", "sessionID", s.ID, "maxTabs", MaxTabs)
+	}
+	return true
+}
+
+// closeTabPastCap closes a page opened past MaxTabs. Close waits for the
+// browser, so it runs on its own goroutine, off the dispatch goroutine.
+func (s *BrowserSession) closeTabPastCap(page playwright.Page) {
+	go func() {
+		if err := page.Close(); err != nil {
+			slog.Debug("failed to close tab opened past the limit", "sessionID", s.ID, "error", err)
+		}
+	}()
+}
+
+// claimTabLocked records tabID as the tab the running actions opened. A tab
+// opened by the page an action runs on belongs to that action alone, so two
+// actions running at once on one session do not both claim it. When no
+// action runs on the opener, as when the page was opened without one, every
+// running action claims it. The caller holds the write lock.
+func (s *BrowserSession) claimTabLocked(tabID string, opener playwright.Page) {
+	claimed := false
+	if opener != nil {
+		for w := range s.tabWatches {
+			if w.page == opener {
+				w.openedTabID = tabID
+				claimed = true
+			}
+		}
+	}
+	if claimed {
+		return
+	}
+	for w := range s.tabWatches {
+		w.openedTabID = tabID
+	}
 }
 
 // pageClosed stops tracking a closed tab. When it was the active tab, the tab

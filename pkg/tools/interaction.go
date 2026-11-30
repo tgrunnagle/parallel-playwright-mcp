@@ -28,7 +28,8 @@ func ClickTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Click an element and return a state summary of the page afterwards: URL, title, whether it navigated, and new console errors and failed requests. "+
 			"Use hover to reveal a menu without activating anything, and select_option for <select> dropdowns. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -111,7 +112,8 @@ func TypeTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Type text into an element one key at a time, firing key and input events for each character, and return a state summary. "+
 			"Use it only when the page needs keystroke events, such as autocomplete or key handlers; fill is faster for ordinary inputs. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -195,7 +197,8 @@ func FillTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Set the value of an input, textarea, or contenteditable element in one step and return a state summary. "+
 			"Prefer it to type for ordinary inputs; use type only when the page reacts to individual keystrokes. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -273,7 +276,8 @@ func SelectOptionTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Choose an option in a <select> element by value, label, or index, and return a state summary. "+
 			"Use click instead for custom dropdowns that are not <select> elements. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -383,7 +387,8 @@ func HoverTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Move the mouse over an element, for example to open a menu or show a tooltip, and return a state summary. "+
 			"Use click to activate the element instead. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -454,7 +459,8 @@ func PressKeyTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Press a key such as Enter, Tab, Escape, or ArrowDown, optionally holding modifiers, and return a state summary. "+
 			"Use type to enter text and fill to set a field's value. "+
-			"Focus an element first with at most one of selector or ref; with neither, the key goes to the focused element of the page."),
+			"Focus an element first with at most one of selector or ref; with neither, the key goes to the focused element of the page."+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
