@@ -30,6 +30,9 @@ type NetworkLogEntry struct {
 	ResponseSize int64 `json:"responseSize"`
 	// ResourceType is the type of resource (document, script, image, etc.).
 	ResourceType string `json:"resourceType,omitempty"`
+	// Blocked is true when the session's resource-blocking route aborted the
+	// request (see BlockResources).
+	Blocked bool `json:"blocked,omitempty"`
 }
 
 // NetworkLogBuffer is a thread-safe circular buffer for network log entries.
@@ -41,7 +44,14 @@ type NetworkLogBuffer struct {
 	head    int // Index where next entry will be written
 	count   int // Number of valid entries (0 to maxSize)
 	total   int // Entries ever appended; only increases, Clear included
-	mu      sync.RWMutex
+	// blocked holds requests the resource-blocking route aborted whose
+	// requestfailed event has not been logged yet, each with its page.
+	blocked map[playwright.Request]playwright.Page
+	// pages are the pages SetupNetworkLogging logs into this buffer. Only their
+	// requests are marked blocked, since only their requestfailed handlers
+	// consume the marks.
+	pages map[playwright.Page]struct{}
+	mu    sync.RWMutex
 }
 
 // NewNetworkLogBuffer creates a new NetworkLogBuffer with the specified maximum size.
@@ -152,75 +162,60 @@ type pendingRequest struct {
 	ResourceType string
 }
 
-// requestKey generates a key for correlating requests with responses.
-// Uses method + URL + frame URL to handle concurrent identical requests from
-// different frames or iframes.
-//
-// Limitation: Truly concurrent identical requests from the SAME frame (e.g., two
-// simultaneous GETs to the same URL triggered by the same script) may still
-// collide. In this case, the first response would match and remove the pending
-// entry, causing subsequent responses to have Duration=0. Playwright does not
-// expose a unique request ID that could be used to avoid this edge case.
-// This limitation is acceptable for typical browsing scenarios where such
-// truly concurrent identical requests are rare.
-func requestKey(request playwright.Request) string {
-	frameURL := ""
-	if frame := request.Frame(); frame != nil {
-		frameURL = frame.URL()
-	}
-	return request.Method() + "|" + request.URL() + "|" + frameURL
-}
-
 // SetupNetworkLogging attaches request/response event listeners to a page
 // and routes captured network activity to the provided buffer.
 // Returns a cleanup function that removes the event listeners.
 //
-// IMPORTANT: All event handler bodies are dispatched in goroutines to avoid
-// deadlocking the playwright-go driver. The driver dispatches events synchronously
-// on its message loop, so calling Playwright methods (like response.HeadersArray()
-// or request.PostDataBuffer()) from within an event handler would block the loop
-// waiting for a driver response that can never be processed. Running handlers in
-// goroutines allows the event callback to return immediately, unblocking the driver.
+// IMPORTANT: The response and requestfailed handler bodies are dispatched in
+// goroutines to avoid deadlocking the playwright-go driver. The driver dispatches
+// events synchronously on its message loop, so calling a Playwright method that
+// round-trips to the driver (like response.HeadersArray()) from within an event
+// handler would block the loop waiting for a reply that can never be processed.
+// The request handler is the exception; see its comment.
 func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() {
 	if buffer == nil {
 		return func() {} // No-op if buffer is nil
 	}
 
-	pending := make(map[string]*pendingRequest)
+	// Pending requests are keyed by the Request object itself: playwright-go
+	// returns the same instance from Response.Request(), so this pairs each
+	// response with exactly its own request, even when identical requests are
+	// in flight at once.
+	pending := make(map[playwright.Request]*pendingRequest)
 	var mu sync.Mutex
 
-	// Handler for request events - dispatched in goroutine to avoid driver deadlock
+	// Handler for request events. Unlike the other handlers this runs
+	// synchronously: everything it reads (method, URL, resource type, post data)
+	// comes from the request's initializer, with no driver round-trip, so it
+	// cannot deadlock the driver. It must be synchronous because the driver
+	// delivers "request" before "response" on the same loop, and the pending
+	// entry has to exist before the response handler looks it up.
 	requestHandler := func(request playwright.Request) {
-		go func() {
-			key := requestKey(request)
+		var requestSize int64
+		if postData, err := request.PostDataBuffer(); err == nil && postData != nil {
+			requestSize = int64(len(postData))
+		}
 
-			var requestSize int64
-			if postData, err := request.PostDataBuffer(); err == nil && postData != nil {
-				requestSize = int64(len(postData))
-			}
-
-			mu.Lock()
-			pending[key] = &pendingRequest{
-				StartTime:    time.Now(),
-				Method:       request.Method(),
-				URL:          request.URL(),
-				RequestSize:  requestSize,
-				ResourceType: request.ResourceType(),
-			}
-			mu.Unlock()
-		}()
+		mu.Lock()
+		pending[request] = &pendingRequest{
+			StartTime:    time.Now(),
+			Method:       request.Method(),
+			URL:          request.URL(),
+			RequestSize:  requestSize,
+			ResourceType: request.ResourceType(),
+		}
+		mu.Unlock()
 	}
 
 	// Handler for response events - dispatched in goroutine to avoid driver deadlock
 	responseHandler := func(response playwright.Response) {
 		go func() {
 			request := response.Request()
-			key := requestKey(request)
 
 			mu.Lock()
-			pendingReq, found := pending[key]
+			pendingReq, found := pending[request]
 			if found {
-				delete(pending, key)
+				delete(pending, request)
 			}
 			mu.Unlock()
 
@@ -279,12 +274,10 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 	// Handler for failed requests - dispatched in goroutine to avoid driver deadlock
 	requestFailedHandler := func(request playwright.Request) {
 		go func() {
-			key := requestKey(request)
-
 			mu.Lock()
-			pendingReq, found := pending[key]
+			pendingReq, found := pending[request]
 			if found {
-				delete(pending, key)
+				delete(pending, request)
 			}
 			mu.Unlock()
 
@@ -311,6 +304,7 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 				RequestSize:  requestSize,
 				ResponseSize: 0,
 				ResourceType: resourceType,
+				Blocked:      buffer.takeBlocked(request),
 			}
 
 			buffer.Add(entry)
@@ -318,6 +312,7 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 	}
 
 	// Attach event listeners
+	buffer.watchPage(page)
 	page.On("request", requestHandler)
 	page.On("response", responseHandler)
 	page.On("requestfailed", requestFailedHandler)
@@ -327,5 +322,6 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		page.RemoveListener("request", requestHandler)
 		page.RemoveListener("response", responseHandler)
 		page.RemoveListener("requestfailed", requestFailedHandler)
+		buffer.unwatchPage(page)
 	}
 }

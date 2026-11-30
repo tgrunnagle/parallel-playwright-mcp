@@ -45,6 +45,11 @@ type TestServer struct {
 	stopped bool
 	stdout  *os.File
 	stderr  *os.File
+
+	// exited is closed once the server process has exited; waitErr holds
+	// the result of cmd.Wait and is only read after exited is closed.
+	exited  chan struct{}
+	waitErr error
 }
 
 // TestServerOption configures a TestServer.
@@ -136,6 +141,15 @@ func (s *TestServer) Start(ctx context.Context) error {
 
 	s.started = true
 
+	// Reap the process in the background so waitForHealthy can stop polling as
+	// soon as the server exits (e.g. the Playwright driver is not installed)
+	// instead of waiting out the full startup timeout.
+	s.exited = make(chan struct{})
+	go func() {
+		s.waitErr = s.cmd.Wait()
+		close(s.exited)
+	}()
+
 	// Wait for server to be ready by polling /health
 	if err := s.waitForHealthy(ctx); err != nil {
 		// Server failed to start - try to stop it and capture logs
@@ -156,6 +170,9 @@ func (s *TestServer) waitForHealthy(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("timeout waiting for server to be healthy: %w", ctx.Err())
+		case <-s.exited:
+			return fmt.Errorf("server exited before becoming healthy (%v); "+
+				"if its log says to install the driver, run 'task playwright:install'", s.waitErr)
 		case <-ticker.C:
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.healthURL, nil)
 			if err != nil {
@@ -203,20 +220,15 @@ func (s *TestServer) stopLocked() error {
 	}
 
 	// Wait for process to exit with timeout
-	done := make(chan error, 1)
-	go func() {
-		done <- s.cmd.Wait()
-	}()
-
 	select {
-	case <-done:
+	case <-s.exited:
 		// Process exited
 	case <-time.After(DefaultShutdownTimeout):
 		// Force kill
 		if s.cmd.Process != nil {
 			s.cmd.Process.Kill()
 		}
-		<-done
+		<-s.exited
 	}
 
 	// Log output files for debugging if test failed

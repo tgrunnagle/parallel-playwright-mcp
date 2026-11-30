@@ -21,6 +21,11 @@ func TestLoadWithDefaults(t *testing.T) {
 		t.Errorf("Server.Port = %d, want %d", cfg.Server.Port, DefaultPort)
 	}
 
+	// Profiles are off unless configured
+	if cfg.Session.ProfileDir != "" {
+		t.Errorf("Session.ProfileDir = %q, want empty", cfg.Session.ProfileDir)
+	}
+
 	// Browser defaults
 	if cfg.Browser.DefaultType != DefaultBrowserType {
 		t.Errorf("Browser.DefaultType = %q, want %q", cfg.Browser.DefaultType, DefaultBrowserType)
@@ -86,6 +91,7 @@ session:
   maxTotal: 25
   defaultTimeout: 60s
   idleTimeout: 10m
+  profileDir: "/srv/profiles"
 logging:
   level: "debug"
   format: "text"
@@ -97,6 +103,12 @@ logging:
 	}
 
 	cfg, err := Load(configPath)
+	if err == nil && cfg.Session.ProfileDir != "/srv/profiles" {
+		t.Errorf("Session.ProfileDir = %q, want /srv/profiles", cfg.Session.ProfileDir)
+	}
+	if err == nil && cfg.Session.ToProfileConfig().Dir != "/srv/profiles" {
+		t.Errorf("ToProfileConfig().Dir = %q, want /srv/profiles", cfg.Session.ToProfileConfig().Dir)
+	}
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
@@ -296,6 +308,12 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			envVars:  map[string]string{"MCP_LOG_LEVEL": "DEBUG"},
 			checkFn:  func(c *Config) bool { return c.Logging.Level == "debug" },
 			wantDesc: "Logging.Level = debug (lowercased)",
+		},
+		{
+			name:     "MCP_PROFILE_DIR override",
+			envVars:  map[string]string{"MCP_PROFILE_DIR": "/var/lib/mcp/profiles"},
+			checkFn:  func(c *Config) bool { return c.Session.ProfileDir == "/var/lib/mcp/profiles" },
+			wantDesc: "Session.ProfileDir = /var/lib/mcp/profiles",
 		},
 	}
 

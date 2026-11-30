@@ -25,9 +25,10 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 	tc := DefaultTimeoutConfig()
 	rc := DefaultResponseConfig()
 	return map[string]server.ToolHandlerFunc{
-		"session_create":            SessionCreateHandler(mgr, tc),
+		"session_create":            SessionCreateHandler(mgr, tc, nil),
 		"session_list":              SessionListHandler(mgr, tc),
 		"session_close":             SessionCloseHandler(mgr, tc),
+		"session_save_profile":      SessionSaveProfileHandler(mgr, tc, nil),
 		"navigate":                  NavigateHandler(mgr, tc, rc),
 		"go_back":                   GoBackHandler(mgr, tc, rc),
 		"go_forward":                GoForwardHandler(mgr, tc, rc),
@@ -60,6 +61,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 	cases := []toolErrorCase{
 		// Missing sessionId on every tool that takes one.
 		{"session_close", map[string]any{}},
+		{"session_save_profile", map[string]any{}},
 		{"navigate", map[string]any{"url": "https://example.com"}},
 		{"go_back", map[string]any{}},
 		{"go_forward", map[string]any{}},

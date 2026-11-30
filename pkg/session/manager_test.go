@@ -22,6 +22,17 @@ type mockBrowserContext struct {
 	closeErr    error
 	newPageErr  error
 	newPageFunc func() (playwright.Page, error)
+	// routeErr is returned by Route; route holds the last handler registered.
+	routeErr error
+	route    func(playwright.Route)
+}
+
+func (m *mockBrowserContext) Route(url any, handler func(playwright.Route), times ...int) error {
+	if m.routeErr != nil {
+		return m.routeErr
+	}
+	m.route = handler
+	return nil
 }
 
 func (m *mockBrowserContext) NewPage() (playwright.Page, error) {

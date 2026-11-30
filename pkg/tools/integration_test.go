@@ -608,7 +608,7 @@ func TestSessionCreateToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	handler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
 
 	t.Run("creates session with default options", func(t *testing.T) {
@@ -724,7 +724,7 @@ func TestSessionListToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	listHandler := SessionListHandler(mgr, DefaultTimeoutConfig())
 	ctx := context.Background()
 
@@ -814,7 +814,7 @@ func TestSessionCloseToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	closeHandler := SessionCloseHandler(mgr, DefaultTimeoutConfig())
 	listHandler := SessionListHandler(mgr, DefaultTimeoutConfig())
 	ctx := context.Background()
@@ -919,7 +919,7 @@ func TestFullSessionLifecycleIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	listHandler := SessionListHandler(mgr, DefaultTimeoutConfig())
 	closeHandler := SessionCloseHandler(mgr, DefaultTimeoutConfig())
 	ctx := context.Background()
@@ -1065,7 +1065,7 @@ func TestNavigateToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
 
@@ -1176,7 +1176,7 @@ func TestGoBackToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	goBackHandler := GoBackHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
@@ -1282,7 +1282,7 @@ func TestGoForwardToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	goBackHandler := GoBackHandler(mgr, DefaultTimeoutConfig(), nil)
 	goForwardHandler := GoForwardHandler(mgr, DefaultTimeoutConfig(), nil)
@@ -1400,7 +1400,7 @@ func TestReloadToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	reloadHandler := ReloadHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
@@ -1487,7 +1487,7 @@ func TestNavigationFlowIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	goBackHandler := GoBackHandler(mgr, DefaultTimeoutConfig(), nil)
 	goForwardHandler := GoForwardHandler(mgr, DefaultTimeoutConfig(), nil)
@@ -1621,7 +1621,7 @@ func TestScreenshotToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	screenshotHandler := ScreenshotHandler(mgr, DefaultTimeoutConfig())
 	ctx := context.Background()
@@ -1708,7 +1708,7 @@ func TestExtractTextToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	extractTextHandler := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ctx := context.Background()
@@ -1943,7 +1943,7 @@ func TestGetHTMLToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	getHTMLHandler := GetHTMLHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ctx := context.Background()
@@ -2086,7 +2086,7 @@ func TestEvaluateToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	evaluateHandler := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ctx := context.Background()
@@ -2209,7 +2209,7 @@ func TestQuerySelectorToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	querySelectorHandler := QuerySelectorHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ctx := context.Background()
@@ -2342,7 +2342,7 @@ func TestGetAccessibilityTreeToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	accessibilityHandler := GetAccessibilityTreeHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ctx := context.Background()
@@ -2478,7 +2478,7 @@ func TestGetConsoleLogsToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	evaluateHandler := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	consoleLogsHandler := GetConsoleLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
@@ -2597,7 +2597,7 @@ func TestClickToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	clickHandler := ClickHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
@@ -2716,7 +2716,7 @@ func TestTypeToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	typeHandler := TypeHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
@@ -2810,7 +2810,7 @@ func TestFillToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	fillHandler := FillHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
@@ -2904,7 +2904,7 @@ func TestSelectOptionToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	selectHandler := SelectOptionHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
@@ -2998,7 +2998,7 @@ func TestHoverToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	hoverHandler := HoverHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
@@ -3090,7 +3090,7 @@ func TestPressKeyToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	pressKeyHandler := PressKeyHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
@@ -3209,7 +3209,7 @@ func TestGetNetworkLogsToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	networkLogsHandler := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	closeHandler := SessionCloseHandler(mgr, DefaultTimeoutConfig())
@@ -3549,7 +3549,7 @@ func TestGetNetworkLogsWithRealNetworkTrafficIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	networkLogsHandler := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ctx := context.Background()
@@ -3679,7 +3679,7 @@ func TestTimeoutBehaviorIntegration(t *testing.T) {
 	ctx := context.Background()
 
 	// Create a session for timeout tests
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	createReq := mcp.CallToolRequest{
 		Params: mcp.CallToolParams{
 			Name:      "session_create",
@@ -3936,7 +3936,7 @@ func TestAccessibilityTreeSemanticRolesIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	accessibilityHandler := GetAccessibilityTreeHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ctx := context.Background()

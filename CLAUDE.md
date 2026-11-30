@@ -30,7 +30,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 | File | Tools |
 |------|-------|
-| [session.go](pkg/tools/session.go) | `session_create`, `session_list`, `session_close` |
+| [session.go](pkg/tools/session.go) | `session_create`, `session_list`, `session_close`, `session_save_profile` |
 | [navigation.go](pkg/tools/navigation.go) | `navigate`, `go_back`, `go_forward`, `reload` |
 | [interaction.go](pkg/tools/interaction.go) | `click`, `type`, `fill`, `select_option`, `hover`, `press_key` |
 | [inspection.go](pkg/tools/inspection.go) | `get_console_logs`, `screenshot`, `extract_text`, `get_html`, `evaluate`, `query_selector`, `get_accessibility_tree`, `get_links`, `navigate_and_extract_text` |
@@ -50,6 +50,8 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 ## Validation Commands
 
 Use `task` for all final validation. Run `task --list` to see available tasks.
+
+Draft PRs run only lint, build, and unit tests in CI, so run `task test:integration` locally or mark the PR ready for review.
 
 ```bash
 # Full validation (lint + test + build)

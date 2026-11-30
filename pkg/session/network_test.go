@@ -835,7 +835,12 @@ func (m *mockNetworkPage) simulateRequestFailed(req playwright.Request) {
 // mockFrame is a mock implementation of playwright.Frame.
 type mockFrame struct {
 	playwright.Frame
-	url string
+	url  string
+	page playwright.Page
+}
+
+func (m *mockFrame) Page() playwright.Page {
+	return m.page
 }
 
 func (m *mockFrame) URL() string {
@@ -850,6 +855,9 @@ type mockRequest struct {
 	postData     []byte
 	resourceType string
 	frame        playwright.Frame
+	// postDataDelay makes PostDataBuffer slow, to widen any window in which
+	// a response could be handled before its request has been recorded.
+	postDataDelay time.Duration
 }
 
 func (m *mockRequest) Method() string {
@@ -861,6 +869,7 @@ func (m *mockRequest) URL() string {
 }
 
 func (m *mockRequest) PostDataBuffer() ([]byte, error) {
+	time.Sleep(m.postDataDelay)
 	return m.postData, nil
 }
 
@@ -900,71 +909,54 @@ func (m *mockResponse) HeadersArray() ([]playwright.NameValue, error) {
 	return m.headers, nil
 }
 
-func TestRequestKey(t *testing.T) {
-	t.Run("generates unique key for different methods to same URL", func(t *testing.T) {
-		req1 := &mockRequest{method: "GET", url: "https://example.com/api"}
-		req2 := &mockRequest{method: "POST", url: "https://example.com/api"}
+// TestSetupNetworkLogging_ResponseRightAfterRequest checks that a response
+// delivered right after its request is paired with it and logged with
+// Duration > 0, even when reading the request (PostDataBuffer) is slow.
+func TestSetupNetworkLogging_ResponseRightAfterRequest(t *testing.T) {
+	page := &mockNetworkPage{}
+	buffer := NewNetworkLogBuffer(10)
+	SetupNetworkLogging(page, buffer)
 
-		key1 := requestKey(req1)
-		key2 := requestKey(req2)
+	req := &mockRequest{
+		method:        "GET",
+		url:           "https://example.com/",
+		resourceType:  "document",
+		postDataDelay: 20 * time.Millisecond,
+	}
+	page.simulateRequest(req)
+	page.simulateResponse(&mockResponse{request: req, url: req.url, status: 200})
 
-		if key1 == key2 {
-			t.Errorf("keys should be different: %s vs %s", key1, key2)
+	waitForEntries(t, buffer, 1)
+	entry := buffer.Entries(0)[0]
+	if entry.Duration <= 0 {
+		t.Errorf("Duration = %v, want > 0: response was not paired with its request", entry.Duration)
+	}
+}
+
+// TestSetupNetworkLogging_IdenticalConcurrentRequests checks that two
+// in-flight requests with the same method, URL and frame are each paired with
+// their own response.
+func TestSetupNetworkLogging_IdenticalConcurrentRequests(t *testing.T) {
+	page := &mockNetworkPage{}
+	buffer := NewNetworkLogBuffer(10)
+	SetupNetworkLogging(page, buffer)
+
+	frame := &mockFrame{url: "https://example.com/"}
+	req1 := &mockRequest{method: "GET", url: "https://example.com/api", frame: frame}
+	req2 := &mockRequest{method: "GET", url: "https://example.com/api", frame: frame}
+
+	page.simulateRequest(req1)
+	page.simulateRequest(req2)
+	time.Sleep(10 * time.Millisecond)
+	page.simulateResponse(&mockResponse{request: req2, url: req2.url, status: 200})
+	page.simulateResponse(&mockResponse{request: req1, url: req1.url, status: 200})
+
+	waitForEntries(t, buffer, 2)
+	for i, entry := range buffer.Entries(0) {
+		if entry.Duration <= 0 {
+			t.Errorf("entry %d: Duration = %v, want > 0", i, entry.Duration)
 		}
-	})
-
-	t.Run("generates same key for identical requests", func(t *testing.T) {
-		req1 := &mockRequest{method: "GET", url: "https://example.com/api"}
-		req2 := &mockRequest{method: "GET", url: "https://example.com/api"}
-
-		key1 := requestKey(req1)
-		key2 := requestKey(req2)
-
-		if key1 != key2 {
-			t.Errorf("keys should be same: %s vs %s", key1, key2)
-		}
-	})
-
-	t.Run("generates different keys for different URLs", func(t *testing.T) {
-		req1 := &mockRequest{method: "GET", url: "https://example.com/api/1"}
-		req2 := &mockRequest{method: "GET", url: "https://example.com/api/2"}
-
-		key1 := requestKey(req1)
-		key2 := requestKey(req2)
-
-		if key1 == key2 {
-			t.Errorf("keys should be different: %s vs %s", key1, key2)
-		}
-	})
-
-	t.Run("generates different keys for same URL from different frames", func(t *testing.T) {
-		frame1 := &mockFrame{url: "https://main.example.com"}
-		frame2 := &mockFrame{url: "https://iframe.example.com"}
-
-		req1 := &mockRequest{method: "GET", url: "https://example.com/api", frame: frame1}
-		req2 := &mockRequest{method: "GET", url: "https://example.com/api", frame: frame2}
-
-		key1 := requestKey(req1)
-		key2 := requestKey(req2)
-
-		if key1 == key2 {
-			t.Errorf("keys should be different for different frames: %s vs %s", key1, key2)
-		}
-	})
-
-	t.Run("generates same key for same URL from same frame", func(t *testing.T) {
-		frame := &mockFrame{url: "https://main.example.com"}
-
-		req1 := &mockRequest{method: "GET", url: "https://example.com/api", frame: frame}
-		req2 := &mockRequest{method: "GET", url: "https://example.com/api", frame: frame}
-
-		key1 := requestKey(req1)
-		key2 := requestKey(req2)
-
-		if key1 != key2 {
-			t.Errorf("keys should be same for same frame: %s vs %s", key1, key2)
-		}
-	})
+	}
 }
 
 func TestSetupNetworkLogging(t *testing.T) {
@@ -1056,8 +1048,7 @@ func TestSetupNetworkLogging(t *testing.T) {
 		// Simulate request event
 		page.simulateRequest(req)
 
-		// Wait for async request handler goroutine to record the pending request,
-		// then add delay to ensure duration is measurable
+		// Let some time pass so the duration is measurable
 		time.Sleep(50 * time.Millisecond)
 
 		// Simulate response event
@@ -1114,10 +1105,6 @@ func TestSetupNetworkLogging(t *testing.T) {
 		}
 
 		page.simulateRequest(req)
-
-		// Wait for async request handler goroutine to record the pending request
-		// (including PostDataBuffer call) before simulating the response
-		time.Sleep(50 * time.Millisecond)
 
 		resp := &mockResponse{
 			request: req,
@@ -1416,4 +1403,78 @@ func TestNetworkBufferSince(t *testing.T) {
 			t.Errorf("Since() = %+v, want c, d, e", got)
 		}
 	})
+}
+
+// TestSetupNetworkLogging_BlockedRequest checks that a failed request the
+// resource-blocking route marked is logged as blocked, and an ordinary failure
+// is not.
+func TestSetupNetworkLogging_BlockedRequest(t *testing.T) {
+	page := &mockNetworkPage{}
+	buffer := NewNetworkLogBuffer(10)
+	SetupNetworkLogging(page, buffer)
+
+	frame := &mockFrame{page: page}
+	blocked := &mockRequest{method: "GET", url: "https://example.com/a.png", resourceType: "image", frame: frame}
+	failed := &mockRequest{method: "GET", url: "https://example.com/down", resourceType: "fetch", frame: frame}
+	buffer.markBlocked(blocked)
+
+	page.simulateRequest(blocked)
+	page.simulateRequestFailed(blocked)
+	waitForEntries(t, buffer, 1)
+	page.simulateRequest(failed)
+	page.simulateRequestFailed(failed)
+	waitForEntries(t, buffer, 2)
+
+	entries := buffer.Entries(0)
+	if !entries[0].Blocked || entries[0].URL != blocked.url {
+		t.Errorf("entry 0 = %+v, want the image marked blocked", entries[0])
+	}
+	if entries[1].Blocked {
+		t.Errorf("entry 1 = %+v, want an ordinary failure", entries[1])
+	}
+	if buffer.takeBlocked(blocked) {
+		t.Error("blocked mark was not consumed when the failure was logged")
+	}
+}
+
+// TestMarkBlocked_UnloggedSources checks that requests no logged page will
+// report a failure for are not marked, so their marks cannot pile up.
+func TestMarkBlocked_UnloggedSources(t *testing.T) {
+	logged := &mockNetworkPage{}
+	other := &mockNetworkPage{}
+	buffer := NewNetworkLogBuffer(10)
+	cleanup := SetupNetworkLogging(logged, buffer)
+
+	popup := &mockRequest{url: "https://ads.example/a.png", frame: &mockFrame{page: other}}
+	worker := &mockRequest{url: "https://example.com/sw.png", frame: nil}
+	buffer.markBlocked(popup)
+	if buffer.takeBlocked(popup) {
+		t.Error("request from an unlogged page was marked blocked")
+	}
+	workerReq := &noFrameRequest{mockRequest: worker}
+	buffer.markBlocked(workerReq)
+	if buffer.takeBlocked(workerReq) {
+		t.Error("request with no frame was marked blocked")
+	}
+
+	own := &mockRequest{url: "https://example.com/b.png", frame: &mockFrame{page: logged}}
+	buffer.markBlocked(own)
+	if !buffer.takeBlocked(own) {
+		t.Error("request from the logged page was not marked blocked")
+	}
+
+	cleanup()
+	buffer.markBlocked(own)
+	if buffer.takeBlocked(own) {
+		t.Error("request was marked after the page's logging was removed")
+	}
+}
+
+// noFrameRequest is a request with no frame, as a service worker's has.
+type noFrameRequest struct {
+	*mockRequest
+}
+
+func (r *noFrameRequest) Frame() playwright.Frame {
+	return nil
 }

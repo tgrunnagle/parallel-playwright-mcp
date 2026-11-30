@@ -39,6 +39,9 @@ var (
 	// sessionCloseHints is for session_close: it discards the session's state for
 	// good, and closing a closed session changes nothing further.
 	sessionCloseHints = toolHints{destructive: true, idempotent: true}
+	// sessionSaveProfileHints is for session_save_profile: it replaces an earlier
+	// saved sign-in, and saving the same session again changes nothing further.
+	sessionSaveProfileHints = toolHints{destructive: true, idempotent: true}
 )
 
 // option returns the tool option that sets all four hints.

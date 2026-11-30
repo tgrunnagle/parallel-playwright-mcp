@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -161,6 +164,10 @@ func TestSessionCreateHandler(t *testing.T) {
 		expectedResult string
 		expectError    bool
 		checkOpts      func(t *testing.T, opts session.SessionOptions)
+		profiles       *ProfileConfig
+		// missingDirCfg enables profiles in a directory that does not exist,
+		// under the test's own temporary directory.
+		missingDirCfg bool
 	}{
 		{
 			name:      "default values",
@@ -239,6 +246,146 @@ func TestSessionCreateHandler(t *testing.T) {
 			expectError:    true,
 		},
 		{
+			name: "context options",
+			arguments: map[string]any{
+				"userAgent":    "ResearchBot admin@example.com",
+				"extraHeaders": map[string]any{"X-Test": "1"},
+				"locale":       "de-DE",
+				"timezoneId":   "America/New_York",
+			},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.UserAgent != "ResearchBot admin@example.com" {
+					t.Errorf("UserAgent = %q", opts.UserAgent)
+				}
+				if opts.ExtraHeaders["X-Test"] != "1" || len(opts.ExtraHeaders) != 1 {
+					t.Errorf("ExtraHeaders = %v", opts.ExtraHeaders)
+				}
+				if opts.Locale != "de-DE" {
+					t.Errorf("Locale = %q", opts.Locale)
+				}
+				if opts.TimezoneID != "America/New_York" {
+					t.Errorf("TimezoneID = %q", opts.TimezoneID)
+				}
+			},
+		},
+		{
+			name:      "context options absent",
+			arguments: map[string]any{},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.UserAgent != "" || opts.Locale != "" || opts.TimezoneID != "" || opts.ExtraHeaders != nil {
+					t.Errorf("expected no context options, got %+v", opts)
+				}
+			},
+		},
+		{
+			name: "non-string header",
+			arguments: map[string]any{
+				"extraHeaders": map[string]any{"X-Test": float64(1)},
+			},
+			expectedResult: `[-32602] Invalid parameters (parameter: extraHeaders) (reason: extraHeaders value for "X-Test" must be a string)`,
+			expectError:    true,
+		},
+		{
+			name: "extraHeaders not an object",
+			arguments: map[string]any{
+				"extraHeaders": "X-Test: 1",
+			},
+			expectedResult: "[-32602]",
+			expectError:    true,
+		},
+		{
+			name: "non-string userAgent",
+			arguments: map[string]any{
+				"userAgent": float64(5),
+			},
+			expectedResult: "[-32602] Invalid parameters (parameter: userAgent)",
+			expectError:    true,
+		},
+		{
+			name: "invalid timezone from playwright",
+			arguments: map[string]any{
+				"timezoneId": "Not/AZone",
+			},
+			createFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return nil, errors.New("failed to create browser context: browser.newContext: Invalid timezone ID: Not/AZone")
+			},
+			expectedResult: "[-32602] Invalid parameters (parameter: timezoneId)",
+			expectError:    true,
+		},
+		{
+			name:      "block resources",
+			arguments: map[string]any{"blockResources": []any{"image", "font", "image"}},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if !slices.Equal(opts.BlockResources, []string{"image", "font"}) {
+					t.Errorf("BlockResources = %v, want [image font]", opts.BlockResources)
+				}
+			},
+		},
+		{
+			name:      "empty block resources",
+			arguments: map[string]any{"blockResources": []any{}},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.BlockResources != nil {
+					t.Errorf("BlockResources = %v, want nil", opts.BlockResources)
+				}
+			},
+		},
+		{
+			name:           "invalid resource type",
+			arguments:      map[string]any{"blockResources": []any{"script"}},
+			expectedResult: "[-32602] Invalid parameters (parameter: blockResources) (reason: invalid resource type script: must be one of image, media, font, stylesheet)",
+			expectError:    true,
+		},
+		{
+			name:           "blockResources not an array",
+			arguments:      map[string]any{"blockResources": "image"},
+			expectedResult: "[-32602] Invalid parameters (parameter: blockResources)",
+			expectError:    true,
+		},
+		{
+			name: "null new parameters are absent",
+			arguments: map[string]any{
+				"userAgent": nil, "locale": nil, "timezoneId": nil,
+				"extraHeaders": nil, "profile": nil, "blockResources": nil,
+			},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.UserAgent != "" || opts.Locale != "" || opts.TimezoneID != "" ||
+					opts.ExtraHeaders != nil || opts.StorageStatePath != "" || opts.BlockResources != nil {
+					t.Errorf("opts = %+v, want no new options set for null arguments", opts)
+				}
+			},
+		},
+		{
+			name:           "profiles disabled",
+			arguments:      map[string]any{"profile": "edgar"},
+			expectedResult: "[-32602] Invalid parameters (parameter: profile) (reason: profiles are not configured; the server operator must set session.profileDir (MCP_PROFILE_DIR))",
+			expectError:    true,
+		},
+		{
+			name:           "profiles disabled by empty dir",
+			arguments:      map[string]any{"profile": "edgar"},
+			profiles:       &ProfileConfig{},
+			expectedResult: "session.profileDir",
+			expectError:    true,
+		},
+		{
+			name:           "invalid profile name",
+			arguments:      map[string]any{"profile": "../x"},
+			profiles:       &ProfileConfig{Dir: os.TempDir()},
+			expectedResult: "[-32602] Invalid parameters (parameter: profile)",
+			expectError:    true,
+		},
+		{
+			name:          "profile not saved yet starts clean",
+			arguments:     map[string]any{"profile": "not-saved-yet"},
+			missingDirCfg: true,
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.StorageStatePath != "" {
+					t.Errorf("StorageStatePath = %q, want empty for a missing profile", opts.StorageStatePath)
+				}
+			},
+		},
+		{
 			name:      "manager error",
 			arguments: map[string]any{},
 			createFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
@@ -254,7 +401,11 @@ func TestSessionCreateHandler(t *testing.T) {
 			mgr := &mockSessionManager{
 				createSessionFunc: tt.createFunc,
 			}
-			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+			profiles := tt.profiles
+			if tt.missingDirCfg {
+				profiles = &ProfileConfig{Dir: filepath.Join(t.TempDir(), "missing")}
+			}
+			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles)
 
 			req := mcp.CallToolRequest{
 				Params: mcp.CallToolParams{
@@ -320,7 +471,7 @@ func TestSessionCreateHandler(t *testing.T) {
 					return nil, tc.err
 				},
 			}
-			result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig())(context.Background(), mcp.CallToolRequest{
+			result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)(context.Background(), mcp.CallToolRequest{
 				Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
 			})
 			if err != nil {
@@ -537,7 +688,7 @@ func TestMCPSessionIsolation(t *testing.T) {
 				return &session.BrowserSession{ID: "sess-test"}, nil
 			},
 		}
-		handler := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+		handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 
 		req := mcp.CallToolRequest{
 			Params: mcp.CallToolParams{
@@ -914,4 +1065,121 @@ func extractTextContent(content []mcp.Content) string {
 		}
 	}
 	return ""
+}
+
+// TestSessionCreateHandlerLoadsSavedProfile checks that a saved profile's file
+// is passed to the manager as the session's storage state.
+func TestSessionCreateHandlerLoadsSavedProfile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "edgar.json")
+	if err := os.WriteFile(path, []byte(`{"cookies":[],"origins":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &mockSessionManager{}
+	result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}), "session_create", map[string]any{"profile": "edgar"})
+	if result.IsError {
+		t.Fatalf("session_create failed: %s", extractTextContent(result.Content))
+	}
+	if mgr.lastCreateOpts.StorageStatePath != path {
+		t.Errorf("StorageStatePath = %q, want %q", mgr.lastCreateOpts.StorageStatePath, path)
+	}
+}
+
+// TestSessionSaveProfileHandler covers session_save_profile's argument checks,
+// none of which reach the browser.
+func TestSessionSaveProfileHandler(t *testing.T) {
+	found := func(string, string) (*session.BrowserSession, bool) {
+		return &session.BrowserSession{ID: "sess-1"}, true
+	}
+	tests := []struct {
+		name     string
+		args     map[string]any
+		profiles func(dir string) *ProfileConfig
+		getFunc  func(string, string) (*session.BrowserSession, bool)
+		want     string
+	}{
+		{
+			name:     "invalid name",
+			args:     map[string]any{"sessionId": "sess-1", "profile": "../x"},
+			profiles: func(dir string) *ProfileConfig { return &ProfileConfig{Dir: dir} },
+			getFunc:  found,
+			want:     "[-32602] Invalid parameters (parameter: profile) (reason: invalid profile name \"../x\"",
+		},
+		{
+			name:     "uppercase name",
+			args:     map[string]any{"sessionId": "sess-1", "profile": "Edgar"},
+			profiles: func(dir string) *ProfileConfig { return &ProfileConfig{Dir: dir} },
+			getFunc:  found,
+			want:     "[-32602] Invalid parameters (parameter: profile)",
+		},
+		{
+			name:     "name too long",
+			args:     map[string]any{"sessionId": "sess-1", "profile": strings.Repeat("a", 65)},
+			profiles: func(dir string) *ProfileConfig { return &ProfileConfig{Dir: dir} },
+			getFunc:  found,
+			want:     "[-32602] Invalid parameters (parameter: profile)",
+		},
+		{
+			name:     "profiles disabled",
+			args:     map[string]any{"sessionId": "sess-1", "profile": "edgar"},
+			profiles: func(string) *ProfileConfig { return nil },
+			getFunc:  found,
+			want:     "[-32602] Invalid parameters (parameter: profile) (reason: profiles are not configured; the server operator must set session.profileDir",
+		},
+		{
+			name:     "missing profile",
+			args:     map[string]any{"sessionId": "sess-1"},
+			profiles: func(dir string) *ProfileConfig { return &ProfileConfig{Dir: dir} },
+			getFunc:  found,
+			want:     "[-32602] Invalid parameters (parameter: profile) (reason: profile is required)",
+		},
+		{
+			name:     "missing sessionId",
+			args:     map[string]any{"profile": "edgar"},
+			profiles: func(dir string) *ProfileConfig { return &ProfileConfig{Dir: dir} },
+			getFunc:  found,
+			want:     "[-32602] Invalid parameters (parameter: sessionId)",
+		},
+		{
+			name:     "session not found",
+			args:     map[string]any{"sessionId": "sess-missing", "profile": "edgar"},
+			profiles: func(dir string) *ProfileConfig { return &ProfileConfig{Dir: dir} },
+			want:     "[-32001]",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mgr := &mockSessionManager{getSessionFunc: tt.getFunc}
+			handler := SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), tt.profiles(dir))
+			result := callTool(t, handler, "session_save_profile", tt.args)
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, tt.want) {
+				t.Errorf("result = %q (error %v), want prefix %q", text, result.IsError, tt.want)
+			}
+			// Nothing is written, in the profile directory or where "../x" points.
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Errorf("profile directory entries = %v (%v), want none", entries, err)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "x.json")); err == nil {
+				t.Error("x.json was written outside the profile directory")
+			}
+		})
+	}
+}
+
+// TestSessionSaveProfileTool checks the tool's schema.
+func TestSessionSaveProfileTool(t *testing.T) {
+	tool := SessionSaveProfileTool()
+	if tool.Name != "session_save_profile" {
+		t.Errorf("name = %q", tool.Name)
+	}
+	for _, p := range []string{"sessionId", "profile", "timeout"} {
+		if _, ok := tool.InputSchema.Properties[p]; !ok {
+			t.Errorf("schema lacks %q", p)
+		}
+	}
+	if !slices.Contains(tool.InputSchema.Required, "sessionId") || !slices.Contains(tool.InputSchema.Required, "profile") {
+		t.Errorf("required = %v, want sessionId and profile", tool.InputSchema.Required)
+	}
 }
