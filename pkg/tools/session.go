@@ -73,7 +73,8 @@ func SessionCreateTool() mcp.Tool {
 		),
 		mcp.WithArray("blockResources",
 			mcp.Description("Resource types whose requests the session aborts, to load ad-heavy pages faster: any of image, media, font, stylesheet. "+
-				"Page text still loads. Blocked requests appear in get_network_logs with blocked: true and are left out of a summary's failedRequests. Default: block nothing"),
+				"Page text still loads. Blocked requests appear in get_network_logs with blocked: true and are left out of a summary's failedRequests. "+
+				"Blocking routes every request, which turns off the browser's HTTP cache for the session, so scripts and pages that are not blocked are fetched again on every load. Default: block nothing"),
 			mcp.WithStringEnumItems(session.BlockableResourceTypes),
 		),
 	)
@@ -132,37 +133,8 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			}
 		}
 
-		var bad *mcp.CallToolResult
-		if opts.UserAgent, bad = optionalString(args, "userAgent"); bad != nil {
+		if bad := parseContextOptions(args, &opts, profiles); bad != nil {
 			return bad, nil
-		}
-		if opts.Locale, bad = optionalString(args, "locale"); bad != nil {
-			return bad, nil
-		}
-		if opts.TimezoneID, bad = optionalString(args, "timezoneId"); bad != nil {
-			return bad, nil
-		}
-		if opts.ExtraHeaders, bad = parseExtraHeaders(args); bad != nil {
-			return bad, nil
-		}
-		if opts.BlockResources, bad = parseBlockResources(args); bad != nil {
-			return bad, nil
-		}
-		profile, bad := optionalString(args, "profile")
-		if bad != nil {
-			return bad, nil
-		}
-		if profile != "" {
-			path, bad := profiles.profilePath(profile)
-			if bad != nil {
-				return bad, nil
-			}
-			existing, err := existingProfile(path)
-			if err != nil {
-				slog.Error("failed to read profile", "tool", "session_create", "profile", profile, "error", err)
-				return internalErrorResult("Failed to read profile %s: %v", profile, err), nil
-			}
-			opts.StorageStatePath = existing
 		}
 
 		slog.Debug("creating session", "tool", "session_create", "mcpSessionID", mcpSessionID, "browserType", opts.BrowserType)
@@ -343,6 +315,34 @@ func getMCPSessionID(ctx context.Context) string {
 		return clientSession.SessionID()
 	}
 	return ""
+}
+
+// parseContextOptions reads session_create's browser context options into
+// opts: userAgent, locale, timezoneId, extraHeaders, blockResources, and the
+// profile to load. It returns a tool error result for the first bad argument.
+func parseContextOptions(args map[string]any, opts *session.SessionOptions, profiles *ProfileConfig) *mcp.CallToolResult {
+	var bad *mcp.CallToolResult
+	if opts.UserAgent, bad = optionalString(args, "userAgent"); bad != nil {
+		return bad
+	}
+	if opts.Locale, bad = optionalString(args, "locale"); bad != nil {
+		return bad
+	}
+	if opts.TimezoneID, bad = optionalString(args, "timezoneId"); bad != nil {
+		return bad
+	}
+	if opts.ExtraHeaders, bad = parseExtraHeaders(args); bad != nil {
+		return bad
+	}
+	if opts.BlockResources, bad = parseBlockResources(args); bad != nil {
+		return bad
+	}
+	profile, bad := optionalString(args, "profile")
+	if bad != nil || profile == "" {
+		return bad
+	}
+	opts.StorageStatePath, bad = profiles.loadPath(profile)
+	return bad
 }
 
 // optionalString returns the string argument name, or "" when it is absent or

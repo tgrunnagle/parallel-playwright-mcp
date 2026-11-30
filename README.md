@@ -93,7 +93,7 @@ A **profile** is a named, saved sign-in: the Playwright storage state (cookies, 
 
 Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage state, so a sign-in kept only there does not persist.
 
-> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. Profiles are shared server-wide: **any MCP connection can load or overwrite any profile by name.** Enable them only when every client of the server may use every saved sign-in.
+> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: the server refuses a `profileDir` that is a symlink or that group or others can write to. Profiles are shared server-wide: **any MCP connection can load or overwrite any profile by name.** Enable them only when every client of the server may use every saved sign-in.
 
 ### Navigation
 

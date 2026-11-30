@@ -165,6 +165,9 @@ func TestSessionCreateHandler(t *testing.T) {
 		expectError    bool
 		checkOpts      func(t *testing.T, opts session.SessionOptions)
 		profiles       *ProfileConfig
+		// missingDirCfg enables profiles in a directory that does not exist,
+		// under the test's own temporary directory.
+		missingDirCfg bool
 	}{
 		{
 			name:      "default values",
@@ -340,6 +343,19 @@ func TestSessionCreateHandler(t *testing.T) {
 			expectError:    true,
 		},
 		{
+			name: "null new parameters are absent",
+			arguments: map[string]any{
+				"userAgent": nil, "locale": nil, "timezoneId": nil,
+				"extraHeaders": nil, "profile": nil, "blockResources": nil,
+			},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.UserAgent != "" || opts.Locale != "" || opts.TimezoneID != "" ||
+					opts.ExtraHeaders != nil || opts.StorageStatePath != "" || opts.BlockResources != nil {
+					t.Errorf("opts = %+v, want no new options set for null arguments", opts)
+				}
+			},
+		},
+		{
 			name:           "profiles disabled",
 			arguments:      map[string]any{"profile": "edgar"},
 			expectedResult: "[-32602] Invalid parameters (parameter: profile) (reason: profiles are not configured; the server operator must set session.profileDir (MCP_PROFILE_DIR))",
@@ -360,9 +376,9 @@ func TestSessionCreateHandler(t *testing.T) {
 			expectError:    true,
 		},
 		{
-			name:      "profile not saved yet starts clean",
-			arguments: map[string]any{"profile": "not-saved-yet"},
-			profiles:  &ProfileConfig{Dir: filepath.Join(os.TempDir(), "no-such-profile-dir-136")},
+			name:          "profile not saved yet starts clean",
+			arguments:     map[string]any{"profile": "not-saved-yet"},
+			missingDirCfg: true,
 			checkOpts: func(t *testing.T, opts session.SessionOptions) {
 				if opts.StorageStatePath != "" {
 					t.Errorf("StorageStatePath = %q, want empty for a missing profile", opts.StorageStatePath)
@@ -385,7 +401,11 @@ func TestSessionCreateHandler(t *testing.T) {
 			mgr := &mockSessionManager{
 				createSessionFunc: tt.createFunc,
 			}
-			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), tt.profiles)
+			profiles := tt.profiles
+			if tt.missingDirCfg {
+				profiles = &ProfileConfig{Dir: filepath.Join(t.TempDir(), "missing")}
+			}
+			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles)
 
 			req := mcp.CallToolRequest{
 				Params: mcp.CallToolParams{

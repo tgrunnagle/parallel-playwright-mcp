@@ -36,6 +36,7 @@ session:
   # loaded by session_create's profile parameter. Empty (the default) disables
   # profiles. Profile files hold live session cookies, and every MCP connection
   # can load or overwrite any profile, so use a directory only the server can read.
+  # The server refuses a symlink or a directory group or others can write to.
   profileDir: ""
 
   # Fine-grained timeout settings (in milliseconds)

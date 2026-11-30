@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
@@ -42,6 +44,50 @@ func (c *ProfileConfig) profilePath(name string) (string, *mcp.CallToolResult) {
 	return filepath.Join(c.Dir, name+".json"), nil
 }
 
+// checkProfileDir refuses a profile directory other local users could tamper
+// with: a symlink, or one writable by group or others, where a user could swap
+// the temporary file for a symlink and receive the cookies, or plant a forged
+// profile. A directory that does not exist yet passes; saveProfile creates it
+// with mode 0700. Windows permission bits do not express this, so only the
+// symlink and directory checks apply there.
+func checkProfileDir(dir string) error {
+	info, err := os.Lstat(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("checking session.profileDir: %w", err)
+	case info.Mode()&fs.ModeSymlink != 0:
+		return fmt.Errorf("session.profileDir %s is a symlink; set it to the real directory", dir)
+	case !info.IsDir():
+		return fmt.Errorf("session.profileDir %s is not a directory", dir)
+	case runtime.GOOS != "windows" && info.Mode().Perm()&0o022 != 0:
+		return fmt.Errorf("session.profileDir %s is writable by other users (mode %04o); make it writable only by the server's user, for example mode 0700", dir, info.Mode().Perm())
+	}
+	return nil
+}
+
+// loadPath resolves the profile argument of session_create to the storage
+// state file to load: "" when the profile has not been saved yet, so the
+// first sign-in can create it. An invalid name or disabled profiles is a
+// -32602 error; an unsafe directory or unreadable file is an internal error.
+func (c *ProfileConfig) loadPath(name string) (string, *mcp.CallToolResult) {
+	path, bad := c.profilePath(name)
+	if bad != nil {
+		return "", bad
+	}
+	if err := checkProfileDir(c.Dir); err != nil {
+		slog.Error("refusing profile directory", "profile", name, "error", err)
+		return "", internalErrorResult("Failed to load profile %s: %v", name, err)
+	}
+	existing, err := existingProfile(path)
+	if err != nil {
+		slog.Error("failed to read profile", "profile", name, "error", err)
+		return "", internalErrorResult("Failed to read profile %s: %v", name, err)
+	}
+	return existing, nil
+}
+
 // existingProfile returns path when the profile file exists, or "" when it
 // does not, so the first sign-in can create it.
 func existingProfile(path string) (string, error) {
@@ -61,6 +107,9 @@ func existingProfile(path string) (string, error) {
 // renames it over path, so a reader never sees a partial profile.
 func saveProfile(browserContext playwright.BrowserContext, path string) (err error) {
 	dir := filepath.Dir(path)
+	if err := checkProfileDir(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("creating profile directory: %w", err)
 	}
