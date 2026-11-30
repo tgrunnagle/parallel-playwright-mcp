@@ -68,10 +68,13 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 		// by name only.
 		throw new Error([e && e.name, e && e.message].filter(Boolean).join(': ') || String(e));
 	}
-	// The bytes a UTF-16 code unit costs once sent: its UTF-8 length, a
-	// surrogate pair counting 4 at its first half and 0 at its second, and a
-	// control character 6, the length of its \u00XX escape in the protocol.
-	const unitCost = (c) => c < 0x20 ? 6 : c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xdc00 && c < 0xe000 ? 0 : c >= 0xd800 && c < 0xdc00 ? 4 : 3;
+	// The bytes a UTF-16 code unit outside a surrogate pair costs once sent:
+	// its UTF-8 length, and 6, the length of its \uXXXX escape in the
+	// protocol, for a control character or a lone surrogate. A well-formed
+	// pair costs 4, counted by the loop below.
+	const unitCost = (c) => c < 0x20 ? 6 : c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xe000 ? 6 : 3;
+	const isHigh = (c) => c >= 0xd800 && c < 0xdc00;
+	const isLow = (c) => c >= 0xdc00 && c < 0xe000;
 	try {
 		const pages = [];
 		let used = 0;
@@ -96,13 +99,16 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 				for (const item of value.items) {
 					if (typeof item.str !== 'string') continue;
 					const s = item.hasEOL ? item.str + '\n' : item.str;
-					// A low surrogate costs 0, so the cut never falls inside a
-					// surrogate pair.
+					// A pair is counted and kept whole, so the cut never falls
+					// inside one.
 					let end = 0;
-					for (; end < s.length; end++) {
-						const cost = unitCost(s.charCodeAt(end));
+					while (end < s.length) {
+						const c = s.charCodeAt(end);
+						const pair = isHigh(c) && end + 1 < s.length && isLow(s.charCodeAt(end + 1));
+						const cost = pair ? 4 : unitCost(c);
 						if (used + cost > maxBytes) break;
 						used += cost;
+						end += pair ? 2 : 1;
 					}
 					text += s.slice(0, end);
 					if (end < s.length) {

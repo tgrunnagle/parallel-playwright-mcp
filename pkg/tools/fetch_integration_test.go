@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
@@ -287,6 +288,68 @@ func TestFetchIntegration(t *testing.T) {
 		}
 		if !strings.Contains(pdfTruncatedNotice(2, 2, false, page2Marker-1), "before page 2 of 2") {
 			t.Error("between-pages notice does not say before page 2")
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
+	t.Run("pdf non-ASCII text truncated at the limit", func(t *testing.T) {
+		sess, ok := mgr.GetSession("", sessionID)
+		if !ok {
+			t.Fatal("session is gone")
+		}
+		extract := func(t *testing.T, data []byte, maxBytes int) string {
+			t.Helper()
+			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			text, err := extractPDFText(callCtx, sess.Context, data, maxBytes)
+			if err != nil {
+				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
+			}
+			return text
+		}
+		// Two-, three- and four-byte characters, and a control character,
+		// which costs 6, the length of its escape.
+		const body = "Café 東京 😀😀 naïve\x07end"
+		const marker = "--- page 1 of 1 ---\n"
+		data := unicodeTestPDF(body)
+		full := extract(t, data, 1<<20)
+		if full != marker+body {
+			t.Fatalf("text = %q, want %q", full, marker+body)
+		}
+
+		// Every limit from just past the marker's budget (22: the marker and
+		// the blank line before it) to the whole text, so the cut falls on
+		// each character, including inside each surrogate pair.
+		for maxBytes := 23; maxBytes < len(marker)+len(body)+5; maxBytes++ {
+			text := extract(t, data, maxBytes)
+			if text == full {
+				continue
+			}
+			notice := "\n\n" + pdfTruncatedNotice(1, 1, true, maxBytes)
+			cut, found := strings.CutSuffix(text, notice)
+			if !found {
+				t.Errorf("maxBytes %d: text = %q, want it to end with %q", maxBytes, text, notice)
+				continue
+			}
+			if !utf8.ValidString(cut) || !strings.HasPrefix(full, cut) {
+				t.Errorf("maxBytes %d: text before the notice %q is not a prefix of %q", maxBytes, cut, full)
+			}
+			if len(cut) > maxBytes {
+				t.Errorf("maxBytes %d: %d bytes before the notice", maxBytes, len(cut))
+			}
+		}
+
+		// An Identity /ToUnicode turns each code into the code unit of the
+		// same value, so this page's text is a run of lone low surrogates.
+		lone := make([]uint16, 1000)
+		for i := range lone {
+			lone[i] = 0xdc00
+		}
+		const loneMax = 100
+		text := extract(t, buildType0TestPDF(lone, "/Identity-H"), loneMax)
+		notice := "\n\n" + pdfTruncatedNotice(1, 1, true, loneMax)
+		if cut, found := strings.CutSuffix(text, notice); !found || len(cut) > loneMax {
+			t.Errorf("lone surrogates: %d bytes, want at most %d before %q", len(text), loneMax, notice)
 		}
 		assertExtractionPageClosed(t, mgr, sessionID)
 	})

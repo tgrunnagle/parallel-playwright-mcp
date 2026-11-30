@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 // buildTestPDF returns a valid PDF with one page per entry of pages, each
@@ -65,6 +66,76 @@ func buildTestPDF(pages []string, repeat int) []byte {
 	}
 	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xref)
 	return b.Bytes()
+}
+
+// buildType0TestPDF returns a one-page PDF that shows codes, 2-byte character
+// codes, in a Type0 font with the Identity-H encoding. toUnicode is the
+// font's /ToUnicode: a CMap stream's body, or a name such as /Identity-H,
+// which maps each code to the UTF-16 code unit of the same value.
+func buildType0TestPDF(codes []uint16, toUnicode string) []byte {
+	var b bytes.Buffer
+	var offsets []int
+	obj := func(body string) int {
+		offsets = append(offsets, b.Len())
+		n := len(offsets)
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", n, body)
+		return n
+	}
+	b.WriteString("%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+	obj("<< /Type /Catalog /Pages 2 0 R >>")
+	obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+	obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>")
+	toUnicodeRef := toUnicode
+	// A name has no line breaks; a CMap's body, which starts with a name,
+	// does.
+	if strings.Contains(toUnicode, "\n") {
+		toUnicodeRef = "8 0 R"
+	}
+	obj("<< /Type /Font /Subtype /Type0 /BaseFont /TestFont /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode " + toUnicodeRef + " >>")
+	obj("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestFont /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /DW 500 /CIDToGIDMap /Identity >>")
+	var hex strings.Builder
+	for _, c := range codes {
+		fmt.Fprintf(&hex, "%04X", c)
+	}
+	stream := fmt.Sprintf("BT /F1 18 Tf 72 700 Td <%s> Tj ET", hex.String())
+	obj(fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(stream), stream))
+	obj("<< /Type /FontDescriptor /FontName /TestFont /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >>")
+	if toUnicodeRef == "8 0 R" {
+		obj(fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(toUnicode), toUnicode))
+	}
+
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&b, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xref)
+	return b.Bytes()
+}
+
+// unicodeTestPDF returns a one-page PDF whose text is text: each rune gets
+// its own character code, which a bfchar CMap maps to the rune's UTF-16.
+func unicodeTestPDF(text string) []byte {
+	var codes []uint16
+	var cmap strings.Builder
+	cmap.WriteString("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Test-UTF16 def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+	runes := []rune(text)
+	for start := 0; start < len(runes); start += 100 {
+		chunk := runes[start:min(start+100, len(runes))]
+		fmt.Fprintf(&cmap, "%d beginbfchar\n", len(chunk))
+		for i, r := range chunk {
+			code := uint16(start + i + 1)
+			codes = append(codes, code)
+			var dst strings.Builder
+			for _, u := range utf16.Encode([]rune{r}) {
+				fmt.Fprintf(&dst, "%04X", u)
+			}
+			fmt.Fprintf(&cmap, "<%04X> <%s>\n", code, dst.String())
+		}
+		cmap.WriteString("endbfchar\n")
+	}
+	cmap.WriteString("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")
+	return buildType0TestPDF(codes, cmap.String())
 }
 
 // twoPageFixturePages is the text of testdata/two-page.pdf.
