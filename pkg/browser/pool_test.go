@@ -3,6 +3,7 @@ package browser
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -631,5 +632,137 @@ func TestBuildUserAgent(t *testing.T) {
 				t.Errorf("buildUserAgent(%s, %q) = %q, %v; want %q, %v", tt.browserType, tt.version, got, ok, tt.want, tt.wantOK)
 			}
 		})
+	}
+}
+
+// storageBrowserContext is a playwright.BrowserContext whose SetStorageState
+// runs onLoad and returns its error.
+type storageBrowserContext struct {
+	fakeBrowserContext
+	onLoad func() error
+}
+
+func (c *storageBrowserContext) SetStorageState(string) error {
+	return c.onLoad()
+}
+
+// readyBrowser is a playwright.Browser whose NewContext returns ctx at once.
+type readyBrowser struct {
+	playwright.Browser
+	ctx playwright.BrowserContext
+}
+
+func (b *readyBrowser) NewContext(...playwright.BrowserNewContextOptions) (playwright.BrowserContext, error) {
+	return b.ctx, nil
+}
+
+func (b *readyBrowser) Close(...playwright.BrowserCloseOptions) error { return nil }
+
+// TestNewContextStorageStateFailure checks that a profile that fails to load
+// closes the new context, and that a failure caused by Stop closing the
+// browser mid-load reports ErrPoolNotRunning.
+func TestNewContextStorageStateFailure(t *testing.T) {
+	newPool := func(bc playwright.BrowserContext) *browserPool {
+		p := NewBrowserPool().(*browserPool)
+		p.running = true
+		p.browsers[BrowserChromium] = &readyBrowser{ctx: bc}
+		p.stats[BrowserChromium] = &BrowserStats{Running: true}
+		return p
+	}
+
+	t.Run("bad profile", func(t *testing.T) {
+		bc := &storageBrowserContext{onLoad: func() error { return errors.New("malformed storage state") }}
+		p := newPool(bc)
+		c, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{StorageStatePath: "profile.json"})
+		if err == nil || errors.Is(err, ErrPoolNotRunning) || !strings.Contains(err.Error(), "failed to load storage state") {
+			t.Fatalf("NewContext error = %v, want a storage state error", err)
+		}
+		if c != nil {
+			t.Errorf("NewContext returned context %v, want nil", c)
+		}
+		if !bc.isClosed() {
+			t.Error("context was left open after the profile failed to load")
+		}
+		if len(p.contextTypes) != 0 {
+			t.Errorf("contextTypes has %d entries, want 0", len(p.contextTypes))
+		}
+	})
+
+	t.Run("stop during load", func(t *testing.T) {
+		bc := &storageBrowserContext{}
+		p := newPool(bc)
+		bc.onLoad = func() error {
+			if err := p.Stop(context.Background()); err != nil {
+				t.Errorf("Stop() error = %v", err)
+			}
+			return errors.New("target closed")
+		}
+		_, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{StorageStatePath: "profile.json"})
+		if !errors.Is(err, ErrPoolNotRunning) {
+			t.Errorf("NewContext error = %v, want %v", err, ErrPoolNotRunning)
+		}
+		if !bc.isClosed() {
+			t.Error("context was left open after Stop interrupted the load")
+		}
+	})
+}
+
+// TestPrepareContextUserAgent checks the user agent priority: per-session,
+// then per-browser config, then the default built at launch.
+func TestPrepareContextUserAgent(t *testing.T) {
+	const built = "built-default"
+	tests := []struct {
+		name    string
+		session string
+		config  string
+		built   string
+		want    string
+	}{
+		{name: "session wins", session: "session-ua", config: "config-ua", built: built, want: "session-ua"},
+		{name: "config over built", config: "config-ua", built: built, want: "config-ua"},
+		{name: "built default", built: built, want: built},
+		{name: "nothing set", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := DefaultPoolOptions()
+			if tt.config != "" {
+				opts.ChromiumOptions = &BrowserLaunchOptions{UserAgent: tt.config}
+			}
+			p := NewBrowserPoolWithOptions(opts).(*browserPool)
+			p.running = true
+			p.browsers[BrowserChromium] = &readyBrowser{}
+			if tt.built != "" {
+				p.userAgents[BrowserChromium] = tt.built
+			}
+
+			_, contextOpts, err := p.prepareContext(BrowserChromium, ContextOptions{UserAgent: tt.session})
+			if err != nil {
+				t.Fatalf("prepareContext: %v", err)
+			}
+			got := ""
+			if contextOpts.UserAgent != nil {
+				got = *contextOpts.UserAgent
+			}
+			if got != tt.want {
+				t.Errorf("UserAgent = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestStopResetsUserAgents checks that Stop forgets the user agents built for
+// the browsers it closes, so a restarted pool builds them from the new launch.
+func TestStopResetsUserAgents(t *testing.T) {
+	p := NewBrowserPool().(*browserPool)
+	p.running = true
+	p.browsers[BrowserChromium] = &readyBrowser{}
+	p.userAgents[BrowserChromium] = "built-default"
+
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	if len(p.userAgents) != 0 {
+		t.Errorf("userAgents = %v after Stop, want empty", p.userAgents)
 	}
 }

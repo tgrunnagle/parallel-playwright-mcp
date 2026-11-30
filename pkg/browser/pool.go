@@ -336,6 +336,9 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	// Create the browser context without holding the pool lock
 	browserContext, err := browser.NewContext(contextOpts)
 	if err != nil {
+		if p.stoppedSince(browserType, browser) {
+			return nil, ErrPoolNotRunning
+		}
 		slog.Error("failed to create browser context", "browserType", browserType, "error", err)
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
 	}
@@ -346,16 +349,21 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	// the file's JSON to the driver as is.
 	if opts.StorageStatePath != "" {
 		if err := browserContext.SetStorageState(opts.StorageStatePath); err != nil {
-			slog.Error("failed to load storage state", "browserType", browserType, "error", err)
 			if closeErr := browserContext.Close(); closeErr != nil {
 				slog.Error("failed to close browser context after storage state error", "browserType", browserType, "error", closeErr)
 			}
+			// Stop closing the browser mid-load fails SetStorageState too;
+			// report that as the pool stopping, not as a bad profile.
+			if p.stoppedSince(browserType, browser) {
+				return nil, ErrPoolNotRunning
+			}
+			slog.Error("failed to load storage state", "browserType", browserType, "error", err)
 			return nil, fmt.Errorf("failed to load storage state: %w", err)
 		}
 	}
 
 	p.mu.Lock()
-	if !p.running || p.browsers[browserType] != browser {
+	if !p.runningWith(browserType, browser) {
 		// Stop ran while the context was being created. Stop did not see this
 		// context, so close it here.
 		p.mu.Unlock()
@@ -379,6 +387,26 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 
 	slog.Debug("browser context created", "browserType", browserType, "activeContexts", p.stats[browserType].ActiveContexts)
 	return browserContext, nil
+}
+
+// runningWith reports whether the pool is running with browser still serving
+// browserType, that is, whether Stop has not run since browser was obtained.
+// The caller holds p.mu.
+func (p *browserPool) runningWith(browserType BrowserType, browser playwright.Browser) bool {
+	return p.running && p.browsers[browserType] == browser
+}
+
+// stoppedSince reports, under the pool lock, whether Stop has run since
+// browser was obtained for browserType. NewContext uses it to tell a failure
+// caused by Stop closing the browser from any other failure.
+func (p *browserPool) stoppedSince(browserType BrowserType, browser playwright.Browser) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.runningWith(browserType, browser) {
+		return false
+	}
+	slog.Warn("pool stopped while creating browser context", "browserType", browserType)
+	return true
 }
 
 // prepareContext checks the pool is running, launches the browser if needed,
