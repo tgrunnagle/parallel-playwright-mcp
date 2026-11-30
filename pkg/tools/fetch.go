@@ -400,6 +400,8 @@ func fetchRequestError(ctx context.Context, target string, err error) error {
 // other type is refused with [-32004].
 func fetchedText(ctx context.Context, bctx playwright.BrowserContext, resp *fetchResponse) (string, error) {
 	switch fetchedKind(resp.mediaType, resp.body) {
+	case kindPDF:
+		return extractPDFText(ctx, bctx, resp.body)
 	case kindJSON:
 		body := bytes.TrimPrefix(resp.body, []byte("\xef\xbb\xbf"))
 		var out bytes.Buffer

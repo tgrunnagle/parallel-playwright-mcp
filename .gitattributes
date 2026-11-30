@@ -1,0 +1,4 @@
+# PDF fixtures hold byte offsets; never convert their line endings.
+*.pdf binary
+# Vendored pdf.js files are kept byte for byte as released.
+pkg/tools/assets/pdfjs/** -text

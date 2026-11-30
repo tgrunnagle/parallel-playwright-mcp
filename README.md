@@ -72,8 +72,8 @@ Two limits cap how many sessions are open at once:
 
 | Setting | Default | Counts | Over the limit |
 |---------|---------|--------|----------------|
-| `session.maxPerConnection` | `10` | Sessions one MCP connection holds, not counting `navigate_and_extract_text`'s temporary sessions | `session_create` returns a `[-32603]` error naming `maxPerConnection`; close one of the connection's sessions with `session_close` |
-| `session.maxTotal` | `50` | Sessions across all connections, temporary sessions included | `session_create` and `navigate_and_extract_text` return a `[-32603]` error naming `maxTotal`; retry later |
+| `session.maxPerConnection` | `10` | Sessions one MCP connection holds, not counting the temporary sessions of `navigate_and_extract_text` and `fetch` | `session_create` returns a `[-32603]` error naming `maxPerConnection`; close one of the connection's sessions with `session_close` |
+| `session.maxTotal` | `50` | Sessions across all connections, temporary sessions included | `session_create`, `navigate_and_extract_text`, and `fetch` return a `[-32603]` error naming `maxTotal`; retry later |
 
 `maxTotal` is the hard bound on browser resources. `maxPerConnection` is a fairness limit for well-behaved agents: it is keyed on the client's `Mcp-Session-Id`, which a client can change.
 
@@ -155,6 +155,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 | `get_console_logs` | Retrieve browser console log messages |
 | `get_network_logs` | Retrieve captured network request/response logs |
 | `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session); a page answering HTTP 400 or above returns a `[-32004]` error naming the status and final URL |
+| `fetch` | Download a URL with an HTTP GET and return its text: PDFs as extracted text with a `--- page <n> of <total> ---` line before each page, JSON re-indented, and XML, CSV, HTML, and other text as served. With `sessionId` the request carries the session's cookies, user agent, and extra headers (response cookies are not saved to the session); without it a temporary session is used. Only `http` and `https` URLs on ports Chromium allows are fetched, following up to 10 redirects; a status of 400 or above, a body over 20 MB, or an unsupported type returns `[-32004]` |
 
 Tools can be restricted at startup with the `enabled_tools` config option or `MCP_ENABLED_TOOLS` environment variable. Every tool takes an optional `timeout` in milliseconds and sets the MCP annotation hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`); the tools that can submit forms or run scripts are marked destructive.
 
@@ -162,8 +163,8 @@ Tools can be restricted at startup with the `enabled_tools` config option or `MC
 
 Content tools return at most `tools.maxResponseChars` characters (default 40000) per call:
 
-- **Text tools** (`extract_text`, `navigate_and_extract_text`, `get_html`, `get_accessibility_tree`) take `maxChars` and `offset`, both in characters. When output is cut, a second content block reads `[truncated: <n> more characters; call again with offset=<k>]`; an `offset` at or past the end returns `[end of content: <total> characters]`. `evaluate` takes `maxChars` only and marks cut output as incomplete JSON.
-- **Source block.** `extract_text` and `navigate_and_extract_text` end every successful result with a source block, a last content block holding one JSON object: `url` (final page URL), `title` (omitted when it cannot be read), `httpStatus` (`navigate_and_extract_text` only, omitted for `data:` URLs), `fetchedAt` (RFC 3339 UTC), `totalChars` (length of the full text before slicing), and `contentHash` (`sha256:` plus 16 hex characters). A `contentHash` that changes between paging calls means the page changed. `suspectedBlock` holds a short reason, such as `title "Just a moment..."`, when the page looks like a bot challenge or block page.
+- **Text tools** (`extract_text`, `navigate_and_extract_text`, `fetch`, `get_html`, `get_accessibility_tree`) take `maxChars` and `offset`, both in characters. When output is cut, a second content block reads `[truncated: <n> more characters; call again with offset=<k>]`; an `offset` at or past the end returns `[end of content: <total> characters]`. `evaluate` takes `maxChars` only and marks cut output as incomplete JSON.
+- **Source block.** `extract_text`, `navigate_and_extract_text`, and `fetch` end every successful result with a source block, a last content block holding one JSON object: `url` (final page URL), `title` (omitted when it cannot be read; never set by `fetch`), `httpStatus` (`navigate_and_extract_text` and `fetch` only, omitted for `data:` URLs), `contentType` (`fetch` only: the response's media type), `fetchedAt` (RFC 3339 UTC), `totalChars` (length of the full text before slicing), and `contentHash` (`sha256:` plus 16 hex characters). A `contentHash` that changes between paging calls means the page changed. `suspectedBlock` holds a short reason, such as `title "Just a moment..."`, when the page looks like a bot challenge or block page.
 - **List tools** (`query_selector` with `all: true`, `get_links`, `get_console_logs`, `get_network_logs`) take `limit` (default 50) and `offset`, both in items. The first block is the bare JSON array; a second block holds `{"total", "offset", "returned", "hasMore"}`. Continue with `offset + returned` while `hasMore` is true: fewer than `limit` items come back when the budget is reached. The log tools select the newest entries first (`offset` k skips the k newest) and return them oldest first.
 
 `maxChars` above the budget is clamped to it. A non-positive `maxChars` or `limit`, or a negative `offset`, returns a `[-32602]` error naming the parameter.
@@ -204,3 +205,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 Session limits and the idle timeout are set in `config.yaml` under `session` (`maxPerConnection`, `maxTotal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle).
 
 See [config.yaml](config.yaml) for the full configuration reference.
+
+## Third-party notices
+
+`fetch` extracts PDF text with [pdf.js](https://github.com/mozilla/pdf.js) (Mozilla Foundation, Apache License 2.0). Its legacy build and character maps are embedded in the server binary from [pkg/tools/assets/pdfjs/](pkg/tools/assets/pdfjs/), which holds the licence (`LICENSE`) and the vendored version (`VERSION`). To update it, replace `pdf.min.mjs`, `pdf.worker.min.mjs`, `cmaps/`, and `LICENSE` with the files of the same names from the `legacy/build/` and root directories of the `pdfjs-dist` npm package, and update `VERSION`.

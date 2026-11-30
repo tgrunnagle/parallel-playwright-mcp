@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
 // startFetchTestServer serves the fixtures fetch reads.
@@ -36,6 +40,27 @@ func startFetchTestServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
+
+	twoPage, err := os.ReadFile(filepath.Join("testdata", "two-page.pdf"))
+	if err != nil {
+		t.Fatalf("reading PDF fixture: %v", err)
+	}
+	servePDF := func(path, contentType string, body func() []byte) {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			w.Write(body())
+		})
+	}
+	servePDF("/report.pdf", "application/pdf", func() []byte { return twoPage })
+	servePDF("/download", "application/octet-stream", func() []byte { return twoPage })
+	// Cut inside the header, before any object: pdf.js finds no document.
+	servePDF("/corrupt.pdf", "application/pdf", func() []byte { return twoPage[:12] })
+	servePDF("/scanned.pdf", "application/pdf", func() []byte { return buildTestPDF([]string{"", ""}, 1) })
+	// Ten thousand pages, so extraction outlasts a two-second timeout.
+	long := sync.OnceValue(func() []byte { return buildTestPDF([]string{"Page text"}, 10000) })
+	servePDF("/long.pdf", "application/pdf", long)
+	servePDF("/image.png", "image/png", func() []byte { return []byte("\x89PNG\r\n\x1a\n") })
+
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return ts
@@ -138,4 +163,114 @@ func TestFetchIntegration(t *testing.T) {
 			t.Fatalf("want [-32004] naming 404, got %q", text)
 		}
 	})
+
+	t.Run("pdf", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/report.pdf", "sessionId": sessionID})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		texts := resultTexts(result)
+		want := "--- page 1 of 2 ---\nQuarterly Results\nRevenue grew 12% to $4.2 billion.\n\n--- page 2 of 2 ---\nOutlook\nGuidance for the full year is unchanged."
+		if texts[0] != want {
+			t.Errorf("content = %q, want %q", texts[0], want)
+		}
+		var src sourceBlock
+		if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil || src.ContentType != "application/pdf" {
+			t.Errorf("unexpected source block %q: %v", texts[len(texts)-1], err)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
+	t.Run("pdf in temporary session", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/report.pdf"})
+		if result.IsError || !strings.Contains(resultTexts(result)[0], "--- page 2 of 2 ---") {
+			t.Fatalf("unexpected result: %s", extractTextContent(result.Content))
+		}
+	})
+
+	t.Run("pdf in other engines", func(t *testing.T) {
+		for _, browserType := range []string{"firefox", "webkit"} {
+			t.Run(browserType, func(t *testing.T) {
+				created, err := SessionCreateHandler(mgr, DefaultTimeoutConfig())(ctx, mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{"browserType": browserType}},
+				})
+				if err != nil || created.IsError {
+					t.Skipf("%s session unavailable: %v %s", browserType, err, extractTextContent(created.Content))
+				}
+				id := strings.TrimPrefix(extractTextContent(created.Content), "Created session: ")
+				defer mgr.CloseSession(ctx, "", id)
+
+				result := call(t, map[string]any{"url": ts.URL + "/report.pdf", "sessionId": id})
+				if result.IsError {
+					t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+				}
+				if text := resultTexts(result)[0]; !strings.Contains(text, "--- page 2 of 2 ---\nOutlook") {
+					t.Errorf("content = %q, want both pages' text", text)
+				}
+			})
+		}
+	})
+
+	t.Run("pdf sniffed", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/download", "sessionId": sessionID})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if text := resultTexts(result)[0]; !strings.HasPrefix(text, "--- page 1 of 2 ---\nQuarterly Results") {
+			t.Errorf("content = %q, want the PDF's text", text)
+		}
+	})
+
+	t.Run("scanned pdf", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/scanned.pdf", "sessionId": sessionID})
+		want := "--- page 1 of 2 ---\n\n--- page 2 of 2 ---\n\n" + noTextLayerNotice
+		if got := resultTexts(result)[0]; got != want {
+			t.Errorf("content = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("corrupt pdf", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/corrupt.pdf", "sessionId": sessionID})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "PDF could not be parsed") {
+			t.Fatalf("want [-32603] naming the parse error, got %q", text)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+
+		// The session still serves the next call.
+		next := call(t, map[string]any{"url": ts.URL + "/report.pdf", "sessionId": sessionID})
+		if next.IsError {
+			t.Fatalf("next call failed: %s", extractTextContent(next.Content))
+		}
+	})
+
+	t.Run("pdf timeout", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/long.pdf", "sessionId": sessionID, "timeout": float64(2000)})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Fatalf("want [-32003], got %q", text)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
+	t.Run("unsupported type", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/image.png", "sessionId": sessionID})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "image/png") {
+			t.Fatalf("want [-32004] naming image/png, got %q", text)
+		}
+	})
+}
+
+// assertExtractionPageClosed checks that the session's context holds only the
+// session's own page, so no PDF extraction page was left open.
+func assertExtractionPageClosed(t *testing.T, mgr session.BrowserSessionManager, sessionID string) {
+	t.Helper()
+	sess, ok := mgr.GetSession("", sessionID)
+	if !ok {
+		t.Fatal("session is gone")
+	}
+	if n := len(sess.Context.Pages()); n != 1 {
+		t.Errorf("context has %d pages, want only the session's page", n)
+	}
 }

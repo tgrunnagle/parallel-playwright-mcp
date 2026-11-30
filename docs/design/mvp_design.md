@@ -359,14 +359,14 @@ type BrowserStats struct {
 
 > **Note:** All tools except `session_create` and `session_list` require `sessionId` parameter.
 
-Every tool takes an optional `timeout` in milliseconds. Its default is the server's timeout for the tool's category (`session.timeout` in config): navigation (30000) for `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `navigate_and_extract_text`; element (5000) for the interaction tools, `extract_text`, `get_html`, and `query_selector`; script (30000) for `evaluate`; and default (30000) for the rest. Each tool's `timeout` description names its category.
+Every tool takes an optional `timeout` in milliseconds. Its default is the server's timeout for the tool's category (`session.timeout` in config): navigation (30000) for `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `fetch` (download and PDF extraction together); element (5000) for the interaction tools, `extract_text`, `get_html`, and `query_selector`; script (30000) for `evaluate`; and default (30000) for the rest. Each tool's `timeout` description names its category.
 
 **Annotations.** Every tool sets all four MCP annotation hints explicitly, since mcp-go defaults a tool to destructive and open-world. Clients may use them to decide what to auto-approve; tools that can submit forms or trigger page actions stay destructive.
 
 | Tools | readOnly | destructive | idempotent | openWorld |
 |---|---|---|---|---|
 | `get_console_logs`, `get_network_logs`, `session_list` | true | false | false | false |
-| `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree` | true | false | false | true |
+| `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `fetch` | true | false | false | true |
 | `session_create` | false | false | false | false |
 | `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover` | false | false | false | true |
 | `click`, `type`, `fill`, `select_option`, `press_key`, `evaluate` | false | true | false | true |
@@ -439,6 +439,16 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 | `get_links` | Get hyperlinks with IDs and labels | `sessionId`*, `url`, `waitUntil`, `timeout`, `limit`, `offset` |
 | `get_console_logs` | Get captured console messages | `sessionId`*, `level`, `limit`, `offset`, `timeout` |
 | `get_network_logs` | Get captured network requests | `sessionId`*, `limit`, `offset`, `filter`, `timeout` |
+| `fetch` | Download a URL with an HTTP GET and return its text (PDF, JSON, XML, CSV, HTML, other text) | `url`*, `sessionId`, `maxChars`, `offset`, `timeout` |
+
+**fetch.** `fetch` downloads a URL with Go's `net/http` rather than through the page, so a PDF or JSON response that the browser would download or wrap in a viewer comes back as text. The request is a `GET` only.
+
+- **Session.** With `sessionId`, a cookie jar reads that session's cookies for each request URL from `BrowserContext.Cookies(url)`, and the request carries the session's user agent (read from its page) and extra headers. The jar drops the response's `Set-Cookie` headers, so a fetch never changes the session. Without `sessionId`, a temporary session is created and closed, as for `navigate_and_extract_text`.
+- **Reach.** Only `http` and `https` URLs are accepted, and no port on Chromium's restricted list (the Fetch standard's bad ports, such as 25, 6000, and 6667), so `fetch` reaches no port `navigate` cannot. Up to 10 redirects are followed, each checked by the same rules; a refused URL or hop returns `[-32602]` naming the scheme or port, before any request for that URL is made.
+- **Size.** The body is read through a 20 MB limit (`fetchMaxBodyBytes`), counted after gzip decompression, so the limit bounds memory; a larger body returns `[-32004]` naming the limit instead of a partial document. A status of 400 or above returns `[-32004]` naming the status and final URL.
+- **Content.** `application/json` and `+json` bodies are re-indented with two spaces. `text/*` (HTML included, returned raw), `application/xml`, and `+xml` bodies are returned as served, decoded as UTF-8. A body with no `Content-Type` is text when it is valid UTF-8. `application/pdf`, or a body starting `%PDF-` served as `application/octet-stream` or with no type, is a PDF. Other types return `[-32004]` naming the type.
+- **PDF.** A PDF's text is extracted in the browser, in a new page of the session's context, with the legacy build of pdf.js embedded in the binary (`pkg/tools/assets/pdfjs/`, Apache-2.0). The page is served from the made-up origin `https://pdfjs.invalid` by a route that answers from the embedded files and the PDF and aborts every other request, so a hostile PDF that exhausts memory or loops stalls a sandboxed renderer, not the server, and cannot reach the network. The call's deadline stops it with `[-32003]`, and the page is closed on every path. Each page's text follows a `--- page <n> of <total> ---` line; a PDF without a text layer returns the markers and `[no text layer: this PDF may be scanned images]`; one pdf.js cannot parse returns `[-32603]` naming the error.
+- **Result.** The text is paged with `maxChars` and `offset` like the other text tools, and the source block's `contentType` holds the response's media type.
 
 **ARIA snapshot.** `get_accessibility_tree` returns Playwright's AI-mode ARIA snapshot (`Page.AriaSnapshot` with `Mode: AriaSnapshotModeAi`): a compact YAML tree with one line per element, carrying its role, accessible name, states, ref, and form value.
 
@@ -460,8 +470,8 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 
 **Response budget and pagination.** Content tools return at most `tools.maxResponseChars` characters (Unicode code points, default 40000) in their content block per call. A second text content block, the pagination block, carries truncation notices or list metadata, so page content can never write into it.
 
-- Text tools (`extract_text`, `navigate_and_extract_text`, `get_html`, `get_accessibility_tree`) take `maxChars` and `offset` in characters. Output within the budget is returned unchanged as one block (plus the source block below, for the two extract tools). Cut output adds `[truncated: <n> more characters; call again with offset=<k>]`; an `offset` at or past the end returns an empty block and `[end of content: <total> characters]`.
-- **Source block.** Every successful `extract_text` and `navigate_and_extract_text` result, the "No visible text found on the page." result included, ends with a source block: a last text content block, after the pagination block when there is one, holding one JSON object that says where the content came from. Like the pagination block it is separate, so page content can never write into it. Fields: `url` (the final page URL), `title` (omitted when it cannot be read), `httpStatus` (`navigate_and_extract_text` only; omitted when the navigation had no response, as for `data:` URLs), `fetchedAt` (RFC 3339 UTC), `totalChars` (rune count of the full extraction before slicing), and `contentHash` (`sha256:` plus the first 16 hex characters of the SHA-256 of the full extraction). `extract_text` has no `httpStatus`, because the session does not keep the last response; `navigate` reports it. A `contentHash` that changes between paging calls means the page changed between them. `suspectedBlock` is set to a short reason when the page looks like a bot challenge or block page, which often answer 200, and omitted otherwise. The markers, checked on the whole page before extraction and listed once in `pkg/tools/inspection.go`, are: title equal to `Just a moment...` or starting with `Attention Required!`; an element matching `#challenge-form`, `#cf-challenge-running`, `#px-captcha`, or `iframe[src*="captcha"]`; title equal to `Access Denied` with fewer than 2,000 characters of body text.
+- Text tools (`extract_text`, `navigate_and_extract_text`, `fetch`, `get_html`, `get_accessibility_tree`) take `maxChars` and `offset` in characters. Output within the budget is returned unchanged as one block (plus the source block below, for the two extract tools). Cut output adds `[truncated: <n> more characters; call again with offset=<k>]`; an `offset` at or past the end returns an empty block and `[end of content: <total> characters]`.
+- **Source block.** Every successful `extract_text`, `navigate_and_extract_text`, and `fetch` result, the "No visible text found on the page." result included, ends with a source block: a last text content block, after the pagination block when there is one, holding one JSON object that says where the content came from. Like the pagination block it is separate, so page content can never write into it. Fields: `url` (the final page URL), `title` (omitted when it cannot be read), `httpStatus` (`navigate_and_extract_text` and `fetch` only; omitted when the navigation had no response, as for `data:` URLs), `contentType` (`fetch` only: the response's media type, without parameters), `fetchedAt` (RFC 3339 UTC), `totalChars` (rune count of the full extraction before slicing), and `contentHash` (`sha256:` plus the first 16 hex characters of the SHA-256 of the full extraction). `extract_text` has no `httpStatus`, because the session does not keep the last response; `navigate` reports it. A `contentHash` that changes between paging calls means the page changed between them. `suspectedBlock` is set to a short reason when the page looks like a bot challenge or block page, which often answer 200, and omitted otherwise. The markers, checked on the whole page before extraction and listed once in `pkg/tools/inspection.go`, are: title equal to `Just a moment...` or starting with `Attention Required!`; an element matching `#challenge-form`, `#cf-challenge-running`, `#px-captcha`, or `iframe[src*="captcha"]`; title equal to `Access Denied` with fewer than 2,000 characters of body text.
 
   ```
   [content] [pagination notice, when cut] {"url":"https://example.com/q","title":"Quote","httpStatus":200,"fetchedAt":"2026-11-28T15:04:05Z","totalChars":51234,"contentHash":"sha256:9f86d081884c7d65"}
@@ -689,8 +699,8 @@ tools:
 
 Session limits and lifecycle:
 
-- `maxPerConnection` and `maxTotal` are enforced when a session is created; a slot is reserved before the browser context is created, so concurrent creates cannot exceed a limit. Over a limit, `session_create` (and, at `maxTotal`, `navigate_and_extract_text`) returns a `[-32603]` error naming the limit and its value.
-- The temporary session `navigate_and_extract_text` opens counts toward `maxTotal` only, so a connection at `maxPerConnection` can still use it.
+- `maxPerConnection` and `maxTotal` are enforced when a session is created; a slot is reserved before the browser context is created, so concurrent creates cannot exceed a limit. Over a limit, `session_create` (and, at `maxTotal`, `navigate_and_extract_text` and `fetch`) returns a `[-32603]` error naming the limit and its value.
+- The temporary session `navigate_and_extract_text` or `fetch` opens counts toward `maxTotal` only, so a connection at `maxPerConnection` can still use it.
 - `idleTimeout` (default `15m`) is enforced by a sweep every `min(idleTimeout/2, 1m)`; a session with no tool call for that long is closed. The shutdown coordinator stops the sweep before it closes all sessions.
 - A `DELETE /mcp` carrying `Mcp-Session-Id` closes the browser sessions that MCP session owns (FR-2.5, MCP disconnect).
 
@@ -801,6 +811,7 @@ playwright-mcp/
 | `github.com/mark3labs/mcp-go` | MCP protocol implementation (JSON-RPC, transport, tools) |
 | `github.com/mxschmitt/playwright-go` | Browser automation |
 | `github.com/google/uuid` | Session ID generation |
+| pdf.js (legacy build, vendored in `pkg/tools/assets/pdfjs/`) | PDF text extraction for `fetch`, run in a browser page |
 
 ---
 
