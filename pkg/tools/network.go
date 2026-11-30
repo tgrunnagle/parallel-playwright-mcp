@@ -24,6 +24,7 @@ type networkLogOutput struct {
 	RequestSize  int64  `json:"requestSize"`
 	ResponseSize int64  `json:"responseSize"`
 	ResourceType string `json:"resourceType"`
+	Blocked      bool   `json:"blocked,omitempty"`
 }
 
 // GetNetworkLogsTool returns the get_network_logs MCP tool definition.
@@ -31,7 +32,7 @@ func GetNetworkLogsTool() mcp.Tool {
 	return mcp.NewTool("get_network_logs",
 		readOnlyLocalHints.option(),
 		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("Return the session's captured network requests and responses as a JSON array with method, URL, status, and resource type, optionally filtered by URL or status. "+
+		mcp.WithDescription("Return the session's captured network requests and responses as a JSON array with method, URL, status, and resource type, optionally filtered by URL or status; a request the session's blockResources aborted has status 0 and blocked: true. "+
 			"Use it to debug failed or unexpected requests; get_console_logs covers script errors and log output. "+
 			"Only the most recent 100 requests are kept."),
 		mcp.WithString("sessionId",
@@ -131,6 +132,7 @@ func GetNetworkLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 				RequestSize:  entry.RequestSize,
 				ResponseSize: entry.ResponseSize,
 				ResourceType: entry.ResourceType,
+				Blocked:      entry.Blocked,
 			}
 		}
 

@@ -1399,3 +1399,34 @@ func TestNetworkBufferSince(t *testing.T) {
 		}
 	})
 }
+
+// TestSetupNetworkLogging_BlockedRequest checks that a failed request the
+// resource-blocking route marked is logged as blocked, and an ordinary failure
+// is not.
+func TestSetupNetworkLogging_BlockedRequest(t *testing.T) {
+	page := &mockNetworkPage{}
+	buffer := NewNetworkLogBuffer(10)
+	SetupNetworkLogging(page, buffer)
+
+	blocked := &mockRequest{method: "GET", url: "https://example.com/a.png", resourceType: "image"}
+	failed := &mockRequest{method: "GET", url: "https://example.com/down", resourceType: "fetch"}
+	buffer.markBlocked(blocked)
+
+	page.simulateRequest(blocked)
+	page.simulateRequestFailed(blocked)
+	waitForEntries(t, buffer, 1)
+	page.simulateRequest(failed)
+	page.simulateRequestFailed(failed)
+	waitForEntries(t, buffer, 2)
+
+	entries := buffer.Entries(0)
+	if !entries[0].Blocked || entries[0].URL != blocked.url {
+		t.Errorf("entry 0 = %+v, want the image marked blocked", entries[0])
+	}
+	if entries[1].Blocked {
+		t.Errorf("entry 1 = %+v, want an ordinary failure", entries[1])
+	}
+	if buffer.takeBlocked(blocked) {
+		t.Error("blocked mark was not consumed when the failure was logged")
+	}
+}

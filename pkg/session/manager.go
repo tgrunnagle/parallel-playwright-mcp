@@ -90,6 +90,9 @@ type SessionOptions struct {
 	// StorageStatePath loads cookies and storage from a saved Playwright storage
 	// state file into the new context. Empty starts a clean context.
 	StorageStatePath string
+	// BlockResources lists resource types (see BlockableResourceTypes) whose
+	// requests the session aborts. Empty blocks nothing and adds no route.
+	BlockResources []string
 	// Timeout sets the default timeout for operations in this session.
 	Timeout time.Duration
 	// Temporary marks a session a single tool call opens and closes, such as
@@ -292,6 +295,17 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
 	}
 
+	// Initialize network log buffer before any route can mark a request in it
+	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
+
+	if len(opts.BlockResources) > 0 {
+		if err := BlockResources(browserContext, opts.BlockResources, networkLogs); err != nil {
+			slog.Error("failed to register resource-blocking route", "sessionID", sessionID, "error", err)
+			_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
+			return nil, fmt.Errorf("failed to block resources: %w", err)
+		}
+	}
+
 	// Create initial page in the context
 	page, err := browserContext.NewPage()
 	if err != nil {
@@ -307,9 +321,6 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 
 	// Initialize console log buffer
 	consoleLogs := NewConsoleLogBuffer(DefaultConsoleLogBufferSize)
-
-	// Initialize network log buffer
-	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
 
 	// Attach console handler to initial page
 	attachConsoleHandler(page, consoleLogs)

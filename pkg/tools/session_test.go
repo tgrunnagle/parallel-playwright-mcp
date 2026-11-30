@@ -310,6 +310,36 @@ func TestSessionCreateHandler(t *testing.T) {
 			expectError:    true,
 		},
 		{
+			name:      "block resources",
+			arguments: map[string]any{"blockResources": []any{"image", "font", "image"}},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if !slices.Equal(opts.BlockResources, []string{"image", "font"}) {
+					t.Errorf("BlockResources = %v, want [image font]", opts.BlockResources)
+				}
+			},
+		},
+		{
+			name:      "empty block resources",
+			arguments: map[string]any{"blockResources": []any{}},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.BlockResources != nil {
+					t.Errorf("BlockResources = %v, want nil", opts.BlockResources)
+				}
+			},
+		},
+		{
+			name:           "invalid resource type",
+			arguments:      map[string]any{"blockResources": []any{"script"}},
+			expectedResult: "[-32602] Invalid parameters (parameter: blockResources) (reason: invalid resource type script: must be one of image, media, font, stylesheet)",
+			expectError:    true,
+		},
+		{
+			name:           "blockResources not an array",
+			arguments:      map[string]any{"blockResources": "image"},
+			expectedResult: "[-32602] Invalid parameters (parameter: blockResources)",
+			expectError:    true,
+		},
+		{
 			name:           "profiles disabled",
 			arguments:      map[string]any{"profile": "edgar"},
 			expectedResult: "[-32602] Invalid parameters (parameter: profile) (reason: profiles are not configured; the server operator must set session.profileDir (MCP_PROFILE_DIR))",

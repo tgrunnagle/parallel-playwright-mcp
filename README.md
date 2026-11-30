@@ -62,7 +62,7 @@ go build -o bin/playwright-mcp-server ./cmd/server
 | `session_close` | Close a browser session and release its resources |
 | `session_save_profile` | Save a session's sign-in as a named profile (see [Profiles](#profiles)) |
 
-`session_create` also takes `userAgent`, `extraHeaders`, `locale`, and `timezoneId`. Some research sites need them: SEC EDGAR, for one, refuses requests whose User-Agent does not name the requester with contact details (`"userAgent": "ResearchBot admin@example.com"`). `extraHeaders` go to every origin a page loads from, third-party hosts included, so never put credentials in them.
+`session_create` also takes `userAgent`, `extraHeaders`, `locale`, and `timezoneId`. Some research sites need them: SEC EDGAR, for one, refuses requests whose User-Agent does not name the requester with contact details (`"userAgent": "ResearchBot admin@example.com"`). `extraHeaders` go to every origin a page loads from, third-party hosts included, so never put credentials in them. `blockResources` (any of `image`, `media`, `font`, `stylesheet`) aborts those requests to load ad-heavy pages faster; blocked requests show in `get_network_logs` with `blocked: true` and are not reported as failed.
 
 #### Session lifecycle
 

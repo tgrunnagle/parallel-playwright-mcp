@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -69,6 +70,11 @@ func SessionCreateTool() mcp.Tool {
 			mcp.Description("Saved sign-in to start from: loads the cookies and storage session_save_profile saved under this name. "+
 				"A name with no saved profile yet starts a clean session, so the first sign-in can create it. "+
 				"Names use 1 to 64 characters from a-z, 0-9, _ and -. Profiles are shared by every connection to this server, and work only when the server sets session.profileDir"),
+		),
+		mcp.WithArray("blockResources",
+			mcp.Description("Resource types whose requests the session aborts, to load ad-heavy pages faster: any of image, media, font, stylesheet. "+
+				"Page text still loads. Blocked requests appear in get_network_logs with blocked: true and are left out of a summary's failedRequests. Default: block nothing"),
+			mcp.WithStringEnumItems(session.BlockableResourceTypes),
 		),
 	)
 }
@@ -137,6 +143,9 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			return bad, nil
 		}
 		if opts.ExtraHeaders, bad = parseExtraHeaders(args); bad != nil {
+			return bad, nil
+		}
+		if opts.BlockResources, bad = parseBlockResources(args); bad != nil {
 			return bad, nil
 		}
 		profile, bad := optionalString(args, "profile")
@@ -374,6 +383,31 @@ func parseExtraHeaders(args map[string]any) (map[string]string, *mcp.CallToolRes
 		headers[name] = s
 	}
 	return headers, nil
+}
+
+// parseBlockResources returns the blockResources argument without duplicates,
+// or nil when it is absent or empty. A value that is not an array of
+// blockable resource types is a -32602 error.
+func parseBlockResources(args map[string]any) ([]string, *mcp.CallToolResult) {
+	v, ok := args["blockResources"]
+	if !ok || v == nil {
+		return nil, nil
+	}
+	raw, ok := v.([]any)
+	if !ok {
+		return nil, paramErrorResult("blockResources", "blockResources must be an array of resource types")
+	}
+	var types []string
+	for _, item := range raw {
+		t, ok := item.(string)
+		if !ok || !slices.Contains(session.BlockableResourceTypes, t) {
+			return nil, paramErrorResult("blockResources", fmt.Sprintf("invalid resource type %v: must be one of %s", item, strings.Join(session.BlockableResourceTypes, ", ")))
+		}
+		if !slices.Contains(types, t) {
+			types = append(types, t)
+		}
+	}
+	return types, nil
 }
 
 // isInvalidTimezoneError reports whether a session creation error is

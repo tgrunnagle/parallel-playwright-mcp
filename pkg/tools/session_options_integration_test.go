@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
@@ -240,6 +242,108 @@ func TestProfilesIntegration(t *testing.T) {
 		data, err := os.ReadFile(path)
 		if err != nil || !strings.Contains(string(data), "signed-in") {
 			t.Errorf("profile after second save = %q (%v), want the cookie", data, err)
+		}
+	})
+}
+
+func TestBlockResourcesIntegration(t *testing.T) {
+	pool, mgr := setupPoolAndManager(t)
+	defer pool.Stop(context.Background())
+
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
+	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	networkLogs := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+
+	// A closed port gives an ordinary failed request alongside the blocked image.
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closed.URL + "/unreachable"
+	closed.Close()
+
+	var mu sync.Mutex
+	served := map[string]bool{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		served[r.URL.Path] = true
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/pic.png":
+			w.Header().Set("Content-Type", "image/png")
+			w.Write([]byte{0x89, 'P', 'N', 'G'})
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<html><body><img src="/pic.png"><p>Readable quarterly results</p><script>fetch(%q).catch(() => {})</script></body></html>`, closedURL)
+		}
+	}))
+	defer ts.Close()
+
+	id := createSessionWith(t, create, map[string]any{"blockResources": []any{"image"}})
+	defer mgr.CloseSession(context.Background(), "", id)
+
+	navResult := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/page"})
+	if navResult.IsError {
+		t.Fatalf("navigate failed: %s", extractTextContent(navResult.Content))
+	}
+
+	t.Run("image aborted, text extracts", func(t *testing.T) {
+		mu.Lock()
+		gotImage := served["/pic.png"]
+		mu.Unlock()
+		if gotImage {
+			t.Error("the fixture served /pic.png; the image request was not aborted")
+		}
+		r := callTool(t, extract, "extract_text", map[string]any{"sessionId": id})
+		if r.IsError || !strings.Contains(extractTextContent(r.Content), "Readable quarterly results") {
+			t.Errorf("extract_text = %q (error %v), want the page text", extractTextContent(r.Content), r.IsError)
+		}
+	})
+
+	t.Run("summary omits blocked", func(t *testing.T) {
+		summary := summaryOf(t, navResult)
+		for _, f := range summary.FailedRequests {
+			if strings.Contains(f, "/pic.png") {
+				t.Errorf("failedRequests lists the blocked image: %v", summary.FailedRequests)
+			}
+		}
+	})
+
+	t.Run("network log", func(t *testing.T) {
+		// Failures are logged asynchronously; wait for both entries.
+		var imageEntry, fetchEntry map[string]any
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && (imageEntry == nil || fetchEntry == nil) {
+			r := callTool(t, networkLogs, "get_network_logs", map[string]any{"sessionId": id})
+			if r.IsError {
+				t.Fatalf("get_network_logs failed: %s", extractTextContent(r.Content))
+			}
+			var entries []map[string]any
+			if err := json.Unmarshal([]byte(r.Content[0].(mcp.TextContent).Text), &entries); err != nil {
+				t.Fatalf("network log is not a JSON array: %v", err)
+			}
+			for _, e := range entries {
+				url, _ := e["url"].(string)
+				switch {
+				case strings.HasSuffix(url, "/pic.png"):
+					imageEntry = e
+				case url == closedURL:
+					fetchEntry = e
+				}
+			}
+			if imageEntry == nil || fetchEntry == nil {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+		if imageEntry == nil {
+			t.Fatal("network log has no entry for the blocked image")
+		}
+		if imageEntry["blocked"] != true {
+			t.Errorf("image entry = %v, want blocked: true", imageEntry)
+		}
+		if fetchEntry == nil {
+			t.Fatal("network log has no entry for the failed fetch")
+		}
+		if _, ok := fetchEntry["blocked"]; ok {
+			t.Errorf("ordinary failed request has a blocked field: %v", fetchEntry)
 		}
 	})
 }
