@@ -562,3 +562,50 @@ func TestNewContextConcurrent(t *testing.T) {
 		}
 	}
 }
+
+// TestDefaultUserAgentMatchesVersion checks that a Chromium session with no
+// user agent configured reports the launched browser's major version, and that
+// a configured user agent still wins.
+func TestDefaultUserAgentMatchesVersion(t *testing.T) {
+	ctx := context.Background()
+	userAgent := func(t *testing.T, pool BrowserPool) (ua, version string) {
+		t.Helper()
+		if err := pool.Start(ctx); err != nil {
+			skipIfPlaywrightNotInstalled(t, err)
+			t.Fatalf("Start failed: %v", err)
+		}
+		t.Cleanup(func() { pool.Stop(ctx) })
+		browserCtx, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{})
+		if err != nil {
+			t.Fatalf("NewContext failed: %v", err)
+		}
+		page, err := browserCtx.NewPage()
+		if err != nil {
+			t.Fatalf("NewPage failed: %v", err)
+		}
+		v, err := page.Evaluate("navigator.userAgent")
+		if err != nil {
+			t.Fatalf("evaluate navigator.userAgent: %v", err)
+		}
+		return v.(string), browserCtx.Browser().Version()
+	}
+
+	t.Run("default", func(t *testing.T) {
+		ua, version := userAgent(t, NewBrowserPool())
+		major, _, _ := strings.Cut(version, ".")
+		if want := "Chrome/" + major + "."; !strings.Contains(ua, want) {
+			t.Errorf("navigator.userAgent = %q, want it to contain %q (browser version %s)", ua, want, version)
+		}
+	})
+
+	t.Run("config wins", func(t *testing.T) {
+		const configured = "ConfiguredAgent/1.0"
+		ua, _ := userAgent(t, NewBrowserPoolWithOptions(PoolOptions{
+			DefaultHeadless: true,
+			ChromiumOptions: &BrowserLaunchOptions{UserAgent: configured},
+		}))
+		if ua != configured {
+			t.Errorf("navigator.userAgent = %q, want %q", ua, configured)
+		}
+	})
+}

@@ -564,3 +564,72 @@ func TestNewContextRacingStop(t *testing.T) {
 		t.Errorf("contextTypes has %d entries, want 0", len(p.contextTypes))
 	}
 }
+
+// TestBuildUserAgent checks the default user agent built from a browser version.
+func TestBuildUserAgent(t *testing.T) {
+	tests := []struct {
+		name        string
+		browserType BrowserType
+		version     string
+		want        string
+		wantOK      bool
+	}{
+		{
+			name:        "chromium",
+			browserType: BrowserChromium,
+			version:     "145.0.7632.6",
+			want:        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+			wantOK:      true,
+		},
+		{
+			name:        "firefox",
+			browserType: BrowserFirefox,
+			version:     "146.0.1",
+			want:        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0",
+			wantOK:      true,
+		},
+		{
+			name:        "firefox major only",
+			browserType: BrowserFirefox,
+			version:     "146",
+			want:        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0",
+			wantOK:      true,
+		},
+		{
+			name:        "webkit keeps its fixed default",
+			browserType: BrowserWebKit,
+			version:     "26.0",
+			want:        defaultUserAgents[BrowserWebKit],
+			wantOK:      true,
+		},
+		{
+			name:        "garbage falls back",
+			browserType: BrowserChromium,
+			version:     "garbage",
+			want:        defaultUserAgents[BrowserChromium],
+			wantOK:      false,
+		},
+		{
+			name:        "empty falls back",
+			browserType: BrowserFirefox,
+			version:     "",
+			want:        defaultUserAgents[BrowserFirefox],
+			wantOK:      false,
+		},
+		{
+			name:        "zero major falls back",
+			browserType: BrowserChromium,
+			version:     "0.1",
+			want:        defaultUserAgents[BrowserChromium],
+			wantOK:      false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := buildUserAgent(tt.browserType, tt.version)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("buildUserAgent(%s, %q) = %q, %v; want %q, %v", tt.browserType, tt.version, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}

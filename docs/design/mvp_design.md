@@ -389,7 +389,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 `session_create` context options:
 
-- `userAgent` sets the `User-Agent` header and `navigator.userAgent`. Without it, the session uses `browser.<type>.userAgent` from config, then the server's default for the browser.
+- `userAgent` sets the `User-Agent` header and `navigator.userAgent`. Without it, the session uses `browser.<type>.userAgent` from config, then the server's default for the browser. For Chromium and Firefox that default is built from the major version `browser.Version()` reports at launch (`Chrome/<major>.0.0.0`, `rv:<major>.0 ... Firefox/<major>.0`), so it agrees with the browser's own client hints; WebKit, and a version that cannot be parsed (logged as a warning once per launch), use a fixed string.
 - `extraHeaders` (header name to string value) is sent with every request, to every origin the page loads from, third-party hosts included, so it must not carry credentials. A non-string value returns `[-32602]` naming the header.
 - `locale` (for example `en-US`) sets `navigator.language` and `Accept-Language`.
 - `timezoneId` (for example `America/New_York`) sets the page's time zone. A zone Playwright rejects returns `[-32602]`.

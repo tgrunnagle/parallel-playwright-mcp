@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/mxschmitt/playwright-go"
@@ -36,11 +38,34 @@ const (
 )
 
 // defaultUserAgents provides realistic user agent strings per browser type
-// so that automated sessions appear as normal browser traffic.
+// so that automated sessions appear as normal browser traffic. For Chromium
+// and Firefox they are the fallback when the launched browser's version cannot
+// be parsed; buildUserAgent builds the default from that version otherwise.
 var defaultUserAgents = map[BrowserType]string{
 	BrowserChromium: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 	BrowserFirefox:  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
 	BrowserWebKit:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+}
+
+// buildUserAgent returns the default user agent for a browser of the given
+// type and version, as browser.Version() reports it. Chromium and Firefox get
+// their major version in the user agent, so it agrees with the browser's own
+// client hint headers. WebKit keeps its fixed default. When the version cannot
+// be parsed, it returns the fixed default and false.
+func buildUserAgent(browserType BrowserType, version string) (string, bool) {
+	fallback := defaultUserAgents[browserType]
+	if browserType != BrowserChromium && browserType != BrowserFirefox {
+		return fallback, true
+	}
+	majorStr, _, _ := strings.Cut(version, ".")
+	major, err := strconv.Atoi(majorStr)
+	if err != nil || major <= 0 {
+		return fallback, false
+	}
+	if browserType == BrowserChromium {
+		return fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36", major), true
+	}
+	return fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:%d.0) Gecko/20100101 Firefox/%d.0", major, major), true
 }
 
 // Viewport defines browser viewport dimensions.
@@ -153,12 +178,14 @@ type BrowserPool interface {
 
 // browserPool is the concrete implementation of BrowserPool.
 type browserPool struct {
-	mu              sync.RWMutex
-	playwright      *playwright.Playwright
-	browsers        map[BrowserType]playwright.Browser
-	stats           map[BrowserType]*BrowserStats
-	contextTypes    map[playwright.BrowserContext]BrowserType
-	launchOptions   map[BrowserType]*BrowserLaunchOptions
+	mu            sync.RWMutex
+	playwright    *playwright.Playwright
+	browsers      map[BrowserType]playwright.Browser
+	stats         map[BrowserType]*BrowserStats
+	contextTypes  map[playwright.BrowserContext]BrowserType
+	launchOptions map[BrowserType]*BrowserLaunchOptions
+	// userAgents holds the default user agent built for each launched browser.
+	userAgents      map[BrowserType]string
 	defaultHeadless bool
 	running         bool
 }
@@ -186,6 +213,7 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		stats:           make(map[BrowserType]*BrowserStats),
 		contextTypes:    make(map[playwright.BrowserContext]BrowserType),
 		launchOptions:   launchOpts,
+		userAgents:      make(map[BrowserType]string),
 		defaultHeadless: opts.DefaultHeadless,
 	}
 }
@@ -268,6 +296,7 @@ func (p *browserPool) Stop(ctx context.Context) error {
 		}
 	}
 	p.browsers = make(map[BrowserType]playwright.Browser)
+	p.userAgents = make(map[BrowserType]string)
 
 	// Stop Playwright runtime
 	if p.playwright != nil {
@@ -367,6 +396,13 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 		}
 		p.browsers[browserType] = browser
 
+		version := browser.Version()
+		ua, ok := buildUserAgent(browserType, version)
+		if !ok {
+			slog.Warn("cannot parse browser version; using the fixed default user agent", "browserType", browserType, "version", version)
+		}
+		p.userAgents[browserType] = ua
+
 		// Initialize stats for this browser type
 		if p.stats[browserType] == nil {
 			p.stats[browserType] = &BrowserStats{}
@@ -382,14 +418,15 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 			Height: opts.Viewport.Height,
 		}
 	}
-	// User agent priority: per-session opts > per-browser config > hardcoded default
+	// User agent priority: per-session opts > per-browser config > default
+	// built from the browser version at launch
 	switch {
 	case opts.UserAgent != "":
 		contextOpts.UserAgent = playwright.String(opts.UserAgent)
 	case p.launchOptions[browserType] != nil && p.launchOptions[browserType].UserAgent != "":
 		contextOpts.UserAgent = playwright.String(p.launchOptions[browserType].UserAgent)
 	default:
-		if ua, ok := defaultUserAgents[browserType]; ok {
+		if ua := p.userAgents[browserType]; ua != "" {
 			contextOpts.UserAgent = playwright.String(ua)
 		}
 	}

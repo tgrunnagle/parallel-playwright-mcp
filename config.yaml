@@ -12,7 +12,9 @@ browser:
   headless: true           # Run browsers in headless mode (no visible window)
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
 
-  # Browser-specific launch arguments and user agent overrides
+  # Browser-specific launch arguments and user agent overrides. Without a
+  # userAgent here or on session_create, Chromium and Firefox sessions use a
+  # default user agent carrying the launched browser's major version.
   chromium:
     channel: "chromium"  # Use full Chromium (new headless mode) instead of headless_shell
     args: ["--no-sandbox", "--disable-dev-shm-usage"]  # Required for Docker/container environments
