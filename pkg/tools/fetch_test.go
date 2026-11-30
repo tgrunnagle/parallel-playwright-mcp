@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -27,13 +28,55 @@ type fetchMockPage struct {
 	userAgent string
 	// block, when set, makes Evaluate wait until it is closed.
 	block chan struct{}
+	// err, when set, is returned by Evaluate.
+	err error
 }
 
 func (p *fetchMockPage) Evaluate(expression string, arg ...any) (any, error) {
 	if p.block != nil {
 		<-p.block
 	}
+	if p.err != nil {
+		return nil, p.err
+	}
 	return p.userAgent, nil
+}
+
+// TestSessionUserAgent checks each way the user-agent read ends, and that the
+// fallback warning is logged only while the call's context is live.
+func TestSessionUserAgent(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prev)
+
+	block := make(chan struct{})
+	defer close(block)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, tc := range []struct {
+		name     string
+		ctx      context.Context
+		page     *fetchMockPage
+		want     string
+		wantWarn bool
+	}{
+		{"read", context.Background(), &fetchMockPage{userAgent: "UA/1"}, "UA/1", false},
+		{"evaluate error", context.Background(), &fetchMockPage{err: fmt.Errorf("page crashed")}, "", true},
+		{"cancelled call", cancelled, &fetchMockPage{block: block}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			sess := &session.BrowserSession{ID: "s", ActiveTabID: "t", Pages: map[string]playwright.Page{"t": tc.page}}
+			if got := sessionUserAgent(tc.ctx, sess); got != tc.want {
+				t.Errorf("user agent = %q, want %q", got, tc.want)
+			}
+			if warned := strings.Contains(logs.String(), "could not read session user agent"); warned != tc.wantWarn {
+				t.Errorf("warning logged = %v, want %v; logs: %q", warned, tc.wantWarn, logs.String())
+			}
+		})
+	}
 }
 
 // fetchMockManager returns a manager holding one session, sess-fetch, with no
@@ -452,20 +495,33 @@ func TestFetchNestedJSON(t *testing.T) {
 
 // TestIndentedSizeExceeds checks the bound against json.Indent's real output.
 func TestIndentedSizeExceeds(t *testing.T) {
-	for _, body := range []string{
-		`{}`, `[]`, `0`, `"a,b:{[\"]"`,
-		`{"a":1,"b":[true,null,{"c":"x,y"}]}`,
-		` { "a" : [ 1 , 2 ] } `,
-		`[[[[[1,2],[3]]]]]`,
+	for _, tc := range []struct {
+		body string
+		// exact is set when the bound equals the real size: no empty
+		// containers and no whitespace between tokens.
+		exact bool
+	}{
+		{`{}`, false},
+		{`[]`, false},
+		{`0`, true},
+		{`"a,b:{[\"]"`, true},
+		{`{"a":1,"b":[true,null,{"c":"x,y"}]}`, true},
+		{` { "a" : [ 1 , 2 ] } `, false},
+		{`[[[[[1,2],[3]]]]]`, true},
+		// Strings full of structural characters and escaped quotes.
+		{`{"k[":"]{,:}\"[,","\\":[":\",{"]}`, true},
 	} {
-		t.Run(body, func(t *testing.T) {
+		t.Run(tc.body, func(t *testing.T) {
 			var out bytes.Buffer
-			if err := json.Indent(&out, []byte(body), "", "  "); err != nil {
+			if err := json.Indent(&out, []byte(tc.body), "", "  "); err != nil {
 				t.Fatal(err)
 			}
 			// An upper bound: a limit one under the real size is passed.
-			if !indentedSizeExceeds([]byte(body), out.Len()-1) {
+			if !indentedSizeExceeds([]byte(tc.body), out.Len()-1) {
 				t.Errorf("bound is under the real size %d", out.Len())
+			}
+			if tc.exact && indentedSizeExceeds([]byte(tc.body), out.Len()) {
+				t.Errorf("bound is over the real size %d", out.Len())
 			}
 		})
 	}
@@ -542,22 +598,27 @@ func TestFetchedKind(t *testing.T) {
 }
 
 // fakeCookieContext is a browser context holding cookies. Like Playwright's
-// driver, Cookies treats every cookie as a domain cookie and matches paths by
-// bare prefix, so the tests see what fetch must filter out again.
+// driver, Cookies treats every cookie as a domain cookie and matches the
+// encoded path by bare prefix, so the tests see what fetch must filter out
+// again. A set err is returned instead.
 type fakeCookieContext struct {
 	playwright.BrowserContext
 	cookies []playwright.Cookie
+	err     error
 }
 
 func (c *fakeCookieContext) Cookies(urls ...string) ([]playwright.Cookie, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
 	u, err := url.Parse(urls[0])
 	if err != nil {
 		return nil, err
 	}
 	var out []playwright.Cookie
 	for _, ck := range c.cookies {
-		domain := "." + strings.TrimPrefix(ck.Domain, ".")
-		if !strings.HasSuffix("."+strings.ToLower(u.Hostname()), domain) || !strings.HasPrefix(u.Path, ck.Path) {
+		domain := "." + strings.ToLower(strings.TrimPrefix(ck.Domain, "."))
+		if !strings.HasSuffix("."+strings.ToLower(u.Hostname()), domain) || !strings.HasPrefix(u.EscapedPath(), ck.Path) {
 			continue
 		}
 		out = append(out, ck)
@@ -571,6 +632,9 @@ func TestSessionCookieHeader(t *testing.T) {
 		{Name: "dom", Value: "d", Domain: ".a.test", Path: "/"},
 		{Name: "app", Value: "p", Domain: "a.test", Path: "/app"},
 		{Name: "raw", Value: `{"uid":1, "x":"a;b\c"}`, Domain: "a.test", Path: "/"},
+		{Name: "spaced", Value: "s", Domain: "b.test", Path: "/files/a%20b"},
+		{Name: "mixed", Value: "m", Domain: "Mixed.Test", Path: "/"},
+		{Name: "mixeddom", Value: "md", Domain: ".Mixed.Test", Path: "/"},
 	}}
 	for _, tc := range []struct {
 		url, want string
@@ -583,6 +647,12 @@ func TestSessionCookieHeader(t *testing.T) {
 		// /app does not path-match /apppublic.
 		{"http://a.test/apppublic", `host=h; dom=d; raw={"uid":1, "x":"a;b\c"}`},
 		{"http://other.test/", ""},
+		// Paths compare percent-encoded, as the browser compares them.
+		{"http://b.test/files/a%20b/x", "spaced=s"},
+		{"http://a.test/app%2Fsecret", `host=h; dom=d; raw={"uid":1, "x":"a;b\c"}`},
+		// Cookie domains compare without case.
+		{"http://mixed.test/", "mixed=m; mixeddom=md"},
+		{"http://sub.mixed.test/", "mixeddom=md"},
 	} {
 		t.Run(tc.url, func(t *testing.T) {
 			if got := sessionCookieHeader(bctx, mustParseURL(t, tc.url)); got != tc.want {
@@ -590,6 +660,13 @@ func TestSessionCookieHeader(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("read error sends none", func(t *testing.T) {
+		failing := &fakeCookieContext{cookies: bctx.cookies, err: fmt.Errorf("context closed")}
+		if got := sessionCookieHeader(failing, mustParseURL(t, "http://a.test/")); got != "" {
+			t.Errorf("Cookie = %q, want none", got)
+		}
+	})
 }
 
 // TestFetchSendsSessionCookies checks the Cookie header that reaches the
@@ -609,12 +686,14 @@ func TestFetchSendsSessionCookies(t *testing.T) {
 
 	bctx := &fakeCookieContext{cookies: []playwright.Cookie{
 		{Name: "sid", Value: `{"a":1},b c`, Domain: "127.0.0.1", Path: "/"},
+		{Name: "lh", Value: "2", Domain: "localhost", Path: "/"},
 	}}
 	for _, tc := range []struct {
 		path, want string
 	}{
 		{"/echo", `cookie=sid={"a":1},b c encoding=gzip`},
-		{"/redirect", "cookie= encoding=gzip"},
+		// The redirected request carries the target host's cookie, and only it.
+		{"/redirect", "cookie=lh=2 encoding=gzip"},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			resp, err := doFetch(context.Background(), fetchRequest{

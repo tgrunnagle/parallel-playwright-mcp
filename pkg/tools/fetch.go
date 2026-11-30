@@ -290,7 +290,8 @@ func cookieMatches(c playwright.Cookie, u *url.URL) bool {
 		// A host-only cookie, which Chromium reports without the leading dot.
 		return false
 	}
-	return cookiePathMatches(c.Path, u.Path)
+	// The browser compares the path as it appears in the URL, percent-encoded.
+	return cookiePathMatches(c.Path, u.EscapedPath())
 }
 
 // cookiePathMatches is the path-match of RFC 6265 §5.1.4.

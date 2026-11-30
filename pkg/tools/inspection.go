@@ -1859,6 +1859,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			}
 		}
 
+		slog.Debug("navigating in a temporary session", "tool", "navigate_and_extract_text", "url", url, "browserType", browserType)
 		sess, closeSession, errResult := createTemporarySession(ctx, mgr, mcpSessionID, "navigate_and_extract_text", browserType)
 		if errResult != nil {
 			return errResult, nil
