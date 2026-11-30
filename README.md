@@ -86,6 +86,8 @@ Two limits cap how many sessions are open at once:
 | `go_forward` | Go forward in browser history |
 | `reload` | Reload the current page |
 
+A URL the browser downloads instead of rendering, such as a PDF, makes `navigate` and `navigate_and_extract_text` return `[-32004]` with the reason `URL starts a download; use fetch to read it`.
+
 ### Interaction
 
 | Tool | Description |

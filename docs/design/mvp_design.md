@@ -395,6 +395,8 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `go_forward` | Go forward in history | `sessionId`*, `includeSnapshot`, `timeout` |
 | `reload` | Reload current page | `sessionId`*, `waitUntil`, `includeSnapshot`, `timeout` |
 
+A navigation that starts a download instead of loading a page (Playwright's `Download is starting` error, as for a PDF in headless Chromium) returns `[-32004]` with the reason `URL starts a download; use fetch to read it`, from `handleNavigationError` and from `navigate_and_extract_text`'s navigation, so the agent knows to read the URL with `fetch`.
+
 ### 5.3 Interaction Tools
 
 | Tool | Description | Key Parameters |

@@ -1879,6 +1879,9 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// Navigate to URL
 		resp, err := page.Goto(url, gotoOpts)
 		if err != nil {
+			if result, ok := downloadStartedResult(err, url); ok {
+				return result, nil
+			}
 			if isTimeoutError(err) {
 				slog.Error("navigation timeout", "tool", "navigate_and_extract_text", "url", url, "error", err)
 				return mcp.NewToolResultError(errors.FormatErrorForTool(
