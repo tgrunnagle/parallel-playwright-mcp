@@ -370,7 +370,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `session_create` | false | false | false | false |
 | `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover` | false | false | false | true |
 | `click`, `type`, `fill`, `select_option`, `press_key`, `evaluate` | false | true | false | true |
-| `session_close` | false | true | true | false |
+| `session_close`, `session_save_profile` | false | true | true | false |
 
 `destructiveHint` and `idempotentHint` mean nothing for a read-only tool, so read-only tools set them to false rather than leaving mcp-go's destructive default.
 
@@ -380,9 +380,10 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
-| `session_create` | Create new browser session | `browserType`, `headless`, `viewport`, `userAgent`, `extraHeaders`, `locale`, `timezoneId` (all optional), `timeout` |
+| `session_create` | Create new browser session | `browserType`, `headless`, `viewport`, `userAgent`, `extraHeaders`, `locale`, `timezoneId`, `profile` (all optional), `timeout` |
 | `session_close` | Close a browser session | `sessionId`*, `timeout` |
 | `session_list` | List active sessions | `timeout` |
+| `session_save_profile` | Save a session's sign-in as a named profile | `sessionId`*, `profile`*, `timeout` |
 
 *Required parameter
 
@@ -392,6 +393,8 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 - `extraHeaders` (header name to string value) is sent with every request, to every origin the page loads from, third-party hosts included, so it must not carry credentials. A non-string value returns `[-32602]` naming the header.
 - `locale` (for example `en-US`) sets `navigator.language` and `Accept-Language`.
 - `timezoneId` (for example `America/New_York`) sets the page's time zone. A zone Playwright rejects returns `[-32602]`.
+
+**Profiles.** A profile is a named, saved Playwright storage state (cookies, local storage, and IndexedDB) kept as `<session.profileDir>/<profile>.json`. `session_save_profile` writes the session's state to a temporary file with mode 0600 and renames it over any earlier profile of that name. `session_create` with `profile` loads the file into the new session's context when it exists and starts a clean context when it does not, so the first sign-in can create it; the loaded state is a copy, never shared with another live session. Names match `^[a-z0-9_-]{1,64}$`; any other name, or `profile` on either tool while `session.profileDir` is empty (the default), returns `[-32602]`. Profiles are server-wide: any MCP connection can load or overwrite any profile by name, which is what lets a sign-in outlive the connection that made it. `sessionStorage` is not part of the storage state and does not persist.
 
 ### 5.2 Navigation Tools
 
@@ -685,6 +688,7 @@ session:
   maxTotal: 50            # Max total browser sessions across all connections (temporary sessions included)
   defaultTimeout: 30s
   idleTimeout: 15m        # Auto-close sessions idle this long
+  profileDir: ""          # Directory for saved sign-ins (profiles); empty disables them
 
 logging:
   level: "info"
@@ -709,6 +713,7 @@ Session limits and lifecycle:
 | `MCP_PORT` | Server port | `3000` |
 | `MCP_BROWSER_HEADLESS` | Run browsers headless | `true` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |
+| `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); empty disables profiles | empty |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; must be a positive integer) | `40000` |
 
 ---

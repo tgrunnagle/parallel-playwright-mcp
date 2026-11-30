@@ -30,6 +30,11 @@ session:
   maxTotal: 50          # Maximum total browser sessions across all connections (temporary sessions included)
   defaultTimeout: 30s   # Default timeout for session operations
   idleTimeout: 15m      # Idle sessions are closed after this long without a tool call
+  # Directory for saved sign-ins (profiles) written by session_save_profile and
+  # loaded by session_create's profile parameter. Empty (the default) disables
+  # profiles. Profile files hold live session cookies, and every MCP connection
+  # can load or overwrite any profile, so use a directory only the server can read.
+  profileDir: ""
 
   # Fine-grained timeout settings (in milliseconds)
   timeout:
@@ -70,6 +75,7 @@ tools:
 #   MCP_TIMEOUT_ELEMENT    - Override session.timeout.element (milliseconds)
 #   MCP_TIMEOUT_SCRIPT     - Override session.timeout.script (milliseconds)
 #   MCP_MAX_RESPONSE_CHARS - Override tools.maxResponseChars (positive integer, default 40000)
+#   MCP_PROFILE_DIR        - Override session.profileDir (directory for saved sign-ins; empty disables profiles)
 #
 # Example: Enable debug logging
 #   MCP_LOG_LEVEL=debug task run

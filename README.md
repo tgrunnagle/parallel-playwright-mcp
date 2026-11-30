@@ -60,6 +60,9 @@ go build -o bin/playwright-mcp-server ./cmd/server
 | `session_create` | Create a new isolated browser session |
 | `session_list` | List all active browser sessions for this connection |
 | `session_close` | Close a browser session and release its resources |
+| `session_save_profile` | Save a session's sign-in as a named profile (see [Profiles](#profiles)) |
+
+`session_create` also takes `userAgent`, `extraHeaders`, `locale`, and `timezoneId`. Some research sites need them: SEC EDGAR, for one, refuses requests whose User-Agent does not name the requester with contact details (`"userAgent": "ResearchBot admin@example.com"`). `extraHeaders` go to every origin a page loads from, third-party hosts included, so never put credentials in them.
 
 #### Session lifecycle
 
@@ -78,6 +81,19 @@ Two limits cap how many sessions are open at once:
 | `session.maxTotal` | `50` | Sessions across all connections, temporary sessions included | `session_create` and `navigate_and_extract_text` return a `[-32603]` error naming `maxTotal`; retry later |
 
 `maxTotal` is the hard bound on browser resources. `maxPerConnection` is a fairness limit for well-behaved agents: it is keyed on the client's `Mcp-Session-Id`, which a client can change.
+
+#### Profiles
+
+A **profile** is a named, saved sign-in: the Playwright storage state (cookies, local storage, and IndexedDB) of a session, kept as `<session.profileDir>/<profile>.json`. Profiles let a sign-in to a subscription site outlive the session and the connection that made it.
+
+1. Set `session.profileDir` (or `MCP_PROFILE_DIR`) to a directory. It is empty by default, which disables profiles: `profile` on either tool then returns a `[-32602]` error naming `session.profileDir`.
+2. Create a session with `"profile": "<name>"` and sign in. A name with no saved profile starts a clean session.
+3. Call `session_save_profile` with the session's ID and the name. It writes the file with mode `0600`, replacing any earlier profile of that name atomically.
+4. Later sessions created with `"profile": "<name>"` start signed in. Each loads its own copy; live sessions never share state.
+
+Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage state, so a sign-in kept only there does not persist.
+
+> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. Profiles are shared server-wide: **any MCP connection can load or overwrite any profile by name.** Enable them only when every client of the server may use every saved sign-in.
 
 ### Navigation
 
@@ -202,6 +218,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
 | `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools | all tools |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; positive integer) | `40000` |
+| `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); see [Profiles](#profiles) | empty (profiles disabled) |
 
 Session limits and the idle timeout are set in `config.yaml` under `session` (`maxPerConnection`, `maxTotal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle).
 

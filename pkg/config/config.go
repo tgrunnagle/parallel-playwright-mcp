@@ -84,6 +84,15 @@ type SessionConfig struct {
 	DefaultTimeout   time.Duration   `yaml:"defaultTimeout"`
 	IdleTimeout      time.Duration   `yaml:"idleTimeout"`
 	Timeout          TimeoutSettings `yaml:"timeout"`
+	// ProfileDir is the directory saved sign-ins (profiles) are kept in.
+	// Empty, the default, disables profiles.
+	ProfileDir string `yaml:"profileDir"`
+}
+
+// ToProfileConfig converts the session settings to tools.ProfileConfig for the
+// profile tools.
+func (sc *SessionConfig) ToProfileConfig() *tools.ProfileConfig {
+	return &tools.ProfileConfig{Dir: sc.ProfileDir}
 }
 
 // ToolsConfig contains settings shared by MCP tools.
@@ -305,6 +314,10 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		} else {
 			c.Browser.Headless = val
 		}
+	}
+
+	if profileDir := os.Getenv("MCP_PROFILE_DIR"); profileDir != "" {
+		c.Session.ProfileDir = profileDir
 	}
 
 	if level := os.Getenv("MCP_LOG_LEVEL"); level != "" {

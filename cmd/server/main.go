@@ -195,7 +195,7 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 	for _, name := range cfg.EnabledTools {
 		enabledSet[name] = true
 	}
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.Session.ToProfileConfig()) {
 		if len(enabledSet) > 0 && !enabledSet[st.Tool.Name] {
 			slog.Debug("tool disabled by configuration", "tool", st.Tool.Name)
 			continue

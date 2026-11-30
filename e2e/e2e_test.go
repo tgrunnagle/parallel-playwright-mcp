@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -734,5 +735,90 @@ func TestSessionCreateWithUserAgent(t *testing.T) {
 	}
 	if got != ua {
 		t.Errorf("navigator.userAgent = %q, want %q", got, ua)
+	}
+}
+
+// TestProfileSharedAcrossConnections verifies that a profile saved by one MCP
+// connection loads in a session created by a second connection.
+func TestProfileSharedAcrossConnections(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	// The fixture's /login sets a sign-in cookie; /account records the Cookie
+	// header it receives.
+	cookieSeen := make(chan string, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "signed-in", Path: "/", Expires: time.Now().Add(time.Hour)})
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body>Signed in</body></html>")
+	})
+	mux.HandleFunc("/account", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case cookieSeen <- r.Header.Get("Cookie"):
+		default:
+		}
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body>Account</body></html>")
+	})
+	fixture := httptest.NewServer(mux)
+	defer fixture.Close()
+
+	profileDir := filepath.Join(t.TempDir(), "profiles")
+	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_PROFILE_DIR="+profileDir))
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	// The first connection signs in and saves the profile, then ends.
+	first := helpers.NewMCPClient(server.MCPURL())
+	if _, err := first.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize first client: %v", err)
+	}
+	sessionID, err := first.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
+	if err := first.Navigate(ctx, sessionID, fixture.URL+"/login"); err != nil {
+		t.Fatalf("failed to navigate to /login: %v", err)
+	}
+	result, err := first.CallTool(ctx, "session_save_profile", map[string]any{"sessionId": sessionID, "profile": "shared"})
+	if err != nil {
+		t.Fatalf("session_save_profile failed: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("session_save_profile returned error: %v", result.Content)
+	}
+	if err := first.Close(ctx); err != nil {
+		t.Fatalf("failed to close first client: %v", err)
+	}
+
+	// A second connection starts a session from the profile.
+	second := helpers.NewMCPClient(server.MCPURL())
+	if _, err := second.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize second client: %v", err)
+	}
+	defer second.Close(ctx)
+	if second.SessionID() == first.SessionID() {
+		t.Fatal("the two clients share an MCP session ID")
+	}
+	loaded, err := second.CreateSessionWithArgs(ctx, map[string]any{"profile": "shared"})
+	if err != nil {
+		t.Fatalf("failed to create session from profile: %v", err)
+	}
+	defer second.CloseSession(ctx, loaded)
+	if err := second.Navigate(ctx, loaded, fixture.URL+"/account"); err != nil {
+		t.Fatalf("failed to navigate to /account: %v", err)
+	}
+	select {
+	case got := <-cookieSeen:
+		if !strings.Contains(got, "sid=signed-in") {
+			t.Errorf("Cookie on /account = %q, want sid=signed-in", got)
+		}
+	default:
+		t.Fatal("fixture saw no request for /account")
 	}
 }

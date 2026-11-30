@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -57,7 +61,7 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	create := SessionCreateHandler(mgr, DefaultTimeoutConfig())
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ts, rec := startHeaderEchoServer(t)
@@ -120,6 +124,122 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 		}
 		if n := len(mgr.ListSessions("")); n != 0 {
 			t.Errorf("%d sessions left open after a failed create", n)
+		}
+	})
+}
+
+func TestProfilesIntegration(t *testing.T) {
+	pool, mgr := setupPoolAndManager(t)
+	defer pool.Stop(context.Background())
+
+	profiles := &ProfileConfig{Dir: filepath.Join(t.TempDir(), "profiles")}
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles)
+	save := SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), profiles)
+	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
+	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+
+	// The fixture's /login sets a sign-in cookie and a localStorage entry; every
+	// request's Cookie header is recorded by path.
+	var mu sync.Mutex
+	cookies := map[string]string{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "signed-in", Path: "/", Expires: time.Now().Add(time.Hour)})
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><body><script>localStorage.setItem("token", "kept")</script>Signed in</body></html>`)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		cookies[r.URL.Path] = r.Header.Get("Cookie")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, "<html><body>Account</body></html>")
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// A profile not saved yet starts a clean session.
+	first := createSessionWith(t, create, map[string]any{"profile": "research"})
+	defer mgr.CloseSession(context.Background(), "", first)
+	if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": first, "url": ts.URL + "/login"}); r.IsError {
+		t.Fatalf("navigate /login failed: %s", extractTextContent(r.Content))
+	}
+	r := callTool(t, save, "session_save_profile", map[string]any{"sessionId": first, "profile": "research"})
+	if r.IsError {
+		t.Fatalf("session_save_profile failed: %s", extractTextContent(r.Content))
+	}
+	if got := extractTextContent(r.Content); got != "Saved profile: research" {
+		t.Errorf("session_save_profile = %q", got)
+	}
+	path := filepath.Join(profiles.Dir, "research.json")
+
+	t.Run("file mode", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file modes are not Unix modes on Windows")
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("profile file: %v", err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Errorf("profile file mode = %o, want 600", mode)
+		}
+	})
+
+	t.Run("no temporary files left", func(t *testing.T) {
+		entries, err := os.ReadDir(profiles.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "research.json" {
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Errorf("profile directory holds %v, want only research.json", names)
+		}
+	})
+
+	t.Run("new session sends the saved cookie on its first request", func(t *testing.T) {
+		second := createSessionWith(t, create, map[string]any{"profile": "research"})
+		defer mgr.CloseSession(context.Background(), "", second)
+		if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": second, "url": ts.URL + "/account"}); r.IsError {
+			t.Fatalf("navigate /account failed: %s", extractTextContent(r.Content))
+		}
+		mu.Lock()
+		got := cookies["/account"]
+		mu.Unlock()
+		if !strings.Contains(got, "sid=signed-in") {
+			t.Errorf("Cookie on first request = %q, want sid=signed-in", got)
+		}
+		r := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": second, "expression": `localStorage.getItem("token")`})
+		if got := extractTextContent(r.Content); r.IsError || got != `"kept"` {
+			t.Errorf("localStorage token = %s (error %v), want \"kept\"", got, r.IsError)
+		}
+	})
+
+	t.Run("a session without the profile is signed out", func(t *testing.T) {
+		plain := createSessionWith(t, create, map[string]any{})
+		defer mgr.CloseSession(context.Background(), "", plain)
+		if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": plain, "url": ts.URL + "/plain"}); r.IsError {
+			t.Fatalf("navigate /plain failed: %s", extractTextContent(r.Content))
+		}
+		mu.Lock()
+		got := cookies["/plain"]
+		mu.Unlock()
+		if got != "" {
+			t.Errorf("Cookie = %q, want none", got)
+		}
+	})
+
+	t.Run("saving again replaces the profile", func(t *testing.T) {
+		r := callTool(t, save, "session_save_profile", map[string]any{"sessionId": first, "profile": "research"})
+		if r.IsError {
+			t.Fatalf("second save failed: %s", extractTextContent(r.Content))
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), "signed-in") {
+			t.Errorf("profile after second save = %q (%v), want the cookie", data, err)
 		}
 	})
 }

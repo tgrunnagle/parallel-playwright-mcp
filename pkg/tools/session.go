@@ -65,11 +65,17 @@ func SessionCreateTool() mcp.Tool {
 		mcp.WithString("timezoneId",
 			mcp.Description("IANA time zone for the page, such as America/New_York"),
 		),
+		mcp.WithString("profile",
+			mcp.Description("Saved sign-in to start from: loads the cookies and storage session_save_profile saved under this name. "+
+				"A name with no saved profile yet starts a clean session, so the first sign-in can create it. "+
+				"Names use 1 to 64 characters from a-z, 0-9, _ and -. Profiles are shared by every connection to this server, and work only when the server sets session.profileDir"),
+		),
 	)
 }
 
 // SessionCreateHandler returns the handler function for session_create.
-func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+// profiles locates saved sign-ins; nil disables them.
+func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, profiles *ProfileConfig) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "session_create")
 
@@ -132,6 +138,22 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		}
 		if opts.ExtraHeaders, bad = parseExtraHeaders(args); bad != nil {
 			return bad, nil
+		}
+		profile, bad := optionalString(args, "profile")
+		if bad != nil {
+			return bad, nil
+		}
+		if profile != "" {
+			path, bad := profiles.profilePath(profile)
+			if bad != nil {
+				return bad, nil
+			}
+			existing, err := existingProfile(path)
+			if err != nil {
+				slog.Error("failed to read profile", "tool", "session_create", "profile", profile, "error", err)
+				return internalErrorResult("Failed to read profile %s: %v", profile, err), nil
+			}
+			opts.StorageStatePath = existing
 		}
 
 		slog.Debug("creating session", "tool", "session_create", "mcpSessionID", mcpSessionID, "browserType", opts.BrowserType)
@@ -239,6 +261,68 @@ func SessionCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 
 		slog.Info("session closed via tool", "tool", "session_close", "sessionID", sessionID)
 		return mcp.NewToolResultText(fmt.Sprintf("Closed session: %s", sessionID)), nil
+	}
+}
+
+// SessionSaveProfileTool returns the session_save_profile MCP tool definition.
+func SessionSaveProfileTool() mcp.Tool {
+	return mcp.NewTool("session_save_profile",
+		sessionSaveProfileHints.option(),
+		timeoutParam(TimeoutDefault),
+		mcp.WithDescription("Save a session's sign-in (cookies, local storage, and IndexedDB) as a named profile, replacing any profile saved earlier under that name, and return 'Saved profile: <name>'. "+
+			"Pass the name as profile to session_create to start a later session already signed in, from this or any other connection. "+
+			"The file holds live session cookies but not sessionStorage, and saving works only when the server sets session.profileDir."),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID whose sign-in to save"),
+		),
+		mcp.WithString("profile",
+			mcp.Required(),
+			mcp.Description("Profile name, 1 to 64 characters from a-z, 0-9, _ and -"),
+		),
+	)
+}
+
+// SessionSaveProfileHandler returns the handler function for session_save_profile.
+// profiles locates saved sign-ins; nil disables them.
+func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, profiles *ProfileConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "session_save_profile")
+
+		args := req.GetArguments()
+		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
+		defer cancel()
+
+		mcpSessionID := getMCPSessionID(ctx)
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			return requiredParamResult("sessionId"), nil
+		}
+		profile, bad := optionalString(args, "profile")
+		if bad != nil {
+			return bad, nil
+		}
+		if profile == "" {
+			return requiredParamResult("profile"), nil
+		}
+		path, bad := profiles.profilePath(profile)
+		if bad != nil {
+			return bad, nil
+		}
+
+		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		if !ok {
+			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+		}
+
+		if err := saveProfile(sess.Context, path); err != nil {
+			slog.Error("failed to save profile", "tool", "session_save_profile", "sessionID", sessionID, "profile", profile, "error", err)
+			return internalErrorResult("Failed to save profile %s: %v", profile, err), nil
+		}
+
+		slog.Info("profile saved", "tool", "session_save_profile", "sessionID", sessionID, "profile", profile)
+		return mcp.NewToolResultText(fmt.Sprintf("Saved profile: %s", profile)), nil
 	}
 }
 

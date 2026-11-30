@@ -69,6 +69,9 @@ type ContextOptions struct {
 	Permissions []string
 	// ExtraHeaders adds HTTP headers to all requests.
 	ExtraHeaders map[string]string
+	// StorageStatePath loads cookies and storage from a saved Playwright storage
+	// state file. Empty starts a clean context.
+	StorageStatePath string
 }
 
 // BrowserStats holds statistics for a single browser type.
@@ -401,6 +404,9 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 	}
 	if len(opts.ExtraHeaders) > 0 {
 		contextOpts.ExtraHttpHeaders = opts.ExtraHeaders
+	}
+	if opts.StorageStatePath != "" {
+		contextOpts.StorageStatePath = playwright.String(opts.StorageStatePath)
 	}
 
 	return browser, contextOpts, nil

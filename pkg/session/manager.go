@@ -87,6 +87,9 @@ type SessionOptions struct {
 	TimezoneID string
 	// ExtraHeaders adds HTTP headers to all requests.
 	ExtraHeaders map[string]string
+	// StorageStatePath loads cookies and storage from a saved Playwright storage
+	// state file into the new context. Empty starts a clean context.
+	StorageStatePath string
 	// Timeout sets the default timeout for operations in this session.
 	Timeout time.Duration
 	// Temporary marks a session a single tool call opens and closes, such as
@@ -273,12 +276,13 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 	// Translate SessionOptions to ContextOptions
 	// Note: Headless is passed but currently ignored by browser.ContextOptions
 	contextOpts := browser.ContextOptions{
-		Headless:     opts.Headless,
-		Viewport:     opts.Viewport,
-		UserAgent:    opts.UserAgent,
-		Locale:       opts.Locale,
-		TimezoneID:   opts.TimezoneID,
-		ExtraHeaders: opts.ExtraHeaders,
+		Headless:         opts.Headless,
+		Viewport:         opts.Viewport,
+		UserAgent:        opts.UserAgent,
+		Locale:           opts.Locale,
+		TimezoneID:       opts.TimezoneID,
+		ExtraHeaders:     opts.ExtraHeaders,
+		StorageStatePath: opts.StorageStatePath,
 	}
 
 	// Create browser context via pool (may trigger lazy browser launch)
