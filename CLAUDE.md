@@ -50,6 +50,8 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 Use `task` for all final validation. Run `task --list` to see available tasks.
 
+Draft PRs run only lint, build, and unit tests in CI, so run `task test:integration` locally or mark the PR ready for review.
+
 ```bash
 # Full validation (lint + test + build)
 task check

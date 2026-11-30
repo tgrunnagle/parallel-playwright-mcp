@@ -1,8 +1,28 @@
 name: CI
 
+# Which jobs run on which trigger:
+#
+# - Draft PR: lint-build and test-unit only. Nothing else takes a runner.
+# - Ready PR (opened, pushed to, reopened, or marked ready for review):
+#   lint-build, test-unit, test-integration, test-e2e, and the changes job.
+#   image-build (amd64 and arm64) runs only when the PR touches an
+#   image-related file; security-scan only when it touches a dependency file.
+#   Converting a PR back to draft starts no run.
+# - Push to main: every job. image-build-arm64 still runs only when the push
+#   touches an image-related file; it writes the image-arm64 cache that
+#   release.yml reads.
+# - workflow_dispatch: every job, with the image builds (both platforms) and
+#   the security scans unconditional.
+#
+# Image-related files: Dockerfile, .dockerignore, go.mod, go.sum, config.yaml,
+# .github/workflows/image-build.yml, .github/workflows/release.yml.
+# Dependency files: go.mod, go.sum, Dockerfile.
+# security-scan.yml also runs on its own daily schedule.
+
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -22,13 +42,63 @@ jobs:
     uses: ./.github/workflows/test-unit.yml
 
   test-integration:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     uses: ./.github/workflows/test-integration.yml
 
   test-e2e:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     uses: ./.github/workflows/test-e2e.yml
 
+  # Decides which of the post-merge jobs a ready PR or a push to main needs.
+  # Skipped on draft PRs and on workflow_dispatch.
+  changes:
+    if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.diff.outputs.image }}
+      deps: ${{ steps.diff.outputs.deps }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect image-related and dependency changes
+        id: diff
+        env:
+          # Set on pull_request and push respectively.
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ] \
+              || ! files=$(git diff --name-only "$BASE_SHA...$HEAD_SHA"); then
+            echo "No usable base commit; treating everything as changed."
+            echo "image=true" >> "$GITHUB_OUTPUT"
+            echo "deps=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          image=false
+          deps=false
+          if grep -qE '^(Dockerfile|\.dockerignore|go\.mod|go\.sum|config\.yaml|\.github/workflows/(image-build|release)\.yml)$' <<< "$files"; then
+            image=true
+          fi
+          if grep -qE '^(go\.mod|go\.sum|Dockerfile)$' <<< "$files"; then
+            deps=true
+          fi
+          echo "Image-related change: $image. Dependency change: $deps."
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "deps=$deps" >> "$GITHUB_OUTPUT"
+
   image-build:
+    needs: changes
+    # !cancelled() lets this run when changes is skipped (workflow_dispatch).
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.image == 'true') }}
     uses: ./.github/workflows/image-build.yml
+    with:
+      # True on workflow_dispatch (changes skipped), on any image-related
+      # change, and if change detection failed.
+      arm64: ${{ needs.changes.result != 'success' || needs.changes.outputs.image == 'true' }}
 
   security-scan:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.deps == 'true') }}
     uses: ./.github/workflows/security-scan.yml
