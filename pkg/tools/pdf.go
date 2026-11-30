@@ -33,15 +33,17 @@ const pdfDocumentPath = "/document.pdf"
 const pdfExtractPage = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>pdf</title></head><body></body></html>`
 
 // pdfExtractJS extracts each page's text with pdf.js and returns
-// {total, pages, truncated}, pages holding one string per page read. It stops
-// once the text plus an allowance for each page marker reaches maxChars,
-// cutting the last page's text there and setting truncated, so a PDF never
-// sends more than about maxChars characters back. pdf.js runs its parser in
+// {total, pages, stoppedAt, inPage}, pages holding one string per page read.
+// It counts what it collects in bytes, as UTF-8 and with control characters
+// at the length of their protocol escape, plus each page marker, and stops
+// before passing maxBytes: stoppedAt is then the page it stopped in (inPage
+// true, that page's text cut) or before (inPage false), and 0 when every page
+// was read. So a PDF never sends more than about maxBytes back. pdf.js runs its parser in
 // a module worker built from the worker script's text, because the page's
 // routes do not reliably cover worker requests in every engine. Character maps
 // are fetched by the main thread (useWorkerFetch false) for the same reason.
 // A PDF pdf.js cannot open rejects with its error.
-const pdfExtractJS = `async ({origin, documentPath, maxChars}) => {
+const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 	const pdfjs = await import(origin + '/pdf.min.mjs');
 	const workerSource = await (await fetch(origin + '/pdf.worker.min.mjs')).text();
 	const workerURL = URL.createObjectURL(new Blob([workerSource], {type: 'text/javascript'}));
@@ -66,36 +68,57 @@ const pdfExtractJS = `async ({origin, documentPath, maxChars}) => {
 		// by name only.
 		throw new Error([e && e.name, e && e.message].filter(Boolean).join(': ') || String(e));
 	}
+	// The bytes a UTF-16 code unit costs once sent: its UTF-8 length, a
+	// surrogate pair counting 4 at its first half and 0 at its second, and a
+	// control character 6, the length of its \u00XX escape in the protocol.
+	const unitCost = (c) => c < 0x20 ? 6 : c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xdc00 && c < 0xe000 ? 0 : c >= 0xd800 && c < 0xdc00 ? 4 : 3;
 	try {
 		const pages = [];
 		let used = 0;
-		let truncated = false;
-		for (let n = 1; n <= doc.numPages && !truncated; n++) {
+		let stoppedAt = 0;
+		let inPage = false;
+		for (let n = 1; n <= doc.numPages && !stoppedAt; n++) {
 			// The page marker and the blank line before it.
 			const marker = 20 + String(n).length + String(doc.numPages).length;
-			if (used + marker > maxChars) {
-				truncated = true;
+			if (used + marker > maxBytes) {
+				stoppedAt = n;
 				break;
 			}
 			used += marker;
 			const page = await doc.getPage(n);
-			const content = await page.getTextContent();
+			// Streamed, so a page with a huge content stream is not parsed past
+			// the limit.
+			const reader = page.streamTextContent().getReader();
 			let text = '';
-			for (const item of content.items) {
-				if (typeof item.str !== 'string') continue;
-				let s = item.hasEOL ? item.str + '\n' : item.str;
-				if (used + s.length > maxChars) {
-					s = s.slice(0, maxChars - used);
-					truncated = true;
+			while (!stoppedAt) {
+				const {value, done} = await reader.read();
+				if (done) break;
+				for (const item of value.items) {
+					if (typeof item.str !== 'string') continue;
+					const s = item.hasEOL ? item.str + '\n' : item.str;
+					// A low surrogate costs 0, so the cut never falls inside a
+					// surrogate pair.
+					let end = 0;
+					for (; end < s.length; end++) {
+						const cost = unitCost(s.charCodeAt(end));
+						if (used + cost > maxBytes) break;
+						used += cost;
+					}
+					text += s.slice(0, end);
+					if (end < s.length) {
+						stoppedAt = n;
+						inPage = true;
+						break;
+					}
 				}
-				text += s;
-				used += s.length;
-				if (truncated) break;
 			}
+			// Not awaited: the worker may never acknowledge, and task.destroy()
+			// ends it below. pdf.js requires a reason to cancel.
+			if (stoppedAt) reader.cancel(new Error('text limit reached')).catch(() => {});
 			pages.push(text);
 			page.cleanup();
 		}
-		return {total: doc.numPages, pages, truncated};
+		return {total: doc.numPages, pages, stoppedAt, inPage};
 	} finally {
 		await task.destroy();
 	}
@@ -105,12 +128,12 @@ const pdfExtractJS = `async ({origin, documentPath, maxChars}) => {
 // "--- page <n> of <total> ---" line. It runs pdf.js in a new page of bctx, so
 // a hostile PDF that exhausts memory or loops while parsing takes down a
 // sandboxed renderer rather than the server, and ctx's deadline stops it.
-// Extraction stops at about maxChars characters, so the text the renderer
-// sends back is bounded too; cut text ends with a truncation notice naming
-// the page it stopped in. The page is closed on every path. A PDF with no text
+// Extraction stops at about maxBytes of text, so what the renderer sends
+// back, and the string built from it, is bounded too; cut text ends with a
+// truncation notice naming where it stopped. The page is closed on every path. A PDF with no text
 // gets the page markers and noTextLayerNotice. Errors: [-32003] when ctx
 // ends, [-32603] when the PDF cannot be parsed or the page cannot be set up.
-func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []byte, maxChars int) (string, error) {
+func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []byte, maxBytes int) (string, error) {
 	if bctx == nil {
 		return "", fmt.Errorf("PDF extraction needs a browser session")
 	}
@@ -135,7 +158,7 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 	}
 
 	// When ctx ends first, the deferred Close ends the evaluation.
-	result, err := evaluateWithContext(ctx, page, pdfExtractJS, map[string]any{"origin": pdfOrigin, "documentPath": pdfDocumentPath, "maxChars": maxChars})
+	result, err := evaluateWithContext(ctx, page, pdfExtractJS, map[string]any{"origin": pdfOrigin, "documentPath": pdfDocumentPath, "maxBytes": maxBytes})
 	if err != nil {
 		if ctx.Err() != nil {
 			slog.Error("PDF extraction timed out", "tool", "fetch", "error", ctx.Err())
@@ -149,13 +172,7 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 	if !ok {
 		return "", fmt.Errorf("PDF extraction returned an unexpected result type %T", result)
 	}
-	var total int
-	switch n := obj["total"].(type) {
-	case int:
-		total = n
-	case float64:
-		total = int(n)
-	}
+	total := jsInt(obj["total"])
 	rawPages, _ := obj["pages"].([]any)
 	pages := make([]string, 0, len(rawPages))
 	for _, p := range rawPages {
@@ -165,18 +182,48 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 	if total == 0 {
 		total = len(pages)
 	}
-	text := formatPDFText(pages, total)
-	if truncated, _ := obj["truncated"].(bool); truncated {
-		slog.Warn("PDF text truncated", "tool", "fetch", "pagesRead", len(pages), "totalPages", total)
-		text += "\n\n" + pdfTruncatedNotice(len(pages), total)
+	stoppedAt := jsInt(obj["stoppedAt"])
+	if stoppedAt == 0 {
+		return formatPDFText(pages, total), nil
 	}
-	return text, nil
+	inPage, _ := obj["inPage"].(bool)
+	slog.Warn("PDF text truncated", "tool", "fetch", "stoppedAt", stoppedAt, "inPage", inPage, "totalPages", total)
+	notice := pdfTruncatedNotice(stoppedAt, total, inPage, maxBytes)
+	if len(pages) == 0 {
+		// Nothing was read, which says nothing about a text layer.
+		return notice, nil
+	}
+	return formatPDFText(pages, total) + "\n\n" + notice, nil
+}
+
+// jsInt returns a number from an evaluation result, or 0.
+func jsInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case float64:
+		return int(n)
+	}
+	return 0
 }
 
 // pdfTruncatedNotice ends the text of a PDF whose extraction stopped at the
-// character limit in page n of total.
-func pdfTruncatedNotice(n, total int) string {
-	return fmt.Sprintf("[text truncated in page %d of %d: the extracted text reached the %s limit, so later pages were not read]", n, total, fetchMaxTextDescription)
+// maxBytes limit, in page n of total when inPage, and before it otherwise.
+func pdfTruncatedNotice(n, total int, inPage bool, maxBytes int) string {
+	where := "before"
+	if inPage {
+		where = "in"
+	}
+	return fmt.Sprintf("[text truncated %s page %d of %d: the extracted text reached the %s limit, so later pages were not read]", where, n, total, byteSizeDescription(maxBytes))
+}
+
+// byteSizeDescription names a byte count in messages: whole megabytes as
+// "<n> MB", anything else as "<n>-byte".
+func byteSizeDescription(n int) string {
+	if n >= 1<<20 && n%(1<<20) == 0 {
+		return fmt.Sprintf("%d MB", n>>20)
+	}
+	return fmt.Sprintf("%d-byte", n)
 }
 
 // formatPDFText joins the pages' text, each after its page marker. When no

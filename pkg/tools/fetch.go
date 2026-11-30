@@ -33,13 +33,11 @@ const fetchMaxBodyBytes = 20 << 20
 // fetchMaxBodyDescription names fetchMaxBodyBytes in messages.
 const fetchMaxBodyDescription = "20 MB"
 
-// fetchMaxTextChars is the most text fetch extracts from a PDF. Extraction
-// stops there and the text ends with a truncation notice, so a small,
-// well-compressed PDF cannot fill the server's memory with its text.
-const fetchMaxTextChars = 20 << 20
-
-// fetchMaxTextDescription names fetchMaxTextChars in messages.
-const fetchMaxTextDescription = "20M character"
+// fetchMaxTextBytes is the most text fetch extracts from a PDF, counted as
+// UTF-8. Extraction stops there and the text ends with a truncation notice,
+// so a small, well-compressed PDF cannot fill the server's memory with its
+// text.
+const fetchMaxTextBytes = 20 << 20
 
 // fetchMaxIndentedBytes is the most re-indenting a JSON body may produce. A
 // body whose indented form could be larger, such as a deeply nested one, is
@@ -84,7 +82,7 @@ func FetchTool() mcp.Tool {
 	return mcp.NewTool("fetch",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+fetchMaxTextDescription+"s with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset). "+
+		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+byteSizeDescription(fetchMaxTextBytes)+" of text with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset). "+
 			"With sessionId the request carries that session's cookies, user agent, and extra headers, and the response's Set-Cookie headers are not saved to the session; without it the request is made from a temporary session that starts without cookies. "+
 			"Use it for PDFs, JSON APIs, and other documents a browser downloads instead of rendering; use navigate and extract_text to read a rendered web page. "+
 			"Ports Chromium refuses are refused too and up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked, with a refused URL or redirect returning [-32602]; a status of 400 or above, a body over "+fetchMaxBodyDescription+", or an unsupported binary type returns a [-32004] error, and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
@@ -473,7 +471,7 @@ func fetchRequestError(ctx context.Context, target string, err error) error {
 func fetchedText(ctx context.Context, bctx playwright.BrowserContext, resp *fetchResponse) (string, error) {
 	switch fetchedKind(resp.mediaType, resp.body) {
 	case kindPDF:
-		return extractPDFText(ctx, bctx, resp.body, fetchMaxTextChars)
+		return extractPDFText(ctx, bctx, resp.body, fetchMaxTextBytes)
 	case kindJSON:
 		return indentedJSON(resp.body), nil
 	case kindText:

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
@@ -229,18 +230,63 @@ func TestFetchIntegration(t *testing.T) {
 		if !ok {
 			t.Fatal("session is gone")
 		}
-		text, err := extractPDFText(ctx, sess.Context, twoPage, 40)
-		if err != nil {
-			t.Fatalf("extractPDFText: %v", err)
+		extract := func(t *testing.T, maxBytes int) string {
+			t.Helper()
+			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			text, err := extractPDFText(callCtx, sess.Context, twoPage, maxBytes)
+			if err != nil {
+				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
+			}
+			return text
 		}
-		if !strings.HasPrefix(text, "--- page 1 of 2 ---\nQuarterly") || strings.Contains(text, "page 2 of 2 ---") {
-			t.Errorf("text = %q, want only the start of page 1", text)
+		const page1 = "--- page 1 of 2 ---\nQuarterly Results\nRevenue grew 12% to $4.2 billion."
+		const full = page1 + "\n\n--- page 2 of 2 ---\nOutlook\nGuidance for the full year is unchanged."
+
+		// The smallest limit that reaches page 2's marker: page 1's text and
+		// both markers. One byte less stops between the pages.
+		lo, hi := 1, 1<<10
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if strings.Contains(extract(t, mid), "--- page 2 of 2 ---") {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
 		}
-		if !strings.HasSuffix(text, "\n\n"+pdfTruncatedNotice(1, 2)) {
-			t.Errorf("text = %q, want it to end with the truncation notice", text)
+		page2Marker := lo
+
+		for _, tc := range []struct {
+			name     string
+			maxBytes int
+			want     string
+			// prefix, when set, replaces want with a prefix check.
+			prefix string
+		}{
+			{name: "within the limit", maxBytes: 1 << 20, want: full},
+			{name: "before page 1", maxBytes: 10, want: "[text truncated before page 1 of 2: the extracted text reached the 10-byte limit, so later pages were not read]"},
+			{name: "in page 1", maxBytes: 40, prefix: "--- page 1 of 2 ---\nQuarterly", want: "\n\n[text truncated in page 1 of 2: the extracted text reached the 40-byte limit, so later pages were not read]"},
+			{name: "between pages", maxBytes: page2Marker - 1, want: page1 + "\n\n" + pdfTruncatedNotice(2, 2, false, page2Marker-1)},
+			{name: "in page 2", maxBytes: page2Marker + 10, prefix: page1 + "\n\n--- page 2 of 2 ---\nOutlook", want: "\n\n" + pdfTruncatedNotice(2, 2, true, page2Marker+10)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				text := extract(t, tc.maxBytes)
+				if tc.prefix == "" {
+					if text != tc.want {
+						t.Errorf("text = %q, want %q", text, tc.want)
+					}
+					return
+				}
+				if !strings.HasPrefix(text, tc.prefix) || !strings.HasSuffix(text, tc.want) {
+					t.Errorf("text = %q, want prefix %q and suffix %q", text, tc.prefix, tc.want)
+				}
+				if n := len(text) - len(tc.want); n > tc.maxBytes {
+					t.Errorf("%d bytes before the notice, want at most %d", n, tc.maxBytes)
+				}
+			})
 		}
-		if n := len(text) - len(pdfTruncatedNotice(1, 2)); n > 40 {
-			t.Errorf("%d characters before the notice, want at most 40", n)
+		if !strings.Contains(pdfTruncatedNotice(2, 2, false, page2Marker-1), "before page 2 of 2") {
+			t.Error("between-pages notice does not say before page 2")
 		}
 		assertExtractionPageClosed(t, mgr, sessionID)
 	})
