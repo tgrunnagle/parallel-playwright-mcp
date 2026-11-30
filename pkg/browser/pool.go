@@ -94,8 +94,9 @@ type ContextOptions struct {
 	Permissions []string
 	// ExtraHeaders adds HTTP headers to all requests.
 	ExtraHeaders map[string]string
-	// StorageStatePath loads cookies and storage from a saved Playwright storage
-	// state file. Empty starts a clean context.
+	// StorageStatePath loads cookies, local storage, and IndexedDB from a saved
+	// Playwright storage state file once the context is created, before any
+	// page opens. Empty starts a clean context.
 	StorageStatePath string
 }
 
@@ -339,6 +340,20 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
 	}
 
+	// Load saved storage state through SetStorageState rather than the
+	// StorageStatePath context option: playwright-go parses that option into a
+	// struct with no IndexedDB field and drops it, while SetStorageState sends
+	// the file's JSON to the driver as is.
+	if opts.StorageStatePath != "" {
+		if err := browserContext.SetStorageState(opts.StorageStatePath); err != nil {
+			slog.Error("failed to load storage state", "browserType", browserType, "error", err)
+			if closeErr := browserContext.Close(); closeErr != nil {
+				slog.Error("failed to close browser context after storage state error", "browserType", browserType, "error", closeErr)
+			}
+			return nil, fmt.Errorf("failed to load storage state: %w", err)
+		}
+	}
+
 	p.mu.Lock()
 	if !p.running || p.browsers[browserType] != browser {
 		// Stop ran while the context was being created. Stop did not see this
@@ -441,9 +456,6 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 	}
 	if len(opts.ExtraHeaders) > 0 {
 		contextOpts.ExtraHttpHeaders = opts.ExtraHeaders
-	}
-	if opts.StorageStatePath != "" {
-		contextOpts.StorageStatePath = playwright.String(opts.StorageStatePath)
 	}
 
 	return browser, contextOpts, nil

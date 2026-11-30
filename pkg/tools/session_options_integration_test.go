@@ -166,6 +166,21 @@ func TestProfilesIntegration(t *testing.T) {
 	if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": first, "url": ts.URL + "/login"}); r.IsError {
 		t.Fatalf("navigate /login failed: %s", extractTextContent(r.Content))
 	}
+	// Some sites keep their sign-in token in IndexedDB.
+	const idbWrite = `new Promise((resolve, reject) => {
+		const open = indexedDB.open("auth", 1);
+		open.onupgradeneeded = () => open.result.createObjectStore("tokens");
+		open.onsuccess = () => {
+			const tx = open.result.transaction("tokens", "readwrite");
+			tx.objectStore("tokens").put("idb-kept", "token");
+			tx.oncomplete = () => resolve("written");
+			tx.onerror = () => reject(tx.error);
+		};
+		open.onerror = () => reject(open.error);
+	})`
+	if r := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": first, "expression": idbWrite}); r.IsError || extractTextContent(r.Content) != `"written"` {
+		t.Fatalf("writing IndexedDB failed: %s", extractTextContent(r.Content))
+	}
 	r := callTool(t, save, "session_save_profile", map[string]any{"sessionId": first, "profile": "research"})
 	if r.IsError {
 		t.Fatalf("session_save_profile failed: %s", extractTextContent(r.Content))
@@ -217,6 +232,20 @@ func TestProfilesIntegration(t *testing.T) {
 		r := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": second, "expression": `localStorage.getItem("token")`})
 		if got := extractTextContent(r.Content); r.IsError || got != `"kept"` {
 			t.Errorf("localStorage token = %s (error %v), want \"kept\"", got, r.IsError)
+		}
+		const idbRead = `new Promise((resolve, reject) => {
+			const open = indexedDB.open("auth", 1);
+			open.onupgradeneeded = () => open.result.createObjectStore("tokens");
+			open.onsuccess = () => {
+				const req = open.result.transaction("tokens").objectStore("tokens").get("token");
+				req.onsuccess = () => resolve(req.result ?? null);
+				req.onerror = () => reject(req.error);
+			};
+			open.onerror = () => reject(open.error);
+		})`
+		r = callTool(t, evaluate, "evaluate", map[string]any{"sessionId": second, "expression": idbRead})
+		if got := extractTextContent(r.Content); r.IsError || got != `"idb-kept"` {
+			t.Errorf("IndexedDB token = %s (error %v), want \"idb-kept\"", got, r.IsError)
 		}
 	})
 

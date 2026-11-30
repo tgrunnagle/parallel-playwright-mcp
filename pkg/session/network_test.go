@@ -835,7 +835,12 @@ func (m *mockNetworkPage) simulateRequestFailed(req playwright.Request) {
 // mockFrame is a mock implementation of playwright.Frame.
 type mockFrame struct {
 	playwright.Frame
-	url string
+	url  string
+	page playwright.Page
+}
+
+func (m *mockFrame) Page() playwright.Page {
+	return m.page
 }
 
 func (m *mockFrame) URL() string {
@@ -1408,8 +1413,9 @@ func TestSetupNetworkLogging_BlockedRequest(t *testing.T) {
 	buffer := NewNetworkLogBuffer(10)
 	SetupNetworkLogging(page, buffer)
 
-	blocked := &mockRequest{method: "GET", url: "https://example.com/a.png", resourceType: "image"}
-	failed := &mockRequest{method: "GET", url: "https://example.com/down", resourceType: "fetch"}
+	frame := &mockFrame{page: page}
+	blocked := &mockRequest{method: "GET", url: "https://example.com/a.png", resourceType: "image", frame: frame}
+	failed := &mockRequest{method: "GET", url: "https://example.com/down", resourceType: "fetch", frame: frame}
 	buffer.markBlocked(blocked)
 
 	page.simulateRequest(blocked)
@@ -1429,4 +1435,46 @@ func TestSetupNetworkLogging_BlockedRequest(t *testing.T) {
 	if buffer.takeBlocked(blocked) {
 		t.Error("blocked mark was not consumed when the failure was logged")
 	}
+}
+
+// TestMarkBlocked_UnloggedSources checks that requests no logged page will
+// report a failure for are not marked, so their marks cannot pile up.
+func TestMarkBlocked_UnloggedSources(t *testing.T) {
+	logged := &mockNetworkPage{}
+	other := &mockNetworkPage{}
+	buffer := NewNetworkLogBuffer(10)
+	cleanup := SetupNetworkLogging(logged, buffer)
+
+	popup := &mockRequest{url: "https://ads.example/a.png", frame: &mockFrame{page: other}}
+	worker := &mockRequest{url: "https://example.com/sw.png", frame: nil}
+	buffer.markBlocked(popup)
+	if buffer.takeBlocked(popup) {
+		t.Error("request from an unlogged page was marked blocked")
+	}
+	workerReq := &noFrameRequest{mockRequest: worker}
+	buffer.markBlocked(workerReq)
+	if buffer.takeBlocked(workerReq) {
+		t.Error("request with no frame was marked blocked")
+	}
+
+	own := &mockRequest{url: "https://example.com/b.png", frame: &mockFrame{page: logged}}
+	buffer.markBlocked(own)
+	if !buffer.takeBlocked(own) {
+		t.Error("request from the logged page was not marked blocked")
+	}
+
+	cleanup()
+	buffer.markBlocked(own)
+	if buffer.takeBlocked(own) {
+		t.Error("request was marked after the page's logging was removed")
+	}
+}
+
+// noFrameRequest is a request with no frame, as a service worker's has.
+type noFrameRequest struct {
+	*mockRequest
+}
+
+func (r *noFrameRequest) Frame() playwright.Frame {
+	return nil
 }

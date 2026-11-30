@@ -48,7 +48,11 @@ type NetworkLogBuffer struct {
 	// blocked holds requests the resource-blocking route aborted whose
 	// requestfailed event has not been logged yet.
 	blocked map[playwright.Request]struct{}
-	mu      sync.RWMutex
+	// pages are the pages SetupNetworkLogging logs into this buffer. Only their
+	// requests are marked blocked, since only their requestfailed handlers
+	// consume the marks.
+	pages map[playwright.Page]struct{}
+	mu    sync.RWMutex
 }
 
 // NewNetworkLogBuffer creates a new NetworkLogBuffer with the specified maximum size.
@@ -77,11 +81,38 @@ func (b *NetworkLogBuffer) Add(entry NetworkLogEntry) {
 	b.total++
 }
 
-// markBlocked records that the resource-blocking route is aborting request, so
-// its failure is logged as blocked.
-func (b *NetworkLogBuffer) markBlocked(request playwright.Request) {
+// watchPage records that page's network activity is logged into b.
+func (b *NetworkLogBuffer) watchPage(page playwright.Page) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.pages == nil {
+		b.pages = make(map[playwright.Page]struct{})
+	}
+	b.pages[page] = struct{}{}
+}
+
+// unwatchPage undoes watchPage.
+func (b *NetworkLogBuffer) unwatchPage(page playwright.Page) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.pages, page)
+}
+
+// markBlocked records that the resource-blocking route is aborting request, so
+// its failure is logged as blocked. A request from a page b does not log, or
+// with no page (a service worker's), is not marked: no handler would ever
+// consume the mark.
+func (b *NetworkLogBuffer) markBlocked(request playwright.Request) {
+	frame := request.Frame()
+	if frame == nil {
+		return
+	}
+	page := frame.Page()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, logged := b.pages[page]; !logged {
+		return
+	}
 	if b.blocked == nil {
 		b.blocked = make(map[playwright.Request]struct{})
 	}
@@ -362,6 +393,7 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 	}
 
 	// Attach event listeners
+	buffer.watchPage(page)
 	page.On("request", requestHandler)
 	page.On("response", responseHandler)
 	page.On("requestfailed", requestFailedHandler)
@@ -371,5 +403,6 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		page.RemoveListener("request", requestHandler)
 		page.RemoveListener("response", responseHandler)
 		page.RemoveListener("requestfailed", requestFailedHandler)
+		buffer.unwatchPage(page)
 	}
 }
