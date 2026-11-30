@@ -829,11 +829,20 @@ func TestProfileSharedAcrossConnections(t *testing.T) {
 // status and the response body.
 func postMCP(ctx context.Context, t *testing.T, mcpURL, host string, header http.Header, body string) (int, []byte) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, mcpURL, strings.NewReader(body))
+	return requestMCP(ctx, t, http.MethodPost, mcpURL, host, header, body)
+}
+
+// requestMCP sends one raw request with the given method to the server's /mcp
+// endpoint, as postMCP does.
+func requestMCP(ctx context.Context, t *testing.T, method, mcpURL, host string, header http.Header, body string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, method, mcpURL, strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("failed to create request: %v", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	for k, vs := range header {
 		for _, v := range vs {
@@ -845,7 +854,7 @@ func postMCP(ctx context.Context, t *testing.T, mcpURL, host string, header http
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("POST %s failed: %v", mcpURL, err)
+		t.Fatalf("%s %s failed: %v", method, mcpURL, err)
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)
@@ -913,6 +922,44 @@ func TestModernClientsAreRefused(t *testing.T) {
 		status, body := postMCP(ctx, t, server.MCPURL(), "", modernHeader,
 			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_list","arguments":{},`+meta+`}}`)
 		assertRefused(t, status, body)
+	})
+
+	// mcp-go refuses a modern GET or DELETE before it looks at the session. A
+	// short timeout keeps a regression that opens a GET stream from hanging.
+	t.Run("GET", func(t *testing.T) {
+		getCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		status, body := requestMCP(getCtx, t, http.MethodGet, server.MCPURL(), "", modernHeader, "")
+		if status < 400 || status >= 500 {
+			t.Errorf("status = %d, want 4xx; body: %s", status, body)
+		}
+	})
+
+	t.Run("DELETE keeps browser sessions", func(t *testing.T) {
+		client := helpers.NewMCPClient(server.MCPURL())
+		if _, err := client.Initialize(ctx); err != nil {
+			t.Fatalf("failed to initialize: %v", err)
+		}
+		defer client.Close(ctx)
+		sessionID, err := client.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			t.Fatalf("failed to create session: %v", err)
+		}
+
+		header := modernHeader.Clone()
+		header.Set("Mcp-Session-Id", client.SessionID())
+		status, body := requestMCP(ctx, t, http.MethodDelete, server.MCPURL(), "", header, "")
+		if status < 400 || status >= 500 {
+			t.Errorf("status = %d, want 4xx; body: %s", status, body)
+		}
+
+		listed, err := client.ListSessions(ctx)
+		if err != nil {
+			t.Fatalf("session_list failed: %v", err)
+		}
+		if !slices.Contains(listed, sessionID) {
+			t.Errorf("session_list after modern DELETE = %v, want it to still show %s", listed, sessionID)
+		}
 	})
 
 	t.Run("fallback to initialize", func(t *testing.T) {
