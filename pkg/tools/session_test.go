@@ -1005,6 +1005,7 @@ func TestFormatSessionList(t *testing.T) {
 					URL:         "https://test.com",
 					Title:       "Test",
 					CreatedAt:   time.Date(2024, 1, 15, 10, 31, 0, 0, time.UTC),
+					TabCount:    3,
 				},
 			},
 		},
@@ -1050,6 +1051,12 @@ func TestFormatSessionList(t *testing.T) {
 				}
 				if sess.CreatedAt == "" {
 					t.Errorf("Session %d: createdAt should not be empty", i)
+				}
+				if sess.TabCount != tt.sessions[i].TabCount {
+					t.Errorf("Session %d: expected tabCount %d, got %d", i, tt.sessions[i].TabCount, sess.TabCount)
+				}
+				if !strings.Contains(result, `"tabCount"`) {
+					t.Errorf("Session list %s has no tabCount field", result)
 				}
 			}
 		})

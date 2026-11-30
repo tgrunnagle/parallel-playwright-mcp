@@ -163,7 +163,7 @@ func SessionListTool() mcp.Tool {
 	return mcp.NewTool("session_list",
 		readOnlyLocalHints.option(),
 		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("List the browser sessions this connection owns, as JSON with each session's ID, browser type, current URL, title, and creation time. "+
+		mcp.WithDescription("List the browser sessions this connection owns, as JSON with each session's ID, browser type, current URL, title, creation time, and tabCount, the number of open tabs it tracks. "+
 			"Use it to recover a session ID; session_create starts a new session. Sessions of other connections are never listed."),
 	)
 }
@@ -461,6 +461,7 @@ type SessionListItem struct {
 	URL         string `json:"url"`
 	Title       string `json:"title"`
 	CreatedAt   string `json:"createdAt"`
+	TabCount    int    `json:"tabCount"`
 }
 
 // formatSessionList converts SessionInfo slice to JSON string response.
@@ -474,6 +475,7 @@ func formatSessionList(sessions []*session.SessionInfo) (string, error) {
 			URL:         sess.URL,
 			Title:       sess.Title,
 			CreatedAt:   sess.CreatedAt.Format(time.RFC3339),
+			TabCount:    sess.TabCount,
 		})
 	}
 

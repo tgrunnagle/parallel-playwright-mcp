@@ -84,7 +84,7 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return noActivePageResult(), nil
 		}
 
-		rec := startAction(sess, page, "navigate", "", args, timeoutConfig, responseConfig)
+		rec := startAction(ctx, sess, page, "navigate", "", args, timeoutConfig, responseConfig)
 
 		// Build Playwright options from optional parameters
 		opts := buildGotoOptions(args)
@@ -166,7 +166,7 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return noActivePageResult(), nil
 		}
 
-		rec := startAction(sess, page, "go_back", "", args, timeoutConfig, responseConfig)
+		rec := startAction(ctx, sess, page, "go_back", "", args, timeoutConfig, responseConfig)
 
 		// Build Playwright options from optional parameters
 		opts := buildGoBackOptions(args)
@@ -254,7 +254,7 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 			return noActivePageResult(), nil
 		}
 
-		rec := startAction(sess, page, "go_forward", "", args, timeoutConfig, responseConfig)
+		rec := startAction(ctx, sess, page, "go_forward", "", args, timeoutConfig, responseConfig)
 
 		// Build Playwright options from optional parameters
 		opts := buildGoForwardOptions(args)
@@ -342,7 +342,7 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return noActivePageResult(), nil
 		}
 
-		rec := startAction(sess, page, "reload", "", args, timeoutConfig, responseConfig)
+		rec := startAction(ctx, sess, page, "reload", "", args, timeoutConfig, responseConfig)
 
 		// Build Playwright reload options from optional parameters
 		opts := buildReloadOptions(args)

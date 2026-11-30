@@ -30,7 +30,7 @@ func TestBuildStateSummary(t *testing.T) {
 		sess.ConsoleLogs.Add(session.ConsoleLogEntry{Level: session.ConsoleLogLevelError, Text: "before"})
 		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "http://h/old", Status: 500})
 
-		rec := startAction(sess, page, "click", "#go", nil, nil, nil)
+		rec := startAction(context.Background(), sess, page, "click", "#go", nil, nil, nil)
 		sess.ConsoleLogs.Add(session.ConsoleLogEntry{Level: session.ConsoleLogLevelLog, Text: "just a log"})
 		sess.ConsoleLogs.Add(session.ConsoleLogEntry{Level: session.ConsoleLogLevelError, Text: "after"})
 		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "http://h/ok", Status: 200})
@@ -72,7 +72,7 @@ func TestBuildStateSummary(t *testing.T) {
 	t.Run("leaves out requests the session blocked", func(t *testing.T) {
 		page := &mockInteractionPage{}
 		sess := summarySession(page)
-		rec := startAction(sess, page, "navigate", "http://h/", nil, nil, nil)
+		rec := startAction(context.Background(), sess, page, "navigate", "http://h/", nil, nil, nil)
 		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "http://h/ad.png", Status: 0, Blocked: true})
 		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "http://h/down", Status: 0})
 
@@ -85,7 +85,7 @@ func TestBuildStateSummary(t *testing.T) {
 	t.Run("strips query strings from failed request URLs", func(t *testing.T) {
 		page := &mockInteractionPage{}
 		sess := summarySession(page)
-		rec := startAction(sess, page, "click", "#go", nil, nil, nil)
+		rec := startAction(context.Background(), sess, page, "click", "#go", nil, nil, nil)
 		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "http://h/api?token=abc", Status: 500})
 
 		got := buildStateSummary(rec)
@@ -101,7 +101,7 @@ func TestBuildStateSummary(t *testing.T) {
 	t.Run("title failure omits title and keeps the summary", func(t *testing.T) {
 		page := &mockInteractionPage{titleFunc: func() (string, error) { return "", errors.New("execution context was destroyed") }}
 		sess := summarySession(page)
-		rec := startAction(sess, page, "click", "#go", nil, nil, nil)
+		rec := startAction(context.Background(), sess, page, "click", "#go", nil, nil, nil)
 
 		got := buildStateSummary(rec)
 		if got.Title != nil {
@@ -115,7 +115,7 @@ func TestBuildStateSummary(t *testing.T) {
 
 	t.Run("empty title is kept", func(t *testing.T) {
 		page := &mockInteractionPage{titleFunc: func() (string, error) { return "", nil }}
-		got := buildStateSummary(startAction(summarySession(page), page, "hover", "#x", nil, nil, nil))
+		got := buildStateSummary(startAction(context.Background(), summarySession(page), page, "hover", "#x", nil, nil, nil))
 		if got.Title == nil || *got.Title != "" {
 			t.Errorf("Title = %v, want empty string", got.Title)
 		}
@@ -124,7 +124,7 @@ func TestBuildStateSummary(t *testing.T) {
 	t.Run("caps lists and cuts long entries", func(t *testing.T) {
 		page := &mockInteractionPage{}
 		sess := summarySession(page)
-		rec := startAction(sess, page, "click", "#go", nil, nil, nil)
+		rec := startAction(context.Background(), sess, page, "click", "#go", nil, nil, nil)
 		for range 8 {
 			sess.ConsoleLogs.Add(session.ConsoleLogEntry{Level: session.ConsoleLogLevelError, Text: strings.Repeat("x", 500)})
 		}
@@ -147,7 +147,7 @@ func TestBuildStateSummary(t *testing.T) {
 	t.Run("URL change counts as navigation", func(t *testing.T) {
 		url := "https://example.com/a"
 		page := &mockInteractionPage{urlFunc: func() string { return url }}
-		rec := startAction(summarySession(page), page, "click", "a", nil, nil, nil)
+		rec := startAction(context.Background(), summarySession(page), page, "click", "a", nil, nil, nil)
 		url = "https://example.com/b"
 		got := buildStateSummary(rec)
 		if !got.Navigated || got.URL != "https://example.com/b" {
@@ -157,7 +157,7 @@ func TestBuildStateSummary(t *testing.T) {
 
 	t.Run("navigation tool reports the response status", func(t *testing.T) {
 		page := &mockPage{}
-		rec := startAction(summarySession(page), page, "reload", "", nil, nil, nil)
+		rec := startAction(context.Background(), summarySession(page), page, "reload", "", nil, nil, nil)
 		rec.navigated(&mockResponse{statusFunc: func() int { return 201 }})
 		got := buildStateSummary(rec)
 		if !got.Navigated || got.HTTPStatus == nil || *got.HTTPStatus != 201 {
@@ -167,7 +167,7 @@ func TestBuildStateSummary(t *testing.T) {
 
 	t.Run("navigation tool without a response has no status", func(t *testing.T) {
 		page := &mockPage{}
-		rec := startAction(summarySession(page), page, "go_back", "", nil, nil, nil)
+		rec := startAction(context.Background(), summarySession(page), page, "go_back", "", nil, nil, nil)
 		rec.navigated(nil)
 		got := buildStateSummary(rec)
 		if got.Navigated || got.HTTPStatus != nil {
@@ -178,7 +178,7 @@ func TestBuildStateSummary(t *testing.T) {
 	t.Run("session without buffers", func(t *testing.T) {
 		page := &mockInteractionPage{}
 		sess := &session.BrowserSession{ID: "s", Pages: map[string]playwright.Page{}}
-		got := buildStateSummary(startAction(sess, page, "click", "#go", nil, nil, nil))
+		got := buildStateSummary(startAction(context.Background(), sess, page, "click", "#go", nil, nil, nil))
 		if got.NewConsoleErrors == nil || got.FailedRequests == nil {
 			t.Error("lists should be empty, not null")
 		}
@@ -187,7 +187,7 @@ func TestBuildStateSummary(t *testing.T) {
 
 func TestActionResultShape(t *testing.T) {
 	page := &mockInteractionPage{}
-	rec := startAction(summarySession(page), page, "click", "#button", nil, nil, nil)
+	rec := startAction(context.Background(), summarySession(page), page, "click", "#button", nil, nil, nil)
 	result := rec.finish(context.Background(), "Clicked element: #button")
 
 	text := extractTextContent(result.Content)
@@ -258,7 +258,7 @@ func TestSummarizeWaits(t *testing.T) {
 	t.Run("no URL change does not wait", func(t *testing.T) {
 		var w waits
 		page := pageWith(&w, "https://a/")
-		startAction(summarySession(page), page, "click", "#go", nil, nil, nil).summarize(context.Background())
+		startAction(context.Background(), summarySession(page), page, "click", "#go", nil, nil, nil).summarize(context.Background())
 		if len(w.opts) != 0 {
 			t.Errorf("waited %d times, want 0", len(w.opts))
 		}
@@ -269,7 +269,7 @@ func TestSummarizeWaits(t *testing.T) {
 		page := pageWith(&w, "https://a/", "https://b/")
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		got := startAction(summarySession(page), page, "click", "#go", nil, nil, nil).summarize(ctx)
+		got := startAction(context.Background(), summarySession(page), page, "click", "#go", nil, nil, nil).summarize(ctx)
 		if len(w.opts) != 1 {
 			t.Fatalf("waited %d times, want 1", len(w.opts))
 		}
@@ -290,7 +290,7 @@ func TestSummarizeWaits(t *testing.T) {
 		// startAction and the first check see the old URL; the check after the
 		// settle window sees the new one.
 		page := pageWith(&w, "https://a/", "https://a/", "https://b/")
-		got := startAction(summarySession(page), page, "click", "#go", nil, nil, nil).summarize(context.Background())
+		got := startAction(context.Background(), summarySession(page), page, "click", "#go", nil, nil, nil).summarize(context.Background())
 		if len(w.opts) != 1 || !got.Navigated {
 			t.Errorf("waited %d times, Navigated = %v; want 1, true", len(w.opts), got.Navigated)
 		}
@@ -301,7 +301,7 @@ func TestSummarizeWaits(t *testing.T) {
 			urlFunc:  urlSequence("https://a/", "https://b/"),
 			waitFunc: func(playwright.PageWaitForLoadStateOptions) error { return errors.New("timeout") },
 		}
-		got := startAction(summarySession(page), page, "click", "#go", nil, nil, nil).summarize(context.Background())
+		got := startAction(context.Background(), summarySession(page), page, "click", "#go", nil, nil, nil).summarize(context.Background())
 		if !got.Navigated || got.URL != "https://b/" {
 			t.Errorf("summary = %+v", got)
 		}
@@ -310,10 +310,10 @@ func TestSummarizeWaits(t *testing.T) {
 	t.Run("under a millisecond left does not wait without a timeout", func(t *testing.T) {
 		var w waits
 		page := pageWith(&w, "https://a/", "https://b/")
-		rec := startAction(summarySession(page), page, "click", "#go", nil, nil, nil)
+		rec := startAction(context.Background(), summarySession(page), page, "click", "#go", nil, nil, nil)
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(500*time.Microsecond))
 		defer cancel()
-		rec.waitForDOMContentLoaded(ctx)
+		rec.waitForDOMContentLoaded(ctx, page)
 		if len(w.opts) != 0 {
 			t.Errorf("waited with Timeout = %v, want no wait", *w.opts[0].Timeout)
 		}
@@ -346,6 +346,50 @@ func TestSettle(t *testing.T) {
 		(&actionRecorder{}).settle(ctx)
 		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Errorf("settle returned after %v, want at once", elapsed)
+		}
+	})
+}
+
+// TestStateSummaryOpenedTab checks that a summary describes the tab an action
+// opened, and leaves openedTab out when the action opened none.
+func TestStateSummaryOpenedTab(t *testing.T) {
+	t.Run("opened tab", func(t *testing.T) {
+		opener := &mockInteractionPage{urlFunc: func() string { return "https://a/" }}
+		rec := startAction(context.Background(), summarySession(opener), opener, "click", "#link", nil, nil, nil)
+		rec.opened = &mockInteractionPage{
+			urlFunc:   func() string { return "https://b/report" },
+			titleFunc: func() (string, error) { return "Report", nil },
+		}
+		got := buildStateSummary(rec)
+		if got.OpenedTab != "https://b/report" || got.URL != "https://b/report" {
+			t.Errorf("openedTab = %q, url = %q, want both the new tab's URL", got.OpenedTab, got.URL)
+		}
+		if got.Title == nil || *got.Title != "Report" {
+			t.Errorf("title = %v, want the new tab's title", got.Title)
+		}
+		if got.Navigated {
+			t.Error("navigated = true, want false: the opener stayed on its page")
+		}
+	})
+
+	t.Run("no tab", func(t *testing.T) {
+		page := &mockInteractionPage{}
+		data, err := json.Marshal(buildStateSummary(startAction(context.Background(), summarySession(page), page, "click", "#go", nil, nil, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "openedTab") {
+			t.Errorf("summary %s has openedTab, want it omitted", data)
+		}
+	})
+
+	t.Run("summarize ends the watch", func(t *testing.T) {
+		page := &mockInteractionPage{}
+		sess := summarySession(page)
+		rec := startAction(context.Background(), sess, page, "click", "#go", nil, nil, nil)
+		got := rec.summarize(context.Background())
+		if got.OpenedTab != "" || rec.opened != nil {
+			t.Errorf("summary reports an opened tab %q with none opened", got.OpenedTab)
 		}
 	})
 }

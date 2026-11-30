@@ -58,7 +58,7 @@ go build -o bin/playwright-mcp-server ./cmd/server
 | Tool | Description |
 |------|-------------|
 | `session_create` | Create a new isolated browser session |
-| `session_list` | List all active browser sessions for this connection |
+| `session_list` | List all active browser sessions for this connection, with each session's `tabCount` |
 | `session_close` | Close a browser session and release its resources |
 | `session_save_profile` | Save a session's sign-in as a named profile (see [Profiles](#profiles)) |
 
@@ -118,6 +118,8 @@ Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage st
 | `scroll` | Scroll the page or an element into view, reporting whether more content loaded |
 
 Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one). `wait_for` takes exactly one of `selector`, `ref`, or `text`; `scroll` takes a `selector` or `ref`, or `to` (`down`, `up`, `bottom`, `top`).
+
+A tab the page opens while an action runs, such as a `target="_blank"` link, becomes the active tab, and the action's summary reports it as `openedTab`; tabs a page script opens on its own are tracked but do not take over. A session tracks at most 20 tabs.
 
 ### Selectors
 

@@ -47,6 +47,8 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 | **FR-3.3** | Close specific tabs |
 | **FR-3.4** | Execute operations targeting specific tabs |
 
+Tools act on the session's active tab. A tab the page opens (`target="_blank"`, `window.open`) is tracked with console and network logging attached, up to 20 tabs per session; a page opened past that is closed at once and not tracked, with one `warn` log line per session. A tab opened while an agent action runs (from the start of a §5.2 or §5.3 action to its state summary) becomes the active tab, and the summary reports it as `openedTab`. A tab opened at any other time, such as by a page timer, is tracked but leaves the active tab alone, so a page script cannot change what the next tool reads. When the active tab closes, the tab that opened it becomes active if still open, otherwise the most recently opened tab; with every tab closed, tools return the no-active-page error. `session_list` reports each session's `tabCount`. Snapshot refs belong to the tab they came from: a ref taken before the active tab changed returns the stale-ref error. Listing, switching, and closing tabs (§5.5) are not built yet.
+
 ### 1.4 MCP Protocol Compliance
 
 | Requirement | Description |
@@ -382,7 +384,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 |------|-------------|----------------|
 | `session_create` | Create new browser session | `browserType`, `headless`, `viewport`, `userAgent`, `extraHeaders`, `locale`, `timezoneId`, `profile`, `blockResources` (all optional), `timeout` |
 | `session_close` | Close a browser session | `sessionId`*, `timeout` |
-| `session_list` | List active sessions | `timeout` |
+| `session_list` | List active sessions, with each one's `tabCount` | `timeout` |
 | `session_save_profile` | Save a session's sign-in as a named profile | `sessionId`*, `profile`*, `timeout` |
 
 *Required parameter
@@ -440,6 +442,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 - `target` is the selector, or `ref=<ref>`; it is omitted for page-level actions. `url` is the final URL, after redirects for `navigate`. `title` is omitted when it cannot be read; that never fails the action.
 - `navigated` is true when the URL changed, or when a navigation tool got a response. `httpStatus` is the main document's status, on navigation tools only.
+- `openedTab` is present only when the action opened a tab (§1.3), which is now the active tab. The summary waits for that tab's `domcontentloaded`, bounded by the element timeout and the call's deadline, and gives its URL; that can still be `about:blank` if the wait ran out. `url` and `title` then describe the new tab, while `navigated` still describes the page the action ran on. The tab watch ends after the settle window, so a tab that opens later than that is tracked but not made active.
 - `newConsoleErrors` lists console errors, and `failedRequests` requests with status 400 or above or no response (`... (no response)`), logged since the action started. The console and network buffers keep a total-appended counter that only increases, so entries are found as new even on a full buffer. Request URLs lose their query string, fragment, and user info, since those may carry tokens.
 - Each list holds at most 5 entries of at most 200 characters; entries left out are counted under `"more": {"newConsoleErrors": <n>, "failedRequests": <m>}`, omitted when nothing was cut.
 - The result's structured content is the summary. Its text is the tool's one-line message, a newline, then the summary JSON, so hosts that pass only `content` still see it. Console messages or requests that arrive after the settle window appear in the next summary.

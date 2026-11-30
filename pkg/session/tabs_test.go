@@ -1,0 +1,214 @@
+package session
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mxschmitt/playwright-go"
+)
+
+// newTabSession creates a session on a mock pool and returns it with its
+// context and first page.
+func newTabSession(t *testing.T) (BrowserSessionManager, *BrowserSession, *mockBrowserContext, *mockPage) {
+	t.Helper()
+	mgr := NewManager(&mockBrowserPool{})
+	sess, err := mgr.CreateSession(context.Background(), "mcp-1", SessionOptions{})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	ctx := sess.Context.(*mockBrowserContext)
+	first := sess.ActivePage().(*mockPage)
+	return mgr, sess, ctx, first
+}
+
+// tabIDOf returns the tab ID tracking page, or "" when it is not tracked.
+func tabIDOf(sess *BrowserSession, page playwright.Page) string {
+	sess.mu.RLock()
+	defer sess.mu.RUnlock()
+	for id, p := range sess.Pages {
+		if p == page {
+			return id
+		}
+	}
+	return ""
+}
+
+func TestPageOpenedOutsideActionIsTrackedNotActivated(t *testing.T) {
+	mgr, sess, ctx, first := newTabSession(t)
+
+	popup := &mockPage{url: "http://h/popup", opener: first}
+	ctx.openPage(popup)
+
+	if got := sess.PageCount(); got != 2 {
+		t.Errorf("PageCount = %d, want 2", got)
+	}
+	if sess.ActivePage() != first {
+		t.Error("a tab opened outside an action became the active tab")
+	}
+	if infos := mgr.ListSessions("mcp-1"); len(infos) != 1 || infos[0].TabCount != 2 {
+		t.Errorf("ListSessions = %+v, want one session with TabCount 2", infos)
+	}
+
+	// The same page reported again is not tracked twice.
+	ctx.openPage(popup)
+	if got := sess.PageCount(); got != 2 {
+		t.Errorf("PageCount after a repeated page event = %d, want 2", got)
+	}
+}
+
+func TestPageOpenedDuringActionBecomesActive(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+
+	watch := sess.WatchTabs()
+	popup := &mockPage{url: "http://h/popup", opener: first}
+	ctx.openPage(popup)
+	if sess.ActivePage() != popup {
+		t.Error("a tab opened during an action did not become the active tab")
+	}
+	if got := sess.EndTabWatch(watch); got != popup {
+		t.Errorf("EndTabWatch = %v, want the opened page", got)
+	}
+	if got := sess.EndTabWatch(watch); got != nil {
+		t.Errorf("EndTabWatch on an ended watch = %v, want nil", got)
+	}
+
+	// After the watch ends, a new tab leaves the active tab alone.
+	ctx.openPage(&mockPage{url: "http://h/later", opener: popup})
+	if sess.ActivePage() != popup {
+		t.Error("a tab opened after the action ended became the active tab")
+	}
+}
+
+func TestEndTabWatchWithoutTab(t *testing.T) {
+	_, sess, _, _ := newTabSession(t)
+	if got := sess.EndTabWatch(sess.WatchTabs()); got != nil {
+		t.Errorf("EndTabWatch with no tab opened = %v, want nil", got)
+	}
+}
+
+func TestEndTabWatchAfterTabClosed(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+	watch := sess.WatchTabs()
+	popup := &mockPage{opener: first}
+	ctx.openPage(popup)
+	popup.fireClose()
+	if got := sess.EndTabWatch(watch); got != nil {
+		t.Errorf("EndTabWatch after the opened tab closed = %v, want nil", got)
+	}
+}
+
+func TestClosingActiveTabReturnsToOpener(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+
+	watch := sess.WatchTabs()
+	popup := &mockPage{opener: first}
+	ctx.openPage(popup)
+	sess.EndTabWatch(watch)
+
+	// A tab opened later, outside any action, is more recent than the opener.
+	ctx.openPage(&mockPage{opener: first})
+
+	popup.fireClose()
+	if sess.ActivePage() != first {
+		t.Error("closing the active tab did not return to the tab that opened it")
+	}
+	if got := sess.PageCount(); got != 2 {
+		t.Errorf("PageCount = %d, want 2", got)
+	}
+}
+
+func TestClosingActiveTabFallsBackToMostRecent(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+
+	a := &mockPage{url: "a", opener: first}
+	ctx.openPage(a)
+	c := &mockPage{url: "c", opener: first}
+	ctx.openPage(c)
+	watch := sess.WatchTabs()
+	b := &mockPage{url: "b", opener: a}
+	ctx.openPage(b)
+	sess.EndTabWatch(watch)
+
+	// b's opener closes first, so closing b falls back to the newest tab, c.
+	a.fireClose()
+	if sess.ActivePage() != b {
+		t.Fatal("closing an inactive tab changed the active tab")
+	}
+	b.fireClose()
+	if sess.ActivePage() != c {
+		t.Errorf("active page = %v, want the most recently opened tab", sess.ActivePage())
+	}
+}
+
+func TestClosingEveryTabLeavesNoActivePage(t *testing.T) {
+	_, sess, _, first := newTabSession(t)
+	first.fireClose()
+	if sess.ActivePage() != nil {
+		t.Error("a session with every tab closed still has an active page")
+	}
+	if got := sess.PageCount(); got != 0 {
+		t.Errorf("PageCount = %d, want 0", got)
+	}
+}
+
+func TestTabCap(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+
+	for i := sess.PageCount(); i < MaxTabs; i++ {
+		ctx.openPage(&mockPage{opener: first})
+	}
+	if got := sess.PageCount(); got != MaxTabs {
+		t.Fatalf("PageCount = %d, want %d", got, MaxTabs)
+	}
+
+	for i := 0; i < 3; i++ {
+		extra := &mockPage{opener: first, closeCalls: make(chan struct{}, 1)}
+		ctx.openPage(extra)
+		select {
+		case <-extra.closeCalls:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("tab %d past the cap was not closed", i+1)
+		}
+		if tabIDOf(sess, extra) != "" {
+			t.Errorf("tab %d past the cap is tracked", i+1)
+		}
+	}
+	if got := sess.PageCount(); got != MaxTabs {
+		t.Errorf("PageCount after tabs past the cap = %d, want %d", got, MaxTabs)
+	}
+	if !sess.tabCapWarned {
+		t.Error("the tab cap warning was not recorded")
+	}
+}
+
+// TestCloseSessionWhileTabsClose closes a session while its tabs fire close
+// events from other goroutines. Run under -race (task test:race) it checks
+// that the close path and the close handlers share Pages safely.
+func TestCloseSessionWhileTabsClose(t *testing.T) {
+	mgr, sess, ctx, first := newTabSession(t)
+	pages := []*mockPage{first}
+	for i := 0; i < 10; i++ {
+		p := &mockPage{opener: first}
+		ctx.openPage(p)
+		pages = append(pages, p)
+	}
+
+	var wg sync.WaitGroup
+	for _, p := range pages {
+		wg.Add(1)
+		go func(p *mockPage) {
+			defer wg.Done()
+			p.fireClose()
+		}(p)
+	}
+	if err := mgr.CloseSession(context.Background(), "mcp-1", sess.ID); err != nil {
+		t.Errorf("CloseSession: %v", err)
+	}
+	wg.Wait()
+
+	if got := sess.PageCount(); got != 0 {
+		t.Errorf("PageCount after every tab closed = %d, want 0", got)
+	}
+}

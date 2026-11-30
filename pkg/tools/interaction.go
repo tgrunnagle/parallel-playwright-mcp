@@ -78,7 +78,7 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 
 		slog.Debug("clicking element", "tool", "click", "sessionID", sessionID, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "click", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "click", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -167,7 +167,7 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 
 		slog.Debug("typing into element", "tool", "type", "sessionID", sessionID, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "type", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "type", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -245,7 +245,7 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 
 		slog.Debug("filling element", "tool", "fill", "sessionID", sessionID, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "fill", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "fill", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -332,7 +332,7 @@ func SelectOptionHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 
 		slog.Debug("selecting option", "tool", "select_option", "sessionID", sessionID, "target", label, "selectBy", selectBy)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "select_option", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "select_option", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -426,7 +426,7 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 
 		slog.Debug("hovering over element", "tool", "hover", "sessionID", sessionID, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "hover", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "hover", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -517,7 +517,7 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		slog.Debug("pressing key", "tool", "press_key", "sessionID", sessionID, "key", keyWithModifiers, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "press_key", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "press_key", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
