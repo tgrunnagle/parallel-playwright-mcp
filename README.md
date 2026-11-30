@@ -224,10 +224,12 @@ Session limits and the idle timeout are set in `config.yaml` under `session` (`m
 
 See [config.yaml](config.yaml) for the full configuration reference.
 
+## Protocol and security
+
 ### Protocol versions
 
 The server speaks MCP protocol versions 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05, which use the `initialize` handshake and `Mcp-Session-Id`. Browser sessions are owned by the MCP session that created them, so the server does not accept 2026-07-28, which removes protocol-level sessions. A 2026-07-28 request gets HTTP 400 with JSON-RPC error `-32022` listing the supported versions; a client that follows the spec falls back to `initialize`.
 
 ### Host header check
 
-When a request reaches the server over a loopback connection, the server answers 403 to any `/mcp` request whose `Host` header is not a loopback name (`localhost`, `127.0.0.1`, `[::1]`, with or without a port). This guards against DNS rebinding. The check follows the connection, not the bind address: it covers the default `127.0.0.1` bind and also a server bound to `0.0.0.0` that is reached through `127.0.0.1`. A reverse proxy on the same host must therefore forward `Host: localhost` (in nginx, `proxy_set_header Host localhost;`) rather than the original `Host`. Traffic that arrives on a non-loopback address, such as the Docker image reached through its published port, is not checked.
+When a request reaches the server over a loopback connection, the server answers 403 to any `/mcp` request whose `Host` header is not `localhost` or a loopback IP address (such as `127.0.0.1` or `[::1]`), with or without a port. This guards against DNS rebinding. The check follows the connection, not the bind address: it covers the default `127.0.0.1` bind and also a server bound to `0.0.0.0` that is reached through `127.0.0.1`. A reverse proxy on the same host must therefore forward `Host: localhost` (in nginx, `proxy_set_header Host localhost;`) rather than the original `Host`. Traffic that arrives on a non-loopback address, such as the Docker image reached through its published port, is not checked.
