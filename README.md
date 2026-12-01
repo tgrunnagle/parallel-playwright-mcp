@@ -58,7 +58,7 @@ go build -o bin/playwright-mcp-server ./cmd/server
 | Tool | Description |
 |------|-------------|
 | `session_create` | Create a new isolated browser session |
-| `session_list` | List all active browser sessions for this connection |
+| `session_list` | List all active browser sessions for this connection, with each session's `tabCount` |
 | `session_close` | Close a browser session and release its resources |
 | `session_save_profile` | Save a session's sign-in as a named profile (see [Profiles](#profiles)) |
 
@@ -77,8 +77,8 @@ Two limits cap how many sessions are open at once:
 
 | Setting | Default | Counts | Over the limit |
 |---------|---------|--------|----------------|
-| `session.maxPerConnection` | `10` | Sessions one MCP connection holds, not counting `navigate_and_extract_text`'s temporary sessions | `session_create` returns a `[-32603]` error naming `maxPerConnection`; close one of the connection's sessions with `session_close` |
-| `session.maxTotal` | `50` | Sessions across all connections, temporary sessions included | `session_create` and `navigate_and_extract_text` return a `[-32603]` error naming `maxTotal`; retry later |
+| `session.maxPerConnection` | `10` | Sessions one MCP connection holds, not counting the temporary sessions of `navigate_and_extract_text` and `fetch` | `session_create` returns a `[-32603]` error naming `maxPerConnection`; close one of the connection's sessions with `session_close` |
+| `session.maxTotal` | `50` | Sessions across all connections, temporary sessions included | `session_create`, `navigate_and_extract_text`, and `fetch` return a `[-32603]` error naming `maxTotal`; retry later |
 
 `maxTotal` is the hard bound on browser resources. `maxPerConnection` is a fairness limit for well-behaved agents: it is keyed on the client's `Mcp-Session-Id`, which a client can change.
 
@@ -104,6 +104,8 @@ Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage st
 | `go_forward` | Go forward in browser history |
 | `reload` | Reload the current page |
 
+A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `navigate_and_extract_text`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`.
+
 ### Interaction
 
 | Tool | Description |
@@ -114,8 +116,12 @@ Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage st
 | `select_option` | Select an option from a dropdown |
 | `hover` | Hover over an element |
 | `press_key` | Press a keyboard key or key combination |
+| `wait_for` | Wait until an element, or text, appears or disappears |
+| `scroll` | Scroll the page or an element into view, reporting whether more content loaded |
 
-Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one).
+Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one). `wait_for` takes exactly one of `selector`, `ref`, or `text`; `scroll` takes a `selector` or `ref`, or `to` (`down`, `up`, `bottom`, `top`).
+
+A tab the page opens while an action runs, such as a `target="_blank"` link, becomes the active tab, and the action's summary reports it as `openedTab`; tabs a page script opens on its own are tracked but do not take over. A session tracks at most 20 tabs.
 
 ### Selectors
 
@@ -173,6 +179,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 | `get_console_logs` | Retrieve browser console log messages |
 | `get_network_logs` | Retrieve captured network request/response logs |
 | `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session); a page answering HTTP 400 or above returns a `[-32004]` error naming the status and final URL |
+| `fetch` | Download a URL with an HTTP GET and return its text: PDFs as extracted text with a `--- page <n> of <total> ---` line before each page (stopping at 20 MB of text with a truncation notice), JSON re-indented (as served when not valid or too deeply nested), and XML, CSV, HTML, and other text as served. With `sessionId` the request carries the session's cookies, user agent, and extra headers (response cookies are not saved to the session); without it a temporary session is used. Only `http` and `https` URLs on ports Chromium allows are fetched, following up to 10 redirects; a status of 400 or above, a body over 20 MB, or an unsupported type returns `[-32004]` |
 
 Tools can be restricted at startup with the `enabled_tools` config option or `MCP_ENABLED_TOOLS` environment variable. Every tool takes an optional `timeout` in milliseconds and sets the MCP annotation hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`); the tools that can submit forms or run scripts are marked destructive.
 
@@ -180,8 +187,8 @@ Tools can be restricted at startup with the `enabled_tools` config option or `MC
 
 Content tools return at most `tools.maxResponseChars` characters (default 40000) per call:
 
-- **Text tools** (`extract_text`, `navigate_and_extract_text`, `get_html`, `get_accessibility_tree`) take `maxChars` and `offset`, both in characters. When output is cut, a second content block reads `[truncated: <n> more characters; call again with offset=<k>]`; an `offset` at or past the end returns `[end of content: <total> characters]`. `evaluate` takes `maxChars` only and marks cut output as incomplete JSON.
-- **Source block.** `extract_text` and `navigate_and_extract_text` end every successful result with a source block, a last content block holding one JSON object: `url` (final page URL), `title` (omitted when it cannot be read), `httpStatus` (`navigate_and_extract_text` only, omitted for `data:` URLs), `fetchedAt` (RFC 3339 UTC), `totalChars` (length of the full text before slicing), and `contentHash` (`sha256:` plus 16 hex characters). A `contentHash` that changes between paging calls means the page changed. `suspectedBlock` holds a short reason, such as `title "Just a moment..."`, when the page looks like a bot challenge or block page.
+- **Text tools** (`extract_text`, `navigate_and_extract_text`, `fetch`, `get_html`, `get_accessibility_tree`) take `maxChars` and `offset`, both in characters. When output is cut, a second content block reads `[truncated: <n> more characters; call again with offset=<k>]`; an `offset` at or past the end returns `[end of content: <total> characters]`. `evaluate` takes `maxChars` only and marks cut output as incomplete JSON.
+- **Source block.** `extract_text`, `navigate_and_extract_text`, and `fetch` end every successful result with a source block, a last content block holding one JSON object: `url` (final page URL), `title` (omitted when it cannot be read; never set by `fetch`), `httpStatus` (`navigate_and_extract_text` and `fetch` only, omitted for `data:` URLs), `contentType` (`fetch` only: the response's media type), `fetchedAt` (RFC 3339 UTC), `totalChars` (length of the full text before slicing), and `contentHash` (`sha256:` plus 16 hex characters). A `contentHash` that changes between paging calls means the page changed. `suspectedBlock` holds a short reason, such as `title "Just a moment..."`, when the page looks like a bot challenge or block page.
 - **List tools** (`query_selector` with `all: true`, `get_links`, `get_console_logs`, `get_network_logs`) take `limit` (default 50) and `offset`, both in items. The first block is the bare JSON array; a second block holds `{"total", "offset", "returned", "hasMore"}`. Continue with `offset + returned` while `hasMore` is true: fewer than `limit` items come back when the budget is reached. The log tools select the newest entries first (`offset` k skips the k newest) and return them oldest first.
 
 `maxChars` above the budget is clamped to it. A non-positive `maxChars` or `limit`, or a negative `offset`, returns a `[-32602]` error naming the parameter.
@@ -233,3 +240,7 @@ The server speaks MCP protocol versions 2025-11-25, 2025-06-18, 2025-03-26, and 
 ### Host header check
 
 When a request reaches the server over a loopback connection, the server answers 403 to any `/mcp` request whose `Host` header is not `localhost` or a loopback IP address (such as `127.0.0.1` or `[::1]`), with or without a port. This guards against DNS rebinding. The check follows the connection, not the bind address: it covers the default `127.0.0.1` bind and also a server bound to `0.0.0.0` that is reached through `127.0.0.1`. A reverse proxy on the same host must therefore forward `Host: localhost` (in nginx, `proxy_set_header Host localhost;`) rather than the original `Host`. Traffic that arrives on a non-loopback address, such as the Docker image reached through its published port, is not checked.
+
+## Third-party notices
+
+`fetch` extracts PDF text with [pdf.js](https://github.com/mozilla/pdf.js) (Mozilla Foundation, Apache License 2.0). Its legacy build and character maps are embedded in the server binary from [pkg/tools/assets/pdfjs/](pkg/tools/assets/pdfjs/), which holds the licence (`LICENSE`) and the vendored version (`VERSION`). To update it, replace `pdf.min.mjs`, `pdf.worker.min.mjs`, `cmaps/`, and `LICENSE` with the files of the same names from the `legacy/build/` and root directories of the `pdfjs-dist` npm package, and update `VERSION`. Because the files are embedded rather than imported, govulncheck and Dependabot do not see them: check `VERSION` by hand against the [pdf.js security advisories](https://github.com/mozilla/pdf.js/security/advisories) when updating dependencies.

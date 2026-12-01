@@ -3,12 +3,18 @@ package session
 
 import (
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
+
+// MaxTabs caps the tabs a session tracks. A page opened past it is closed at
+// once and never tracked.
+const MaxTabs = 20
 
 // BrowserSession represents an isolated browser session owned by an MCP connection.
 // Each session contains a Playwright browser context with one or more pages (tabs).
@@ -35,13 +41,225 @@ type BrowserSession struct {
 	LastAccess time.Time
 	// Metadata holds additional session-specific data.
 	Metadata map[string]any
+	// ExtraHeaders are the HTTP headers the session's context adds to every
+	// request. Tools that make requests outside the browser, such as fetch,
+	// send them too.
+	ExtraHeaders map[string]string
 	// networkCleanups holds cleanup functions for each page's network logging.
 	networkCleanups map[string]func()
 	// temporary marks a session one tool call opens and closes. It counts
 	// toward the manager's MaxTotal limit only.
 	temporary bool
-	// mu protects concurrent access to Pages, ActiveTabID, and LastAccess.
+	// tabOrder lists the open tab IDs, oldest first.
+	tabOrder []string
+	// tabOpeners maps a tab ID to the ID of the tab that opened it.
+	tabOpeners map[string]string
+	// tabWatches holds the agent actions running now. A tab opened while any
+	// is running becomes the active tab.
+	tabWatches map[*TabWatch]struct{}
+	// tabCapWarned records that the MaxTabs warning has been logged.
+	tabCapWarned bool
+	// mu protects concurrent access to Pages, ActiveTabID, LastAccess, and the
+	// tab tracking fields.
 	mu sync.RWMutex
+}
+
+// TabWatch marks an agent action that is running, from WatchTabs until
+// EndTabWatch. A tab opened in that window becomes the session's active tab.
+type TabWatch struct {
+	// page is the page the action runs on. A tab that page opens belongs to
+	// this action rather than to another one running at the same time.
+	page playwright.Page
+	// openedTabID is the last tab the action opened. It stops changing once
+	// the watch ends.
+	openedTabID string
+}
+
+// WatchTabs starts a watch for tabs an agent action on page opens. Until
+// EndTabWatch, a page the context opens becomes the active tab; at any other
+// time a new page is tracked but leaves the active tab alone, so a page script
+// cannot change what the next tool reads.
+func (s *BrowserSession) WatchTabs(page playwright.Page) *TabWatch {
+	w := &TabWatch{page: page}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tabWatches == nil {
+		s.tabWatches = make(map[*TabWatch]struct{})
+	}
+	s.tabWatches[w] = struct{}{}
+	return w
+}
+
+// EndTabWatch ends w, if it is still running, and returns the page of the
+// last tab opened while it ran, or nil when none was or that tab has closed
+// since. Ending a watch again returns the same tab, so a caller that finds its
+// watch already ended, as when a deadline ended it, still learns which tab the
+// action opened.
+func (s *BrowserSession) EndTabWatch(w *TabWatch) playwright.Page {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.tabWatches, w)
+	if w.openedTabID == "" {
+		return nil
+	}
+	return s.Pages[w.openedTabID]
+}
+
+// WatchingTabs reports whether any action's tab watch is running.
+func (s *BrowserSession) WatchingTabs() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.tabWatches) > 0
+}
+
+// trackTabs starts tracking the context's tabs: initialTabID, already in
+// Pages, and every page the context opens later. Call it once, after the
+// session holds its first page.
+func (s *BrowserSession) trackTabs(initialTabID string, initial playwright.Page) {
+	s.mu.Lock()
+	if !slices.Contains(s.tabOrder, initialTabID) {
+		s.tabOrder = append(s.tabOrder, initialTabID)
+	}
+	s.mu.Unlock()
+	initial.OnClose(func(playwright.Page) { s.pageClosed(initialTabID) })
+
+	// The browser sends console and network events only to subscribers, and
+	// a new tab's own subscription, sent when its logging handlers attach,
+	// reaches the browser after the tab has started loading, so its first
+	// messages and requests would be lost. Subscribing the context covers
+	// every tab from its creation. playwright-go hands each event to the
+	// page's own handlers as well, so these listeners do nothing themselves.
+	s.Context.OnConsole(func(playwright.ConsoleMessage) {})
+	s.Context.OnRequest(func(playwright.Request) {})
+	s.Context.OnResponse(func(playwright.Response) {})
+	s.Context.OnRequestFailed(func(playwright.Request) {})
+
+	s.Context.OnPage(s.pageOpened)
+}
+
+// pageOpened tracks a page the context opened, through target="_blank",
+// window.open, or anything else. playwright-go calls it on its event dispatch
+// goroutine, so it only records the page and never waits on the browser: a
+// call that waited for a reply would stall every event, that reply included.
+func (s *BrowserSession) pageOpened(page playwright.Page) {
+	// Opener reads the page's initializer; it does not call the browser.
+	opener, _ := page.Opener()
+
+	s.mu.Lock()
+	if _, tracked := s.tabIDForLocked(page); tracked {
+		s.mu.Unlock()
+		return
+	}
+	if s.atTabCapLocked() {
+		s.mu.Unlock()
+		s.closeTabPastCap(page)
+		return
+	}
+
+	tabID := "tab-" + uuid.New().String()
+	s.addPageWithLoggingLocked(tabID, page)
+	if openerID, ok := s.tabIDForLocked(opener); ok {
+		if s.tabOpeners == nil {
+			s.tabOpeners = make(map[string]string)
+		}
+		s.tabOpeners[tabID] = openerID
+	}
+	activate := len(s.tabWatches) > 0
+	if activate {
+		s.ActiveTabID = tabID
+		s.claimTabLocked(tabID, opener)
+	}
+	tabCount := len(s.Pages)
+	s.mu.Unlock()
+
+	// The close event cannot arrive before this handler returns, since both
+	// run on the dispatch goroutine.
+	page.OnClose(func(playwright.Page) { s.pageClosed(tabID) })
+	slog.Debug("new tab tracked", "sessionID", s.ID, "tabID", tabID, "active", activate, "tabCount", tabCount)
+}
+
+// tabIDForLocked returns the tab ID tracking page. The caller holds the lock.
+func (s *BrowserSession) tabIDForLocked(page playwright.Page) (string, bool) {
+	if page == nil {
+		return "", false
+	}
+	for id, tracked := range s.Pages {
+		if tracked == page {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// atTabCapLocked reports whether the session tracks MaxTabs tabs, and logs
+// the first time it does. The caller holds the write lock.
+func (s *BrowserSession) atTabCapLocked() bool {
+	if len(s.Pages) < MaxTabs {
+		return false
+	}
+	if !s.tabCapWarned {
+		s.tabCapWarned = true
+		slog.Warn("session tab limit reached; closing tabs opened past it", "sessionID", s.ID, "maxTabs", MaxTabs)
+	}
+	return true
+}
+
+// closeTabPastCap closes a page opened past MaxTabs. Close waits for the
+// browser, so it runs on its own goroutine, off the dispatch goroutine.
+func (s *BrowserSession) closeTabPastCap(page playwright.Page) {
+	go func() {
+		if err := page.Close(); err != nil {
+			slog.Debug("failed to close tab opened past the limit", "sessionID", s.ID, "error", err)
+		}
+	}()
+}
+
+// claimTabLocked records tabID as the tab the running actions opened. A tab
+// opened by the page an action runs on belongs to that action alone, so two
+// actions running at once on one session do not both claim it. When no
+// action runs on the opener, as when the page was opened without one, every
+// running action claims it. The caller holds the write lock.
+func (s *BrowserSession) claimTabLocked(tabID string, opener playwright.Page) {
+	claimed := false
+	if opener != nil {
+		for w := range s.tabWatches {
+			if w.page == opener {
+				w.openedTabID = tabID
+				claimed = true
+			}
+		}
+	}
+	if claimed {
+		return
+	}
+	for w := range s.tabWatches {
+		w.openedTabID = tabID
+	}
+}
+
+// pageClosed stops tracking a closed tab. When it was the active tab, the tab
+// that opened it becomes active if still open, and otherwise the most recently
+// opened tab; with no tabs left the session has no active page.
+func (s *BrowserSession) pageClosed(tabID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, tracked := s.Pages[tabID]; !tracked {
+		return
+	}
+	opener := s.tabOpeners[tabID]
+	s.removePageLocked(tabID)
+	if s.ActiveTabID != tabID {
+		return
+	}
+	switch {
+	case s.Pages[opener] != nil:
+		s.ActiveTabID = opener
+	case len(s.tabOrder) > 0:
+		s.ActiveTabID = s.tabOrder[len(s.tabOrder)-1]
+	default:
+		s.ActiveTabID = ""
+	}
+	slog.Debug("active tab closed", "sessionID", s.ID, "closedTabID", tabID, "activeTabID", s.ActiveTabID)
 }
 
 // ActivePage returns the currently active page in the session.
@@ -106,6 +324,9 @@ func (s *BrowserSession) pageSnapshot() []playwright.Page {
 func (s *BrowserSession) AddPage(tabID string, page playwright.Page) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.Pages[tabID]; !exists {
+		s.tabOrder = append(s.tabOrder, tabID)
+	}
 	s.Pages[tabID] = page
 	slog.Debug("page added to session", "sessionID", s.ID, "tabID", tabID)
 }
@@ -116,6 +337,12 @@ func (s *BrowserSession) AddPage(tabID string, page playwright.Page) {
 func (s *BrowserSession) RemovePage(tabID string) playwright.Page {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.removePageLocked(tabID)
+}
+
+// removePageLocked is RemovePage for callers that hold the write lock. It also
+// drops the tab from the tab order and the opener map.
+func (s *BrowserSession) removePageLocked(tabID string) playwright.Page {
 	page, exists := s.Pages[tabID]
 	if exists {
 		delete(s.Pages, tabID)
@@ -126,6 +353,8 @@ func (s *BrowserSession) RemovePage(tabID string) playwright.Page {
 		}
 		slog.Debug("page removed from session", "sessionID", s.ID, "tabID", tabID)
 	}
+	s.tabOrder = slices.DeleteFunc(s.tabOrder, func(id string) bool { return id == tabID })
+	delete(s.tabOpeners, tabID)
 	return page
 }
 
@@ -209,9 +438,16 @@ func (s *BrowserSession) AddPageWithLogging(tabID string, page playwright.Page) 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.addPageWithLoggingLocked(tabID, page)
+}
 
+// addPageWithLoggingLocked is AddPageWithLogging for callers that hold the
+// write lock. It records a new tab ID as the most recently opened tab.
+func (s *BrowserSession) addPageWithLoggingLocked(tabID string, page playwright.Page) {
 	// Clean up existing page if present
-	if _, exists := s.Pages[tabID]; exists {
+	if _, exists := s.Pages[tabID]; !exists {
+		s.tabOrder = append(s.tabOrder, tabID)
+	} else {
 		slog.Debug("replacing existing page", "sessionID", s.ID, "tabID", tabID)
 		if cleanup, ok := s.networkCleanups[tabID]; ok {
 			cleanup()

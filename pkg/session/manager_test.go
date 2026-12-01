@@ -25,6 +25,25 @@ type mockBrowserContext struct {
 	// routeErr is returned by Route; route holds the last handler registered.
 	routeErr error
 	route    func(playwright.Route)
+	// pageHandlers holds the handlers registered with OnPage.
+	pageHandlers []func(playwright.Page)
+}
+
+func (m *mockBrowserContext) OnPage(fn func(playwright.Page)) {
+	m.pageHandlers = append(m.pageHandlers, fn)
+}
+
+// The context-level logging subscriptions do nothing in the mock.
+func (m *mockBrowserContext) OnConsole(func(playwright.ConsoleMessage)) {}
+func (m *mockBrowserContext) OnRequest(func(playwright.Request))        {}
+func (m *mockBrowserContext) OnResponse(func(playwright.Response))      {}
+func (m *mockBrowserContext) OnRequestFailed(func(playwright.Request))  {}
+
+// openPage fires the context's page event for page, as a popup would.
+func (m *mockBrowserContext) openPage(page playwright.Page) {
+	for _, h := range m.pageHandlers {
+		h(page)
+	}
 }
 
 func (m *mockBrowserContext) Route(url any, handler func(playwright.Route), times ...int) error {
@@ -61,6 +80,27 @@ type mockPage struct {
 	closed          bool
 	closeErr        error
 	consoleHandlers []func(playwright.ConsoleMessage)
+	// closeHandlers holds the handlers registered with OnClose.
+	closeHandlers []func(playwright.Page)
+	// opener is the page Opener returns.
+	opener playwright.Page
+	// closeCalls receives a value each time Close is called, when non-nil.
+	closeCalls chan struct{}
+}
+
+func (m *mockPage) OnClose(fn func(playwright.Page)) {
+	m.closeHandlers = append(m.closeHandlers, fn)
+}
+
+func (m *mockPage) Opener() (playwright.Page, error) {
+	return m.opener, nil
+}
+
+// fireClose fires the page's close event, as the browser does when it closes.
+func (m *mockPage) fireClose() {
+	for _, h := range m.closeHandlers {
+		h(m)
+	}
 }
 
 func (m *mockPage) URL() string {
@@ -73,6 +113,9 @@ func (m *mockPage) Title() (string, error) {
 
 func (m *mockPage) Close(options ...playwright.PageCloseOptions) error {
 	m.closed = true
+	if m.closeCalls != nil {
+		m.closeCalls <- struct{}{}
+	}
 	return m.closeErr
 }
 

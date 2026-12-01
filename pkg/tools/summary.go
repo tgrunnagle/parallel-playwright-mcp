@@ -33,6 +33,11 @@ const maxSummaryEntryChars = 200
 const includeSnapshotDescription = "When true, append a second content block with the page's ARIA snapshot " +
 	"(the get_accessibility_tree format, with element refs) taken after the action settles, cut to the response budget"
 
+// openedTabDescription ends the description of every tool that returns a state
+// summary, since a tab the action opens changes what later tools act on.
+const openedTabDescription = "If the action opens a new tab, that tab becomes the active tab that later tools act on, " +
+	"and the summary reports it as openedTab, with url and title describing it."
+
 // stateSummary describes the page after an action tool ran.
 type stateSummary struct {
 	// Action is the tool name.
@@ -43,6 +48,10 @@ type stateSummary struct {
 	URL string `json:"url"`
 	// Title is the page title, omitted when it could not be read.
 	Title *string `json:"title,omitempty"`
+	// OpenedTab is the URL of the tab the action opened, which is now the
+	// active tab that URL and Title describe; omitted when no tab opened. It
+	// can be about:blank when the tab did not load in time.
+	OpenedTab string `json:"openedTab,omitempty"`
 	// Navigated reports whether the action moved the page to another document or URL.
 	Navigated bool `json:"navigated"`
 	// HTTPStatus is the main document's response status, for navigation tools only.
@@ -76,11 +85,18 @@ type actionRecorder struct {
 	// navigation marks a navigation tool; response is its main document response.
 	navigation bool
 	response   playwright.Response
+
+	// watch marks the action as running, so a tab it opens becomes active.
+	watch *session.TabWatch
+	// opened is the tab the action opened, nil when it opened none.
+	opened playwright.Page
 }
 
-// startAction records the page state before an action. Call it after validation
-// and before the action runs. args supplies includeSnapshot.
-func startAction(sess *session.BrowserSession, page playwright.Page, action, target string,
+// startAction records the page state before an action and starts watching for a
+// tab the action opens. Call it after validation and before the action runs.
+// args supplies includeSnapshot. The watch ends when the summary is built, or
+// when ctx is done, so an action that fails cannot leave it running.
+func startAction(ctx context.Context, sess *session.BrowserSession, page playwright.Page, action, target string,
 	args map[string]any, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) *actionRecorder {
 	if timeoutConfig == nil {
 		timeoutConfig = DefaultTimeoutConfig()
@@ -102,7 +118,18 @@ func startAction(sess *session.BrowserSession, page playwright.Page, action, tar
 	if sess.NetworkLogs != nil {
 		r.networkMark = sess.NetworkLogs.Total()
 	}
+	r.watch = sess.WatchTabs(page)
+	context.AfterFunc(ctx, func() { sess.EndTabWatch(r.watch) })
 	return r
+}
+
+// reportedPage is the page the summary describes: the tab the action opened,
+// or else the page it acted on.
+func (r *actionRecorder) reportedPage() playwright.Page {
+	if r.opened != nil {
+		return r.opened
+	}
+	return r.page
 }
 
 // navigated records the response of a navigation tool.
@@ -134,7 +161,7 @@ func (r *actionRecorder) finish(ctx context.Context, line string) *mcp.CallToolR
 // already succeeded, so a snapshot failure is reported in the block, not as an
 // error result.
 func (r *actionRecorder) snapshotBlocks(ctx context.Context) []mcp.Content {
-	snapshot, err := takeSnapshot(r.page, "", 0, PlaywrightTimeoutFromContext(ctx))
+	snapshot, err := takeSnapshot(r.reportedPage(), "", 0, PlaywrightTimeoutFromContext(ctx))
 	if err != nil {
 		slog.Warn("snapshot after action failed", "action", r.action, "error", err)
 		return []mcp.Content{mcp.NewTextContent("[snapshot unavailable: " + errors.FormatErrorForTool(err) + "]")}
@@ -154,24 +181,32 @@ func (r *actionRecorder) snapshotBlocks(ctx context.Context) []mcp.Content {
 
 // summarize waits for the page to settle and builds the state summary. A URL
 // change seen before or after the settle window waits for the new document, so a
-// navigation that commits during the window is not summarized half-loaded.
+// navigation that commits during the window is not summarized half-loaded. The
+// tab watch ends after the settle window, so a tab the action opened in it
+// counts; the summary then waits for that tab's document and describes it. A
+// watch the deadline already ended still reports the tab it saw, so a tab that
+// became active is never left out of the summary.
 func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 	waited := false
 	if r.page.URL() != r.urlBefore {
-		r.waitForDOMContentLoaded(ctx)
+		r.waitForDOMContentLoaded(ctx, r.page)
 		waited = true
 	}
 	r.settle(ctx)
 	if !waited && r.page.URL() != r.urlBefore {
-		r.waitForDOMContentLoaded(ctx)
+		r.waitForDOMContentLoaded(ctx, r.page)
+	}
+	if opened := r.sess.EndTabWatch(r.watch); opened != nil {
+		r.opened = opened
+		r.waitForDOMContentLoaded(ctx, opened)
 	}
 	return buildStateSummary(r)
 }
 
-// waitForDOMContentLoaded waits for the new document after a URL change, bounded
-// by the element timeout and the request deadline. A wait that fails leaves the
-// summary to report whatever state the page is in.
-func (r *actionRecorder) waitForDOMContentLoaded(ctx context.Context) {
+// waitForDOMContentLoaded waits for page's document after a URL change or a new
+// tab, bounded by the element timeout and the request deadline. A wait that
+// fails leaves the summary to report whatever state the page is in.
+func (r *actionRecorder) waitForDOMContentLoaded(ctx context.Context, page playwright.Page) {
 	timeout := r.waitTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = min(timeout, time.Until(deadline))
@@ -180,7 +215,7 @@ func (r *actionRecorder) waitForDOMContentLoaded(ctx context.Context) {
 	if timeout < time.Millisecond {
 		return
 	}
-	err := r.page.WaitForLoadState(playwright.PageWaitForLoadStateOptions{
+	err := page.WaitForLoadState(playwright.PageWaitForLoadStateOptions{
 		State:   playwright.LoadStateDomcontentloaded,
 		Timeout: playwright.Float(float64(timeout.Milliseconds())),
 	})
@@ -204,21 +239,27 @@ func (r *actionRecorder) settle(ctx context.Context) {
 
 // buildStateSummary reads the page state and the log entries since the action
 // started. A title that cannot be read is omitted; it never fails the action.
+// When the action opened a tab, URL and Title describe that tab, and Navigated
+// still describes the page the action ran on.
 func buildStateSummary(r *actionRecorder) stateSummary {
+	reported := r.reportedPage()
 	summary := stateSummary{
 		Action:           r.action,
 		Target:           r.target,
-		URL:              r.page.URL(),
+		URL:              reported.URL(),
 		NewConsoleErrors: []string{},
 		FailedRequests:   []string{},
 	}
-	if title, err := r.page.Title(); err == nil {
+	if r.opened != nil {
+		summary.OpenedTab = summary.URL
+	}
+	if title, err := reported.Title(); err == nil {
 		summary.Title = &title
 	} else {
 		slog.Debug("could not read page title for state summary", "action", r.action, "error", err)
 	}
 
-	summary.Navigated = summary.URL != r.urlBefore
+	summary.Navigated = r.page.URL() != r.urlBefore
 	if r.navigation && r.response != nil {
 		summary.Navigated = true
 		status := r.response.Status()

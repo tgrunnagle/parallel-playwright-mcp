@@ -28,6 +28,8 @@ var AllToolNames = []string{
 	"select_option",
 	"hover",
 	"press_key",
+	"wait_for",
+	"scroll",
 
 	// Inspection
 	"get_console_logs",
@@ -40,6 +42,7 @@ var AllToolNames = []string{
 	"get_accessibility_tree",
 	"navigate_and_extract_text",
 	"get_links",
+	"fetch",
 }
 
 // Registry returns every MCP tool the server offers, each paired with its
@@ -64,6 +67,7 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: GetAccessibilityTreeTool(), Handler: GetAccessibilityTreeHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: NavigateAndExtractTextTool(), Handler: NavigateAndExtractTextHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: GetLinksTool(), Handler: GetLinksHandler(mgr, timeoutConfig, responseConfig)},
+		{Tool: FetchTool(), Handler: FetchHandler(mgr, timeoutConfig, responseConfig)},
 
 		// Navigation
 		{Tool: NavigateTool(), Handler: NavigateHandler(mgr, timeoutConfig, responseConfig)},
@@ -78,5 +82,7 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: SelectOptionTool(), Handler: SelectOptionHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: HoverTool(), Handler: HoverHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: PressKeyTool(), Handler: PressKeyHandler(mgr, timeoutConfig, responseConfig)},
+		{Tool: WaitForTool(), Handler: WaitForHandler(mgr, timeoutConfig)},
+		{Tool: ScrollTool(), Handler: ScrollHandler(mgr, timeoutConfig)},
 	}
 }

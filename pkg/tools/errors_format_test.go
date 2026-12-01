@@ -39,6 +39,8 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"select_option":             SelectOptionHandler(mgr, tc, rc),
 		"hover":                     HoverHandler(mgr, tc, rc),
 		"press_key":                 PressKeyHandler(mgr, tc, rc),
+		"wait_for":                  WaitForHandler(mgr, tc),
+		"scroll":                    ScrollHandler(mgr, tc),
 		"get_console_logs":          GetConsoleLogsHandler(mgr, tc, rc),
 		"get_network_logs":          GetNetworkLogsHandler(mgr, tc, rc),
 		"screenshot":                ScreenshotHandler(mgr, tc),
@@ -49,6 +51,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"get_accessibility_tree":    GetAccessibilityTreeHandler(mgr, tc, rc),
 		"get_links":                 GetLinksHandler(mgr, tc, rc),
 		"navigate_and_extract_text": NavigateAndExtractTextHandler(mgr, tc, rc),
+		"fetch":                     FetchHandler(mgr, tc, rc),
 	}
 }
 
@@ -71,6 +74,8 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"select_option", map[string]any{"selector": "#b", "value": "x"}},
 		{"hover", map[string]any{"selector": "#b"}},
 		{"press_key", map[string]any{"key": "Enter"}},
+		{"wait_for", map[string]any{"text": "Revenue"}},
+		{"scroll", map[string]any{}},
 		{"get_console_logs", map[string]any{}},
 		{"get_network_logs", map[string]any{}},
 		{"screenshot", map[string]any{}},
@@ -91,10 +96,17 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"navigate_and_extract_text", map[string]any{}},
 		{"navigate_and_extract_text", map[string]any{"url": "https://example.com", "browserType": "netscape"}},
 		{"session_create", map[string]any{"browserType": "netscape"}},
+		{"fetch", map[string]any{}},
+		{"fetch", map[string]any{"url": "file:///etc/hosts"}},
+		{"fetch", map[string]any{"url": "https://example.com", "sessionId": "sess-unknown"}},
 		{"extract_text", map[string]any{"sessionId": sid, "offset": float64(-1)}},
 		{"click", map[string]any{"sessionId": sid, "selector": "#b", "ref": "e1"}},
 		{"fill", map[string]any{"sessionId": sid, "ref": "css=div", "value": "x"}},
 		{"press_key", map[string]any{"sessionId": sid, "key": "Enter", "selector": "#b", "ref": "e1"}},
+		{"wait_for", map[string]any{"sessionId": sid, "selector": "#b", "text": "x"}},
+		{"wait_for", map[string]any{"sessionId": sid, "text": "x", "state": "gone"}},
+		{"scroll", map[string]any{"sessionId": sid, "selector": "#b", "to": "bottom"}},
+		{"scroll", map[string]any{"sessionId": sid, "to": "sideways"}},
 
 		// Unknown session.
 		{"click", map[string]any{"sessionId": "sess-unknown", "selector": "#b"}},
@@ -111,6 +123,8 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"select_option", map[string]any{"sessionId": sid, "selector": "#b", "value": "x"}},
 		{"hover", map[string]any{"sessionId": sid, "selector": "#b"}},
 		{"press_key", map[string]any{"sessionId": sid, "key": "Enter"}},
+		{"wait_for", map[string]any{"sessionId": sid, "text": "x"}},
+		{"scroll", map[string]any{"sessionId": sid}},
 		{"screenshot", map[string]any{"sessionId": sid}},
 		{"extract_text", map[string]any{"sessionId": sid}},
 		{"get_html", map[string]any{"sessionId": sid}},

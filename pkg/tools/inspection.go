@@ -460,6 +460,27 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars}) => {
 	return {reason: ''};
 }`
 
+// evaluateWithContext runs page.Evaluate, which takes no timeout, in a
+// goroutine and returns its result or, when ctx ends first, ctx's error. An
+// abandoned evaluation runs on until Playwright returns or the page closes.
+func evaluateWithContext(ctx context.Context, page playwright.Page, expression string, arg ...any) (any, error) {
+	type evalResult struct {
+		value any
+		err   error
+	}
+	ch := make(chan evalResult, 1)
+	go func() {
+		v, err := page.Evaluate(expression, arg...)
+		ch <- evalResult{v, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.value, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // detectSuspectedBlock returns a short reason when page looks like a bot
 // challenge or block page, and the empty string otherwise. A check that fails,
 // or that ctx ends before it finishes, is logged and treated as no match; it
@@ -1555,7 +1576,7 @@ func extractElementInfo(element playwright.ElementHandle) (*ElementInfo, error) 
 // snapshotRefsDescription explains element refs in one sentence; tool
 // descriptions that return or accept refs share it.
 const snapshotRefsDescription = "Each element carries a ref such as [ref=e3] ([ref=f1e2] inside an iframe or a document loaded after the first) " +
-	"to pass as the ref argument of click, type, fill, select_option, hover, or press_key; refs stay the same while the document is unchanged " +
+	"to pass as the ref argument of click, type, fill, select_option, hover, press_key, wait_for, or scroll; refs stay the same while the document is unchanged " +
 	"and go stale when the page navigates, failing at once with 'Stale element ref', so take a new snapshot."
 
 // GetAccessibilityTreeTool returns the get_accessibility_tree MCP tool definition.
@@ -1838,29 +1859,12 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			}
 		}
 
-		// Create temporary session
-		opts := session.SessionOptions{
-			BrowserType: browserType,
-			Headless:    true,
-			Temporary:   true,
+		slog.Debug("navigating in a temporary session", "tool", "navigate_and_extract_text", "url", url, "browserType", browserType)
+		sess, closeSession, errResult := createTemporarySession(ctx, mgr, mcpSessionID, "navigate_and_extract_text", browserType)
+		if errResult != nil {
+			return errResult, nil
 		}
-
-		slog.Debug("creating temporary session", "tool", "navigate_and_extract_text", "url", url, "browserType", browserType)
-
-		sess, err := mgr.CreateSession(ctx, mcpSessionID, opts)
-		if err != nil {
-			if result, ok := sessionLimitResult(err); ok {
-				slog.Warn("session limit reached", "tool", "navigate_and_extract_text", "mcpSessionID", mcpSessionID, "error", err)
-				return result, nil
-			}
-			slog.Error("failed to create temporary session", "tool", "navigate_and_extract_text", "error", err)
-			return internalErrorResult("Failed to create temporary session: %v", err), nil
-		}
-
-		// Ensure session cleanup on exit
-		defer func() {
-			_ = mgr.CloseSession(ctx, mcpSessionID, sess.ID)
-		}()
+		defer closeSession()
 
 		// Get the page from the session
 		page := sess.ActivePage()
@@ -1879,6 +1883,9 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// Navigate to URL
 		resp, err := page.Goto(url, gotoOpts)
 		if err != nil {
+			if result, ok := downloadStartedResult(err, url); ok {
+				return result, nil
+			}
 			if isTimeoutError(err) {
 				slog.Error("navigation timeout", "tool", "navigate_and_extract_text", "url", url, "error", err)
 				return mcp.NewToolResultError(errors.FormatErrorForTool(
