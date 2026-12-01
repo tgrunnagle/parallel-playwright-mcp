@@ -314,8 +314,33 @@ func TestAuthJWKSRefetchBounded(t *testing.T) {
 	if n := non401.Load(); n != 0 {
 		t.Errorf("%d unknown-kid requests did not get 401", n)
 	}
-	if extra := iss.JWKSHits() - initial; extra > 1 {
-		t.Errorf("key fetches beyond the initial one = %d, want at most 1", extra)
+	// The first unknown kid refetches; the gate holds the rest.
+	if extra := iss.JWKSHits() - initial; extra != 1 {
+		t.Errorf("key fetches beyond the initial one = %d, want exactly 1", extra)
+	}
+}
+
+// TestAuthUnknownKIDPicksUpRotatedKey checks that a token signed with a key
+// the issuer published after the last fetch triggers one refetch and verifies.
+func TestAuthUnknownKIDPicksUpRotatedKey(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	h := newAuthHarness(t, auth.Options{}, iss)
+
+	if rec := h.bearer(iss.Token(t, "alice", testAudience)); rec.Code != http.StatusOK {
+		t.Fatalf("valid token: status = %d, want 200", rec.Code)
+	}
+	initial := iss.JWKSHits()
+
+	newKID := iss.AddKey(t)
+	token := iss.SignWithKID(t, newKID, newKID, iss.Claims("bob", testAudience))
+	if rec := h.bearer(token); rec.Code != http.StatusOK {
+		t.Fatalf("token signed with a rotated-in key: status = %d, want 200", rec.Code)
+	}
+	if p := h.principal.Load(); p == nil || p.Subject != "bob" {
+		t.Errorf("principal = %+v, want subject bob", p)
+	}
+	if extra := iss.JWKSHits() - initial; extra != 1 {
+		t.Errorf("key fetches for the rotated-in key = %d, want 1", extra)
 	}
 }
 
