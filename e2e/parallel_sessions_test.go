@@ -4,8 +4,8 @@ package e2e
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -71,32 +71,24 @@ func TestParallelSessionsWithDifferentBrowsers(t *testing.T) {
 
 	// Step 1b: Verify each session reports the correct browser type
 	t.Log("Verifying browser types for all sessions...")
-	listResult, err := client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err, "session_list failed")
-	require.False(t, listResult.IsError, "session_list returned error")
-	sessionListJSON := extractTextContent(listResult)
-
-	var sessionList struct {
-		Sessions []struct {
-			SessionID   string `json:"sessionId"`
-			BrowserType string `json:"browserType"`
-		} `json:"sessions"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(sessionListJSON), &sessionList),
-		"failed to parse session_list JSON")
-
-	// Build a lookup from sessionID -> browserType from the server response
-	reportedBrowserTypes := make(map[string]string)
-	for _, s := range sessionList.Sessions {
-		reportedBrowserTypes[s.SessionID] = s.BrowserType
-	}
-
 	for expectedBrowser, sessionID := range sessions {
-		reportedBrowser, ok := reportedBrowserTypes[sessionID]
-		require.True(t, ok, "session %s not found in session_list", sessionID)
-		assert.Equal(t, expectedBrowser, reportedBrowser,
-			"session %s should report browser type %s", sessionID, expectedBrowser)
-		t.Logf("Verified %s session %s reports correct browser type", expectedBrowser, sessionID)
+		result, err := client.CallTool(ctx, "evaluate", map[string]any{
+			"sessionId":  sessionID,
+			"expression": "navigator.userAgent",
+		})
+		require.NoError(t, err, "evaluate failed for %s session", expectedBrowser)
+		require.False(t, result.IsError, "evaluate returned error for %s session", expectedBrowser)
+		ua := extractTextContent(result)
+		switch expectedBrowser {
+		case "chromium":
+			assert.Contains(t, ua, "Chrome", "chromium session %s user agent", sessionID)
+		case "firefox":
+			assert.Contains(t, ua, "Firefox", "firefox session %s user agent", sessionID)
+		case "webkit":
+			assert.Contains(t, ua, "AppleWebKit", "webkit session %s user agent", sessionID)
+			assert.NotContains(t, ua, "Chrome", "webkit session %s user agent", sessionID)
+		}
+		t.Logf("Verified %s session %s reports a matching user agent", expectedBrowser, sessionID)
 	}
 
 	// Step 2: Run parallel workflows on all sessions
@@ -163,13 +155,10 @@ func TestParallelSessionsWithDifferentBrowsers(t *testing.T) {
 
 	// Step 5: Verify all sessions are cleaned up
 	t.Log("Verifying session cleanup...")
-	result, err := client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err, "session_list tool call failed")
-	require.False(t, result.IsError, "session_list returned error")
-	sessionListText := extractTextContent(result)
 	for _, sid := range closedIDs {
-		assert.NotContains(t, sessionListText, sid,
-			"closed session should not appear in session list")
+		alive, err := client.SessionAlive(ctx, sid)
+		require.NoError(t, err)
+		assert.False(t, alive, "closed session %s should not be found", sid)
 	}
 
 	if len(workflowErrors) == 0 {
@@ -375,15 +364,12 @@ func TestParallelSessionsConcurrentCreation(t *testing.T) {
 		}
 	})
 
-	// Verify all sessions appear in session_list
-	result, err := client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err)
-	require.False(t, result.IsError)
-
-	sessionListText := extractTextContent(result)
+	// Verify every created session answers by its handle
+	assert.Len(t, slices.Compact(slices.Sorted(slices.Values(createdSessions))), len(createdSessions), "session IDs should be unique")
 	for _, sessionID := range createdSessions {
-		assert.Contains(t, sessionListText, sessionID,
-			"created session should appear in session list")
+		alive, err := client.SessionAlive(ctx, sessionID)
+		require.NoError(t, err)
+		assert.True(t, alive, "created session %s should answer", sessionID)
 	}
 
 	t.Logf("Successfully created %d sessions concurrently", len(createdSessions))
@@ -413,13 +399,11 @@ func TestParallelSessionsResourceCleanup(t *testing.T) {
 		sessions = append(sessions, sessionID)
 	}
 
-	// Verify all sessions are listed
-	result, err := client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err)
-	sessionListBefore := extractTextContent(result)
+	// Verify all sessions answer before close
 	for _, sessionID := range sessions {
-		require.Contains(t, sessionListBefore, sessionID,
-			"session should be in list before close")
+		alive, err := client.SessionAlive(ctx, sessionID)
+		require.NoError(t, err)
+		require.True(t, alive, "session %s should answer before close", sessionID)
 	}
 
 	// Close all sessions in parallel
@@ -444,14 +428,11 @@ func TestParallelSessionsResourceCleanup(t *testing.T) {
 		t.Errorf("session close error: %v", err)
 	}
 
-	// Verify all sessions are removed from the list
-	result, err = client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err)
-	sessionListAfter := extractTextContent(result)
-
+	// Verify all closed handles are not found
 	for _, sessionID := range sessions {
-		assert.NotContains(t, sessionListAfter, sessionID,
-			"closed session should not appear in list")
+		alive, err := client.SessionAlive(ctx, sessionID)
+		require.NoError(t, err)
+		assert.False(t, alive, "closed session %s should not be found", sessionID)
 	}
 
 	t.Log("Resource cleanup verified: all sessions removed after parallel close")
@@ -566,4 +547,3 @@ func TestParallelWorkflowsPartialFailure(t *testing.T) {
 
 	t.Log("Partial failure test passed: good session unaffected by other session's error")
 }
-

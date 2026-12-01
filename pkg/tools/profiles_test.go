@@ -202,7 +202,7 @@ func TestSessionCreateProfileLoadErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		created := false
-		mgr := &mockSessionManager{createSessionFunc: func(context.Context, string, session.SessionOptions) (*session.BrowserSession, error) {
+		mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
 			created = true
 			return &session.BrowserSession{ID: "sess-1"}, nil
 		}}
@@ -225,7 +225,7 @@ func TestSessionCreateProfileLoadErrors(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 		created := false
-		mgr := &mockSessionManager{createSessionFunc: func(context.Context, string, session.SessionOptions) (*session.BrowserSession, error) {
+		mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
 			created = true
 			return &session.BrowserSession{ID: "sess-1"}, nil
 		}}

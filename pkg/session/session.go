@@ -1,4 +1,3 @@
-// Package session implements the 1:N browser session management model.
 package session
 
 import (
@@ -16,13 +15,12 @@ import (
 // once and never tracked.
 const MaxTabs = 20
 
-// BrowserSession represents an isolated browser session owned by an MCP connection.
+// BrowserSession represents an isolated browser session, reached by its ID.
 // Each session contains a Playwright browser context with one or more pages (tabs).
 type BrowserSession struct {
-	// ID is the unique browser session identifier (e.g., "sess-abc123").
+	// ID is the session handle: "sess-" and a random UUID. With auth off,
+	// holding it is the only authority needed to use or close the session.
 	ID string
-	// MCPSessionID is the owning MCP connection identifier.
-	MCPSessionID string
 	// BrowserType is the browser engine (chromium, firefox, or webkit).
 	BrowserType browser.BrowserType
 	// Context is the Playwright browser context for this session.
@@ -47,9 +45,6 @@ type BrowserSession struct {
 	ExtraHeaders map[string]string
 	// networkCleanups holds cleanup functions for each page's network logging.
 	networkCleanups map[string]func()
-	// temporary marks a session one tool call opens and closes. It counts
-	// toward the manager's MaxTotal limit only.
-	temporary bool
 	// tabOrder lists the open tab IDs, oldest first.
 	tabOrder []string
 	// tabOpeners maps a tab ID to the ID of the tab that opened it.

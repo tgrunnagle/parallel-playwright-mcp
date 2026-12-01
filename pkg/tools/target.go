@@ -153,9 +153,9 @@ type elementAction struct {
 // beginElementAction looks up the session's active page, starts recording the
 // action, and locates target unless it is the zero target. When a step fails it
 // returns a logged error result instead.
-func beginElementAction(ctx context.Context, mgr session.BrowserSessionManager, mcpSessionID, sessionID, tool string, target elementTarget,
+func beginElementAction(ctx context.Context, mgr session.BrowserSessionManager, sessionID, tool string, target elementTarget,
 	args map[string]any, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) (*elementAction, *mcp.CallToolResult) {
-	sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+	sess, ok := mgr.GetSession(sessionID)
 	if !ok {
 		slog.Error("session not found", "tool", tool, "sessionID", session.LogID(sessionID))
 		return nil, newInteractionSessionNotFoundError(sessionID)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -31,7 +32,8 @@ func TestInvalidSessionID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	server := helpers.NewTestServer(t)
+	// session_save_profile checks the profile directory before the session.
+	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_PROFILE_DIR="+filepath.Join(t.TempDir(), "profiles")))
 	if err := server.Start(ctx); err != nil {
 		t.Fatalf("failed to start test server: %v", err)
 	}
@@ -72,6 +74,73 @@ func TestInvalidSessionID(t *testing.T) {
 	if !strings.Contains(errText, invalidSessionID) {
 		t.Errorf("error message should contain the session ID %q, got: %s", invalidSessionID, errText)
 	}
+
+	// Every tool that takes sessionId reports an unknown ID as session not
+	// found. The arguments are only what each tool's schema requires, filled
+	// with placeholders; the lookup fails before any of them is used.
+	tools, err := client.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("tools/list failed: %v", err)
+	}
+	checked := 0
+	for _, tool := range tools {
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		if _, ok := props["sessionId"]; !ok {
+			continue
+		}
+		checked++
+		t.Run(tool.Name, func(t *testing.T) {
+			args := placeholderArgs(tool.InputSchema)
+			args["sessionId"] = invalidSessionID
+			result, err := client.CallTool(ctx, tool.Name, args)
+			if err != nil {
+				t.Fatalf("tool call should not return transport error: %v", err)
+			}
+			errText := getErrorText(result)
+			if !result.IsError || parseErrorCode(t, errText) != codeSessionNotFound {
+				t.Fatalf("%s with an unknown sessionId = %q, want a [%d] error", tool.Name, errText, codeSessionNotFound)
+			}
+			if !strings.Contains(errText, invalidSessionID) {
+				t.Errorf("error message should contain the session ID %q, got: %s", invalidSessionID, errText)
+			}
+		})
+	}
+	if checked < 20 {
+		t.Errorf("only %d tools take sessionId, want every session tool checked", checked)
+	}
+}
+
+// placeholderArgs returns a value for each property the schema requires (a
+// URL for url, otherwise a value of the property's type), and a selector for
+// tools that take one.
+func placeholderArgs(schema map[string]any) map[string]any {
+	args := map[string]any{}
+	props, _ := schema["properties"].(map[string]any)
+	required, _ := schema["required"].([]any)
+	for _, r := range required {
+		name, _ := r.(string)
+		prop, _ := props[name].(map[string]any)
+		switch prop["type"] {
+		case "number", "integer":
+			args[name] = 1
+		case "boolean":
+			args[name] = true
+		case "array":
+			args[name] = []any{"x"}
+		case "object":
+			args[name] = map[string]any{}
+		default:
+			args[name] = "x"
+		}
+		if name == "url" {
+			args[name] = "https://example.com"
+		}
+	}
+	// Element tools need exactly one target before they look the session up.
+	if _, ok := props["selector"]; ok {
+		args["selector"] = "body"
+	}
+	return args
 }
 
 // TestElementNotFound verifies error handling when interacting with non-existent selectors.

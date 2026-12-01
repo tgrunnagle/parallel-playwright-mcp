@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,7 +24,6 @@ const (
 	DefaultBrowserType      = "chromium"
 	DefaultHeadless         = true
 	DefaultSlowMo           = 0
-	DefaultMaxPerConnection = 10
 	DefaultMaxTotal         = 50
 	DefaultTimeout          = 30 * time.Second
 	DefaultIdleTimeout      = 15 * time.Minute
@@ -84,11 +84,12 @@ type BrowserLaunchConfig struct {
 
 // SessionConfig contains session management settings.
 type SessionConfig struct {
-	MaxPerConnection int             `yaml:"maxPerConnection"`
-	MaxTotal         int             `yaml:"maxTotal"`
-	DefaultTimeout   time.Duration   `yaml:"defaultTimeout"`
-	IdleTimeout      time.Duration   `yaml:"idleTimeout"`
-	Timeout          TimeoutSettings `yaml:"timeout"`
+	// MaxTotal caps the browser sessions the server holds at once, across all
+	// clients. It is the hard bound on browser resources.
+	MaxTotal       int             `yaml:"maxTotal"`
+	DefaultTimeout time.Duration   `yaml:"defaultTimeout"`
+	IdleTimeout    time.Duration   `yaml:"idleTimeout"`
+	Timeout        TimeoutSettings `yaml:"timeout"`
 	// ProfileDir is the directory saved sign-ins (profiles) are kept in.
 	// Empty, the default, disables profiles.
 	ProfileDir string `yaml:"profileDir"`
@@ -223,10 +224,9 @@ func LoadWithDefaults() *Config {
 			WebKit:      BrowserLaunchConfig{Args: []string{}},
 		},
 		Session: SessionConfig{
-			MaxPerConnection: DefaultMaxPerConnection,
-			MaxTotal:         DefaultMaxTotal,
-			DefaultTimeout:   DefaultTimeout,
-			IdleTimeout:      DefaultIdleTimeout,
+			MaxTotal:       DefaultMaxTotal,
+			DefaultTimeout: DefaultTimeout,
+			IdleTimeout:    DefaultIdleTimeout,
 			Timeout: TimeoutSettings{
 				DefaultMs:    30000, // 30 seconds
 				NavigationMs: 30000, // 30 seconds
@@ -279,6 +279,7 @@ func Load(path string) (*Config, error) {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("parsing config file: %w", err)
 		}
+		warnRemovedKeys(data)
 	}
 
 	// Apply environment variable overrides
@@ -286,12 +287,71 @@ func Load(path string) (*Config, error) {
 		return nil, errors.Join(errs...)
 	}
 
+	cfg.skipDisabledTools()
+
 	// Validate configuration
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
 
 	return cfg, nil
+}
+
+// removedSessionKeys are session settings the server no longer has. A config
+// file that still sets one loads, with a warning saying why it is ignored.
+var removedSessionKeys = map[string]string{
+	"maxPerConnection": "session.maxPerConnection is removed and ignored: with no MCP session to count per, maxTotal is the bound on browser sessions",
+}
+
+// disabledTools are tool names that are valid in enabled_tools but not served
+// while auth is off. Each is skipped with a warning saying why.
+var disabledTools = map[string]string{
+	"session_list": "session_list is disabled until auth: with no owner to scope it to, it would hand out every session handle; skipping it",
+}
+
+// warnRemovedKeys logs one warning for each removed setting the config file
+// still sets. Load runs once per process start, so each warning fires once.
+func warnRemovedKeys(data []byte) {
+	var raw struct {
+		Session map[string]yaml.Node `yaml:"session"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return
+	}
+	for key, msg := range removedSessionKeys {
+		if _, ok := raw.Session[key]; ok {
+			slog.Warn(msg, "key", "session."+key, "maxTotal", "session.maxTotal")
+		}
+	}
+}
+
+// skipDisabledTools removes disabledTools from EnabledTools, logging one
+// warning for each. A list left empty by the removal enables no tools, rather
+// than every tool as an empty list otherwise would.
+func (c *Config) skipDisabledTools() {
+	if len(c.EnabledTools) == 0 {
+		c.EnabledTools = nil
+		return
+	}
+	kept := make([]string, 0, len(c.EnabledTools))
+	warned := make(map[string]bool)
+	for _, name := range c.EnabledTools {
+		if msg, disabled := disabledTools[name]; disabled {
+			if !warned[name] {
+				slog.Warn(msg, "tool", name)
+				warned[name] = true
+			}
+			continue
+		}
+		kept = append(kept, name)
+	}
+	c.EnabledTools = kept
+}
+
+// ToolEnabled reports whether the configuration serves the named tool. A nil
+// EnabledTools serves every tool; otherwise only the tools it lists are served.
+func (c *Config) ToolEnabled(name string) bool {
+	return c.EnabledTools == nil || slices.Contains(c.EnabledTools, name)
 }
 
 // applyEnvironmentOverrides overlays environment variable values on the configuration.
@@ -431,15 +491,9 @@ func (c *Config) Validate() []error {
 		errs = append(errs, fmt.Errorf("invalid slowMo %d: must be non-negative", c.Browser.SlowMo))
 	}
 
-	// Validate session limits
-	if c.Session.MaxPerConnection < 1 {
-		errs = append(errs, fmt.Errorf("invalid maxPerConnection %d: must be at least 1", c.Session.MaxPerConnection))
-	}
+	// Validate the session limit
 	if c.Session.MaxTotal < 1 {
 		errs = append(errs, fmt.Errorf("invalid maxTotal %d: must be at least 1", c.Session.MaxTotal))
-	}
-	if c.Session.MaxPerConnection > c.Session.MaxTotal {
-		errs = append(errs, fmt.Errorf("maxPerConnection (%d) cannot exceed maxTotal (%d)", c.Session.MaxPerConnection, c.Session.MaxTotal))
 	}
 
 	// Validate timeout values

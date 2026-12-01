@@ -52,9 +52,6 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate required sessionId parameter
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -71,8 +68,8 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		slog.Debug("navigating", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)
 
-		// Retrieve browser session (validates ownership)
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Retrieve browser session
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "navigate", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
@@ -144,9 +141,6 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate required sessionId parameter
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -154,8 +148,8 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return requiredParamResult("sessionId"), nil
 		}
 
-		// Retrieve browser session (validates ownership)
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Retrieve browser session
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "go_back", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
@@ -233,9 +227,6 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate required sessionId parameter
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -243,8 +234,8 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 			return requiredParamResult("sessionId"), nil
 		}
 
-		// Retrieve browser session (validates ownership)
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Retrieve browser session
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "go_forward", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
@@ -322,9 +313,6 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate required sessionId parameter
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -332,8 +320,8 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return requiredParamResult("sessionId"), nil
 		}
 
-		// Retrieve browser session (validates ownership)
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Retrieve browser session
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "reload", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil

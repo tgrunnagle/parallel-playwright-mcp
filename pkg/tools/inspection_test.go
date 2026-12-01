@@ -72,7 +72,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 		checkResult    func(t *testing.T, result *mcp.CallToolResult)
@@ -98,7 +98,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -109,7 +109,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createSessionWithLogs([]session.ConsoleLogEntry{}), true
 			},
 			checkResult: func(t *testing.T, result *mcp.CallToolResult) {
@@ -128,7 +128,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := []session.ConsoleLogEntry{
 					{Timestamp: time.Now(), Level: session.ConsoleLogLevelLog, Text: "log message"},
 					{Timestamp: time.Now(), Level: session.ConsoleLogLevelError, Text: "error message"},
@@ -153,7 +153,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 				"sessionId": "sess-test",
 				"limit":     float64(2),
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := []session.ConsoleLogEntry{
 					{Timestamp: time.Now(), Level: session.ConsoleLogLevelLog, Text: "message 1"},
 					{Timestamp: time.Now(), Level: session.ConsoleLogLevelLog, Text: "message 2"},
@@ -180,7 +180,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 				"sessionId": "sess-test",
 				"level":     "error",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := []session.ConsoleLogEntry{
 					{Timestamp: time.Now(), Level: session.ConsoleLogLevelLog, Text: "log"},
 					{Timestamp: time.Now(), Level: session.ConsoleLogLevelError, Text: "error1"},
@@ -212,7 +212,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 				"limit":     float64(1),
 				"level":     "warn",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := []session.ConsoleLogEntry{
 					{Timestamp: time.Now(), Level: session.ConsoleLogLevelWarn, Text: "warn1"},
 					{Timestamp: time.Now(), Level: session.ConsoleLogLevelWarn, Text: "warn2"},
@@ -237,7 +237,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 				"sessionId": "sess-test",
 				// no limit specified, should default to 50
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				// Add 100 entries
 				entries := make([]session.ConsoleLogEntry, 100)
 				for i := 0; i < 100; i++ {
@@ -265,7 +265,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := []session.ConsoleLogEntry{
 					{
 						Timestamp: time.Date(2024, 1, 15, 10, 30, 45, 123000000, time.UTC),
@@ -310,7 +310,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{
 					ID:          "sess-test",
 					ConsoleLogs: nil, // nil buffer
@@ -325,7 +325,7 @@ func TestGetConsoleLogsHandler(t *testing.T) {
 				"sessionId": "sess-test",
 				"level":     "invalid_level",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createSessionWithLogs([]session.ConsoleLogEntry{}), true
 			},
 			expectError:    true,
@@ -404,7 +404,7 @@ func TestGetConsoleLogsHandler_AllLevels(t *testing.T) {
 			}
 
 			mgr := &mockSessionManager{
-				getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+				getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 					return &session.BrowserSession{
 						ID:          "sess-test",
 						ConsoleLogs: buf,
@@ -450,15 +450,15 @@ func TestGetConsoleLogsHandler_AllLevels(t *testing.T) {
 	}
 }
 
-// TestGetConsoleLogsHandler_MCPOwnership tests that the handler correctly validates session ownership.
-func TestGetConsoleLogsHandler_MCPOwnership(t *testing.T) {
-	var capturedMCPSessionID, capturedBrowserSessionID string
+// TestGetConsoleLogsHandler_LooksUpHandle tests that the handler looks the
+// session up by the handle it was given, and reports an unknown handle as
+// session not found.
+func TestGetConsoleLogsHandler_LooksUpHandle(t *testing.T) {
+	var capturedBrowserSessionID string
 
 	mgr := &mockSessionManager{
-		getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
-			capturedMCPSessionID = mcpSessionID
+		getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 			capturedBrowserSessionID = browserSessionID
-			// Simulate ownership check - return false for unauthorized access
 			return nil, false
 		},
 	}
@@ -473,22 +473,14 @@ func TestGetConsoleLogsHandler_MCPOwnership(t *testing.T) {
 		},
 	}
 
-	ctx := context.Background()
-	result, _ := handler(ctx, req)
+	result, _ := handler(context.Background(), req)
 
-	// Verify both IDs were passed to manager
-	if capturedMCPSessionID != "" {
-		t.Errorf("Expected empty MCP session ID from context.Background(), got %q", capturedMCPSessionID)
-	}
 	if capturedBrowserSessionID != "sess-123" {
 		t.Errorf("Expected browser session ID 'sess-123', got %q", capturedBrowserSessionID)
 	}
-
-	// Result should be error since session was not found
 	if !result.IsError {
 		t.Error("Expected error result when session not found")
 	}
-
 	text := extractTextContent(result.Content)
 	if !strings.Contains(text, "Session not found") {
 		t.Errorf("Expected 'Session not found' in error message, got %q", text)
@@ -545,7 +537,7 @@ func TestScreenshotHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -570,7 +562,7 @@ func TestScreenshotHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -581,7 +573,7 @@ func TestScreenshotHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				// Return session with empty Pages map - ActivePage() will return nil
 				return &session.BrowserSession{
 					ID:          "sess-test",
@@ -676,7 +668,7 @@ func TestExtractTextHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -693,7 +685,7 @@ func TestExtractTextHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -704,7 +696,7 @@ func TestExtractTextHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{
 					ID:          "sess-test",
 					Pages:       map[string]playwright.Page{},
@@ -803,7 +795,7 @@ func TestGetHTMLHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -820,7 +812,7 @@ func TestGetHTMLHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -831,7 +823,7 @@ func TestGetHTMLHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{
 					ID:          "sess-test",
 					Pages:       map[string]playwright.Page{},
@@ -933,7 +925,7 @@ func TestEvaluateHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -950,7 +942,7 @@ func TestEvaluateHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{ID: "sess-test"}, true
 			},
 			expectError:    true,
@@ -962,7 +954,7 @@ func TestEvaluateHandler(t *testing.T) {
 				"sessionId":  "sess-invalid",
 				"expression": "1 + 1",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -974,7 +966,7 @@ func TestEvaluateHandler(t *testing.T) {
 				"sessionId":  "sess-test",
 				"expression": "1 + 1",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{
 					ID:          "sess-test",
 					Pages:       map[string]playwright.Page{},
@@ -1079,7 +1071,7 @@ func TestQuerySelectorHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -1096,7 +1088,7 @@ func TestQuerySelectorHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{ID: "sess-test"}, true
 			},
 			expectError:    true,
@@ -1108,7 +1100,7 @@ func TestQuerySelectorHandler(t *testing.T) {
 				"sessionId": "sess-invalid",
 				"selector":  "#test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -1120,7 +1112,7 @@ func TestQuerySelectorHandler(t *testing.T) {
 				"sessionId": "sess-test",
 				"selector":  "#test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{
 					ID:          "sess-test",
 					Pages:       map[string]playwright.Page{},
@@ -1213,7 +1205,7 @@ func TestGetAccessibilityTreeHandlerValidation(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -1228,7 +1220,7 @@ func TestGetAccessibilityTreeHandlerValidation(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -1239,7 +1231,7 @@ func TestGetAccessibilityTreeHandlerValidation(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{
 					ID:          "sess-test",
 					Pages:       map[string]playwright.Page{},
@@ -1346,7 +1338,7 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 	tests := []struct {
 		name              string
 		arguments         map[string]any
-		createSessionFunc func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error)
+		createSessionFunc func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error)
 		expectError       bool
 		expectedResult    string
 		checkOpts         func(t *testing.T, opts session.SessionOptions)
@@ -1379,7 +1371,7 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 			arguments: map[string]any{
 				"url": "https://example.com",
 			},
-			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 				// Return error to prevent further execution
 				return nil, context.Canceled
 			},
@@ -1396,7 +1388,7 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 				"url":         "https://example.com",
 				"browserType": "firefox",
 			},
-			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return nil, context.Canceled
 			},
 			checkOpts: func(t *testing.T, opts session.SessionOptions) {
@@ -1412,7 +1404,7 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 				"url":         "https://example.com",
 				"browserType": "webkit",
 			},
-			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return nil, context.Canceled
 			},
 			checkOpts: func(t *testing.T, opts session.SessionOptions) {
@@ -1594,7 +1586,7 @@ func TestGetLinksHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -1619,7 +1611,7 @@ func TestGetLinksHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -1630,7 +1622,7 @@ func TestGetLinksHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{
 					ID:          "sess-test",
 					Pages:       map[string]playwright.Page{},

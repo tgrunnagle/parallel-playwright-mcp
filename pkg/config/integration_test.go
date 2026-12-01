@@ -30,7 +30,6 @@ browser:
     args: []
 
 session:
-  maxPerConnection: 5
   maxTotal: 20
   defaultTimeout: 45s
   idleTimeout: 3m
@@ -76,9 +75,6 @@ logging:
 	}
 	if cfg.Browser.SlowMo != 50 {
 		t.Errorf("Browser.SlowMo = %d, want %d (from file)", cfg.Browser.SlowMo, 50)
-	}
-	if cfg.Session.MaxPerConnection != 5 {
-		t.Errorf("Session.MaxPerConnection = %d, want %d (from file)", cfg.Session.MaxPerConnection, 5)
 	}
 	if cfg.Session.MaxTotal != 20 {
 		t.Errorf("Session.MaxTotal = %d, want %d (from file)", cfg.Session.MaxTotal, 20)
@@ -144,9 +140,6 @@ func TestConfigPipelineDefaultsOnly(t *testing.T) {
 	}
 	if cfg.Browser.Headless != config.DefaultHeadless {
 		t.Errorf("Browser.Headless = %v, want %v", cfg.Browser.Headless, config.DefaultHeadless)
-	}
-	if cfg.Session.MaxPerConnection != config.DefaultMaxPerConnection {
-		t.Errorf("Session.MaxPerConnection = %d, want %d", cfg.Session.MaxPerConnection, config.DefaultMaxPerConnection)
 	}
 	if cfg.Session.MaxTotal != config.DefaultMaxTotal {
 		t.Errorf("Session.MaxTotal = %d, want %d", cfg.Session.MaxTotal, config.DefaultMaxTotal)

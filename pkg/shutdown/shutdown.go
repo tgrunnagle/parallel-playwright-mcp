@@ -24,7 +24,6 @@ type Coordinator struct {
 	idleSweeper    *IdleSweeper
 
 	mu          sync.RWMutex
-	mcpSessions []string
 	shutdownErr error
 	shutdown    bool
 }
@@ -47,7 +46,6 @@ func NewCoordinator(
 		sessionMgr:     sessionMgr,
 		browserPool:    browserPool,
 		requestTracker: requestTracker,
-		mcpSessions:    make([]string, 0),
 	}
 }
 
@@ -57,36 +55,6 @@ func (c *Coordinator) SetIdleSweeper(s *IdleSweeper) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.idleSweeper = s
-}
-
-// RegisterMCPSession adds an MCP session ID for tracking.
-// Called when a new MCP connection is established.
-func (c *Coordinator) RegisterMCPSession(mcpSessionID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.mcpSessions = append(c.mcpSessions, mcpSessionID)
-	slog.Debug("registered MCP session for shutdown tracking", "mcpSessionID", mcpSessionID)
-}
-
-// UnregisterMCPSession removes an MCP session ID from tracking.
-// Called when an MCP connection is closed normally.
-func (c *Coordinator) UnregisterMCPSession(mcpSessionID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for i, id := range c.mcpSessions {
-		if id == mcpSessionID {
-			c.mcpSessions = append(c.mcpSessions[:i], c.mcpSessions[i+1:]...)
-			slog.Debug("unregistered MCP session from shutdown tracking", "mcpSessionID", mcpSessionID)
-			return
-		}
-	}
-}
-
-// ActiveMCPSessionCount returns the number of tracked MCP sessions.
-func (c *Coordinator) ActiveMCPSessionCount() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return len(c.mcpSessions)
 }
 
 // RequestTracker returns the request tracker for middleware access.

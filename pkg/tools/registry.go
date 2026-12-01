@@ -11,7 +11,6 @@ import (
 var AllToolNames = []string{
 	// Session management
 	"session_create",
-	"session_list",
 	"session_close",
 	"session_save_profile",
 
@@ -52,7 +51,6 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 	return []server.ServerTool{
 		// Session management
 		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles)},
-		{Tool: SessionListTool(), Handler: SessionListHandler(mgr, timeoutConfig)},
 		{Tool: SessionCloseTool(), Handler: SessionCloseHandler(mgr, timeoutConfig)},
 		{Tool: SessionSaveProfileTool(), Handler: SessionSaveProfileHandler(mgr, timeoutConfig, profiles)},
 

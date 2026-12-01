@@ -172,10 +172,9 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		return fmt.Errorf("failed to start browser pool: %w", err)
 	}
 
-	// Create session manager with the configured session limits
+	// Create session manager with the configured session limit
 	sessionMgr := session.NewManagerWithOptions(pool, session.ManagerOptions{
-		MaxPerConnection: cfg.Session.MaxPerConnection,
-		MaxTotal:         cfg.Session.MaxTotal,
+		MaxTotal: cfg.Session.MaxTotal,
 	})
 
 	// Create request tracker for connection draining
@@ -252,13 +251,8 @@ func newHTTPHandler(cfg *config.Config, sessionMgr session.BrowserSessionManager
 		server.WithToolCapabilities(true),
 	)
 
-	// Build enabled tools set for filtering
-	enabledSet := make(map[string]bool, len(cfg.EnabledTools))
-	for _, name := range cfg.EnabledTools {
-		enabledSet[name] = true
-	}
 	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.Session.ToProfileConfig()) {
-		if len(enabledSet) > 0 && !enabledSet[st.Tool.Name] {
+		if !cfg.ToolEnabled(st.Tool.Name) {
 			slog.Debug("tool disabled by configuration", "tool", st.Tool.Name)
 			continue
 		}
@@ -267,13 +261,8 @@ func newHTTPHandler(cfg *config.Config, sessionMgr session.BrowserSessionManager
 
 	// Create HTTP server (supports both JSON-RPC POST and SSE).
 	//
-	// Serve only the legacy protocol versions (2025-11-25 and earlier). MCP
-	// 2026-07-28 removes Mcp-Session-Id, and mcp-go serves a modern request with
-	// an ephemeral session whose ID is "". Browser sessions are owned by the MCP
-	// session ID, so every modern client would share one owner and one
-	// maxPerConnection budget. Restricting the versions makes mcp-go refuse
-	// modern requests in the transport, listing these versions, so a client
-	// falls back to initialize. #148 removes the ownership and this restriction.
+	// Serve only the legacy protocol versions (2025-11-25 and earlier) for now;
+	// lifting this restriction is the last step of #148.
 	mcpHandler := server.NewStreamableHTTPServer(mcpServer,
 		server.WithStreamableHTTPProtocolVersions(mcp.LegacyProtocolVersions()...),
 	)
@@ -281,8 +270,7 @@ func newHTTPHandler(cfg *config.Config, sessionMgr session.BrowserSessionManager
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler(serverVersion))
-	// Ending an MCP session with DELETE closes the browser sessions it owns
-	mux.Handle("/mcp", middleware.SessionEnd(sessionMgr, mcpHandler))
+	mux.Handle("/mcp", mcpHandler)
 
 	// Wrap with middleware: CORS -> panic recovery -> request tracking -> mux.
 	// CORS refuses browser requests to /mcp from origins outside the allowlist.

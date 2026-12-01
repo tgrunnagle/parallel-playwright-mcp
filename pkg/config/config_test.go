@@ -1,11 +1,15 @@
 package config
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -38,9 +42,6 @@ func TestLoadWithDefaults(t *testing.T) {
 	}
 
 	// Session defaults
-	if cfg.Session.MaxPerConnection != DefaultMaxPerConnection {
-		t.Errorf("Session.MaxPerConnection = %d, want %d", cfg.Session.MaxPerConnection, DefaultMaxPerConnection)
-	}
 	if cfg.Session.MaxTotal != DefaultMaxTotal {
 		t.Errorf("Session.MaxTotal = %d, want %d", cfg.Session.MaxTotal, DefaultMaxTotal)
 	}
@@ -87,7 +88,6 @@ browser:
   headless: false
   slowMo: 100
 session:
-  maxPerConnection: 5
   maxTotal: 25
   defaultTimeout: 60s
   idleTimeout: 10m
@@ -127,9 +127,6 @@ logging:
 	}
 	if cfg.Browser.SlowMo != 100 {
 		t.Errorf("Browser.SlowMo = %d, want %d", cfg.Browser.SlowMo, 100)
-	}
-	if cfg.Session.MaxPerConnection != 5 {
-		t.Errorf("Session.MaxPerConnection = %d, want %d", cfg.Session.MaxPerConnection, 5)
 	}
 	if cfg.Session.MaxTotal != 25 {
 		t.Errorf("Session.MaxTotal = %d, want %d", cfg.Session.MaxTotal, 25)
@@ -544,23 +541,19 @@ func TestValidateLogFormat(t *testing.T) {
 
 func TestValidateSessionLimits(t *testing.T) {
 	tests := []struct {
-		name             string
-		maxPerConnection int
-		maxTotal         int
-		wantErr          bool
+		name     string
+		maxTotal int
+		wantErr  bool
 	}{
-		{name: "valid limits", maxPerConnection: 10, maxTotal: 50, wantErr: false},
-		{name: "equal limits", maxPerConnection: 10, maxTotal: 10, wantErr: false},
-		{name: "zero maxPerConnection", maxPerConnection: 0, maxTotal: 50, wantErr: true},
-		{name: "negative maxPerConnection", maxPerConnection: -1, maxTotal: 50, wantErr: true},
-		{name: "zero maxTotal", maxPerConnection: 10, maxTotal: 0, wantErr: true},
-		{name: "maxPerConnection > maxTotal", maxPerConnection: 100, maxTotal: 50, wantErr: true},
+		{name: "valid limit", maxTotal: 50, wantErr: false},
+		{name: "one session", maxTotal: 1, wantErr: false},
+		{name: "zero maxTotal", maxTotal: 0, wantErr: true},
+		{name: "negative maxTotal", maxTotal: -1, wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := LoadWithDefaults()
-			cfg.Session.MaxPerConnection = tt.maxPerConnection
 			cfg.Session.MaxTotal = tt.maxTotal
 			errs := cfg.Validate()
 
@@ -594,10 +587,9 @@ func TestValidateReturnsAllErrors(t *testing.T) {
 			SlowMo:      -1, // invalid
 		},
 		Session: SessionConfig{
-			MaxPerConnection: 0, // invalid
-			MaxTotal:         0, // invalid
-			DefaultTimeout:   0, // invalid
-			IdleTimeout:      0, // invalid
+			MaxTotal:       0, // invalid
+			DefaultTimeout: 0, // invalid
+			IdleTimeout:    0, // invalid
 		},
 		Logging: LoggingConfig{
 			Level:  "invalid", // invalid
@@ -1050,7 +1042,7 @@ func TestLoadWithDefaults_RetryableErrors(t *testing.T) {
 func TestLoadConfig(t *testing.T) {
 	t.Run("defaults: idle timeout is 15m", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.yaml")
-		if err := os.WriteFile(path, []byte("session:\n  maxPerConnection: 3\n"), 0o600); err != nil {
+		if err := os.WriteFile(path, []byte("session:\n  maxTotal: 3\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		cfg, err := Load(path)
@@ -1199,6 +1191,105 @@ func TestLoadConfig(t *testing.T) {
 		})
 	}
 
+	t.Run("removed maxPerConnection key", func(t *testing.T) {
+		logs := captureWarnings(t)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("session:\n  maxPerConnection: 10\n  maxTotal: 2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Session.MaxTotal != 2 {
+			t.Errorf("Session.MaxTotal = %d, want 2", cfg.Session.MaxTotal)
+		}
+		warnings := logs.lines()
+		if len(warnings) != 1 {
+			t.Fatalf("got %d warnings, want 1: %v", len(warnings), warnings)
+		}
+		if !strings.Contains(warnings[0], "maxPerConnection") || !strings.Contains(warnings[0], "maxTotal") {
+			t.Errorf("warning %q does not name maxPerConnection and maxTotal", warnings[0])
+		}
+	})
+
+	t.Run("no warning without removed keys", func(t *testing.T) {
+		logs := captureWarnings(t)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("session:\n  maxTotal: 2\nenabled_tools: [navigate]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if warnings := logs.lines(); len(warnings) != 0 {
+			t.Errorf("got warnings %v, want none", warnings)
+		}
+	})
+
+	t.Run("disabled tool in enabled_tools from file", func(t *testing.T) {
+		logs := captureWarnings(t)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("enabled_tools: [session_list, navigate]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		assertOnlyNavigate(t, cfg, logs)
+	})
+
+	t.Run("disabled tool in enabled_tools from env", func(t *testing.T) {
+		logs := captureWarnings(t)
+		t.Setenv("MCP_ENABLED_TOOLS", "session_list,navigate")
+		cfg, err := Load("/nonexistent/path/config.yaml")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		assertOnlyNavigate(t, cfg, logs)
+	})
+
+	t.Run("disabled tool alone enables no tools", func(t *testing.T) {
+		captureWarnings(t)
+		t.Setenv("MCP_ENABLED_TOOLS", "session_list")
+		cfg, err := Load("/nonexistent/path/config.yaml")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.EnabledTools == nil || len(cfg.EnabledTools) != 0 {
+			t.Errorf("EnabledTools = %#v, want an empty, non-nil list", cfg.EnabledTools)
+		}
+		if cfg.ToolEnabled("navigate") {
+			t.Error("ToolEnabled(navigate) = true, want false")
+		}
+	})
+
+	t.Run("unknown tool in enabled_tools still fails", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("enabled_tools: [no_such_tool]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), "no_such_tool") {
+			t.Errorf("Load() error = %v, want an invalid enabled tool error naming no_such_tool", err)
+		}
+	})
+
+	t.Run("no enabled_tools enables every tool", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("enabled_tools: []\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !cfg.ToolEnabled("navigate") || !cfg.ToolEnabled("fetch") {
+			t.Error("ToolEnabled = false with an empty enabled_tools, want every tool enabled")
+		}
+	})
+
 	t.Run("yaml zero budget fails validation", func(t *testing.T) {
 		cfg := LoadWithDefaults()
 		cfg.Tools.MaxResponseChars = 0
@@ -1207,4 +1298,77 @@ func TestLoadConfig(t *testing.T) {
 			t.Errorf("Validate() = %v, want one maxResponseChars error", errs)
 		}
 	})
+}
+
+// warningLog collects the messages of the warnings logged while a test runs.
+type warningLog struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (w *warningLog) lines() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.msgs)
+}
+
+// warningHandler is a slog.Handler that records each warning's message and
+// attributes as one line.
+type warningHandler struct{ log *warningLog }
+
+func (h warningHandler) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelWarn }
+func (h warningHandler) WithAttrs([]slog.Attr) slog.Handler           { return h }
+func (h warningHandler) WithGroup(string) slog.Handler                { return h }
+func (h warningHandler) Handle(_ context.Context, r slog.Record) error {
+	line := r.Message
+	r.Attrs(func(a slog.Attr) bool {
+		line += " " + a.String()
+		return true
+	})
+	h.log.mu.Lock()
+	defer h.log.mu.Unlock()
+	h.log.msgs = append(h.log.msgs, line)
+	return nil
+}
+
+// captureWarnings routes slog's default logger to a warningLog for the rest of
+// the test. The "config file not found" warning is left out, so tests count
+// only the warnings about removed settings.
+func captureWarnings(t *testing.T) *filteredWarnings {
+	t.Helper()
+	log := &warningLog{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(warningHandler{log: log}))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &filteredWarnings{log: log}
+}
+
+// filteredWarnings reads a warningLog without the "config file not found"
+// warning.
+type filteredWarnings struct{ log *warningLog }
+
+func (f *filteredWarnings) lines() []string {
+	var out []string
+	for _, l := range f.log.lines() {
+		if !strings.HasPrefix(l, "config file not found") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// assertOnlyNavigate checks that cfg enables navigate only, and that one
+// warning naming session_list was logged.
+func assertOnlyNavigate(t *testing.T, cfg *Config, logs *filteredWarnings) {
+	t.Helper()
+	if want := []string{"navigate"}; !reflect.DeepEqual(cfg.EnabledTools, want) {
+		t.Errorf("EnabledTools = %v, want %v", cfg.EnabledTools, want)
+	}
+	if !cfg.ToolEnabled("navigate") || cfg.ToolEnabled("session_list") || cfg.ToolEnabled("click") {
+		t.Error("ToolEnabled: want navigate only")
+	}
+	warnings := logs.lines()
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "session_list") {
+		t.Errorf("warnings = %v, want one naming session_list", warnings)
+	}
 }

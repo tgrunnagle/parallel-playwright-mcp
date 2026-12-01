@@ -95,7 +95,7 @@ func TestInspectionSelectorMissingIntegration(t *testing.T) {
 		t.Fatalf("session_create failed: %s", extractTextContent(created.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(created.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	nav, err := NavigateHandler(mgr, timeouts, nil)(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{

@@ -550,7 +550,7 @@ func (e *mockContentElement) Dispose() error { return nil }
 // sessionWithPage returns a session manager whose only session has page active.
 func sessionWithPage(page playwright.Page) *mockSessionManager {
 	return &mockSessionManager{
-		getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+		getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 			return &session.BrowserSession{
 				ID:          "sess-test",
 				Pages:       map[string]playwright.Page{"tab-1": page},
@@ -592,7 +592,7 @@ func testExtractTextPagination(t *testing.T) {
 			page := &mockContentPage{}
 			getSessionCalled := false
 			mgr := &mockSessionManager{
-				getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+				getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 					getSessionCalled = true
 					return &session.BrowserSession{
 						ID:          "sess-test",
@@ -846,7 +846,7 @@ func testGetHTMLPagination(t *testing.T) {
 	for _, tc := range invalidTextParams {
 		t.Run(tc.name+" is rejected before the session is looked up", func(t *testing.T) {
 			mgr := &mockSessionManager{
-				getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+				getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 					t.Error("session was looked up before validation")
 					return nil, false
 				},
@@ -901,14 +901,14 @@ func TestNavigateAndExtractTextHTTPStatus(t *testing.T) {
 		}
 		closed := false
 		mgr := &mockSessionManager{
-			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return &session.BrowserSession{
 					ID:          "sess-temp",
 					Pages:       map[string]playwright.Page{"tab-1": page},
 					ActiveTabID: "tab-1",
 				}, nil
 			},
-			closeSessionFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error {
+			closeSessionFunc: func(ctx context.Context, browserSessionID string) error {
 				closed = true
 				return nil
 			},
@@ -964,14 +964,14 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 		closed := false
 		page := &mockNavPage{mockContentPage: mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return longText, nil }}}
 		return &mockSessionManager{
-			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return &session.BrowserSession{
 					ID:          "sess-temp",
 					Pages:       map[string]playwright.Page{"tab-1": page},
 					ActiveTabID: "tab-1",
 				}, nil
 			},
-			closeSessionFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error {
+			closeSessionFunc: func(ctx context.Context, browserSessionID string) error {
 				closed = true
 				return nil
 			},
@@ -1032,7 +1032,7 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 	for _, tc := range invalidTextParams {
 		t.Run(tc.name+" is rejected before a session is created", func(t *testing.T) {
 			mgr := &mockSessionManager{
-				createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+				createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 					t.Error("session was created before validation")
 					return nil, fmt.Errorf("unexpected CreateSession")
 				},
@@ -1055,7 +1055,7 @@ func testConsoleLogsPagination(t *testing.T) {
 			buf.Add(session.ConsoleLogEntry{Level: levelOf(i), Text: fmt.Sprintf("entry %d", i)})
 		}
 		return &mockSessionManager{
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{ID: "sess-test", ConsoleLogs: buf}, true
 			},
 		}
@@ -1360,14 +1360,14 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			response: &mockResponse{statusFunc: func() int { return 200 }},
 		}
 		mgr := &mockSessionManager{
-			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return &session.BrowserSession{
 					ID:          "sess-temp",
 					Pages:       map[string]playwright.Page{"tab-1": page},
 					ActiveTabID: "tab-1",
 				}, nil
 			},
-			closeSessionFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error { return nil },
+			closeSessionFunc: func(ctx context.Context, browserSessionID string) error { return nil },
 		}
 		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 		blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/"}))

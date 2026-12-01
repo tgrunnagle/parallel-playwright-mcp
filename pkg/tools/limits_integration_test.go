@@ -17,8 +17,8 @@ import (
 )
 
 // TestNavigateAndExtractTextLimitsIntegration checks that the temporary session
-// of navigate_and_extract_text counts toward maxTotal only: it still works when
-// the connection is at maxPerConnection, and is refused at maxTotal.
+// of navigate_and_extract_text counts toward maxTotal: it works while a slot is
+// free, and is refused at maxTotal.
 func TestNavigateAndExtractTextLimitsIntegration(t *testing.T) {
 	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true})
 	ctx := context.Background()
@@ -27,7 +27,7 @@ func TestNavigateAndExtractTextLimitsIntegration(t *testing.T) {
 		t.Fatalf("Failed to start pool: %v", err)
 	}
 	defer pool.Stop(ctx)
-	mgr := session.NewManagerWithOptions(pool, session.ManagerOptions{MaxPerConnection: 1, MaxTotal: 2})
+	mgr := session.NewManagerWithOptions(pool, session.ManagerOptions{MaxTotal: 2})
 	defer mgr.CloseAll(ctx)
 
 	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
@@ -44,20 +44,16 @@ func TestNavigateAndExtractTextLimitsIntegration(t *testing.T) {
 		return result
 	}
 
-	// Tool calls without a client session are owned by the empty MCP session ID.
-	if _, err := mgr.CreateSession(ctx, "", session.SessionOptions{}); err != nil {
+	if _, err := mgr.CreateSession(ctx, session.SessionOptions{}); err != nil {
 		skipIfPlaywrightNotInstalled(t, err)
 		t.Fatalf("CreateSession failed: %v", err)
 	}
-	if _, err := mgr.CreateSession(ctx, "", session.SessionOptions{}); !errors.Is(err, session.ErrSessionLimit) {
-		t.Fatalf("second CreateSession error = %v, want the per-connection limit", err)
-	}
 
-	t.Run("per-connection limit reached", func(t *testing.T) {
+	t.Run("a slot is free", func(t *testing.T) {
 		result := call()
 		text := extractTextContent(result.Content)
 		if result.IsError {
-			t.Fatalf("navigate_and_extract_text failed at maxPerConnection: %s", text)
+			t.Fatalf("navigate_and_extract_text failed with a slot free: %s", text)
 		}
 		if !strings.Contains(text, "Limits fixture") {
 			t.Errorf("text = %q, want the fixture's text", text)
@@ -65,8 +61,11 @@ func TestNavigateAndExtractTextLimitsIntegration(t *testing.T) {
 	})
 
 	t.Run("total limit", func(t *testing.T) {
-		if _, err := mgr.CreateSession(ctx, "other-connection", session.SessionOptions{}); err != nil {
-			t.Fatalf("CreateSession for another connection failed: %v", err)
+		if _, err := mgr.CreateSession(ctx, session.SessionOptions{}); err != nil {
+			t.Fatalf("second CreateSession failed: %v", err)
+		}
+		if _, err := mgr.CreateSession(ctx, session.SessionOptions{}); !errors.Is(err, session.ErrSessionLimit) {
+			t.Fatalf("third CreateSession error = %v, want the maxTotal limit", err)
 		}
 		result := call()
 		text := extractTextContent(result.Content)
@@ -105,12 +104,12 @@ func TestNavigateAndExtractTextTimeoutClosesSession(t *testing.T) {
 	defer close(hang)
 
 	// Warm the browser so the call's budget goes to the navigation.
-	warm, err := mgr.CreateSession(ctx, "", session.SessionOptions{})
+	warm, err := mgr.CreateSession(ctx, session.SessionOptions{})
 	if err != nil {
 		skipIfPlaywrightNotInstalled(t, err)
 		t.Fatalf("CreateSession failed: %v", err)
 	}
-	if err := mgr.CloseSession(ctx, "", warm.ID); err != nil {
+	if err := mgr.CloseSession(ctx, warm.ID); err != nil {
 		t.Fatal(err)
 	}
 	active := func() int { return pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts }
@@ -139,7 +138,7 @@ func TestNavigateAndExtractTextTimeoutClosesSession(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if n := len(mgr.ListSessions("")); n != 0 {
-		t.Errorf("%d sessions still listed after the timed-out call", n)
+	if _, ok := mgr.GetSession(warm.ID); ok {
+		t.Error("the closed warm-up session is still held")
 	}
 }

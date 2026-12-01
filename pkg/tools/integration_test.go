@@ -604,6 +604,16 @@ func setupPoolAndManager(t *testing.T) (browser.BrowserPool, session.BrowserSess
 	return pool, mgr
 }
 
+// openContexts returns how many browser contexts the pool has open, across
+// browser types: one per session the manager holds.
+func openContexts(pool browser.BrowserPool) int {
+	n := 0
+	for _, stats := range pool.Stats().Browsers {
+		n += stats.ActiveContexts
+	}
+	return n
+}
+
 func TestSessionCreateToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
@@ -635,20 +645,12 @@ func TestSessionCreateToolIntegration(t *testing.T) {
 
 		// Extract session ID and verify it exists
 		sessionID := strings.TrimPrefix(text, "Created session: ")
-		sessions := mgr.ListSessions("")
-		found := false
-		for _, s := range sessions {
-			if s.ID == sessionID {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, found := mgr.GetSession(sessionID); !found {
 			t.Errorf("Session %s not found in manager", sessionID)
 		}
 
 		// Clean up
-		mgr.CloseSession(ctx, "", sessionID)
+		mgr.CloseSession(ctx, sessionID)
 	})
 
 	t.Run("creates session with chromium", func(t *testing.T) {
@@ -675,18 +677,14 @@ func TestSessionCreateToolIntegration(t *testing.T) {
 		sessionID := strings.TrimPrefix(text, "Created session: ")
 
 		// Verify browser type
-		sessions := mgr.ListSessions("")
-		for _, s := range sessions {
-			if s.ID == sessionID {
-				if s.BrowserType != browser.BrowserChromium {
-					t.Errorf("Expected chromium, got %s", s.BrowserType)
-				}
-				break
-			}
+		if s, ok := mgr.GetSession(sessionID); !ok {
+			t.Errorf("Session %s not found in manager", sessionID)
+		} else if s.BrowserType != browser.BrowserChromium {
+			t.Errorf("Expected chromium, got %s", s.BrowserType)
 		}
 
 		// Clean up
-		mgr.CloseSession(ctx, "", sessionID)
+		mgr.CloseSession(ctx, sessionID)
 	})
 
 	t.Run("creates session with custom viewport", func(t *testing.T) {
@@ -716,97 +714,7 @@ func TestSessionCreateToolIntegration(t *testing.T) {
 		sessionID := strings.TrimPrefix(text, "Created session: ")
 
 		// Clean up
-		mgr.CloseSession(ctx, "", sessionID)
-	})
-}
-
-func TestSessionListToolIntegration(t *testing.T) {
-	pool, mgr := setupPoolAndManager(t)
-	defer pool.Stop(context.Background())
-
-	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
-	listHandler := SessionListHandler(mgr, DefaultTimeoutConfig())
-	ctx := context.Background()
-
-	t.Run("lists empty sessions for new connection", func(t *testing.T) {
-		req := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name:      "session_list",
-				Arguments: map[string]any{},
-			},
-		}
-
-		result, err := listHandler(ctx, req)
-		if err != nil {
-			t.Fatalf("Handler returned error: %v", err)
-		}
-
-		if result.IsError {
-			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
-		}
-
-		text := extractTextContent(result.Content)
-		var response SessionListResponse
-		if err := json.Unmarshal([]byte(text), &response); err != nil {
-			t.Fatalf("Failed to parse response: %v", err)
-		}
-
-		if len(response.Sessions) != 0 {
-			t.Errorf("Expected empty sessions, got %d", len(response.Sessions))
-		}
-	})
-
-	t.Run("lists created sessions", func(t *testing.T) {
-		// Create a session
-		createReq := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name:      "session_create",
-				Arguments: map[string]any{},
-			},
-		}
-
-		createResult, err := createHandler(ctx, createReq)
-		if err != nil {
-			t.Fatalf("Create handler returned error: %v", err)
-		}
-		if createResult.IsError {
-			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(createResult))
-			t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
-		}
-
-		sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-		defer mgr.CloseSession(ctx, "", sessionID)
-
-		// List sessions
-		listReq := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name:      "session_list",
-				Arguments: map[string]any{},
-			},
-		}
-
-		listResult, err := listHandler(ctx, listReq)
-		if err != nil {
-			t.Fatalf("List handler returned error: %v", err)
-		}
-
-		if listResult.IsError {
-			t.Fatalf("Expected success, got error: %s", extractTextContent(listResult.Content))
-		}
-
-		text := extractTextContent(listResult.Content)
-		var response SessionListResponse
-		if err := json.Unmarshal([]byte(text), &response); err != nil {
-			t.Fatalf("Failed to parse response: %v", err)
-		}
-
-		if len(response.Sessions) != 1 {
-			t.Errorf("Expected 1 session, got %d", len(response.Sessions))
-		}
-
-		if response.Sessions[0].SessionID != sessionID {
-			t.Errorf("Expected session ID %s, got %s", sessionID, response.Sessions[0].SessionID)
-		}
+		mgr.CloseSession(ctx, sessionID)
 	})
 }
 
@@ -816,10 +724,9 @@ func TestSessionCloseToolIntegration(t *testing.T) {
 
 	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
 	closeHandler := SessionCloseHandler(mgr, DefaultTimeoutConfig())
-	listHandler := SessionListHandler(mgr, DefaultTimeoutConfig())
 	ctx := context.Background()
 
-	t.Run("closes session and removes from list", func(t *testing.T) {
+	t.Run("closes session and its handle stops working", func(t *testing.T) {
 		// Create a session
 		createReq := mcp.CallToolRequest{
 			Params: mcp.CallToolParams{
@@ -863,29 +770,16 @@ func TestSessionCloseToolIntegration(t *testing.T) {
 			t.Errorf("Expected session ID in close response, got: %s", text)
 		}
 
-		// Verify session is removed from list
-		listReq := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name:      "session_list",
-				Arguments: map[string]any{},
-			},
+		// The closed handle no longer names a session
+		if _, ok := mgr.GetSession(sessionID); ok {
+			t.Errorf("Session %s should have been removed", sessionID)
 		}
-
-		listResult, err := listHandler(ctx, listReq)
+		again, err := closeHandler(ctx, closeReq)
 		if err != nil {
-			t.Fatalf("List handler returned error: %v", err)
+			t.Fatalf("Close handler returned error: %v", err)
 		}
-
-		listText := extractTextContent(listResult.Content)
-		var response SessionListResponse
-		if err := json.Unmarshal([]byte(listText), &response); err != nil {
-			t.Fatalf("Failed to parse response: %v", err)
-		}
-
-		for _, s := range response.Sessions {
-			if s.SessionID == sessionID {
-				t.Errorf("Session %s should have been removed", sessionID)
-			}
+		if !again.IsError || !strings.Contains(extractTextContent(again.Content), "not found") {
+			t.Errorf("second close = %s, want a not found error", extractTextContent(again.Content))
 		}
 	})
 
@@ -920,125 +814,65 @@ func TestFullSessionLifecycleIntegration(t *testing.T) {
 	defer pool.Stop(context.Background())
 
 	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
-	listHandler := SessionListHandler(mgr, DefaultTimeoutConfig())
 	closeHandler := SessionCloseHandler(mgr, DefaultTimeoutConfig())
+	evaluateHandler := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ctx := context.Background()
 
-	t.Run("full create -> list -> close flow", func(t *testing.T) {
-		// Step 1: List sessions (should be empty)
-		listReq := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name:      "session_list",
-				Arguments: map[string]any{},
-			},
-		}
-		listResult, _ := listHandler(ctx, listReq)
-		text := extractTextContent(listResult.Content)
-		var initialList SessionListResponse
-		json.Unmarshal([]byte(text), &initialList)
-		initialCount := len(initialList.Sessions)
-
-		// Step 2: Create first session
-		createReq1 := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "session_create",
-				Arguments: map[string]any{
-					"browserType": "chromium",
-				},
-			},
-		}
-		createResult1, err := createHandler(ctx, createReq1)
-		if err != nil || createResult1.IsError {
-			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(createResult1))
-			t.Fatalf("Create first session failed: %v", extractTextContent(createResult1.Content))
-		}
-		sessionID1 := strings.TrimPrefix(extractTextContent(createResult1.Content), "Created session: ")
-
-		// Step 3: Create second session
-		createReq2 := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name:      "session_create",
-				Arguments: map[string]any{},
-			},
-		}
-		createResult2, err := createHandler(ctx, createReq2)
-		if err != nil || createResult2.IsError {
-			t.Fatalf("Create second session failed: %v", extractTextContent(createResult2.Content))
-		}
-		sessionID2 := strings.TrimPrefix(extractTextContent(createResult2.Content), "Created session: ")
-
-		// Step 4: List sessions (should have 2 new sessions)
-		listResult2, _ := listHandler(ctx, listReq)
-		text = extractTextContent(listResult2.Content)
-		var afterCreate SessionListResponse
-		json.Unmarshal([]byte(text), &afterCreate)
-		if len(afterCreate.Sessions) != initialCount+2 {
-			t.Errorf("Expected %d sessions after create, got %d", initialCount+2, len(afterCreate.Sessions))
-		}
-
-		// Step 5: Close first session
-		closeReq1 := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "session_close",
-				Arguments: map[string]any{
-					"sessionId": sessionID1,
-				},
-			},
-		}
-		closeResult1, _ := closeHandler(ctx, closeReq1)
-		if closeResult1.IsError {
-			t.Errorf("Close first session failed: %s", extractTextContent(closeResult1.Content))
-		}
-
-		// Step 6: List sessions (should have 1 less)
-		listResult3, _ := listHandler(ctx, listReq)
-		text = extractTextContent(listResult3.Content)
-		var afterClose1 SessionListResponse
-		json.Unmarshal([]byte(text), &afterClose1)
-		if len(afterClose1.Sessions) != initialCount+1 {
-			t.Errorf("Expected %d sessions after first close, got %d", initialCount+1, len(afterClose1.Sessions))
-		}
-
-		// Verify first session is gone
-		for _, s := range afterClose1.Sessions {
-			if s.SessionID == sessionID1 {
-				t.Error("First session should have been removed")
+	// alive reports whether a session answers a tool call by its handle.
+	alive := func(t *testing.T, sessionID string) bool {
+		t.Helper()
+		result := callIntegrationTool(t, evaluateHandler, "evaluate", map[string]any{"sessionId": sessionID, "expression": "1 + 1"})
+		if result.IsError {
+			if !strings.Contains(extractTextContent(result.Content), "[-32001]") {
+				t.Fatalf("evaluate failed with an error other than not found: %s", extractTextContent(result.Content))
 			}
+			return false
+		}
+		return true
+	}
+	create := func(t *testing.T, args map[string]any) string {
+		t.Helper()
+		result, err := createHandler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "session_create", Arguments: args}})
+		if err != nil || result.IsError {
+			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+			t.Fatalf("Create session failed: %v", extractTextContent(result.Content))
+		}
+		return strings.TrimPrefix(extractTextContent(result.Content), "Created session: ")
+	}
+	closeSession := func(t *testing.T, sessionID string) {
+		t.Helper()
+		result, _ := closeHandler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "session_close", Arguments: map[string]any{"sessionId": sessionID}}})
+		if result.IsError {
+			t.Errorf("Close session failed: %s", extractTextContent(result.Content))
+		}
+	}
+
+	t.Run("full create -> use -> close flow", func(t *testing.T) {
+		initialContexts := openContexts(pool)
+
+		sessionID1 := create(t, map[string]any{"browserType": "chromium"})
+		sessionID2 := create(t, map[string]any{})
+		if n := openContexts(pool); n != initialContexts+2 {
+			t.Errorf("Expected %d open contexts after create, got %d", initialContexts+2, n)
+		}
+		if !alive(t, sessionID1) || !alive(t, sessionID2) {
+			t.Fatal("a created session does not answer by its handle")
 		}
 
-		// Verify second session still exists
-		found := false
-		for _, s := range afterClose1.Sessions {
-			if s.SessionID == sessionID2 {
-				found = true
-				break
-			}
+		closeSession(t, sessionID1)
+		if alive(t, sessionID1) {
+			t.Error("First session should have been removed")
 		}
-		if !found {
+		if !alive(t, sessionID2) {
 			t.Error("Second session should still exist")
 		}
 
-		// Step 7: Close second session
-		closeReq2 := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "session_close",
-				Arguments: map[string]any{
-					"sessionId": sessionID2,
-				},
-			},
+		closeSession(t, sessionID2)
+		if alive(t, sessionID2) {
+			t.Error("Second session should have been removed")
 		}
-		closeResult2, _ := closeHandler(ctx, closeReq2)
-		if closeResult2.IsError {
-			t.Errorf("Close second session failed: %s", extractTextContent(closeResult2.Content))
-		}
-
-		// Step 8: List sessions (should be back to initial)
-		listResult4, _ := listHandler(ctx, listReq)
-		text = extractTextContent(listResult4.Content)
-		var finalList SessionListResponse
-		json.Unmarshal([]byte(text), &finalList)
-		if len(finalList.Sessions) != initialCount {
-			t.Errorf("Expected %d sessions at end, got %d", initialCount, len(finalList.Sessions))
+		if n := openContexts(pool); n != initialContexts {
+			t.Errorf("Expected %d open contexts at end, got %d", initialContexts, n)
 		}
 	})
 }
@@ -1085,7 +919,7 @@ func TestNavigateToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	t.Run("navigates to valid URL", func(t *testing.T) {
 		req := mcp.CallToolRequest{
@@ -1197,7 +1031,7 @@ func TestGoBackToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	t.Run("returns no history message on fresh session", func(t *testing.T) {
 		req := mcp.CallToolRequest{
@@ -1304,7 +1138,7 @@ func TestGoForwardToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	t.Run("returns no history message on fresh session", func(t *testing.T) {
 		req := mcp.CallToolRequest{
@@ -1421,7 +1255,7 @@ func TestReloadToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a page first
 	navReq := mcp.CallToolRequest{
@@ -1510,7 +1344,7 @@ func TestNavigationFlowIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	t.Run("full navigation flow: navigate -> navigate -> back -> forward -> reload", func(t *testing.T) {
 		ts := startTestHTTPServer(t)
@@ -1642,7 +1476,7 @@ func TestScreenshotToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a test page
 	navReq := mcp.CallToolRequest{
@@ -1729,7 +1563,7 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a test page with structured content
 	navReq := mcp.CallToolRequest{
@@ -1964,7 +1798,7 @@ func TestGetHTMLToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a test page
 	navReq := mcp.CallToolRequest{
@@ -2107,7 +1941,7 @@ func TestEvaluateToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a test page
 	navReq := mcp.CallToolRequest{
@@ -2230,7 +2064,7 @@ func TestQuerySelectorToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a test page with multiple elements
 	navReq := mcp.CallToolRequest{
@@ -2363,7 +2197,7 @@ func TestGetAccessibilityTreeToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a test page with accessible elements
 	ts := startTestHTTPServer(t)
@@ -2500,7 +2334,7 @@ func TestGetConsoleLogsToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a test page
 	navReq := mcp.CallToolRequest{
@@ -2618,7 +2452,7 @@ func TestClickToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a page with a clickable button
 	testPage := `data:text/html,<html><body><button id="btn" onclick="this.textContent='clicked'">Click me</button></body></html>`
@@ -2737,7 +2571,7 @@ func TestTypeToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a page with an input field
 	testPage := `data:text/html,<html><body><input id="input" type="text" /></body></html>`
@@ -2831,7 +2665,7 @@ func TestFillToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a page with an input field
 	testPage := `data:text/html,<html><body><input id="input" type="text" value="existing" /></body></html>`
@@ -2925,7 +2759,7 @@ func TestSelectOptionToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a page with a select dropdown
 	testPage := `data:text/html,<html><body><select id="select"><option value="a">Option A</option><option value="b">Option B</option><option value="c">Option C</option></select></body></html>`
@@ -3019,7 +2853,7 @@ func TestHoverToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a page with a hoverable element
 	testPage := `data:text/html,<html><body><div id="hover-target" style="width:100px;height:100px;background:blue;">Hover me</div></body></html>`
@@ -3111,7 +2945,7 @@ func TestPressKeyToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a page with a text area
 	testPage := `data:text/html,<html><body><textarea id="textarea"></textarea></body></html>`
@@ -3231,7 +3065,7 @@ func TestGetNetworkLogsToolIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	t.Run("retrieves network logs after navigation", func(t *testing.T) {
 		// Navigate to a data URL - this should generate at least one network request
@@ -3570,7 +3404,7 @@ func TestGetNetworkLogsWithRealNetworkTrafficIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	t.Run("captures network requests from page with inline script", func(t *testing.T) {
 		// Navigate to a page that makes a fetch request (will fail but still captured)
@@ -3695,7 +3529,7 @@ func TestTimeoutBehaviorIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	// Navigate to a page with content for element tests
 	defaultNavHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
@@ -3958,7 +3792,7 @@ func TestAccessibilityTreeSemanticRolesIntegration(t *testing.T) {
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	navigate := func(t *testing.T, url string) {
 		t.Helper()
@@ -4005,7 +3839,7 @@ func TestAccessibilityTreeSemanticRolesIntegration(t *testing.T) {
 
 	activePage := func(t *testing.T) playwright.Page {
 		t.Helper()
-		sess, ok := mgr.GetSession("", sessionID)
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok || sess.ActivePage() == nil {
 			t.Fatal("Expected an active page")
 		}
@@ -4953,8 +4787,8 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 		if !strings.HasPrefix(text, "[-32004]") {
 			t.Errorf("error = %q, want it to start with [-32004]", text)
 		}
-		if sessions := mgr.ListSessions(""); len(sessions) != 0 {
-			t.Errorf("ListSessions after an HTTP error = %d sessions, want none left over", len(sessions))
+		if n := openContexts(pool); n != 0 {
+			t.Errorf("open browser contexts after an HTTP error = %d, want none left over", n)
 		}
 		return text
 	}
@@ -4986,14 +4820,10 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("session_list shows no temporary session", func(t *testing.T) {
+	t.Run("no temporary session is left open", func(t *testing.T) {
 		refused(t, ts.URL+"/denied")
-		list := callIntegrationTool(t, SessionListHandler(mgr, DefaultTimeoutConfig()), "session_list", map[string]any{})
-		if list.IsError {
-			t.Fatalf("session_list failed: %s", extractTextContent(list.Content))
-		}
-		if strings.Contains(extractTextContent(list.Content), "sess-") {
-			t.Errorf("session_list after an HTTP error = %s, want no sessions", extractTextContent(list.Content))
+		if n := openContexts(pool); n != 0 {
+			t.Errorf("open browser contexts after an HTTP error = %d, want none", n)
 		}
 	})
 }

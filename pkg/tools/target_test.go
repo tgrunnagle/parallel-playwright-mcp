@@ -228,7 +228,7 @@ func TestInteractionHandlersAcceptRef(t *testing.T) {
 					located = append(located, selector)
 					return loc
 				}}
-				mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) {
+				mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) {
 					return createInteractionSessionWithMockPage(page), true
 				}}
 

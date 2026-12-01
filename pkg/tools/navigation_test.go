@@ -307,7 +307,7 @@ func TestNavigateHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -351,7 +351,7 @@ func TestNavigateHandler(t *testing.T) {
 				"sessionId": "sess-invalid",
 				"url":       "https://example.com",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -363,7 +363,7 @@ func TestNavigateHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"url":       "https://example.com",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -375,7 +375,7 @@ func TestNavigateHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"url":       "https://example.com",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					gotoFunc: func(url string, opts playwright.PageGotoOptions) (playwright.Response, error) {
 						return nil, nil
@@ -394,7 +394,7 @@ func TestNavigateHandler(t *testing.T) {
 				"waitUntil": "networkidle",
 				"timeout":   float64(5000),
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					gotoFunc: func(url string, opts playwright.PageGotoOptions) (playwright.Response, error) {
 						// Verify options are passed correctly
@@ -418,7 +418,7 @@ func TestNavigateHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"url":       "https://slow.example.com",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					gotoFunc: func(url string, opts playwright.PageGotoOptions) (playwright.Response, error) {
 						return nil, errors.New("navigation timeout exceeded")
@@ -435,7 +435,7 @@ func TestNavigateHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"url":       "https://invalid.example",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					gotoFunc: func(url string, opts playwright.PageGotoOptions) (playwright.Response, error) {
 						return nil, errors.New("net::ERR_NAME_NOT_RESOLVED")
@@ -493,7 +493,7 @@ func TestGoBackHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -516,7 +516,7 @@ func TestGoBackHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -527,7 +527,7 @@ func TestGoBackHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -538,7 +538,7 @@ func TestGoBackHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					goBackFunc: func(opts playwright.PageGoBackOptions) (playwright.Response, error) {
 						return &mockResponse{urlFunc: func() string { return "https://previous.example.com" }}, nil
@@ -554,7 +554,7 @@ func TestGoBackHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					goBackFunc: func(opts playwright.PageGoBackOptions) (playwright.Response, error) {
 						return nil, nil // nil response indicates no history
@@ -570,7 +570,7 @@ func TestGoBackHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					goBackFunc: func(opts playwright.PageGoBackOptions) (playwright.Response, error) {
 						return nil, errors.New("navigation timeout")
@@ -628,7 +628,7 @@ func TestGoForwardHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -651,7 +651,7 @@ func TestGoForwardHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -662,7 +662,7 @@ func TestGoForwardHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -673,7 +673,7 @@ func TestGoForwardHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					goForwardFunc: func(opts playwright.PageGoForwardOptions) (playwright.Response, error) {
 						return &mockResponse{urlFunc: func() string { return "https://next.example.com" }}, nil
@@ -689,7 +689,7 @@ func TestGoForwardHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					goForwardFunc: func(opts playwright.PageGoForwardOptions) (playwright.Response, error) {
 						return nil, nil // nil response indicates no forward history
@@ -705,7 +705,7 @@ func TestGoForwardHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					goForwardFunc: func(opts playwright.PageGoForwardOptions) (playwright.Response, error) {
 						return nil, errors.New("network error")
@@ -763,7 +763,7 @@ func TestReloadHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -786,7 +786,7 @@ func TestReloadHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -797,7 +797,7 @@ func TestReloadHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -808,7 +808,7 @@ func TestReloadHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					reloadFunc: func(opts playwright.PageReloadOptions) (playwright.Response, error) {
 						return nil, nil
@@ -828,7 +828,7 @@ func TestReloadHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"waitUntil": "domcontentloaded",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					reloadFunc: func(opts playwright.PageReloadOptions) (playwright.Response, error) {
 						if opts.WaitUntil == nil {
@@ -850,7 +850,7 @@ func TestReloadHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-123",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				page := &mockPage{
 					reloadFunc: func(opts playwright.PageReloadOptions) (playwright.Response, error) {
 						return nil, errors.New("timeout exceeded waiting for page")

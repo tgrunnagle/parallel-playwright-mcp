@@ -43,7 +43,7 @@ func (b *lockedBuffer) String() string {
 
 // mcpCall posts one JSON-RPC request to url, carrying and recording the MCP
 // session ID, and returns the decoded response.
-func mcpCall(t *testing.T, url string, mcpSessionID *string, id int, method string, params any) map[string]any {
+func mcpCall(t *testing.T, url string, legacySession *string, id int, method string, params any) map[string]any {
 	t.Helper()
 	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if err != nil {
@@ -55,8 +55,8 @@ func mcpCall(t *testing.T, url string, mcpSessionID *string, id int, method stri
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if *mcpSessionID != "" {
-		req.Header.Set("Mcp-Session-Id", *mcpSessionID)
+	if *legacySession != "" {
+		req.Header.Set("Mcp-Session-Id", *legacySession)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -64,7 +64,7 @@ func mcpCall(t *testing.T, url string, mcpSessionID *string, id int, method stri
 	}
 	defer resp.Body.Close()
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
-		*mcpSessionID = sid
+		*legacySession = sid
 	}
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
@@ -126,14 +126,14 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 	t.Cleanup(fixture.Close)
 
 	url := srv.URL + "/mcp"
-	var mcpSessionID string
-	mcpCall(t, url, &mcpSessionID, 1, "initialize", map[string]any{
+	var legacySession string
+	mcpCall(t, url, &legacySession, 1, "initialize", map[string]any{
 		"protocolVersion": "2025-11-25",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "log-test", "version": "1.0.0"},
 	})
 
-	created := toolText(t, mcpCall(t, url, &mcpSessionID, 2, "tools/call", map[string]any{
+	created := toolText(t, mcpCall(t, url, &legacySession, 2, "tools/call", map[string]any{
 		"name": "session_create", "arguments": map[string]any{},
 	}))
 	sessionID := strings.TrimPrefix(created, "Created session: ")
@@ -141,10 +141,10 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 		t.Fatalf("session_create returned %q, want a session ID", created)
 	}
 
-	toolText(t, mcpCall(t, url, &mcpSessionID, 3, "tools/call", map[string]any{
+	toolText(t, mcpCall(t, url, &legacySession, 3, "tools/call", map[string]any{
 		"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL},
 	}))
-	closed := toolText(t, mcpCall(t, url, &mcpSessionID, 4, "tools/call", map[string]any{
+	closed := toolText(t, mcpCall(t, url, &legacySession, 4, "tools/call", map[string]any{
 		"name": "session_close", "arguments": map[string]any{"sessionId": sessionID},
 	}))
 	if closed != fmt.Sprintf("Closed session: %s", sessionID) {

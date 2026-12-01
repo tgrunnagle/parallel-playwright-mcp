@@ -758,7 +758,7 @@ func TestClickHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -822,7 +822,7 @@ func TestClickHandler(t *testing.T) {
 				"sessionId": "sess-invalid",
 				"selector":  "#button",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -834,7 +834,7 @@ func TestClickHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"selector":  "#button",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createInteractionSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -846,7 +846,7 @@ func TestClickHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"selector":  "#button",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					clickFunc: func(opts playwright.LocatorClickOptions) error {
 						return nil
@@ -871,7 +871,7 @@ func TestClickHandler(t *testing.T) {
 				"clickCount": float64(2),
 				"timeout":    float64(5000),
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					clickFunc: func(opts playwright.LocatorClickOptions) error {
 						if opts.Button == nil || *opts.Button != *playwright.MouseButtonRight {
@@ -902,7 +902,7 @@ func TestClickHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"selector":  "#button",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					clickFunc: func(opts playwright.LocatorClickOptions) error {
 						return errors.New("timeout exceeded")
@@ -924,7 +924,7 @@ func TestClickHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"selector":  "#nonexistent",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					clickFunc: func(opts playwright.LocatorClickOptions) error {
 						return errors.New("no element matches selector")
@@ -987,7 +987,7 @@ func TestClickHandler(t *testing.T) {
 		}
 		sess := createInteractionSessionWithMockPage(page)
 		sess.ConsoleLogs = session.NewConsoleLogBuffer(0)
-		mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) { return sess, true }}
+		mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) { return sess, true }}
 		args := map[string]any{"sessionId": "sess-123", "selector": "#button"}
 		for k, v := range extra {
 			args[k] = v
@@ -1050,7 +1050,7 @@ func TestClickHandler(t *testing.T) {
 			},
 			snapshotFunc: snapshotFunc,
 		}
-		mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) {
+		mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) {
 			return createInteractionSessionWithMockPage(page), true
 		}}
 		result, err := ClickHandler(mgr, DefaultTimeoutConfig(), rc)(context.Background(), mcp.CallToolRequest{
@@ -1102,7 +1102,7 @@ func TestTypeHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -1140,7 +1140,7 @@ func TestTypeHandler(t *testing.T) {
 				"selector":  "#input",
 				"text":      "hello",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -1153,7 +1153,7 @@ func TestTypeHandler(t *testing.T) {
 				"selector":  "#input",
 				"text":      "hello",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createInteractionSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -1166,7 +1166,7 @@ func TestTypeHandler(t *testing.T) {
 				"selector":  "#input",
 				"text":      "hello world",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					pressSequentiallyFunc: func(text string, opts playwright.LocatorPressSequentiallyOptions) error {
 						if text != "hello world" {
@@ -1193,7 +1193,7 @@ func TestTypeHandler(t *testing.T) {
 				"text":      "test",
 				"delay":     float64(100),
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					pressSequentiallyFunc: func(text string, opts playwright.LocatorPressSequentiallyOptions) error {
 						if opts.Delay == nil || *opts.Delay != 100 {
@@ -1255,7 +1255,7 @@ func TestFillHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -1284,7 +1284,7 @@ func TestFillHandler(t *testing.T) {
 				"selector":  "#input",
 				"value":     "test value",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -1297,7 +1297,7 @@ func TestFillHandler(t *testing.T) {
 				"selector":  "#input",
 				"value":     "test value",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createInteractionSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -1310,7 +1310,7 @@ func TestFillHandler(t *testing.T) {
 				"selector":  "#input",
 				"value":     "test value",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					fillFunc: func(value string, opts playwright.LocatorFillOptions) error {
 						if value != "test value" {
@@ -1336,7 +1336,7 @@ func TestFillHandler(t *testing.T) {
 				"selector":  "#input",
 				"value":     "",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					fillFunc: func(value string, opts playwright.LocatorFillOptions) error {
 						if value != "" {
@@ -1398,7 +1398,7 @@ func TestSelectOptionHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -1436,7 +1436,7 @@ func TestSelectOptionHandler(t *testing.T) {
 				"selector":  "#select",
 				"value":     "option1",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -1449,7 +1449,7 @@ func TestSelectOptionHandler(t *testing.T) {
 				"selector":  "#select",
 				"value":     "option1",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createInteractionSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -1462,7 +1462,7 @@ func TestSelectOptionHandler(t *testing.T) {
 				"selector":  "#select",
 				"value":     "option1",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					selectOptionFunc: func(values playwright.SelectOptionValues, opts playwright.LocatorSelectOptionOptions) ([]string, error) {
 						if values.Values == nil || len(*values.Values) != 1 || (*values.Values)[0] != "option1" {
@@ -1489,7 +1489,7 @@ func TestSelectOptionHandler(t *testing.T) {
 				"value":     "Option One",
 				"selectBy":  "label",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					selectOptionFunc: func(values playwright.SelectOptionValues, opts playwright.LocatorSelectOptionOptions) ([]string, error) {
 						if values.Labels == nil || len(*values.Labels) != 1 || (*values.Labels)[0] != "Option One" {
@@ -1516,7 +1516,7 @@ func TestSelectOptionHandler(t *testing.T) {
 				"value":     "2",
 				"selectBy":  "index",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					selectOptionFunc: func(values playwright.SelectOptionValues, opts playwright.LocatorSelectOptionOptions) ([]string, error) {
 						if values.Indexes == nil || len(*values.Indexes) != 1 || (*values.Indexes)[0] != 2 {
@@ -1543,7 +1543,7 @@ func TestSelectOptionHandler(t *testing.T) {
 				"value":     "not-a-number",
 				"selectBy":  "index",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{}
 				page := &mockInteractionPage{
 					locatorFunc: func(selector string, opts ...playwright.PageLocatorOptions) playwright.Locator {
@@ -1598,7 +1598,7 @@ func TestHoverHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -1624,7 +1624,7 @@ func TestHoverHandler(t *testing.T) {
 				"sessionId": "sess-invalid",
 				"selector":  "#element",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -1636,7 +1636,7 @@ func TestHoverHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"selector":  "#element",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createInteractionSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -1648,7 +1648,7 @@ func TestHoverHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"selector":  "#element",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					hoverFunc: func(opts playwright.LocatorHoverOptions) error {
 						return nil
@@ -1671,7 +1671,7 @@ func TestHoverHandler(t *testing.T) {
 				"selector":  "#element",
 				"timeout":   float64(3000),
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					hoverFunc: func(opts playwright.LocatorHoverOptions) error {
 						if opts.Timeout == nil || *opts.Timeout != 3000 {
@@ -1733,7 +1733,7 @@ func TestPressKeyHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 	}{
@@ -1759,7 +1759,7 @@ func TestPressKeyHandler(t *testing.T) {
 				"sessionId": "sess-invalid",
 				"key":       "Enter",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -1771,7 +1771,7 @@ func TestPressKeyHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"key":       "Enter",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createInteractionSessionWithMockPage(nil), true
 			},
 			expectError:    true,
@@ -1783,7 +1783,7 @@ func TestPressKeyHandler(t *testing.T) {
 				"sessionId": "sess-123",
 				"key":       "Enter",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				keyboard := &mockKeyboard{
 					pressFunc: func(key string, opts ...playwright.KeyboardPressOptions) error {
 						if key != "Enter" {
@@ -1809,7 +1809,7 @@ func TestPressKeyHandler(t *testing.T) {
 				"key":       "Tab",
 				"selector":  "#input",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					pressFunc: func(key string, opts playwright.LocatorPressOptions) error {
 						if key != "Tab" {
@@ -1835,7 +1835,7 @@ func TestPressKeyHandler(t *testing.T) {
 				"key":       "Control+a",
 				"selector":  "#input",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					pressFunc: func(key string, opts playwright.LocatorPressOptions) error {
 						if key != "Control+a" {
@@ -1862,7 +1862,7 @@ func TestPressKeyHandler(t *testing.T) {
 				"selector":  "#input",
 				"modifiers": []interface{}{"Control", "Shift"},
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				loc := &mockLocator{
 					pressFunc: func(key string, opts playwright.LocatorPressOptions) error {
 						if key != "Control+Shift+a" {
@@ -1888,7 +1888,7 @@ func TestPressKeyHandler(t *testing.T) {
 				"key":       "c",
 				"modifiers": []interface{}{"Meta"},
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				keyboard := &mockKeyboard{
 					pressFunc: func(key string, opts ...playwright.KeyboardPressOptions) error {
 						if key != "Meta+c" {
@@ -2337,7 +2337,7 @@ func TestWaitForHandler(t *testing.T) {
 				return tt.count, nil
 			}
 			page := newPage(tt.waitFor, count, &built)
-			mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) {
+			mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) {
 				return createInteractionSessionWithMockPage(page), true
 			}}
 			args := map[string]any{"sessionId": "sess-123"}
@@ -2374,7 +2374,7 @@ func TestWaitForHandler(t *testing.T) {
 			given = *opts.Timeout
 			return fmt.Errorf("%w: Timeout exceeded", playwright.ErrTimeout)
 		}, nil, &built)
-		mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) {
+		mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) {
 			return createInteractionSessionWithMockPage(page), true
 		}}
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
@@ -2470,7 +2470,7 @@ func TestScrollHandler(t *testing.T) {
 					return nil, fmt.Errorf("unexpected script %q", expression)
 				},
 			}
-			mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) {
+			mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) {
 				return createInteractionSessionWithMockPage(page), true
 			}}
 			args := map[string]any{"sessionId": "sess-123"}

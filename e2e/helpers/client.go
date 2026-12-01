@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -337,29 +338,21 @@ func (c *MCPClient) CreateSessionWithArgs(ctx context.Context, args map[string]a
 	return sessionID, nil
 }
 
-// ListSessions calls session_list and returns the IDs of the listed sessions.
-func (c *MCPClient) ListSessions(ctx context.Context) ([]string, error) {
-	result, err := c.CallTool(ctx, "session_list", nil)
+// SessionAlive reports whether a browser session answers by its handle: it
+// calls get_console_logs, a read that changes nothing, and reports false on a
+// [-32001] session-not-found error. Any other failure is an error.
+func (c *MCPClient) SessionAlive(ctx context.Context, sessionID string) (bool, error) {
+	result, err := c.CallTool(ctx, "get_console_logs", map[string]any{"sessionId": sessionID})
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	if result.IsError || len(result.Content) == 0 {
-		return nil, fmt.Errorf("session_list failed: %v", result.Content)
+	if !result.IsError {
+		return true, nil
 	}
-
-	var listed struct {
-		Sessions []struct {
-			SessionID string `json:"sessionId"`
-		} `json:"sessions"`
+	if len(result.Content) > 0 && strings.HasPrefix(result.Content[0].Text, "[-32001]") {
+		return false, nil
 	}
-	if err := json.Unmarshal([]byte(result.Content[0].Text), &listed); err != nil {
-		return nil, fmt.Errorf("failed to parse session_list: %w", err)
-	}
-	ids := make([]string, 0, len(listed.Sessions))
-	for _, s := range listed.Sessions {
-		ids = append(ids, s.SessionID)
-	}
-	return ids, nil
+	return false, fmt.Errorf("get_console_logs failed: %v", result.Content)
 }
 
 // Navigate is a convenience method to navigate to a URL.

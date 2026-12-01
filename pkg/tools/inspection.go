@@ -54,9 +54,6 @@ func GetConsoleLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -69,8 +66,8 @@ func GetConsoleLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 			return errorResult(err), nil
 		}
 
-		// Get session with ownership validation
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Get session by its handle
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_console_logs", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -158,9 +155,6 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -168,8 +162,8 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 			return requiredParamResult("sessionId"), nil
 		}
 
-		// Get session with ownership validation
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Get session by its handle
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "screenshot", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -333,9 +327,6 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -348,8 +339,8 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 			return errorResult(err), nil
 		}
 
-		// Get session with ownership validation
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Get session by its handle
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "extract_text", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1172,9 +1163,6 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -1187,8 +1175,8 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			return errorResult(err), nil
 		}
 
-		// Get session with ownership validation
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Get session by its handle
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_html", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1279,9 +1267,6 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutScript, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -1303,8 +1288,8 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		slog.Debug("evaluating expression", "tool", "evaluate", "sessionID", session.LogID(sessionID))
 
-		// Get session with ownership validation
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Get session by its handle
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "evaluate", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1420,9 +1405,6 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -1444,8 +1426,8 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 
 		slog.Debug("querying selector", "tool", "query_selector", "sessionID", session.LogID(sessionID), "selector", selector)
 
-		// Get session with ownership validation
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Get session by its handle
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "query_selector", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1617,9 +1599,6 @@ func GetAccessibilityTreeHandler(mgr session.BrowserSessionManager, timeoutConfi
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -1636,8 +1615,8 @@ func GetAccessibilityTreeHandler(mgr session.BrowserSessionManager, timeoutConfi
 			return errorResult(err), nil
 		}
 
-		// Get session with ownership validation
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Get session by its handle
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_accessibility_tree", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1712,9 +1691,6 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -1727,8 +1703,8 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return errorResult(err), nil
 		}
 
-		// Get session with ownership validation
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Get session by its handle
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_links", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1829,9 +1805,6 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership tracking
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate url argument
 		url := req.GetString("url", "")
 		if url == "" {
@@ -1860,7 +1833,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		}
 
 		slog.Debug("navigating in a temporary session", "tool", "navigate_and_extract_text", "url", url, "browserType", browserType)
-		sess, closeSession, errResult := createTemporarySession(ctx, mgr, mcpSessionID, "navigate_and_extract_text", browserType)
+		sess, closeSession, errResult := createTemporarySession(ctx, mgr, "navigate_and_extract_text", browserType)
 		if errResult != nil {
 			return errResult, nil
 		}

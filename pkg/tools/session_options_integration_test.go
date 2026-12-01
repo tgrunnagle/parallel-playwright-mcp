@@ -74,7 +74,7 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 			"userAgent":    ua,
 			"extraHeaders": map[string]any{"X-Test": "1"},
 		})
-		defer mgr.CloseSession(context.Background(), "", id)
+		defer mgr.CloseSession(context.Background(), id)
 
 		result := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/echo"})
 		if result.IsError {
@@ -94,7 +94,7 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 
 	t.Run("locale", func(t *testing.T) {
 		id := createSessionWith(t, create, map[string]any{"locale": "de-DE"})
-		defer mgr.CloseSession(context.Background(), "", id)
+		defer mgr.CloseSession(context.Background(), id)
 
 		result := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": id, "expression": "navigator.language"})
 		if result.IsError {
@@ -107,7 +107,7 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 
 	t.Run("timezone", func(t *testing.T) {
 		id := createSessionWith(t, create, map[string]any{"timezoneId": "America/New_York"})
-		defer mgr.CloseSession(context.Background(), "", id)
+		defer mgr.CloseSession(context.Background(), id)
 
 		result := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": id, "expression": "Intl.DateTimeFormat().resolvedOptions().timeZone"})
 		if result.IsError {
@@ -124,7 +124,7 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "timezoneId") {
 			t.Fatalf("result = %q (error %v), want a [-32602] error naming timezoneId", text, result.IsError)
 		}
-		if n := len(mgr.ListSessions("")); n != 0 {
+		if n := openContexts(pool); n != 0 {
 			t.Errorf("%d sessions left open after a failed create", n)
 		}
 	})
@@ -162,7 +162,7 @@ func TestProfilesIntegration(t *testing.T) {
 
 	// A profile not saved yet starts a clean session.
 	first := createSessionWith(t, create, map[string]any{"profile": "research"})
-	defer mgr.CloseSession(context.Background(), "", first)
+	defer mgr.CloseSession(context.Background(), first)
 	if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": first, "url": ts.URL + "/login"}); r.IsError {
 		t.Fatalf("navigate /login failed: %s", extractTextContent(r.Content))
 	}
@@ -219,7 +219,7 @@ func TestProfilesIntegration(t *testing.T) {
 
 	t.Run("new session sends the saved cookie on its first request", func(t *testing.T) {
 		second := createSessionWith(t, create, map[string]any{"profile": "research"})
-		defer mgr.CloseSession(context.Background(), "", second)
+		defer mgr.CloseSession(context.Background(), second)
 		if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": second, "url": ts.URL + "/account"}); r.IsError {
 			t.Fatalf("navigate /account failed: %s", extractTextContent(r.Content))
 		}
@@ -251,7 +251,7 @@ func TestProfilesIntegration(t *testing.T) {
 
 	t.Run("a session without the profile is signed out", func(t *testing.T) {
 		plain := createSessionWith(t, create, map[string]any{})
-		defer mgr.CloseSession(context.Background(), "", plain)
+		defer mgr.CloseSession(context.Background(), plain)
 		if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": plain, "url": ts.URL + "/plain"}); r.IsError {
 			t.Fatalf("navigate /plain failed: %s", extractTextContent(r.Content))
 		}
@@ -307,7 +307,7 @@ func TestBlockResourcesIntegration(t *testing.T) {
 	defer ts.Close()
 
 	id := createSessionWith(t, create, map[string]any{"blockResources": []any{"image"}})
-	defer mgr.CloseSession(context.Background(), "", id)
+	defer mgr.CloseSession(context.Background(), id)
 
 	navResult := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/page"})
 	if navResult.IsError {

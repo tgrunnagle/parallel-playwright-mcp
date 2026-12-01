@@ -63,8 +63,6 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "click")
@@ -79,7 +77,7 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 
 		slog.Debug("clicking element", "tool", "click", "sessionID", session.LogID(sessionID), "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "click", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "click", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -147,8 +145,6 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "type")
@@ -169,7 +165,7 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 
 		slog.Debug("typing into element", "tool", "type", "sessionID", session.LogID(sessionID), "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "type", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "type", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -229,8 +225,6 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "fill")
@@ -248,7 +242,7 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 
 		slog.Debug("filling element", "tool", "fill", "sessionID", session.LogID(sessionID), "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "fill", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "fill", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -312,8 +306,6 @@ func SelectOptionHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "select_option")
@@ -336,7 +328,7 @@ func SelectOptionHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 
 		slog.Debug("selecting option", "tool", "select_option", "sessionID", session.LogID(sessionID), "target", label, "selectBy", selectBy)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "select_option", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "select_option", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -415,8 +407,6 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "hover")
@@ -431,7 +421,7 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 
 		slog.Debug("hovering over element", "tool", "hover", "sessionID", session.LogID(sessionID), "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "hover", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "hover", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -498,8 +488,6 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "press_key")
@@ -523,7 +511,7 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		slog.Debug("pressing key", "tool", "press_key", "sessionID", session.LogID(sessionID), "key", keyWithModifiers, "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "press_key", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "press_key", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -612,8 +600,6 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "wait_for")
@@ -650,7 +636,7 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		}
 
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "wait_for", "sessionID", session.LogID(sessionID))
 			return newInteractionSessionNotFoundError(sessionID), nil
@@ -820,8 +806,6 @@ func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "scroll")
@@ -849,7 +833,7 @@ func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			label = "to=" + to
 		}
 
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "scroll", "sessionID", session.LogID(sessionID))
 			return newInteractionSessionNotFoundError(sessionID), nil

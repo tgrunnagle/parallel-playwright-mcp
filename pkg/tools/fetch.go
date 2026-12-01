@@ -112,8 +112,6 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		rawURL := req.GetString("url", "")
 		if rawURL == "" {
 			slog.Error("missing required url", "tool", "fetch")
@@ -131,7 +129,7 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			return errorResult(err), nil
 		}
 
-		sess, closeSession, errResult := fetchSession(ctx, mgr, mcpSessionID, req.GetString("sessionId", ""))
+		sess, closeSession, errResult := fetchSession(ctx, mgr, req.GetString("sessionId", ""))
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -171,11 +169,11 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 }
 
 // fetchSession returns the session a fetch runs in and the function that
-// releases it. With a sessionID it is that session, checked for ownership;
+// releases it. With a sessionID it is the session that handle names;
 // without one it is a temporary session the release function closes.
-func fetchSession(ctx context.Context, mgr session.BrowserSessionManager, mcpSessionID, sessionID string) (*session.BrowserSession, func(), *mcp.CallToolResult) {
+func fetchSession(ctx context.Context, mgr session.BrowserSessionManager, sessionID string) (*session.BrowserSession, func(), *mcp.CallToolResult) {
 	if sessionID != "" {
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "fetch", "sessionID", session.LogID(sessionID))
 			return nil, nil, errorResult(errors.NewSessionNotFoundError(sessionID))
@@ -183,7 +181,7 @@ func fetchSession(ctx context.Context, mgr session.BrowserSessionManager, mcpSes
 		return sess, func() {}, nil
 	}
 
-	return createTemporarySession(ctx, mgr, mcpSessionID, "fetch", browser.BrowserChromium)
+	return createTemporarySession(ctx, mgr, "fetch", browser.BrowserChromium)
 }
 
 // parseFetchURL parses rawURL and checks it against checkFetchURL.

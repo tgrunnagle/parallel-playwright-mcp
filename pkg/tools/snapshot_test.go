@@ -489,8 +489,8 @@ func errorResultText(err error) string {
 
 // TestGetAccessibilityTreeHandler covers the snapshot, the response budget, and errors.
 func TestGetAccessibilityTreeHandler(t *testing.T) {
-	newSession := func(page playwright.Page) func(string, string) (*session.BrowserSession, bool) {
-		return func(string, string) (*session.BrowserSession, bool) {
+	newSession := func(page playwright.Page) func(string) (*session.BrowserSession, bool) {
+		return func(string) (*session.BrowserSession, bool) {
 			return &session.BrowserSession{
 				ID:          "sess-1",
 				ActiveTabID: "tab-1",

@@ -144,7 +144,7 @@ func TestCreateSessionBlockResources(t *testing.T) {
 		pool := &mockBrowserPool{newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
 			return bc, nil
 		}}
-		if _, err := NewManager(pool).CreateSession(context.Background(), "mcp-1", SessionOptions{}); err != nil {
+		if _, err := NewManager(pool).CreateSession(context.Background(), SessionOptions{}); err != nil {
 			t.Fatalf("CreateSession: %v", err)
 		}
 	})
@@ -154,7 +154,7 @@ func TestCreateSessionBlockResources(t *testing.T) {
 		pool := &mockBrowserPool{newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
 			return bc, nil
 		}}
-		_, err := NewManager(pool).CreateSession(context.Background(), "mcp-1", SessionOptions{BlockResources: []string{"image"}})
+		_, err := NewManager(pool).CreateSession(context.Background(), SessionOptions{BlockResources: []string{"image"}})
 		if err == nil || !strings.Contains(err.Error(), "failed to block resources") {
 			t.Fatalf("err = %v, want a failed to block resources error", err)
 		}

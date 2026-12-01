@@ -79,9 +79,6 @@ func GetNetworkLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -94,8 +91,8 @@ func GetNetworkLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 			return errorResult(err), nil
 		}
 
-		// Get session with ownership validation
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Get session by its handle
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_network_logs", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
