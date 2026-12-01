@@ -5,6 +5,11 @@
 server:
   host: "127.0.0.1"  # Server bind address (use "0.0.0.0" to accept connections from any IP)
   port: 3000         # HTTP server port
+  # Browser origins (exact scheme://host[:port]) allowed to call /mcp. A browser
+  # request from any other origin gets 403. Empty (the default) allows the
+  # loopback origins http://localhost, http://127.0.0.1, and http://[::1] on any
+  # port, which covers MCP Inspector. Clients that send no Origin are unaffected.
+  allowedOrigins: []
 
 # Browser Configuration
 browser:

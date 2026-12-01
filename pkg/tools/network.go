@@ -97,7 +97,7 @@ func GetNetworkLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 		// Get session with ownership validation
 		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
 		if !ok {
-			slog.Error("session not found", "tool", "get_network_logs", "sessionID", sessionID)
+			slog.Error("session not found", "tool", "get_network_logs", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
 		}
 
@@ -114,7 +114,7 @@ func GetNetworkLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 		if filterVal, ok := args["filter"].(map[string]any); ok && len(filterVal) > 0 {
 			filtered, err := applyNetworkFilters(entries, filterVal)
 			if err != nil {
-				slog.Error("invalid network log filter", "tool", "get_network_logs", "sessionID", sessionID, "error", err)
+				slog.Error("invalid network log filter", "tool", "get_network_logs", "sessionID", session.LogID(sessionID), "error", err)
 				return paramErrorResult("filter", fmt.Sprintf("Invalid filter: %v", err)), nil
 			}
 			entries = filtered
@@ -139,11 +139,11 @@ func GetNetworkLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 		// Page newest first, returned oldest first
 		result, err := paginateItems(output, offset, limit, responseConfig.budget(), true)
 		if err != nil {
-			slog.Error("failed to format network logs", "tool", "get_network_logs", "sessionID", sessionID, "error", err)
+			slog.Error("failed to format network logs", "tool", "get_network_logs", "sessionID", session.LogID(sessionID), "error", err)
 			return internalErrorResult("Failed to format logs: %v", err), nil
 		}
 
-		slog.Debug("network logs retrieved", "tool", "get_network_logs", "sessionID", sessionID, "matchingEntries", len(output))
+		slog.Debug("network logs retrieved", "tool", "get_network_logs", "sessionID", session.LogID(sessionID), "matchingEntries", len(output))
 		return result, nil
 	}
 }

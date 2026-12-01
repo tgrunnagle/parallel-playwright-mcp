@@ -263,7 +263,7 @@ func (m *manager) CreateSession(ctx context.Context, mcpSessionID string, opts S
 	// Update MCP session ownership index
 	m.mcpSessions[mcpSessionID] = append(m.mcpSessions[mcpSessionID], session.ID)
 
-	slog.Info("browser session created", "sessionID", session.ID, "mcpSessionID", mcpSessionID, "browserType", session.BrowserType)
+	slog.Info("browser session created", "sessionID", LogID(session.ID), "mcpSessionID", mcpSessionID, "browserType", session.BrowserType)
 	return session, nil
 }
 
@@ -303,7 +303,7 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 
 	if len(opts.BlockResources) > 0 {
 		if err := BlockResources(browserContext, opts.BlockResources, networkLogs); err != nil {
-			slog.Error("failed to register resource-blocking route", "sessionID", sessionID, "error", err)
+			slog.Error("failed to register resource-blocking route", "sessionID", LogID(sessionID), "error", err)
 			_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
 			return nil, fmt.Errorf("failed to block resources: %w", err)
 		}
@@ -312,7 +312,7 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 	// Create initial page in the context
 	page, err := browserContext.NewPage()
 	if err != nil {
-		slog.Error("failed to create initial page", "sessionID", sessionID, "error", err)
+		slog.Error("failed to create initial page", "sessionID", LogID(sessionID), "error", err)
 		// Clean up context if page creation fails - use pool.CloseContext to maintain proper tracking
 		// The call's context may have expired; the pool refuses an expired one.
 		_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
@@ -363,13 +363,13 @@ func (m *manager) GetSession(mcpSessionID, browserSessionID string) (*BrowserSes
 	// Look up session by browser session ID
 	session, exists := m.sessions[browserSessionID]
 	if !exists {
-		slog.Debug("session not found", "sessionID", browserSessionID, "mcpSessionID", mcpSessionID)
+		slog.Debug("session not found", "sessionID", LogID(browserSessionID), "mcpSessionID", mcpSessionID)
 		return nil, false
 	}
 
 	// Validate MCP session ownership
 	if session.MCPSessionID != mcpSessionID {
-		slog.Warn("unauthorized session access attempt", "sessionID", browserSessionID, "mcpSessionID", mcpSessionID, "ownerMCPSessionID", session.MCPSessionID)
+		slog.Warn("unauthorized session access attempt", "sessionID", LogID(browserSessionID), "mcpSessionID", mcpSessionID, "ownerMCPSessionID", session.MCPSessionID)
 		return nil, false
 	}
 
@@ -385,18 +385,18 @@ func (m *manager) GetSession(mcpSessionID, browserSessionID string) (*BrowserSes
 // under the lock, then closes its pages and browser context through the pool
 // after releasing the lock, so other sessions' tools are not blocked.
 func (m *manager) CloseSession(ctx context.Context, mcpSessionID, browserSessionID string) error {
-	slog.Debug("closing session", "sessionID", browserSessionID, "mcpSessionID", mcpSessionID)
+	slog.Debug("closing session", "sessionID", LogID(browserSessionID), "mcpSessionID", mcpSessionID)
 
 	m.mu.Lock()
 	session, exists := m.sessions[browserSessionID]
 	if !exists {
 		m.mu.Unlock()
-		slog.Error("cannot close session: not found", "sessionID", browserSessionID)
+		slog.Error("cannot close session: not found", "sessionID", LogID(browserSessionID))
 		return ErrSessionNotFound
 	}
 	if session.MCPSessionID != mcpSessionID {
 		m.mu.Unlock()
-		slog.Warn("unauthorized session close attempt", "sessionID", browserSessionID, "mcpSessionID", mcpSessionID, "ownerMCPSessionID", session.MCPSessionID)
+		slog.Warn("unauthorized session close attempt", "sessionID", LogID(browserSessionID), "mcpSessionID", mcpSessionID, "ownerMCPSessionID", session.MCPSessionID)
 		return ErrUnauthorized
 	}
 	m.removeLocked(session)
@@ -406,7 +406,7 @@ func (m *manager) CloseSession(ctx context.Context, mcpSessionID, browserSession
 		return err
 	}
 
-	slog.Info("session closed", "sessionID", browserSessionID, "mcpSessionID", mcpSessionID)
+	slog.Info("session closed", "sessionID", LogID(browserSessionID), "mcpSessionID", mcpSessionID)
 	return nil
 }
 
@@ -510,9 +510,9 @@ func (m *manager) CloseAll(ctx context.Context) error {
 			errs = append(errs, err)
 			return errors.Join(errs...)
 		}
-		slog.Debug("closing session", "sessionID", session.ID)
+		slog.Debug("closing session", "sessionID", LogID(session.ID))
 		if err := m.closeSessionResources(ctx, session); err != nil {
-			errs = append(errs, fmt.Errorf("failed to close session %s: %w", session.ID, err))
+			errs = append(errs, fmt.Errorf("failed to close session %s: %w", LogID(session.ID), err))
 		}
 	}
 
@@ -588,7 +588,7 @@ func (m *manager) Cleanup(ctx context.Context, idleTimeout time.Duration) (int, 
 		m.mu.Unlock()
 
 		if err := m.closeSessionResources(ctx, session); err != nil {
-			errs = append(errs, fmt.Errorf("cleanup session %s: %w", sessionID, err))
+			errs = append(errs, fmt.Errorf("cleanup session %s: %w", LogID(sessionID), err))
 		}
 		cleanedCount++
 	}
@@ -614,7 +614,7 @@ func (m *manager) closeAllResources(ctx context.Context, sessions []*BrowserSess
 	var errs []error
 	for _, session := range sessions {
 		if err := m.closeSessionResources(ctx, session); err != nil {
-			errs = append(errs, fmt.Errorf("failed to close session %s: %w", session.ID, err))
+			errs = append(errs, fmt.Errorf("failed to close session %s: %w", LogID(session.ID), err))
 		}
 	}
 	return errs
@@ -647,11 +647,11 @@ func (m *manager) closeSessionResources(ctx context.Context, session *BrowserSes
 	case err := <-done:
 		return err
 	case <-ctxDone:
-		slog.Warn("context ended while closing session; finishing in the background", "sessionID", session.ID, "error", ctx.Err())
-		return fmt.Errorf("closing session %s: %w", session.ID, ctx.Err())
+		slog.Warn("context ended while closing session; finishing in the background", "sessionID", LogID(session.ID), "error", ctx.Err())
+		return fmt.Errorf("closing session %s: %w", LogID(session.ID), ctx.Err())
 	case <-timer.C:
-		slog.Warn("session close is taking longer than the close timeout; finishing in the background", "sessionID", session.ID, "timeout", m.closeWait)
-		return fmt.Errorf("closing session %s did not finish within %v", session.ID, m.closeWait)
+		slog.Warn("session close is taking longer than the close timeout; finishing in the background", "sessionID", LogID(session.ID), "timeout", m.closeWait)
+		return fmt.Errorf("closing session %s did not finish within %v", LogID(session.ID), m.closeWait)
 	}
 }
 
@@ -667,13 +667,13 @@ func (m *manager) closeSessionNow(ctx context.Context, session *BrowserSession) 
 	for _, page := range session.pageSnapshot() {
 		if err := page.Close(); err != nil {
 			// Log but continue - we still want to close the context
-			slog.Error("failed to close page", "sessionID", session.ID, "error", err)
+			slog.Error("failed to close page", "sessionID", LogID(session.ID), "error", err)
 		}
 	}
 
 	// Close the browser context
 	if err := m.pool.CloseContext(ctx, session.Context); err != nil {
-		slog.Error("failed to close browser context", "sessionID", session.ID, "error", err)
+		slog.Error("failed to close browser context", "sessionID", LogID(session.ID), "error", err)
 		return fmt.Errorf("failed to close browser context: %w", err)
 	}
 	return nil

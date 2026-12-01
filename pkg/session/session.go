@@ -175,7 +175,7 @@ func (s *BrowserSession) pageOpened(page playwright.Page) {
 	// The close event cannot arrive before this handler returns, since both
 	// run on the dispatch goroutine.
 	page.OnClose(func(playwright.Page) { s.pageClosed(tabID) })
-	slog.Debug("new tab tracked", "sessionID", s.ID, "tabID", tabID, "active", activate, "tabCount", tabCount)
+	slog.Debug("new tab tracked", "sessionID", LogID(s.ID), "tabID", tabID, "active", activate, "tabCount", tabCount)
 }
 
 // tabIDForLocked returns the tab ID tracking page. The caller holds the lock.
@@ -199,7 +199,7 @@ func (s *BrowserSession) atTabCapLocked() bool {
 	}
 	if !s.tabCapWarned {
 		s.tabCapWarned = true
-		slog.Warn("session tab limit reached; closing tabs opened past it", "sessionID", s.ID, "maxTabs", MaxTabs)
+		slog.Warn("session tab limit reached; closing tabs opened past it", "sessionID", LogID(s.ID), "maxTabs", MaxTabs)
 	}
 	return true
 }
@@ -209,7 +209,7 @@ func (s *BrowserSession) atTabCapLocked() bool {
 func (s *BrowserSession) closeTabPastCap(page playwright.Page) {
 	go func() {
 		if err := page.Close(); err != nil {
-			slog.Debug("failed to close tab opened past the limit", "sessionID", s.ID, "error", err)
+			slog.Debug("failed to close tab opened past the limit", "sessionID", LogID(s.ID), "error", err)
 		}
 	}()
 }
@@ -259,7 +259,7 @@ func (s *BrowserSession) pageClosed(tabID string) {
 	default:
 		s.ActiveTabID = ""
 	}
-	slog.Debug("active tab closed", "sessionID", s.ID, "closedTabID", tabID, "activeTabID", s.ActiveTabID)
+	slog.Debug("active tab closed", "sessionID", LogID(s.ID), "closedTabID", tabID, "activeTabID", s.ActiveTabID)
 }
 
 // ActivePage returns the currently active page in the session.
@@ -269,7 +269,7 @@ func (s *BrowserSession) ActivePage() playwright.Page {
 	defer s.mu.RUnlock()
 	page := s.Pages[s.ActiveTabID]
 	if page == nil {
-		slog.Warn("no active page found", "sessionID", s.ID, "activeTabID", s.ActiveTabID)
+		slog.Warn("no active page found", "sessionID", LogID(s.ID), "activeTabID", s.ActiveTabID)
 	}
 	return page
 }
@@ -328,7 +328,7 @@ func (s *BrowserSession) AddPage(tabID string, page playwright.Page) {
 		s.tabOrder = append(s.tabOrder, tabID)
 	}
 	s.Pages[tabID] = page
-	slog.Debug("page added to session", "sessionID", s.ID, "tabID", tabID)
+	slog.Debug("page added to session", "sessionID", LogID(s.ID), "tabID", tabID)
 }
 
 // RemovePage removes a page from the session by tab ID.
@@ -351,7 +351,7 @@ func (s *BrowserSession) removePageLocked(tabID string) playwright.Page {
 			cleanup()
 			delete(s.networkCleanups, tabID)
 		}
-		slog.Debug("page removed from session", "sessionID", s.ID, "tabID", tabID)
+		slog.Debug("page removed from session", "sessionID", LogID(s.ID), "tabID", tabID)
 	}
 	s.tabOrder = slices.DeleteFunc(s.tabOrder, func(id string) bool { return id == tabID })
 	delete(s.tabOpeners, tabID)
@@ -374,10 +374,10 @@ func (s *BrowserSession) SetActiveTab(tabID string) bool {
 	defer s.mu.Unlock()
 	if _, exists := s.Pages[tabID]; exists {
 		s.ActiveTabID = tabID
-		slog.Debug("active tab set", "sessionID", s.ID, "tabID", tabID)
+		slog.Debug("active tab set", "sessionID", LogID(s.ID), "tabID", tabID)
 		return true
 	}
-	slog.Warn("attempted to set non-existent tab as active", "sessionID", s.ID, "tabID", tabID)
+	slog.Warn("attempted to set non-existent tab as active", "sessionID", LogID(s.ID), "tabID", tabID)
 	return false
 }
 
@@ -413,7 +413,7 @@ func (s *BrowserSession) CleanupNetworkListeners() {
 		delete(s.networkCleanups, tabID)
 	}
 	if count > 0 {
-		slog.Debug("network listeners cleaned up", "sessionID", s.ID, "count", count)
+		slog.Debug("network listeners cleaned up", "sessionID", LogID(s.ID), "count", count)
 	}
 }
 
@@ -434,7 +434,7 @@ func (s *BrowserSession) AddNetworkCleanup(tabID string, cleanup func()) {
 // If a page with the same tab ID already exists, it will be replaced (and its cleanup
 // functions will be called first).
 func (s *BrowserSession) AddPageWithLogging(tabID string, page playwright.Page) {
-	slog.Debug("adding page with logging", "sessionID", s.ID, "tabID", tabID)
+	slog.Debug("adding page with logging", "sessionID", LogID(s.ID), "tabID", tabID)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -448,7 +448,7 @@ func (s *BrowserSession) addPageWithLoggingLocked(tabID string, page playwright.
 	if _, exists := s.Pages[tabID]; !exists {
 		s.tabOrder = append(s.tabOrder, tabID)
 	} else {
-		slog.Debug("replacing existing page", "sessionID", s.ID, "tabID", tabID)
+		slog.Debug("replacing existing page", "sessionID", LogID(s.ID), "tabID", tabID)
 		if cleanup, ok := s.networkCleanups[tabID]; ok {
 			cleanup()
 			delete(s.networkCleanups, tabID)

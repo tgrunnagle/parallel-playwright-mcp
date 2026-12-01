@@ -177,7 +177,7 @@ func fetchSession(ctx context.Context, mgr session.BrowserSessionManager, mcpSes
 	if sessionID != "" {
 		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
 		if !ok {
-			slog.Error("session not found", "tool", "fetch", "sessionID", sessionID)
+			slog.Error("session not found", "tool", "fetch", "sessionID", session.LogID(sessionID))
 			return nil, nil, errorResult(errors.NewSessionNotFoundError(sessionID))
 		}
 		return sess, func() {}, nil
@@ -335,7 +335,7 @@ func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) string 
 	v, err := evaluateWithContext(uaCtx, page, sessionUserAgentJS)
 	if err != nil {
 		if ctx.Err() == nil {
-			slog.Warn("could not read session user agent; fetching with Go's default user agent", "tool", "fetch", "sessionID", sess.ID, "error", err)
+			slog.Warn("could not read session user agent; fetching with Go's default user agent", "tool", "fetch", "sessionID", session.LogID(sess.ID), "error", err)
 		}
 		return ""
 	}

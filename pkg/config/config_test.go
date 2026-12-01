@@ -1163,6 +1163,42 @@ func TestLoadConfig(t *testing.T) {
 		})
 	}
 
+	t.Run("default allowedOrigins is empty (loopback)", func(t *testing.T) {
+		cfg, err := Load("/nonexistent/path/config.yaml")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if len(cfg.Server.AllowedOrigins) != 0 {
+			t.Errorf("Server.AllowedOrigins = %v, want empty", cfg.Server.AllowedOrigins)
+		}
+	})
+
+	t.Run("yaml sets allowedOrigins", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		yaml := "server:\n  allowedOrigins: [\"https://app.example\", \"http://[::1]:6274\"]\n"
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if want := []string{"https://app.example", "http://[::1]:6274"}; !reflect.DeepEqual(cfg.Server.AllowedOrigins, want) {
+			t.Errorf("Server.AllowedOrigins = %v, want %v", cfg.Server.AllowedOrigins, want)
+		}
+	})
+
+	for _, origin := range []string{"app.example", "ftp://app.example", "https://app.example/", "https://app.example/path", "https://", "*"} {
+		t.Run("invalid allowed origin "+origin, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Server.AllowedOrigins = []string{origin}
+			errs := cfg.Validate()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "allowed origin") {
+				t.Errorf("Validate() = %v, want one allowed origin error", errs)
+			}
+		})
+	}
+
 	t.Run("yaml zero budget fails validation", func(t *testing.T) {
 		cfg := LoadWithDefaults()
 		cfg.Tools.MaxResponseChars = 0

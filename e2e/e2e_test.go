@@ -1068,3 +1068,42 @@ func TestDNSRebindingRejected(t *testing.T) {
 		}
 	})
 }
+
+// TestCORSOriginAllowlist verifies that, with the default allowlist, a browser
+// request to /mcp from a foreign origin is refused with 403, while a loopback
+// origin such as MCP Inspector's and a request with no Origin are served.
+func TestCORSOriginAllowlist(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e-test-client","version":"1.0.0"}}}`
+
+	t.Run("foreign origin", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "", http.Header{"Origin": {"https://evil.example"}}, initialize)
+		if status != http.StatusForbidden {
+			t.Errorf("status = %d, want 403; body: %s", status, body)
+		}
+	})
+
+	t.Run("MCP Inspector origin", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "", http.Header{"Origin": {"http://localhost:6274"}}, initialize)
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200; body: %s", status, body)
+		}
+	})
+
+	t.Run("no origin", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "", nil, initialize)
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200; body: %s", status, body)
+		}
+	})
+}

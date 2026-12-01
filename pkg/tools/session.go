@@ -153,7 +153,7 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			return internalErrorResult("Failed to create session: %v", err), nil
 		}
 
-		slog.Info("session created via tool", "tool", "session_create", "sessionID", sess.ID, "mcpSessionID", mcpSessionID)
+		slog.Info("session created via tool", "tool", "session_create", "sessionID", session.LogID(sess.ID), "mcpSessionID", mcpSessionID)
 		return mcp.NewToolResultText(fmt.Sprintf("Created session: %s", sess.ID)), nil
 	}
 }
@@ -232,15 +232,15 @@ func SessionCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 			return requiredParamResult("sessionId"), nil
 		}
 
-		slog.Debug("closing session via tool", "tool", "session_close", "sessionID", sessionID, "mcpSessionID", mcpSessionID)
+		slog.Debug("closing session via tool", "tool", "session_close", "sessionID", session.LogID(sessionID), "mcpSessionID", mcpSessionID)
 
 		// Close the session (manager handles ownership validation and cleanup)
 		if err := mgr.CloseSession(ctx, mcpSessionID, sessionID); err != nil {
-			slog.Error("failed to close session", "tool", "session_close", "sessionID", sessionID, "error", err)
+			slog.Error("failed to close session", "tool", "session_close", "sessionID", session.LogID(sessionID), "error", err)
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
 		}
 
-		slog.Info("session closed via tool", "tool", "session_close", "sessionID", sessionID)
+		slog.Info("session closed via tool", "tool", "session_close", "sessionID", session.LogID(sessionID))
 		return mcp.NewToolResultText(fmt.Sprintf("Closed session: %s", sessionID)), nil
 	}
 }
@@ -298,11 +298,11 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 		}
 
 		if err := saveProfile(sess.Context, path); err != nil {
-			slog.Error("failed to save profile", "tool", "session_save_profile", "sessionID", sessionID, "profile", profile, "error", err)
+			slog.Error("failed to save profile", "tool", "session_save_profile", "sessionID", session.LogID(sessionID), "profile", profile, "error", err)
 			return internalErrorResult("Failed to save profile %s: %v", profile, err), nil
 		}
 
-		slog.Info("profile saved", "tool", "session_save_profile", "sessionID", sessionID, "profile", profile)
+		slog.Info("profile saved", "tool", "session_save_profile", "sessionID", session.LogID(sessionID), "profile", profile)
 		return mcp.NewToolResultText(fmt.Sprintf("Saved profile: %s", profile)), nil
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -58,6 +59,10 @@ type Config struct {
 type ServerConfig struct {
 	Host string `yaml:"host"`
 	Port int    `yaml:"port"`
+	// AllowedOrigins lists the exact browser origins (scheme://host[:port])
+	// allowed to call the server. Empty, the default, allows the loopback
+	// origins http://localhost, http://127.0.0.1, and http://[::1] on any port.
+	AllowedOrigins []string `yaml:"allowedOrigins"`
 }
 
 // BrowserConfig contains browser-related settings.
@@ -409,6 +414,13 @@ func (c *Config) Validate() []error {
 		errs = append(errs, fmt.Errorf("invalid server port %d: must be between 1 and 65535", c.Server.Port))
 	}
 
+	// Validate allowed origins
+	for _, origin := range c.Server.AllowedOrigins {
+		if err := validateOrigin(origin); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	// Validate browser type
 	if !isValidValue(c.Browser.DefaultType, ValidBrowserTypes) {
 		errs = append(errs, fmt.Errorf("invalid browser type %q: must be one of %v", c.Browser.DefaultType, ValidBrowserTypes))
@@ -492,6 +504,17 @@ func (c *Config) Validate() []error {
 	}
 
 	return errs
+}
+
+// validateOrigin checks that origin is a browser origin, scheme://host[:port]
+// with an http or https scheme and nothing after the host and port.
+func validateOrigin(origin string) error {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid allowed origin %q: must be scheme://host[:port] with an http or https scheme and no path", origin)
+	}
+	return nil
 }
 
 // isValidValue checks if a value is in the list of valid values.
