@@ -53,7 +53,50 @@ type Config struct {
 	Logging      LoggingConfig `yaml:"logging"`
 	Retry        RetrySettings `yaml:"retry"`
 	Tools        ToolsConfig   `yaml:"tools"`
+	Auth         AuthConfig    `yaml:"auth"`
 	EnabledTools []string      `yaml:"enabled_tools"`
+}
+
+// AuthConfig controls bearer-token authentication of MCP requests. When
+// Enabled, every request to /mcp must carry a JWT issued for Resource by one
+// of Issuers.
+//
+// Example YAML configuration:
+//
+//	auth:
+//	  enabled: true
+//	  resource: "https://mcp.example.com/mcp"
+//	  issuers:
+//	    - issuer: "https://idp.example.com/realms/agents"
+//	      audiences: ["https://mcp.example.com/mcp"]  # optional, defaults to [resource]
+//	      jwksURI: ""                                 # optional, skips discovery
+type AuthConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Resource is the canonical URL of this server's MCP endpoint (RFC 8707,
+	// RFC 9728). It names the protected resource metadata URL and is the
+	// default token audience.
+	Resource string             `yaml:"resource"`
+	Issuers  []AuthIssuerConfig `yaml:"issuers"`
+}
+
+// AuthIssuerConfig is one OAuth or OIDC issuer whose tokens are accepted.
+type AuthIssuerConfig struct {
+	// Issuer must equal a token's iss claim exactly.
+	Issuer string `yaml:"issuer"`
+	// Audiences are the aud values accepted from this issuer; a token must
+	// carry at least one. Empty means [Resource].
+	Audiences []string `yaml:"audiences"`
+	// JWKSURI, when set, is used for the issuer's keys instead of discovery.
+	JWKSURI string `yaml:"jwksURI"`
+}
+
+// EffectiveAudiences returns the audiences accepted from issuer: its own
+// list, or [Resource] when it has none.
+func (ac *AuthConfig) EffectiveAudiences(issuer AuthIssuerConfig) []string {
+	if len(issuer.Audiences) > 0 {
+		return issuer.Audiences
+	}
+	return []string{ac.Resource}
 }
 
 // ServerConfig contains HTTP server settings.
@@ -558,7 +601,78 @@ func (c *Config) Validate() []error {
 		}
 	}
 
+	errs = append(errs, c.Auth.validate()...)
+
 	return errs
+}
+
+// validate checks the auth section. Nothing is checked while auth is off.
+func (ac *AuthConfig) validate() []error {
+	if !ac.Enabled {
+		return nil
+	}
+	var errs []error
+
+	if ac.Resource == "" {
+		errs = append(errs, errors.New("invalid auth resource: required when auth is enabled"))
+	} else if err := validateAuthURL("auth resource", ac.Resource); err != nil {
+		errs = append(errs, err)
+	}
+
+	if len(ac.Issuers) == 0 {
+		errs = append(errs, errors.New("invalid auth issuers: at least one is required when auth is enabled"))
+	}
+	seen := make(map[string]bool)
+	for _, iss := range ac.Issuers {
+		if iss.Issuer == "" {
+			errs = append(errs, errors.New("invalid auth issuer: issuer is required"))
+			continue
+		}
+		if seen[iss.Issuer] {
+			errs = append(errs, fmt.Errorf("invalid auth issuer %q: listed more than once", iss.Issuer))
+		}
+		seen[iss.Issuer] = true
+		if err := validateAuthURL("auth issuer", iss.Issuer); err != nil {
+			errs = append(errs, err)
+		}
+		if iss.JWKSURI != "" {
+			if err := validateAuthURL("auth jwksURI", iss.JWKSURI); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errs
+}
+
+// validateAuthURL checks that raw is an absolute URL with no query or
+// fragment, using https, or http on a loopback host so tests can run locally.
+func validateAuthURL(field, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Host == "" {
+		return fmt.Errorf("invalid %s %q: must be an absolute URL", field, raw)
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("invalid %s %q: must not have a query", field, raw)
+	}
+	if u.Fragment != "" || strings.Contains(raw, "#") {
+		return fmt.Errorf("invalid %s %q: must not have a fragment", field, raw)
+	}
+	switch {
+	case u.Scheme == "https":
+	case u.Scheme == "http" && isLoopbackHost(u.Hostname()):
+	default:
+		return fmt.Errorf("invalid %s %q: must use https (http is allowed only on a loopback host)", field, raw)
+	}
+	return nil
+}
+
+// isLoopbackHost reports whether host is localhost or a loopback IP address.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
 }
 
 // validateOrigin checks that origin is a browser origin, scheme://host[:port]
