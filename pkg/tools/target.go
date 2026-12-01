@@ -153,7 +153,7 @@ type elementAction struct {
 // beginElementAction looks up the session's active page, starts recording the
 // action, and locates target unless it is the zero target. When a step fails it
 // returns a logged error result instead.
-func beginElementAction(mgr session.BrowserSessionManager, mcpSessionID, sessionID, tool string, target elementTarget,
+func beginElementAction(ctx context.Context, mgr session.BrowserSessionManager, mcpSessionID, sessionID, tool string, target elementTarget,
 	args map[string]any, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) (*elementAction, *mcp.CallToolResult) {
 	sess, ok := mgr.GetSession(mcpSessionID, sessionID)
 	if !ok {
@@ -167,7 +167,7 @@ func beginElementAction(mgr session.BrowserSessionManager, mcpSessionID, session
 		return nil, noActivePageResult()
 	}
 
-	act := &elementAction{page: page, rec: startAction(sess, page, tool, target.Label, args, timeoutConfig, responseConfig)}
+	act := &elementAction{page: page, rec: startAction(ctx, sess, page, tool, target.Label, args, timeoutConfig, responseConfig)}
 	if target.isZero() {
 		return act, nil
 	}

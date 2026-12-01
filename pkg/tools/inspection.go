@@ -1576,7 +1576,7 @@ func extractElementInfo(element playwright.ElementHandle) (*ElementInfo, error) 
 // snapshotRefsDescription explains element refs in one sentence; tool
 // descriptions that return or accept refs share it.
 const snapshotRefsDescription = "Each element carries a ref such as [ref=e3] ([ref=f1e2] inside an iframe or a document loaded after the first) " +
-	"to pass as the ref argument of click, type, fill, select_option, hover, or press_key; refs stay the same while the document is unchanged " +
+	"to pass as the ref argument of click, type, fill, select_option, hover, press_key, wait_for, or scroll; refs stay the same while the document is unchanged " +
 	"and go stale when the page navigates, failing at once with 'Stale element ref', so take a new snapshot."
 
 // GetAccessibilityTreeTool returns the get_accessibility_tree MCP tool definition.

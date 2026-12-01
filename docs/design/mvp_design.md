@@ -47,6 +47,8 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 | **FR-3.3** | Close specific tabs |
 | **FR-3.4** | Execute operations targeting specific tabs |
 
+Tools act on the session's active tab. A tab the page opens (`target="_blank"`, `window.open`) is tracked with console and network logging attached, up to 20 tabs per session; a page opened past that is closed at once and not tracked, with one `warn` log line per session. A tab opened while an agent action runs (from the start of an action that returns a state summary, every §5.2 and §5.3 tool except `wait_for` and `scroll`, to that summary) becomes the active tab, and the summary reports it as `openedTab`; the tool descriptions say so. A tab opened during `wait_for` or `scroll` is tracked but not made active. When two actions run at once on one session, a tab belongs to the action running on the page that opened it, or to every running action when none runs on its opener, so an unrelated action's summary does not claim it. A tab opened at any other time, such as by a page timer, is tracked but leaves the active tab alone, so a page script cannot change what the next tool reads. When the active tab closes, the tab that opened it becomes active if still open, otherwise the most recently opened tab; with every tab closed, tools return the no-active-page error. `session_list` reports each session's `tabCount`. Snapshot refs belong to the tab they came from: a ref taken before the active tab changed returns the stale-ref error. Listing, switching, and closing tabs (§5.5) are not built yet.
+
 ### 1.4 MCP Protocol Compliance
 
 | Requirement | Description |
@@ -366,9 +368,9 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | Tools | readOnly | destructive | idempotent | openWorld |
 |---|---|---|---|---|
 | `get_console_logs`, `get_network_logs`, `session_list` | true | false | false | false |
-| `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `fetch` | true | false | false | true |
+| `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `wait_for`, `fetch` | true | false | false | true |
 | `session_create` | false | false | false | false |
-| `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover` | false | false | false | true |
+| `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover`, `scroll` | false | false | false | true |
 | `click`, `type`, `fill`, `select_option`, `press_key`, `evaluate` | false | true | false | true |
 | `session_close`, `session_save_profile` | false | true | true | false |
 
@@ -382,7 +384,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 |------|-------------|----------------|
 | `session_create` | Create new browser session | `browserType`, `headless`, `viewport`, `userAgent`, `extraHeaders`, `locale`, `timezoneId`, `profile`, `blockResources` (all optional), `timeout` |
 | `session_close` | Close a browser session | `sessionId`*, `timeout` |
-| `session_list` | List active sessions | `timeout` |
+| `session_list` | List active sessions, with each one's `tabCount` | `timeout` |
 | `session_save_profile` | Save a session's sign-in as a named profile | `sessionId`*, `profile`*, `timeout` |
 
 *Required parameter
@@ -418,12 +420,22 @@ A navigation that starts a download instead of loading a page (Playwright's `Dow
 | `select_option` | Select dropdown option | `sessionId`*, `selector`† or `ref`†, `value`*, `includeSnapshot`, `timeout` |
 | `hover` | Hover over element | `sessionId`*, `selector`† or `ref`†, `includeSnapshot`, `timeout` |
 | `press_key` | Press keyboard key | `sessionId`*, `key`*, `selector` or `ref` (optional), `modifiers`, `includeSnapshot`, `timeout` |
+| `wait_for` | Wait for an element state | `sessionId`*, `selector`‡, `ref`‡, or `text`‡, `state`, `timeout` |
+| `scroll` | Scroll the page or an element into view | `sessionId`*, `selector` or `ref`, or `to`, `timeout` |
+
+‡Exactly one of `selector`, `ref`, and `text` is required; none or more than one returns `[-32602]` naming all three.
+
+**`wait_for`** waits until the element reaches `state`: `visible` (the default), `hidden` (hidden or removed), `attached`, or `detached`. `text` matches an element whose text contains the string, ignoring case and collapsing whitespace (Playwright's `getByText` without `exact`). A finance page usually has several elements containing a word like `Revenue`, so the wait covers every match: `visible` waits for any of them to be visible and `hidden` until none is (a hidden copy in a collapsed menu neither satisfies a `visible` wait nor blocks it), while `attached` and `detached` wait for any or no match in the DOM. A `ref` waiting for `visible` or `attached` must still resolve, so a stale one fails at once; one waiting for `hidden` or `detached` does not. On success it returns `Condition met after <ms>ms: <condition>` and the page URL, not a state summary; running out of `timeout` (element category) returns `[-32003]` naming the condition.
+
+**`scroll`** takes a target (`selector` or `ref`, scrolled into view with Playwright's `scrollIntoViewIfNeeded`) or `to`: `down` (the default) or `up` by one viewport height, `bottom`, or `top`. A target together with `to` returns `[-32602]`. After scrolling it waits up to 1 second, bounded by the call's deadline, for the document's scroll height to change, then returns JSON, as text and structured content: `{"scrollY": 2400, "scrollHeight": 6000, "viewportHeight": 720, "atBottom": false, "heightGrew": true}`. `heightGrew` reports whether the scroll height increased, so an agent loading a feed repeats `to: "bottom"` until it is false. Its annotations are those of `hover` (§5), since scrolling can load more content.
+
+`wait_for` and `scroll` return their own results, not the state summary below.
 
 †Exactly one of `selector` and `ref` is required. JSON Schema cannot express this through mcp-go's builders, so the tool descriptions state it and the handlers enforce it: both or neither returns `[-32602]` naming both parameters. `press_key` takes at most one; with neither, the key goes to the page.
 
 **Element refs.** A `ref` is an element id from a snapshot (`get_accessibility_tree`, or an action's `includeSnapshot`): `e<n>`, or `f<k>e<n>` for an element inside an iframe or in a document loaded after the first. It is resolved with the Playwright selector `aria-ref=<ref>`, so it names exactly one element even among identical ones. A ref must match `^(f[0-9]+)?e[0-9]+$` before any locator is built, so it cannot chain or switch selector engines. Refs stay the same while the document is unchanged; after a navigation the new document's refs take a new prefix and old refs match nothing. The handler counts a ref's matches before acting, and zero returns `[-32002] Stale element ref` at once instead of waiting for the timeout, as does a count that fails because the ref's frame detached. Any other count failure, such as a closed page, returns `[-32005]`.
 
-**State summary.** Every action tool (§5.2 and §5.3) returns a summary of the page after the action. When the URL changed, the tool waits for `domcontentloaded`, bounded by the element timeout; it then waits a 150 ms settle window (and, if the URL changed only during that window, waits for `domcontentloaded` then) and reads:
+**State summary.** Every action tool in §5.2 and §5.3 except `wait_for` and `scroll` returns a summary of the page after the action. When the URL changed, the tool waits for `domcontentloaded`, bounded by the element timeout; it then waits a 150 ms settle window (and, if the URL changed only during that window, waits for `domcontentloaded` then) and reads:
 
 ```json
 {"action": "click", "target": "ref=e3", "url": "http://localhost:8080/page2", "title": "Page Two",
@@ -432,6 +444,7 @@ A navigation that starts a download instead of loading a page (Playwright's `Dow
 
 - `target` is the selector, or `ref=<ref>`; it is omitted for page-level actions. `url` is the final URL, after redirects for `navigate`. `title` is omitted when it cannot be read; that never fails the action.
 - `navigated` is true when the URL changed, or when a navigation tool got a response. `httpStatus` is the main document's status, on navigation tools only.
+- `openedTab` is present only when the action opened a tab (§1.3), which is now the active tab. The summary waits for that tab's `domcontentloaded`, bounded by the element timeout and the call's deadline, and gives its URL; that can still be `about:blank` if the wait ran out. `url` and `title` then describe the new tab, while `navigated` still describes the page the action ran on. The tab watch ends after the settle window, or when the call's deadline passes, so a tab that opens later than that is tracked but not made active. A tab the watch saw before the deadline ended it is still reported, so a tab never becomes active without the summary saying so.
 - `newConsoleErrors` lists console errors, and `failedRequests` requests with status 400 or above or no response (`... (no response)`), logged since the action started. The console and network buffers keep a total-appended counter that only increases, so entries are found as new even on a full buffer. Request URLs lose their query string, fragment, and user info, since those may carry tokens.
 - Each list holds at most 5 entries of at most 200 characters; entries left out are counted under `"more": {"newConsoleErrors": <n>, "failedRequests": <m>}`, omitted when nothing was cut.
 - The result's structured content is the summary. Its text is the tool's one-line message, a newline, then the summary JSON, so hosts that pass only `content` still see it. Console messages or requests that arrive after the settle window appear in the next summary.
@@ -748,7 +761,7 @@ playwright-mcp/
 │   └── tools/
 │       ├── session.go        # session_create, session_close, session_list
 │       ├── navigation.go     # navigate, go_back, go_forward, reload
-│       ├── interaction.go    # click, type, fill, select_option, hover, press_key
+│       ├── interaction.go    # click, type, fill, select_option, hover, press_key, wait_for, scroll
 │       ├── inspection.go     # screenshot, extract_text, get_html, evaluate
 │       └── tabs.go           # tab_new, tab_list, tab_switch, tab_close
 ├── config/

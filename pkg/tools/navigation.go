@@ -22,7 +22,8 @@ func NavigateTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Load a URL in the session's active page and return a state summary of the page after it loads, including the HTTP status. "+
 			"Use go_back, go_forward, or reload to move through history instead, or navigate_and_extract_text for a one-off read with no session. "+
-			"Set includeSnapshot to get element refs for the next action without another call."),
+			"Set includeSnapshot to get element refs for the next action without another call."+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -84,7 +85,7 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return noActivePageResult(), nil
 		}
 
-		rec := startAction(sess, page, "navigate", "", args, timeoutConfig, responseConfig)
+		rec := startAction(ctx, sess, page, "navigate", "", args, timeoutConfig, responseConfig)
 
 		// Build Playwright options from optional parameters
 		opts := buildGotoOptions(args)
@@ -117,7 +118,8 @@ func GoBackTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Go back one page in the session's history and return a state summary of the page reached. "+
 			"Use navigate to load a specific URL instead, and go_forward to undo. "+
-			"With no previous page it reports 'No previous page in history' and leaves the page as it is."),
+			"With no previous page it reports 'No previous page in history' and leaves the page as it is."+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -166,7 +168,7 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return noActivePageResult(), nil
 		}
 
-		rec := startAction(sess, page, "go_back", "", args, timeoutConfig, responseConfig)
+		rec := startAction(ctx, sess, page, "go_back", "", args, timeoutConfig, responseConfig)
 
 		// Build Playwright options from optional parameters
 		opts := buildGoBackOptions(args)
@@ -205,7 +207,8 @@ func GoForwardTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Go forward one page in the session's history and return a state summary of the page reached. "+
 			"Use go_back to undo, or navigate to load a specific URL. "+
-			"With no next page it reports 'No forward page in history' and leaves the page as it is."),
+			"With no next page it reports 'No forward page in history' and leaves the page as it is."+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -254,7 +257,7 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 			return noActivePageResult(), nil
 		}
 
-		rec := startAction(sess, page, "go_forward", "", args, timeoutConfig, responseConfig)
+		rec := startAction(ctx, sess, page, "go_forward", "", args, timeoutConfig, responseConfig)
 
 		// Build Playwright options from optional parameters
 		opts := buildGoForwardOptions(args)
@@ -293,7 +296,8 @@ func ReloadTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Reload the session's current page and return a state summary after it loads. "+
 			"Use it to pick up content that changed on the server; use navigate to load a different URL. "+
-			"Unsaved form input on the page is lost."),
+			"Unsaved form input on the page is lost."+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -342,7 +346,7 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return noActivePageResult(), nil
 		}
 
-		rec := startAction(sess, page, "reload", "", args, timeoutConfig, responseConfig)
+		rec := startAction(ctx, sess, page, "reload", "", args, timeoutConfig, responseConfig)
 
 		// Build Playwright reload options from optional parameters
 		opts := buildReloadOptions(args)

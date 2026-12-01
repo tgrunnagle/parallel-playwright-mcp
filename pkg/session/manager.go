@@ -115,6 +115,8 @@ type SessionInfo struct {
 	CreatedAt time.Time
 	// LastAccess is the timestamp of the last activity.
 	LastAccess time.Time
+	// TabCount is the number of tabs the session tracks.
+	TabCount int
 }
 
 // BrowserSessionManager manages browser sessions within MCP connections.
@@ -330,7 +332,7 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 	networkCleanup := SetupNetworkLogging(page, networkLogs)
 
 	now := time.Now()
-	return &BrowserSession{
+	session := &BrowserSession{
 		ID:              sessionID,
 		MCPSessionID:    mcpSessionID,
 		BrowserType:     browserType,
@@ -345,7 +347,9 @@ func (m *manager) newSession(ctx context.Context, mcpSessionID string, opts Sess
 		ExtraHeaders:    opts.ExtraHeaders,
 		networkCleanups: map[string]func(){initialTabID: networkCleanup},
 		temporary:       opts.Temporary,
-	}, nil
+	}
+	session.trackTabs(initialTabID, page)
+	return session, nil
 }
 
 // GetSession retrieves a browser session by ID.
@@ -436,6 +440,7 @@ func (m *manager) ListSessions(mcpSessionID string) []*SessionInfo {
 			Title:       title,
 			CreatedAt:   session.CreatedAt,
 			LastAccess:  session.LastAccessTime(),
+			TabCount:    session.PageCount(),
 		})
 	}
 
@@ -656,7 +661,9 @@ func (m *manager) closeSessionNow(ctx context.Context, session *BrowserSession) 
 	// Clean up network event listeners
 	session.CleanupNetworkListeners()
 
-	// Close all pages in the session
+	// Close all pages in the session. Each close fires the page's close
+	// handler, which changes Pages under the session lock, so iterate a copy
+	// taken under that lock.
 	for _, page := range session.pageSnapshot() {
 		if err := page.Close(); err != nil {
 			// Log but continue - we still want to close the context

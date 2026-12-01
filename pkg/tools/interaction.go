@@ -3,11 +3,15 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -24,7 +28,8 @@ func ClickTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Click an element and return a state summary of the page afterwards: URL, title, whether it navigated, and new console errors and failed requests. "+
 			"Use hover to reveal a menu without activating anything, and select_option for <select> dropdowns. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -74,7 +79,7 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 
 		slog.Debug("clicking element", "tool", "click", "sessionID", sessionID, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "click", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "click", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -107,7 +112,8 @@ func TypeTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Type text into an element one key at a time, firing key and input events for each character, and return a state summary. "+
 			"Use it only when the page needs keystroke events, such as autocomplete or key handlers; fill is faster for ordinary inputs. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -163,7 +169,7 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 
 		slog.Debug("typing into element", "tool", "type", "sessionID", sessionID, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "type", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "type", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -191,7 +197,8 @@ func FillTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Set the value of an input, textarea, or contenteditable element in one step and return a state summary. "+
 			"Prefer it to type for ordinary inputs; use type only when the page reacts to individual keystrokes. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -241,7 +248,7 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 
 		slog.Debug("filling element", "tool", "fill", "sessionID", sessionID, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "fill", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "fill", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -269,7 +276,8 @@ func SelectOptionTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Choose an option in a <select> element by value, label, or index, and return a state summary. "+
 			"Use click instead for custom dropdowns that are not <select> elements. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -328,7 +336,7 @@ func SelectOptionHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 
 		slog.Debug("selecting option", "tool", "select_option", "sessionID", sessionID, "target", label, "selectBy", selectBy)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "select_option", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "select_option", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -379,7 +387,8 @@ func HoverTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Move the mouse over an element, for example to open a menu or show a tooltip, and return a state summary. "+
 			"Use click to activate the element instead. "+
-			targetDescription),
+			targetDescription+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -422,7 +431,7 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 
 		slog.Debug("hovering over element", "tool", "hover", "sessionID", sessionID, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "hover", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "hover", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -450,7 +459,8 @@ func PressKeyTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Press a key such as Enter, Tab, Escape, or ArrowDown, optionally holding modifiers, and return a state summary. "+
 			"Use type to enter text and fill to set a field's value. "+
-			"Focus an element first with at most one of selector or ref; with neither, the key goes to the focused element of the page."),
+			"Focus an element first with at most one of selector or ref; with neither, the key goes to the focused element of the page."+
+			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -513,7 +523,7 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		slog.Debug("pressing key", "tool", "press_key", "sessionID", sessionID, "key", keyWithModifiers, "target", label)
 
-		act, errResult := beginElementAction(mgr, mcpSessionID, sessionID, "press_key", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "press_key", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -547,6 +557,386 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		slog.Debug("key pressed on page", "tool", "press_key", "sessionID", sessionID, "key", keyWithModifiers)
 		return rec.finish(ctx, fmt.Sprintf("Pressed key '%s'", keyWithModifiers)), nil
 	}
+}
+
+// waitForParams names the three condition parameters of wait_for in validation errors.
+const waitForParams = "selector, ref, text"
+
+// waitForStates are the element states wait_for accepts, visible first as the default.
+var waitForStates = []string{"visible", "hidden", "attached", "detached"}
+
+// waitForSelectorStates maps each wait_for state to its Playwright value.
+var waitForSelectorStates = map[string]*playwright.WaitForSelectorState{
+	"visible":  playwright.WaitForSelectorStateVisible,
+	"hidden":   playwright.WaitForSelectorStateHidden,
+	"attached": playwright.WaitForSelectorStateAttached,
+	"detached": playwright.WaitForSelectorStateDetached,
+}
+
+// WaitForTool returns the wait_for MCP tool definition, which waits until an
+// element reaches a state, for pages that fill in content after they load.
+func WaitForTool() mcp.Tool {
+	return mcp.NewTool("wait_for",
+		readOnlyPageHints.option(),
+		timeoutParam(TimeoutElement),
+		mcp.WithDescription("Wait until an element reaches a state, for pages that fill in data after loading, such as quotes, screeners, and feeds. "+
+			"Give exactly one of selector, ref, or text; text matches an element whose text contains it, ignoring case and extra whitespace. "+
+			"When several elements match, visible waits for any of them to be visible and hidden until none is; attached and detached wait for any or none to be in the DOM. "+
+			"Returns how long the wait took and the page URL, not a state summary; running out of time returns [-32003]."),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID"),
+		),
+		mcp.WithString("selector",
+			mcp.Description("Element to wait for. Provide exactly one of selector, ref, or text. "+selectorSyntaxDescription),
+		),
+		mcp.WithString("ref",
+			mcp.Description("Element ref from get_accessibility_tree, such as e3 or f1e2. Use instead of selector or text"),
+		),
+		mcp.WithString("text",
+			mcp.Description("Wait for an element whose text contains this string, ignoring case and collapsing whitespace. Use instead of selector or ref"),
+		),
+		mcp.WithString("state",
+			mcp.Description("State to wait for: visible (default), hidden (hidden or removed), attached (in the DOM), or detached (removed from the DOM)"),
+			mcp.Enum(waitForStates...),
+		),
+	)
+}
+
+// WaitForHandler returns the handler function for wait_for.
+func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "wait_for")
+
+		args := req.GetArguments()
+		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
+		defer cancel()
+
+		mcpSessionID := getMCPSessionID(ctx)
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			slog.Error("missing required sessionId", "tool", "wait_for")
+			return requiredParamResult("sessionId"), nil
+		}
+
+		text, _ := args["text"].(string)
+		selector, _ := args["selector"].(string)
+		ref, _ := args["ref"].(string)
+		given := 0
+		for _, v := range []string{text, selector, ref} {
+			if v != "" {
+				given++
+			}
+		}
+		if given != 1 {
+			slog.Error("wait_for needs exactly one condition", "tool", "wait_for", "sessionID", sessionID, "given", given)
+			return paramErrorResult(waitForParams, "provide exactly one of selector, ref, or text"), nil
+		}
+
+		state := req.GetString("state", "visible")
+		selectorState, ok := waitForSelectorStates[state]
+		if !ok {
+			return paramErrorResult("state", fmt.Sprintf("%q is not one of %s", state, strings.Join(waitForStates, ", "))), nil
+		}
+
+		// A selector or ref goes through the same validation as the
+		// interaction tools; text needs none.
+		var target elementTarget
+		if text == "" {
+			var errResult *mcp.CallToolResult
+			if target, errResult = targetFromArgs(args, false, "wait_for", sessionID); errResult != nil {
+				return errResult, nil
+			}
+		}
+
+		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		if !ok {
+			slog.Error("session not found", "tool", "wait_for", "sessionID", sessionID)
+			return newInteractionSessionNotFoundError(sessionID), nil
+		}
+		page := sess.ActivePage()
+		if page == nil {
+			slog.Error("no active page in session", "tool", "wait_for", "sessionID", sessionID)
+			return noActivePageResult(), nil
+		}
+
+		locator, label, errResult := waitForLocator(page, target, text, state)
+		if errResult != nil {
+			return errResult, nil
+		}
+		condition := fmt.Sprintf("%s to be %s", label, state)
+
+		slog.Debug("waiting for condition", "tool", "wait_for", "sessionID", sessionID, "condition", condition)
+
+		// The error reports the timeout Playwright was given, which an earlier
+		// deadline on the incoming context can make shorter than configured.
+		pwTimeout := PlaywrightTimeoutFromContext(ctx)
+		start := time.Now()
+		err := locator.WaitFor(playwright.LocatorWaitForOptions{
+			State:   selectorState,
+			Timeout: pwTimeout,
+		})
+		if err != nil {
+			timeoutMs := 0
+			if pwTimeout != nil {
+				timeoutMs = int(*pwTimeout)
+			}
+			if ctx.Err() != nil || stderrors.Is(err, playwright.ErrTimeout) {
+				slog.Error("wait_for timed out", "tool", "wait_for", "sessionID", sessionID, "condition", condition, "error", err)
+				return errorResult(errors.WrapTimeoutError("waiting for "+condition, timeoutMs, err)), nil
+			}
+			slog.Error("wait_for failed", "tool", "wait_for", "sessionID", sessionID, "condition", condition, "error", err)
+			return errorResult(errors.WrapInteractionError("wait_for", label, err)), nil
+		}
+
+		elapsed := time.Since(start).Milliseconds()
+		slog.Debug("condition met", "tool", "wait_for", "sessionID", sessionID, "condition", condition, "elapsedMs", elapsed)
+		return mcp.NewToolResultText(fmt.Sprintf("Condition met after %dms: %s is %s\nURL: %s", elapsed, label, state, page.URL())), nil
+	}
+}
+
+// waitForLocator returns the locator wait_for waits on and the label naming
+// the condition. A locator over several matches would fail Playwright's strict
+// mode, so it is narrowed to its first match, after keeping only visible
+// matches for visible and hidden: the first visible match exists while any
+// match is visible, so visible waits for any of them and hidden waits until
+// none is. attached and detached likewise wait for any or no match in the DOM.
+// A ref waiting to appear must still resolve, so a stale one fails at once; a
+// ref waiting to disappear does not, since its element being gone is the
+// condition.
+func waitForLocator(page playwright.Page, target elementTarget, text, state string) (playwright.Locator, string, *mcp.CallToolResult) {
+	var locator playwright.Locator
+	label := target.Label
+	switch {
+	case text != "":
+		locator, label = page.GetByText(text), fmt.Sprintf("text %q", text)
+	case target.Ref != "" && (state == "visible" || state == "attached"):
+		var err error
+		if locator, err = target.locate(page); err != nil {
+			slog.Error("element target did not resolve", "tool", "wait_for", "target", target.Label, "error", err)
+			return nil, "", errorResult(err)
+		}
+	default:
+		locator = page.Locator(target.Selector)
+	}
+	if state == "visible" || state == "hidden" {
+		locator = locator.Filter(playwright.LocatorFilterOptions{Visible: playwright.Bool(true)})
+	}
+	return locator.First(), label, nil
+}
+
+// scrollDirections are the page scrolls scroll accepts, down first as the default.
+var scrollDirections = []string{"down", "up", "bottom", "top"}
+
+// scrollGrowthWait bounds how long scroll waits for the document to grow, so a
+// lazy-loading feed has time to append its next rows.
+const scrollGrowthWait = time.Second
+
+// scrollHeightScript reads the document's scroll height.
+const scrollHeightScript = `() => (document.scrollingElement || document.documentElement).scrollHeight`
+
+// scrollPageScript scrolls the page: to the bottom or top, or one viewport
+// height down or up.
+const scrollPageScript = `(to) => {
+	const height = (document.scrollingElement || document.documentElement).scrollHeight;
+	switch (to) {
+	case 'bottom': window.scrollTo(0, height); break;
+	case 'top': window.scrollTo(0, 0); break;
+	case 'up': window.scrollBy(0, -window.innerHeight); break;
+	default: window.scrollBy(0, window.innerHeight);
+	}
+}`
+
+// scrollSettleScript waits up to wait ms for the scroll height to change from
+// before, then reads the scroll position.
+const scrollSettleScript = `async ({before, wait}) => {
+	const doc = () => document.scrollingElement || document.documentElement;
+	const end = Date.now() + wait;
+	while (doc().scrollHeight === before && Date.now() < end) {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+	const scrollHeight = doc().scrollHeight;
+	const scrollY = Math.round(window.scrollY);
+	const viewportHeight = window.innerHeight;
+	return {
+		scrollY,
+		scrollHeight,
+		viewportHeight,
+		atBottom: scrollY + viewportHeight >= scrollHeight - 1,
+		heightGrew: scrollHeight > before,
+	};
+}`
+
+// scrollResult is scroll's result: the scroll position after the scroll and
+// any growth it triggered.
+type scrollResult struct {
+	// ScrollY is the page's vertical scroll offset in CSS pixels.
+	ScrollY int `json:"scrollY"`
+	// ScrollHeight is the document's scroll height in CSS pixels.
+	ScrollHeight int `json:"scrollHeight"`
+	// ViewportHeight is the viewport's height in CSS pixels.
+	ViewportHeight int `json:"viewportHeight"`
+	// AtBottom reports whether the viewport reaches the end of the document.
+	AtBottom bool `json:"atBottom"`
+	// HeightGrew reports whether the scroll height increased, as when a feed
+	// loads more rows.
+	HeightGrew bool `json:"heightGrew"`
+}
+
+// ScrollTool returns the scroll MCP tool definition, which moves the page, or
+// brings an element into view, so lazy content loads.
+func ScrollTool() mcp.Tool {
+	return mcp.NewTool("scroll",
+		pageChangeHints.option(),
+		timeoutParam(TimeoutElement),
+		mcp.WithDescription("Scroll the page, or scroll an element into view, so content that loads on scroll appears. "+
+			"Give a selector or ref to bring that element into view, or to: down or up (one viewport height), bottom, or top; with neither, it scrolls down. "+
+			"It then waits up to 1 second for the page to grow and returns JSON with scrollY, scrollHeight, viewportHeight, atBottom, and heightGrew, not a state summary. "+
+			"Repeat to: bottom until heightGrew is false to load a whole feed."),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID"),
+		),
+		mcp.WithString("selector",
+			mcp.Description("Element to scroll into view. Give at most one of selector or ref, and not with to. "+selectorSyntaxDescription),
+		),
+		mcp.WithString("ref",
+			mcp.Description("Element ref from get_accessibility_tree to scroll into view, such as e3 or f1e2. Use instead of selector"),
+		),
+		mcp.WithString("to",
+			mcp.Description("Where to scroll the page when no element is given: down (default) or up by one viewport height, bottom, or top"),
+			mcp.Enum(scrollDirections...),
+		),
+	)
+}
+
+// ScrollHandler returns the handler function for scroll.
+func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "scroll")
+
+		args := req.GetArguments()
+		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
+		defer cancel()
+
+		mcpSessionID := getMCPSessionID(ctx)
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			slog.Error("missing required sessionId", "tool", "scroll")
+			return requiredParamResult("sessionId"), nil
+		}
+
+		target, errResult := targetFromArgs(args, true, "scroll", sessionID)
+		if errResult != nil {
+			return errResult, nil
+		}
+		to := req.GetString("to", "")
+		if !target.isZero() && to != "" {
+			return paramErrorResult("to", "give either selector or ref, or to, not both"), nil
+		}
+		if target.isZero() {
+			if to == "" {
+				to = "down"
+			}
+			if !slices.Contains(scrollDirections, to) {
+				return paramErrorResult("to", fmt.Sprintf("%q is not one of %s", to, strings.Join(scrollDirections, ", "))), nil
+			}
+		}
+		label := target.Label
+		if target.isZero() {
+			label = "to=" + to
+		}
+
+		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		if !ok {
+			slog.Error("session not found", "tool", "scroll", "sessionID", sessionID)
+			return newInteractionSessionNotFoundError(sessionID), nil
+		}
+		page := sess.ActivePage()
+		if page == nil {
+			slog.Error("no active page in session", "tool", "scroll", "sessionID", sessionID)
+			return noActivePageResult(), nil
+		}
+
+		before, err := page.Evaluate(scrollHeightScript)
+		if err != nil {
+			return scrollError(ctx, sessionID, label, "read height", err, nil), nil
+		}
+		if target.isZero() {
+			if _, err := page.Evaluate(scrollPageScript, to); err != nil {
+				return scrollError(ctx, sessionID, label, "scroll page", err, nil), nil
+			}
+		} else if errResult := scrollToElement(ctx, page, target, sessionID); errResult != nil {
+			return errResult, nil
+		}
+
+		result, errResult := readScrollResult(ctx, page, before, sessionID, label)
+		if errResult != nil {
+			return errResult, nil
+		}
+		data, err := json.Marshal(result)
+		if err != nil {
+			slog.Error("failed to serialize scroll result", "tool", "scroll", "sessionID", sessionID, "error", err)
+			return internalErrorResult("failed to serialize scroll result: %v", err), nil
+		}
+		slog.Debug("scrolled", "tool", "scroll", "sessionID", sessionID, "target", label, "scrollY", result.ScrollY, "heightGrew", result.HeightGrew)
+		return mcp.NewToolResultStructured(result, string(data)), nil
+	}
+}
+
+// scrollToElement brings target into view.
+func scrollToElement(ctx context.Context, page playwright.Page, target elementTarget, sessionID string) *mcp.CallToolResult {
+	locator, err := target.locate(page)
+	if err != nil {
+		slog.Error("element target did not resolve", "tool", "scroll", "sessionID", sessionID, "target", target.Label, "error", err)
+		return errorResult(err)
+	}
+	opts := playwright.LocatorScrollIntoViewIfNeededOptions{Timeout: PlaywrightTimeoutFromContext(ctx)}
+	if err := locator.ScrollIntoViewIfNeeded(opts); err != nil {
+		return scrollError(ctx, sessionID, target.Label, "scroll into view", err, locator)
+	}
+	return nil
+}
+
+// readScrollResult waits up to scrollGrowthWait, cut short by the call's
+// deadline, for the scroll height to change from before, and reads the scroll
+// position.
+func readScrollResult(ctx context.Context, page playwright.Page, before any, sessionID, label string) (scrollResult, *mcp.CallToolResult) {
+	var result scrollResult
+	wait := scrollGrowthWait
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = max(0, min(wait, time.Until(deadline)-100*time.Millisecond))
+	}
+	raw, err := page.Evaluate(scrollSettleScript, map[string]any{"before": before, "wait": wait.Milliseconds()})
+	if err != nil {
+		return result, scrollError(ctx, sessionID, label, "read position", err, nil)
+	}
+	data, err := json.Marshal(raw)
+	if err == nil {
+		err = json.Unmarshal(data, &result)
+	}
+	if err != nil {
+		slog.Error("failed to read scroll position", "tool", "scroll", "sessionID", sessionID, "result", raw, "error", err)
+		return result, internalErrorResult("failed to read scroll position: %v", err)
+	}
+	return result, nil
+}
+
+// scrollError reports a failed scroll step as a timeout when the call ran out
+// of time. Otherwise a failure on an element goes through
+// handleInteractionError, and a failed page script is an interaction error.
+func scrollError(ctx context.Context, sessionID, label, step string, err error, locator playwright.Locator) *mcp.CallToolResult {
+	if ctxErr := HandleContextError(ctx, "scroll "+label); ctxErr != nil {
+		slog.Error("scroll context error", "tool", "scroll", "sessionID", sessionID, "target", label, "step", step, "error", ctxErr)
+		return errorResult(ctxErr)
+	}
+	if locator != nil {
+		return handleInteractionError(err, "scroll", label, locator)
+	}
+	slog.Error("scroll failed", "tool", "scroll", "sessionID", sessionID, "target", label, "step", step, "error", err)
+	return errorResult(errors.WrapInteractionError("scroll", label, err))
 }
 
 // buildClickOptions constructs Playwright LocatorClickOptions from tool arguments.
