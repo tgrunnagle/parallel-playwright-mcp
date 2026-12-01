@@ -1180,7 +1180,25 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
-	for _, origin := range []string{"app.example", "ftp://app.example", "https://app.example/", "https://app.example/path", "https://", "*"} {
+	t.Run("non-canonical allowed origin names the form to use", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Server.AllowedOrigins = []string{"https://App.Example:443"}
+		errs := cfg.Validate()
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), `"https://app.example"`) {
+			t.Errorf("Validate() = %v, want one error naming \"https://app.example\"", errs)
+		}
+	})
+
+	t.Run("canonical allowed origins are valid", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Server.AllowedOrigins = []string{"https://app.example", "http://localhost:6274", "https://app.example:8443", "http://[::1]:3000"}
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("Validate() = %v, want none", errs)
+		}
+	})
+
+	for _, origin := range []string{"app.example", "ftp://app.example", "https://app.example/", "https://app.example/path", "https://", "*",
+		"https://App.Example", "HTTPS://app.example", "https://app.example:443", "http://localhost:80"} {
 		t.Run("invalid allowed origin "+origin, func(t *testing.T) {
 			cfg := LoadWithDefaults()
 			cfg.Server.AllowedOrigins = []string{origin}

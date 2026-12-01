@@ -561,12 +561,22 @@ func (c *Config) Validate() []error {
 }
 
 // validateOrigin checks that origin is a browser origin, scheme://host[:port]
-// with an http or https scheme and nothing after the host and port.
+// with an http or https scheme and nothing after the host and port, written
+// the way a browser sends it in the Origin header: lowercase, with no default
+// port. CORS compares origins as exact strings, so any other spelling would
+// never match and every request from that origin would get 403.
 func validateOrigin(origin string) error {
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
 		u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("invalid allowed origin %q: must be scheme://host[:port] with an http or https scheme and no path", origin)
+	}
+	host := strings.ToLower(u.Host)
+	if (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
+		host = strings.TrimSuffix(host, ":"+u.Port())
+	}
+	if canonical := u.Scheme + "://" + host; origin != canonical {
+		return fmt.Errorf("invalid allowed origin %q: write it as a browser sends it, %q (lowercase, no default port)", origin, canonical)
 	}
 	return nil
 }

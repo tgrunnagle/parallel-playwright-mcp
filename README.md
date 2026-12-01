@@ -249,7 +249,7 @@ Browser sessions work the same for both, since a session's ID is its only handle
 
 ### Browser origins
 
-A browser page can only call the server from an allowed origin. `server.allowedOrigins` lists exact origins (`scheme://host[:port]`); empty, the default, allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on any port, which covers MCP Inspector. A request whose `Origin` header is outside the list gets no CORS headers, and a request to `/mcp` with that `Origin` gets 403, so a page you visit cannot drive your sessions. Clients that send no `Origin`, which is every non-browser client, are unaffected.
+A browser page can only call the server from an allowed origin. `server.allowedOrigins` lists exact origins (`scheme://host[:port]`, written as a browser sends them: lowercase, with no default port; the server refuses to start on any other spelling); empty, the default, allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on any port, which covers MCP Inspector. A request whose `Origin` header is outside the list gets no CORS headers, and a request to `/mcp` with that `Origin` gets 403, so a page you visit cannot drive your sessions. Clients that send no `Origin`, which is every non-browser client, are unaffected.
 
 ```yaml
 server:
