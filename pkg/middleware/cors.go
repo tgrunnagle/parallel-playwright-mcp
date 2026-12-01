@@ -26,15 +26,16 @@ var loopbackHosts = []string{"localhost", "127.0.0.1", "::1"}
 //   - a request whose Origin is outside the allowlist gets no
 //     Access-Control-Allow-* headers, and a request to /mcp with that Origin
 //     gets 403;
-//   - a request with no Origin header, which is a non-browser client, is
-//     served as before.
+//   - a request with no Origin header comes from a non-browser client and is
+//     not subject to the allowlist.
 func CORS(allowedOrigins []string, next http.Handler) http.Handler {
 	allowed := slices.Clone(allowedOrigins)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		switch {
 		case origin == "":
-			// A non-browser client: served as before the allowlist existed.
+			// A non-browser client sends no Origin and is not subject to the
+			// allowlist.
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		case originAllowed(origin, allowed):
 			// When credentials are allowed, the CORS spec requires a specific

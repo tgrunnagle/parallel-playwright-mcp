@@ -80,7 +80,10 @@ func TestCORS(t *testing.T) {
 		for _, origin := range []string{
 			"http://localhost",
 			"http://localhost:6274",
+			"http://localhost/",
+			"http://127.0.0.1",
 			"http://127.0.0.1:3000",
+			"http://[::1]",
 			"http://[::1]:8080",
 		} {
 			rec, reached := serve(t, nil, http.MethodPost, "/mcp", origin)
@@ -98,6 +101,10 @@ func TestCORS(t *testing.T) {
 			"http://localhost.evil.example",
 			"http://127.0.0.2",
 			"null",
+			"http://localhost/evil",
+			"http://user@localhost",
+			"http://localhost?x=1",
+			"http://localhost#frag",
 		} {
 			rec, reached := serve(t, nil, http.MethodPost, "/mcp", origin)
 			assertRefused(t, rec, reached)
@@ -142,6 +149,15 @@ func TestCORS(t *testing.T) {
 		assertRefused(t, rec, reached)
 
 		rec, reached = serve(t, allowed, http.MethodPost, "/mcp", "https://app.example:8443")
+		assertRefused(t, rec, reached)
+
+		rec, reached = serve(t, allowed, http.MethodOptions, "/mcp", "https://app.example")
+		if rec.Code != http.StatusNoContent || reached {
+			t.Errorf("allowed preflight: status = %d, reached = %v; want 204 without the handler", rec.Code, reached)
+		}
+		assertAllowed(t, rec, "https://app.example")
+
+		rec, reached = serve(t, allowed, http.MethodOptions, "/mcp", "http://localhost:6274")
 		assertRefused(t, rec, reached)
 	})
 }

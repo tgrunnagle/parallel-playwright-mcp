@@ -1189,16 +1189,37 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("uncompressed IPv6 allowed origin names the compressed form", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Server.AllowedOrigins = []string{"http://[0:0:0:0:0:0:0:1]:3000"}
+		errs := cfg.Validate()
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), `"http://[::1]:3000"`) {
+			t.Errorf("Validate() = %v, want one error naming \"http://[::1]:3000\"", errs)
+		}
+	})
+
+	t.Run("leading-zero port names the plain form", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Server.AllowedOrigins = []string{"http://localhost:06274"}
+		errs := cfg.Validate()
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), `"http://localhost:6274"`) {
+			t.Errorf("Validate() = %v, want one error naming \"http://localhost:6274\"", errs)
+		}
+	})
+
 	t.Run("canonical allowed origins are valid", func(t *testing.T) {
 		cfg := LoadWithDefaults()
-		cfg.Server.AllowedOrigins = []string{"https://app.example", "http://localhost:6274", "https://app.example:8443", "http://[::1]:3000"}
+		cfg.Server.AllowedOrigins = []string{"https://app.example", "http://localhost:6274", "https://app.example:8443", "http://[::1]:3000",
+			"http://[::1]", "https://xn--bcher-kva.example", "http://localhost:65535"}
 		if errs := cfg.Validate(); len(errs) != 0 {
 			t.Errorf("Validate() = %v, want none", errs)
 		}
 	})
 
 	for _, origin := range []string{"app.example", "ftp://app.example", "https://app.example/", "https://app.example/path", "https://", "*",
-		"https://App.Example", "HTTPS://app.example", "https://app.example:443", "http://localhost:80"} {
+		"https://App.Example", "HTTPS://app.example", "https://app.example:443", "http://localhost:80",
+		"http://localhost:", "http://localhost:0080", "http://localhost:0", "http://localhost:99999", "https://bücher.example",
+		"http://[0:0:0:0:0:0:0:1]", "http://[0:0:0:0:0:0:0:1]:3000", "http://[::FFFF:7f00:1]", "http://[not-an-ip]"} {
 		t.Run("invalid allowed origin "+origin, func(t *testing.T) {
 			cfg := LoadWithDefaults()
 			cfg.Server.AllowedOrigins = []string{origin}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -562,19 +563,44 @@ func (c *Config) Validate() []error {
 
 // validateOrigin checks that origin is a browser origin, scheme://host[:port]
 // with an http or https scheme and nothing after the host and port, written
-// the way a browser sends it in the Origin header: lowercase, with no default
-// port. CORS compares origins as exact strings, so any other spelling would
-// never match and every request from that origin would get 403.
+// the way a browser sends it in the Origin header: lowercase, an ASCII host
+// (punycode for an international name), an IPv6 address in its compressed
+// form, and a port in 1-65535 with no leading zeros and no default port. CORS
+// compares origins as exact strings, so any other spelling would never match
+// and every request from that origin would get 403.
 func validateOrigin(origin string) error {
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
 		u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("invalid allowed origin %q: must be scheme://host[:port] with an http or https scheme and no path", origin)
 	}
-	host := strings.ToLower(u.Host)
-	if (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
-		host = strings.TrimSuffix(host, ":"+u.Port())
+
+	host := u.Hostname()
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return fmt.Errorf("invalid allowed origin %q: write an international host name in its punycode (xn--) form, as a browser sends it", origin)
+		}
 	}
+	host = strings.ToLower(host)
+	if strings.HasPrefix(u.Host, "[") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil {
+			return fmt.Errorf("invalid allowed origin %q: %q is not an IP address", origin, host)
+		}
+		host = "[" + addr.String() + "]"
+	}
+
+	// A colon after the host (past any closing bracket) introduces a port.
+	if strings.LastIndex(u.Host, ":") > strings.LastIndex(u.Host, "]") {
+		port, err := strconv.Atoi(u.Port())
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid allowed origin %q: the port must be a number from 1 to 65535", origin)
+		}
+		if !(u.Scheme == "http" && port == 80) && !(u.Scheme == "https" && port == 443) {
+			host += ":" + strconv.Itoa(port)
+		}
+	}
+
 	if canonical := u.Scheme + "://" + host; origin != canonical {
 		return fmt.Errorf("invalid allowed origin %q: write it as a browser sends it, %q (lowercase, no default port)", origin, canonical)
 	}
