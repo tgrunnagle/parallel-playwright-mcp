@@ -59,8 +59,9 @@ func CORS(allowedOrigins []string, next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Headers",
 			"Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name")
 
-		// Expose the MCP session header so legacy clients can read it
-		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+		// Expose the MCP session header so legacy clients can read it, and the
+		// auth challenge so browser clients can find the resource metadata.
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
 
 		// Cache preflight requests for 1 hour
 		w.Header().Set("Access-Control-Max-Age", "3600")
