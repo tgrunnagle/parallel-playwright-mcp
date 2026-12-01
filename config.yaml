@@ -70,6 +70,19 @@ retry:
 tools:
   maxResponseChars: 40000  # Response budget: max characters a content tool returns per call (default: 40000)
 
+# Authentication (off by default). When enabled, every request to /mcp must
+# carry "Authorization: Bearer <jwt>" from one of the issuers, issued for one of
+# its audiences. Clients bring their own token. The RFC 9728 metadata is served
+# at /.well-known/oauth-protected-resource plus the resource's path. No
+# environment variable overrides; mount a config file with MCP_CONFIG_PATH.
+# auth:
+#   enabled: true
+#   resource: "https://mcp.example.com/mcp"   # Canonical URL of /mcp; https unless loopback
+#   issuers:                                  # At least one
+#     - issuer: "https://idp.example.com/realms/agents"   # Must equal the token's iss exactly
+#       audiences: ["https://mcp.example.com/mcp"]        # Optional; defaults to [resource]
+#       jwksURI: ""                                       # Optional; skips discovery
+
 # Configuration Notes:
 #
 # Environment Variable Overrides:

@@ -37,6 +37,7 @@ type MCPClient struct {
 	httpClient *http.Client
 	sessionID  string // MCP session ID from Mcp-Session-Id header (legacy only)
 	modern     bool
+	token      string // bearer token sent on every request, if set
 	requestID  atomic.Int64
 	// sawSessionHeader records that a response carried Mcp-Session-Id.
 	sawSessionHeader atomic.Bool
@@ -64,6 +65,14 @@ func WithTimeout(timeout time.Duration) MCPClientOption {
 func WithModernProtocol() MCPClientOption {
 	return func(c *MCPClient) {
 		c.modern = true
+	}
+}
+
+// WithBearerToken makes the client send "Authorization: Bearer <token>" on
+// every request, in legacy and modern modes.
+func WithBearerToken(token string) MCPClientOption {
+	return func(c *MCPClient) {
+		c.token = token
 	}
 }
 
@@ -286,6 +295,7 @@ func (c *MCPClient) Close(ctx context.Context) error {
 	}
 
 	req.Header.Set("Mcp-Session-Id", c.sessionID)
+	c.setAuthorization(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -346,6 +356,7 @@ func (c *MCPClient) sendRequest(ctx context.Context, method string, params any) 
 	} else if c.sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", c.sessionID)
 	}
+	c.setAuthorization(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -373,6 +384,13 @@ func (c *MCPClient) sendRequest(ctx context.Context, method string, params any) 
 	}
 
 	return &rpcResp, nil
+}
+
+// setAuthorization adds the bearer token, if the client has one.
+func (c *MCPClient) setAuthorization(req *http.Request) {
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 }
 
 // modernParams returns params as a JSON object with the modern _meta added:

@@ -25,6 +25,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | [pkg/browser/](pkg/browser/) | Browser pool management (`pool.go`) |
 | [pkg/session/](pkg/session/) | Session lifecycle management (`manager.go`, `session.go`) |
 | [pkg/tools/](pkg/tools/) | MCP tool implementations |
+| [pkg/auth/](pkg/auth/) | Bearer JWT verification with lazy issuer discovery (`verifier.go`, `discovery.go`), the request `Principal` (`principal.go`), and `authtest`, an in-process OIDC issuer for tests |
 
 ### MCP Tools (in `pkg/tools/`)
 
@@ -44,7 +45,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | Package | Purpose |
 |---------|---------|
 | [pkg/shutdown/](pkg/shutdown/) | Graceful shutdown coordination, request draining, idle session sweeper (`sweeper.go`) |
-| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist (`cors.go`) |
+| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist (`cors.go`), bearer-token auth on `/mcp` when `auth.enabled` (`auth.go`) |
 | [pkg/errors/](pkg/errors/) | Standardized MCP error formatting |
 
 ## Validation Commands

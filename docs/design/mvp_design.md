@@ -94,7 +94,9 @@ MCP 2026-07-28 has no protocol-level session ([changelog](https://modelcontextpr
 | **Session handle** | `sessionId` tool param: `sess-` and a random UUID | One isolated browser context | Created by `session_create`; ends on `session_close`, at `idleTimeout`, or at shutdown |
 | **MCP session** (legacy clients only) | `Mcp-Session-Id` header | The legacy transport connection | Managed by mcp-go; owns no browser sessions and its end (`DELETE /mcp`) closes none |
 
-**Ownership.** With auth off, ownership is deliberately unenforced: any request that presents a handle can use or close that session, whichever client created it and whichever protocol era it speaks. A UUIDv4 handle is not guessable, `session_list` is not served, and logs carry only a handle's first 8 characters after `sess-`, so no path enumerates handles. With auth on (a separate plan), a session is owned by the principal that created it, identified by (`iss`, `sub`), and only that principal can use, close, or list it.
+**Ownership.** Ownership is deliberately unenforced: any request that presents a handle can use or close that session, whichever client created it and whichever protocol era it speaks. A UUIDv4 handle is not guessable, `session_list` is not served, and logs carry only a handle's first 8 characters after `sess-`, so no path enumerates handles. With auth on (§ 7), every request to `/mcp` must carry a token, but auth decides only who may call the server; ownership by principal is the follow-up (#154), after which a session is owned by the principal that created it and only that principal can use, close, or list it.
+
+**Principal.** The verified caller of an authenticated request: the pair (`iss`, `sub`) from its bearer token. The same `sub` from two issuers is two principals. The auth middleware puts it in the request context (`auth.PrincipalFromContext`), which mcp-go passes to every tool handler.
 
 **Example: two clients, one of each era, driving three parallel browser sessions:**
 ```
@@ -112,6 +114,17 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
 │                         MCP Clients                             │
 └─────────────────────────┬───────────────────────────────────────┘
                           │ HTTP (streamable-http)
+                          ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                    HTTP Middleware (outermost first)            │
+│  CORS (origin allowlist; answers OPTIONS preflight)             │
+│  → panic recovery → request tracking → mux                      │
+│      /health                          (never authenticated)     │
+│      /.well-known/oauth-protected-resource[/<resource path>]    │
+│                       (auth on only; RFC 9728, unauthenticated) │
+│      /mcp → Auth (auth on only: bearer JWT → principal, or 401) │
+└─────────────────────────┬───────────────────────────────────────┘
+                          │
                           ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                    HTTP Transport Layer                         │
@@ -722,6 +735,14 @@ logging:
 
 tools:
   maxResponseChars: 40000  # Response budget for content tools, in characters
+
+auth:
+  enabled: false          # Off by default: every request is served as without auth
+  resource: "https://mcp.example.com/mcp"   # Required when enabled
+  issuers:                # At least one when enabled
+    - issuer: "https://idp.example.com/realms/agents"
+      audiences: ["https://mcp.example.com/mcp"]  # Optional; defaults to [resource]
+      jwksURI: ""                                 # Optional; skips discovery
 ```
 
 Session limits and lifecycle:
@@ -735,6 +756,17 @@ Origins and logs:
 
 - `server.allowedOrigins` lists the exact browser origins (`scheme://host[:port]`) that may call the server. Empty, the default, allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on any port, which covers MCP Inspector. A request whose `Origin` is outside the list gets no `Access-Control-Allow-*` headers, and a request to `/mcp` with that `Origin` gets 403, so a page in a browser on the host cannot drive sessions. A request with no `Origin`, a non-browser client, is unaffected. Preflights allow `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and, for legacy clients, `Mcp-Session-Id`.
 - At every log level a session handle is logged only as `sess-` and its next 8 characters. Errors returned to the caller keep the full handle, since only the caller sees them.
+
+Authentication (`auth`):
+
+- `enabled` (default `false`). Off, nothing below applies and no metadata is served.
+- `resource` (no default; required when enabled): the canonical URL of this server's MCP endpoint (RFC 8707, RFC 9728). It must be absolute, with no query or fragment, and `https` unless its host is loopback. It is the default audience, and it names the protected resource metadata URL: its scheme and host plus `/.well-known/oauth-protected-resource` and its path (`/.well-known/oauth-protected-resource/mcp` for `.../mcp`; the bare path when it has none). The URL never comes from a request's `Host`.
+- `issuers` (no default; at least one when enabled, no duplicates): each `issuer` must equal a token's `iss` exactly and be `https` unless loopback. `audiences` (default `[resource]`) are the `aud` values accepted from it; a token must carry one. `jwksURI` (default empty), when set (`https` unless loopback), is used for its keys instead of discovery.
+- With auth on, every request to `/mcp`, of every method and protocol era, must carry `Authorization: Bearer <jwt>` (scheme matched case-insensitively). `Mcp-Session-Id` is never read for auth. The token's signature, `iss`, `aud`, `exp` (required) and `nbf` (60 seconds of leeway), and a non-empty `sub` are checked; RS, PS, and ES 256/384/512 and EdDSA are accepted, `none` and HMAC are not. There are no scope or subject checks.
+- A request with no token gets `401` with `WWW-Authenticate: Bearer resource_metadata="<metadata URL>"`; a rejected token gets the same plus `error="invalid_token"`. A token for an issuer whose keys cannot be obtained, with none cached, gets `503`. `WWW-Authenticate` is in `Access-Control-Expose-Headers`.
+- Keys are found lazily: on the first token naming an issuer, `jwks_uri` is read from `<issuer>/.well-known/openid-configuration`, then from RFC 8414 metadata (`/.well-known/oauth-authorization-server` inserted before the issuer's path). A document whose `issuer` differs from the configured one, even by a trailing slash, is not used. Startup never contacts an issuer, and a failed discovery or key fetch is retried at most once per 30 seconds per issuer. Keys are refreshed every hour, and a token with an unknown `kid` triggers a refresh at most once per 30 seconds per issuer, without waiting.
+- No part of a token is logged. A rejected token logs one `debug` line with the reason and claimed `iss`; a failed discovery or key fetch logs one `warn` line.
+- The `auth` section has no environment variable overrides; mount a config file with `MCP_CONFIG_PATH`.
 
 ### 7.1 Environment Variable Overrides
 
@@ -844,6 +876,8 @@ playwright-mcp/
 | `github.com/mark3labs/mcp-go` | MCP protocol implementation (JSON-RPC, transport, tools) |
 | `github.com/mxschmitt/playwright-go` | Browser automation |
 | `github.com/google/uuid` | Session ID generation |
+| `github.com/golang-jwt/jwt/v5` | Bearer JWT parsing and claim checks (algorithm list, leeway, `iss`, `aud`, `exp`, `nbf`) |
+| `github.com/MicahParks/keyfunc/v3` (with `github.com/MicahParks/jwkset`) | Issuer JWK set caching and timed refresh |
 | pdf.js (legacy build, vendored in `pkg/tools/assets/pdfjs/`) | PDF text extraction for `fetch`, run in a browser page |
 
 ---
