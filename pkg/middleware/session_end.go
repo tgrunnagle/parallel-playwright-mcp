@@ -24,10 +24,10 @@ type MCPSessionCloser interface {
 // owned by the empty ID.
 //
 // The MCP handler answers an accepted legacy DELETE with 200, whatever the ID,
-// so the status does not prove the ID was real. It refuses a modern-version
-// DELETE, an unsupported version, or a foreign Host with a 4xx, which closes
-// nothing. What protects a session is that its ID is an
-// unguessable UUID known only to its client.
+// so the status does not prove the ID was real. It answers a modern-version
+// DELETE, an unsupported version, or (on a loopback connection) a foreign Host
+// with a 4xx, which closes nothing. What protects a session is that its ID is
+// an unguessable UUID known only to its client.
 //
 // Closing errors are logged and never change the response.
 func SessionEnd(closer MCPSessionCloser, next http.Handler) http.Handler {
