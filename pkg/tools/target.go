@@ -134,7 +134,7 @@ func firstMatch(page playwright.Page, selector string, timeout *float64) (playwr
 func targetFromArgs(args map[string]any, optional bool, tool, sessionID string) (elementTarget, *mcp.CallToolResult) {
 	target, err := resolveTarget(args, optional)
 	if err != nil {
-		slog.Error("invalid element target", "tool", tool, "sessionID", sessionID, "error", err)
+		slog.Error("invalid element target", "tool", tool, "sessionID", session.LogID(sessionID), "error", err)
 		return elementTarget{}, errorResult(err)
 	}
 	return target, nil
@@ -153,17 +153,17 @@ type elementAction struct {
 // beginElementAction looks up the session's active page, starts recording the
 // action, and locates target unless it is the zero target. When a step fails it
 // returns a logged error result instead.
-func beginElementAction(ctx context.Context, mgr session.BrowserSessionManager, mcpSessionID, sessionID, tool string, target elementTarget,
+func beginElementAction(ctx context.Context, mgr session.BrowserSessionManager, sessionID, tool string, target elementTarget,
 	args map[string]any, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) (*elementAction, *mcp.CallToolResult) {
-	sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+	sess, ok := mgr.GetSession(sessionID)
 	if !ok {
-		slog.Error("session not found", "tool", tool, "sessionID", sessionID)
+		slog.Error("session not found", "tool", tool, "sessionID", session.LogID(sessionID))
 		return nil, newInteractionSessionNotFoundError(sessionID)
 	}
 
 	page := sess.ActivePage()
 	if page == nil {
-		slog.Error("no active page in session", "tool", tool, "sessionID", sessionID)
+		slog.Error("no active page in session", "tool", tool, "sessionID", session.LogID(sessionID))
 		return nil, noActivePageResult()
 	}
 
@@ -173,7 +173,7 @@ func beginElementAction(ctx context.Context, mgr session.BrowserSessionManager, 
 	}
 	locator, err := target.locate(page)
 	if err != nil {
-		slog.Error("element target did not resolve", "tool", tool, "sessionID", sessionID, "target", target.Label, "error", err)
+		slog.Error("element target did not resolve", "tool", tool, "sessionID", session.LogID(sessionID), "target", target.Label, "error", err)
 		return nil, errorResult(err)
 	}
 	act.locator = locator

@@ -56,14 +56,14 @@ func TestCreateSessionIntegration(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("creates usable browser context", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
+		defer mgr.CloseSession(ctx, session.ID)
 
 		if session.Context == nil {
 			t.Fatal("session.Context should not be nil")
@@ -71,14 +71,14 @@ func TestCreateSessionIntegration(t *testing.T) {
 	})
 
 	t.Run("initial page can navigate to URL", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
+		defer mgr.CloseSession(ctx, session.ID)
 
 		page := session.ActivePage()
 		if page == nil {
@@ -97,22 +97,22 @@ func TestCreateSessionIntegration(t *testing.T) {
 	})
 
 	t.Run("multiple sessions are independent", func(t *testing.T) {
-		session1, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session1, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session1.ID)
+		defer mgr.CloseSession(ctx, session1.ID)
 
-		session2, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session2, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session2.ID)
+		defer mgr.CloseSession(ctx, session2.ID)
 
 		// Navigate each to different pages
 		page1 := session1.ActivePage()
@@ -135,14 +135,14 @@ func TestCreateSessionIntegration(t *testing.T) {
 	})
 
 	t.Run("sessions with different browser types work", func(t *testing.T) {
-		sessionChromium, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		sessionChromium, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession Chromium failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", sessionChromium.ID)
+		defer mgr.CloseSession(ctx, sessionChromium.ID)
 
 		if sessionChromium.BrowserType != browser.BrowserChromium {
 			t.Errorf("expected Chromium, got %s", sessionChromium.BrowserType)
@@ -153,7 +153,7 @@ func TestCreateSessionIntegration(t *testing.T) {
 	})
 
 	t.Run("session options are applied", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 			Viewport:    &browser.Viewport{Width: 800, Height: 600},
 			UserAgent:   "TestAgent/1.0",
@@ -164,7 +164,7 @@ func TestCreateSessionIntegration(t *testing.T) {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
+		defer mgr.CloseSession(ctx, session.ID)
 
 		// Context should be created (viewport, etc. are applied internally by Playwright)
 		if session.Context == nil {
@@ -181,16 +181,16 @@ func TestGetSessionIntegration(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("returned session is usable", func(t *testing.T) {
-		created, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		created, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", created.ID)
+		defer mgr.CloseSession(ctx, created.ID)
 
-		retrieved, ok := mgr.GetSession("mcp-1", created.ID)
+		retrieved, ok := mgr.GetSession(created.ID)
 		if !ok || retrieved == nil {
 			t.Fatal("GetSession should return session")
 		}
@@ -211,7 +211,7 @@ func TestCloseSessionIntegration(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("closes browser context properly", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
@@ -221,7 +221,7 @@ func TestCloseSessionIntegration(t *testing.T) {
 
 		browserCtx := session.Context
 
-		err = mgr.CloseSession(ctx, "mcp-1", session.ID)
+		err = mgr.CloseSession(ctx, session.ID)
 		if err != nil {
 			t.Fatalf("CloseSession failed: %v", err)
 		}
@@ -234,15 +234,15 @@ func TestCloseSessionIntegration(t *testing.T) {
 	})
 }
 
-func TestCloseAllForMCPIntegration(t *testing.T) {
+func TestCloseAllIntegration(t *testing.T) {
 	pool := setupPool(t)
 	defer pool.Stop(context.Background())
 
 	mgr := NewManager(pool)
 	ctx := context.Background()
 
-	t.Run("closes all browser contexts for MCP connection", func(t *testing.T) {
-		session1, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+	t.Run("closes all browser contexts", func(t *testing.T) {
+		session1, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
@@ -250,7 +250,7 @@ func TestCloseAllForMCPIntegration(t *testing.T) {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
 
-		session2, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session2, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
@@ -260,9 +260,9 @@ func TestCloseAllForMCPIntegration(t *testing.T) {
 		ctx1 := session1.Context
 		ctx2 := session2.Context
 
-		err = mgr.CloseAllForMCP(ctx, "mcp-1")
+		err = mgr.CloseAll(ctx)
 		if err != nil {
-			t.Fatalf("CloseAllForMCP failed: %v", err)
+			t.Fatalf("CloseAll failed: %v", err)
 		}
 
 		// Both contexts should be closed
@@ -271,41 +271,6 @@ func TestCloseAllForMCPIntegration(t *testing.T) {
 
 		if err1 == nil || err2 == nil {
 			t.Error("expected errors when using closed contexts")
-		}
-	})
-}
-
-func TestListSessionsIntegration(t *testing.T) {
-	pool := setupPool(t)
-	defer pool.Stop(context.Background())
-
-	mgr := NewManager(pool)
-	ctx := context.Background()
-
-	t.Run("returns URL and title from page", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
-			BrowserType: browser.BrowserChromium,
-		})
-		if err != nil {
-			skipIfPlaywrightNotInstalled(t, err)
-			t.Fatalf("CreateSession failed: %v", err)
-		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
-
-		page := session.ActivePage()
-		_, err = page.Goto("about:blank")
-		if err != nil {
-			t.Fatalf("Page.Goto failed: %v", err)
-		}
-
-		sessions := mgr.ListSessions("mcp-1")
-		if len(sessions) != 1 {
-			t.Fatalf("expected 1 session, got %d", len(sessions))
-		}
-
-		info := sessions[0]
-		if info.URL != "about:blank" {
-			t.Errorf("URL = %s, want about:blank", info.URL)
 		}
 	})
 }
@@ -328,7 +293,7 @@ func TestConcurrentSessionOperationsIntegration(t *testing.T) {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				session, err := mgr.CreateSession(ctx, "mcp-concurrent", SessionOptions{
+				session, err := mgr.CreateSession(ctx, SessionOptions{
 					BrowserType: browser.BrowserChromium,
 				})
 				if err != nil {
@@ -361,7 +326,7 @@ func TestConcurrentSessionOperationsIntegration(t *testing.T) {
 		}
 
 		// Clean up
-		mgr.CloseAllForMCP(ctx, "mcp-concurrent")
+		mgr.CloseAll(ctx)
 	})
 }
 
@@ -373,7 +338,7 @@ func TestCleanupIntegration(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("cleanup removes expired sessions and closes contexts", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
@@ -413,14 +378,14 @@ func TestNetworkLoggingIntegration(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("network buffer is initialized for new session", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
+		defer mgr.CloseSession(ctx, session.ID)
 
 		if session.NetworkLogs == nil {
 			t.Fatal("NetworkLogs should not be nil")
@@ -428,14 +393,14 @@ func TestNetworkLoggingIntegration(t *testing.T) {
 	})
 
 	t.Run("captures network activity during navigation", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
+		defer mgr.CloseSession(ctx, session.ID)
 
 		page := session.ActivePage()
 		if page == nil {
@@ -479,14 +444,14 @@ func TestNetworkLoggingIntegration(t *testing.T) {
 	})
 
 	t.Run("captures HTTP navigation with status code", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
+		defer mgr.CloseSession(ctx, session.ID)
 
 		page := session.ActivePage()
 		if page == nil {
@@ -531,14 +496,14 @@ func TestNetworkLoggingIntegration(t *testing.T) {
 	})
 
 	t.Run("multiple navigations accumulate entries", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
+		defer mgr.CloseSession(ctx, session.ID)
 
 		page := session.ActivePage()
 
@@ -566,14 +531,14 @@ func TestNetworkLoggingIntegration(t *testing.T) {
 	})
 
 	t.Run("captures failed requests with status 0", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
+		defer mgr.CloseSession(ctx, session.ID)
 
 		page := session.ActivePage()
 		if page == nil {
@@ -622,14 +587,14 @@ func TestNetworkLoggingIntegration(t *testing.T) {
 	})
 
 	t.Run("captures POST request with body size", func(t *testing.T) {
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserChromium,
 		})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		defer mgr.CloseSession(ctx, "mcp-1", session.ID)
+		defer mgr.CloseSession(ctx, session.ID)
 
 		page := session.ActivePage()
 		if page == nil {
@@ -712,12 +677,12 @@ func TestPoolStatsAfterSessionClose(t *testing.T) {
 		before := pool.Stats().Browsers[browser.BrowserChromium]
 		const cycles = 20
 		for i := 0; i < cycles; i++ {
-			s, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{BrowserType: browser.BrowserChromium})
+			s, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserChromium})
 			if err != nil {
 				skipIfPlaywrightNotInstalled(t, err)
 				t.Fatalf("CreateSession %d failed: %v", i+1, err)
 			}
-			if err := mgr.CloseSession(ctx, "mcp-1", s.ID); err != nil {
+			if err := mgr.CloseSession(ctx, s.ID); err != nil {
 				t.Fatalf("CloseSession %d failed: %v", i+1, err)
 			}
 		}
@@ -730,18 +695,15 @@ func TestPoolStatsAfterSessionClose(t *testing.T) {
 		}
 	})
 
-	t.Run("CloseAllForMCP and CloseAll go through the pool", func(t *testing.T) {
-		for _, mcpID := range []string{"mcp-a", "mcp-a", "mcp-b"} {
-			if _, err := mgr.CreateSession(ctx, mcpID, SessionOptions{}); err != nil {
+	t.Run("CloseAll goes through the pool", func(t *testing.T) {
+		for i := 0; i < 3; i++ {
+			if _, err := mgr.CreateSession(ctx, SessionOptions{}); err != nil {
 				skipIfPlaywrightNotInstalled(t, err)
 				t.Fatalf("CreateSession failed: %v", err)
 			}
 		}
-		if err := mgr.CloseAllForMCP(ctx, "mcp-a"); err != nil {
-			t.Fatalf("CloseAllForMCP failed: %v", err)
-		}
-		if got := pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts; got != 1 {
-			t.Errorf("ActiveContexts after CloseAllForMCP = %d, want 1", got)
+		if got := pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts; got != 3 {
+			t.Errorf("ActiveContexts before CloseAll = %d, want 3", got)
 		}
 		if err := mgr.CloseAll(ctx); err != nil {
 			t.Fatalf("CloseAll failed: %v", err)
@@ -764,12 +726,12 @@ func TestPoolStatsAfterSessionClose(t *testing.T) {
 		defer close(hang)
 
 		// Warm the browser so the call's budget goes to the navigation.
-		warm, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		warm, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err != nil {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		if err := mgr.CloseSession(ctx, "mcp-1", warm.ID); err != nil {
+		if err := mgr.CloseSession(ctx, warm.ID); err != nil {
 			t.Fatal(err)
 		}
 		before := pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts
@@ -779,7 +741,7 @@ func TestPoolStatsAfterSessionClose(t *testing.T) {
 		// expired context.
 		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		s, err := mgr.CreateSession(callCtx, "mcp-1", SessionOptions{Temporary: true})
+		s, err := mgr.CreateSession(callCtx, SessionOptions{})
 		if err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
@@ -789,7 +751,7 @@ func TestPoolStatsAfterSessionClose(t *testing.T) {
 		}
 		<-callCtx.Done()
 
-		if err := mgr.CloseSession(callCtx, "mcp-1", s.ID); err != nil {
+		if err := mgr.CloseSession(callCtx, s.ID); err != nil {
 			t.Errorf("CloseSession with the expired call context failed: %v", err)
 		}
 		if got := pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts; got != before {

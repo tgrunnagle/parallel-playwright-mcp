@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +25,6 @@ const (
 	DefaultBrowserType      = "chromium"
 	DefaultHeadless         = true
 	DefaultSlowMo           = 0
-	DefaultMaxPerConnection = 10
 	DefaultMaxTotal         = 50
 	DefaultTimeout          = 30 * time.Second
 	DefaultIdleTimeout      = 15 * time.Minute
@@ -58,6 +60,10 @@ type Config struct {
 type ServerConfig struct {
 	Host string `yaml:"host"`
 	Port int    `yaml:"port"`
+	// AllowedOrigins lists the exact browser origins (scheme://host[:port])
+	// allowed to call the server. Empty, the default, allows the loopback
+	// origins http://localhost, http://127.0.0.1, and http://[::1] on any port.
+	AllowedOrigins []string `yaml:"allowedOrigins"`
 }
 
 // BrowserConfig contains browser-related settings.
@@ -79,11 +85,12 @@ type BrowserLaunchConfig struct {
 
 // SessionConfig contains session management settings.
 type SessionConfig struct {
-	MaxPerConnection int             `yaml:"maxPerConnection"`
-	MaxTotal         int             `yaml:"maxTotal"`
-	DefaultTimeout   time.Duration   `yaml:"defaultTimeout"`
-	IdleTimeout      time.Duration   `yaml:"idleTimeout"`
-	Timeout          TimeoutSettings `yaml:"timeout"`
+	// MaxTotal caps the browser sessions the server holds at once, across all
+	// clients. It is the hard bound on browser resources.
+	MaxTotal       int             `yaml:"maxTotal"`
+	DefaultTimeout time.Duration   `yaml:"defaultTimeout"`
+	IdleTimeout    time.Duration   `yaml:"idleTimeout"`
+	Timeout        TimeoutSettings `yaml:"timeout"`
 	// ProfileDir is the directory saved sign-ins (profiles) are kept in.
 	// Empty, the default, disables profiles.
 	ProfileDir string `yaml:"profileDir"`
@@ -218,10 +225,9 @@ func LoadWithDefaults() *Config {
 			WebKit:      BrowserLaunchConfig{Args: []string{}},
 		},
 		Session: SessionConfig{
-			MaxPerConnection: DefaultMaxPerConnection,
-			MaxTotal:         DefaultMaxTotal,
-			DefaultTimeout:   DefaultTimeout,
-			IdleTimeout:      DefaultIdleTimeout,
+			MaxTotal:       DefaultMaxTotal,
+			DefaultTimeout: DefaultTimeout,
+			IdleTimeout:    DefaultIdleTimeout,
 			Timeout: TimeoutSettings{
 				DefaultMs:    30000, // 30 seconds
 				NavigationMs: 30000, // 30 seconds
@@ -274,6 +280,7 @@ func Load(path string) (*Config, error) {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("parsing config file: %w", err)
 		}
+		warnRemovedKeys(data)
 	}
 
 	// Apply environment variable overrides
@@ -281,12 +288,71 @@ func Load(path string) (*Config, error) {
 		return nil, errors.Join(errs...)
 	}
 
+	cfg.skipDisabledTools()
+
 	// Validate configuration
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
 
 	return cfg, nil
+}
+
+// removedSessionKeys are session settings the server no longer has. A config
+// file that still sets one loads, with a warning saying why it is ignored.
+var removedSessionKeys = map[string]string{
+	"maxPerConnection": "session.maxPerConnection is removed and ignored: with no MCP session to count per, maxTotal is the bound on browser sessions",
+}
+
+// disabledTools are tool names that are valid in enabled_tools but not served
+// while auth is off. Each is skipped with a warning saying why.
+var disabledTools = map[string]string{
+	"session_list": "session_list is disabled until auth: with no owner to scope it to, it would hand out every session handle; skipping it",
+}
+
+// warnRemovedKeys logs one warning for each removed setting the config file
+// still sets. Load runs once per process start, so each warning fires once.
+func warnRemovedKeys(data []byte) {
+	var raw struct {
+		Session map[string]yaml.Node `yaml:"session"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return
+	}
+	for key, msg := range removedSessionKeys {
+		if _, ok := raw.Session[key]; ok {
+			slog.Warn(msg, "key", "session."+key, "maxTotal", "session.maxTotal")
+		}
+	}
+}
+
+// skipDisabledTools removes disabledTools from EnabledTools, logging one
+// warning for each. A list left empty by the removal enables no tools, rather
+// than every tool as an empty list otherwise would.
+func (c *Config) skipDisabledTools() {
+	if len(c.EnabledTools) == 0 {
+		c.EnabledTools = nil
+		return
+	}
+	kept := make([]string, 0, len(c.EnabledTools))
+	warned := make(map[string]bool)
+	for _, name := range c.EnabledTools {
+		if msg, disabled := disabledTools[name]; disabled {
+			if !warned[name] {
+				slog.Warn(msg, "tool", name)
+				warned[name] = true
+			}
+			continue
+		}
+		kept = append(kept, name)
+	}
+	c.EnabledTools = kept
+}
+
+// ToolEnabled reports whether the configuration serves the named tool. A nil
+// EnabledTools serves every tool; otherwise only the tools it lists are served.
+func (c *Config) ToolEnabled(name string) bool {
+	return c.EnabledTools == nil || slices.Contains(c.EnabledTools, name)
 }
 
 // applyEnvironmentOverrides overlays environment variable values on the configuration.
@@ -409,6 +475,13 @@ func (c *Config) Validate() []error {
 		errs = append(errs, fmt.Errorf("invalid server port %d: must be between 1 and 65535", c.Server.Port))
 	}
 
+	// Validate allowed origins
+	for _, origin := range c.Server.AllowedOrigins {
+		if err := validateOrigin(origin); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	// Validate browser type
 	if !isValidValue(c.Browser.DefaultType, ValidBrowserTypes) {
 		errs = append(errs, fmt.Errorf("invalid browser type %q: must be one of %v", c.Browser.DefaultType, ValidBrowserTypes))
@@ -419,15 +492,9 @@ func (c *Config) Validate() []error {
 		errs = append(errs, fmt.Errorf("invalid slowMo %d: must be non-negative", c.Browser.SlowMo))
 	}
 
-	// Validate session limits
-	if c.Session.MaxPerConnection < 1 {
-		errs = append(errs, fmt.Errorf("invalid maxPerConnection %d: must be at least 1", c.Session.MaxPerConnection))
-	}
+	// Validate the session limit
 	if c.Session.MaxTotal < 1 {
 		errs = append(errs, fmt.Errorf("invalid maxTotal %d: must be at least 1", c.Session.MaxTotal))
-	}
-	if c.Session.MaxPerConnection > c.Session.MaxTotal {
-		errs = append(errs, fmt.Errorf("maxPerConnection (%d) cannot exceed maxTotal (%d)", c.Session.MaxPerConnection, c.Session.MaxTotal))
 	}
 
 	// Validate timeout values
@@ -492,6 +559,52 @@ func (c *Config) Validate() []error {
 	}
 
 	return errs
+}
+
+// validateOrigin checks that origin is a browser origin, scheme://host[:port]
+// with an http or https scheme and nothing after the host and port, written
+// the way a browser sends it in the Origin header: lowercase, an ASCII host
+// (punycode for an international name), an IPv6 address in its compressed
+// form, and a port in 1-65535 with no leading zeros and no default port. CORS
+// compares origins as exact strings, so any other spelling would never match
+// and every request from that origin would get 403.
+func validateOrigin(origin string) error {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid allowed origin %q: must be scheme://host[:port] with an http or https scheme and no path", origin)
+	}
+
+	host := u.Hostname()
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return fmt.Errorf("invalid allowed origin %q: write an international host name in its punycode (xn--) form, as a browser sends it", origin)
+		}
+	}
+	host = strings.ToLower(host)
+	if strings.HasPrefix(u.Host, "[") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil {
+			return fmt.Errorf("invalid allowed origin %q: %q is not an IP address", origin, host)
+		}
+		host = "[" + addr.String() + "]"
+	}
+
+	// A colon after the host (past any closing bracket) introduces a port.
+	if strings.LastIndex(u.Host, ":") > strings.LastIndex(u.Host, "]") {
+		port, err := strconv.Atoi(u.Port())
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid allowed origin %q: the port must be a number from 1 to 65535", origin)
+		}
+		if !(u.Scheme == "http" && port == 80) && !(u.Scheme == "https" && port == 443) {
+			host += ":" + strconv.Itoa(port)
+		}
+	}
+
+	if canonical := u.Scheme + "://" + host; origin != canonical {
+		return fmt.Errorf("invalid allowed origin %q: write it as a browser sends it, %q (lowercase, no default port)", origin, canonical)
+	}
+	return nil
 }
 
 // isValidValue checks if a value is in the list of valid values.

@@ -403,21 +403,17 @@ func TestBrowserSessionStruct(t *testing.T) {
 		now := time.Now()
 		page := &mockPageForSession{}
 		session := &BrowserSession{
-			ID:           "sess-123",
-			MCPSessionID: "mcp-456",
-			BrowserType:  browser.BrowserChromium,
-			Pages:        map[string]playwright.Page{"tab-1": page},
-			ActiveTabID:  "tab-1",
-			CreatedAt:    now,
-			LastAccess:   now,
-			Metadata:     map[string]any{"key": "value"},
+			ID:          "sess-123",
+			BrowserType: browser.BrowserChromium,
+			Pages:       map[string]playwright.Page{"tab-1": page},
+			ActiveTabID: "tab-1",
+			CreatedAt:   now,
+			LastAccess:  now,
+			Metadata:    map[string]any{"key": "value"},
 		}
 
 		if session.ID != "sess-123" {
 			t.Error("ID not set correctly")
-		}
-		if session.MCPSessionID != "mcp-456" {
-			t.Error("MCPSessionID not set correctly")
 		}
 		if session.BrowserType != browser.BrowserChromium {
 			t.Error("BrowserType not set correctly")

@@ -3,7 +3,6 @@ package session
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -207,9 +206,6 @@ func TestNewManager(t *testing.T) {
 		if len(mgr.sessions) != 0 {
 			t.Errorf("sessions map should be empty, got %d entries", len(mgr.sessions))
 		}
-		if len(mgr.mcpSessions) != 0 {
-			t.Errorf("mcpSessions map should be empty, got %d entries", len(mgr.mcpSessions))
-		}
 	})
 }
 
@@ -221,7 +217,7 @@ func TestCreateSession(t *testing.T) {
 
 		sessionIDs := make(map[string]bool)
 		for i := 0; i < 100; i++ {
-			session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+			session, err := mgr.CreateSession(ctx, SessionOptions{})
 			if err != nil {
 				t.Fatalf("CreateSession failed: %v", err)
 			}
@@ -241,7 +237,7 @@ func TestCreateSession(t *testing.T) {
 		mgr := NewManager(pool).(*manager)
 		ctx := context.Background()
 
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		session, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
@@ -255,68 +251,13 @@ func TestCreateSession(t *testing.T) {
 		}
 	})
 
-	t.Run("adds session ID to mcpSessions index", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool).(*manager)
-		ctx := context.Background()
-
-		mcpID := "mcp-test-1"
-		session, err := mgr.CreateSession(ctx, mcpID, SessionOptions{})
-		if err != nil {
-			t.Fatalf("CreateSession failed: %v", err)
-		}
-
-		sessionIDs, exists := mgr.mcpSessions[mcpID]
-		if !exists {
-			t.Error("mcpSessions entry not created")
-		}
-		found := false
-		for _, id := range sessionIDs {
-			if id == session.ID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Error("session ID not added to mcpSessions index")
-		}
-	})
-
-	t.Run("appends to existing mcpSessions slice", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool).(*manager)
-		ctx := context.Background()
-
-		mcpID := "mcp-multi"
-		session1, _ := mgr.CreateSession(ctx, mcpID, SessionOptions{})
-		session2, _ := mgr.CreateSession(ctx, mcpID, SessionOptions{})
-
-		sessionIDs := mgr.mcpSessions[mcpID]
-		if len(sessionIDs) != 2 {
-			t.Errorf("expected 2 sessions for MCP, got %d", len(sessionIDs))
-		}
-		hasSession1 := false
-		hasSession2 := false
-		for _, id := range sessionIDs {
-			if id == session1.ID {
-				hasSession1 = true
-			}
-			if id == session2.ID {
-				hasSession2 = true
-			}
-		}
-		if !hasSession1 || !hasSession2 {
-			t.Error("not all session IDs found in mcpSessions index")
-		}
-	})
-
 	t.Run("sets CreatedAt and LastAccess timestamps", func(t *testing.T) {
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
 		before := time.Now()
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		session, err := mgr.CreateSession(ctx, SessionOptions{})
 		after := time.Now()
 
 		if err != nil {
@@ -335,7 +276,7 @@ func TestCreateSession(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		session, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
@@ -359,7 +300,7 @@ func TestCreateSession(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		session, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
@@ -373,7 +314,7 @@ func TestCreateSession(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		session, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserFirefox,
 		})
 		if err != nil {
@@ -390,7 +331,7 @@ func TestCreateSession(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		_, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		_, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err == nil {
 			t.Error("expected error, got nil")
 		}
@@ -406,7 +347,7 @@ func TestCreateSession(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		_, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
+		_, err := mgr.CreateSession(ctx, SessionOptions{
 			BrowserType: browser.BrowserType("invalid"),
 		})
 		if err == nil {
@@ -428,7 +369,7 @@ func TestCreateSession(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		_, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		_, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err == nil {
 			t.Error("expected error, got nil")
 		}
@@ -459,7 +400,7 @@ func TestCreateSession(t *testing.T) {
 			ExtraHeaders: map[string]string{"X-Test": "value"},
 		}
 
-		_, err := mgr.CreateSession(ctx, "mcp-1", opts)
+		_, err := mgr.CreateSession(ctx, opts)
 		if err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
@@ -486,13 +427,13 @@ func TestCreateSession(t *testing.T) {
 }
 
 func TestGetSession(t *testing.T) {
-	t.Run("returns session when ownership matches", func(t *testing.T) {
+	t.Run("returns session for its handle", func(t *testing.T) {
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		created, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		retrieved, ok := mgr.GetSession("mcp-1", created.ID)
+		created, _ := mgr.CreateSession(ctx, SessionOptions{})
+		retrieved, ok := mgr.GetSession(created.ID)
 
 		if !ok {
 			t.Fatal("GetSession should return true")
@@ -509,7 +450,7 @@ func TestGetSession(t *testing.T) {
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
 
-		session, ok := mgr.GetSession("mcp-1", "nonexistent")
+		session, ok := mgr.GetSession("nonexistent")
 		if ok {
 			t.Error("GetSession should return false for nonexistent session")
 		}
@@ -518,19 +459,18 @@ func TestGetSession(t *testing.T) {
 		}
 	})
 
-	t.Run("returns nil,false when MCP ownership does not match", func(t *testing.T) {
+	t.Run("any caller holding the handle gets the session", func(t *testing.T) {
+		// Ownership is deliberately absent while auth is off: the handle alone
+		// is enough, so a second lookup with no other context succeeds too.
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		created, _ := mgr.CreateSession(ctx, "mcp-owner", SessionOptions{})
-		session, ok := mgr.GetSession("mcp-other", created.ID)
-
-		if ok {
-			t.Error("GetSession should return false for wrong owner")
-		}
-		if session != nil {
-			t.Error("GetSession should return nil for wrong owner")
+		created, _ := mgr.CreateSession(ctx, SessionOptions{})
+		for i := 0; i < 2; i++ {
+			if got, ok := mgr.GetSession(created.ID); !ok || got != created {
+				t.Fatalf("GetSession #%d = %v, %v; want the created session", i+1, got, ok)
+			}
 		}
 	})
 
@@ -539,12 +479,12 @@ func TestGetSession(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		created, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		created, _ := mgr.CreateSession(ctx, SessionOptions{})
 		originalAccess := created.LastAccess
 
 		time.Sleep(10 * time.Millisecond)
 
-		retrieved, ok := mgr.GetSession("mcp-1", created.ID)
+		retrieved, ok := mgr.GetSession(created.ID)
 		if !ok || retrieved == nil {
 			t.Fatal("GetSession failed")
 		}
@@ -560,22 +500,9 @@ func TestCloseSession(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		err := mgr.CloseSession(ctx, "mcp-1", "nonexistent")
+		err := mgr.CloseSession(ctx, "nonexistent")
 		if !errors.Is(err, ErrSessionNotFound) {
 			t.Errorf("expected ErrSessionNotFound, got %v", err)
-		}
-	})
-
-	t.Run("returns ErrUnauthorized when ownership does not match", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool)
-		ctx := context.Background()
-
-		created, _ := mgr.CreateSession(ctx, "mcp-owner", SessionOptions{})
-		err := mgr.CloseSession(ctx, "mcp-other", created.ID)
-
-		if !errors.Is(err, ErrUnauthorized) {
-			t.Errorf("expected ErrUnauthorized, got %v", err)
 		}
 	})
 
@@ -584,8 +511,8 @@ func TestCloseSession(t *testing.T) {
 		mgr := NewManager(pool).(*manager)
 		ctx := context.Background()
 
-		created, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		err := mgr.CloseSession(ctx, "mcp-1", created.ID)
+		created, _ := mgr.CreateSession(ctx, SessionOptions{})
+		err := mgr.CloseSession(ctx, created.ID)
 
 		if err != nil {
 			t.Fatalf("CloseSession failed: %v", err)
@@ -595,184 +522,37 @@ func TestCloseSession(t *testing.T) {
 		}
 	})
 
-	t.Run("removes session ID from mcpSessions index", func(t *testing.T) {
+	t.Run("only removes target session", func(t *testing.T) {
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool).(*manager)
 		ctx := context.Background()
 
-		created, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		_ = mgr.CloseSession(ctx, "mcp-1", created.ID)
+		session1, _ := mgr.CreateSession(ctx, SessionOptions{})
+		session2, _ := mgr.CreateSession(ctx, SessionOptions{})
 
-		sessionIDs, exists := mgr.mcpSessions["mcp-1"]
-		if exists && len(sessionIDs) > 0 {
-			for _, id := range sessionIDs {
-				if id == created.ID {
-					t.Error("session ID should be removed from mcpSessions index")
-				}
-			}
-		}
-	})
-
-	t.Run("removes empty MCP session entry", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool).(*manager)
-		ctx := context.Background()
-
-		created, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		_ = mgr.CloseSession(ctx, "mcp-1", created.ID)
-
-		if _, exists := mgr.mcpSessions["mcp-1"]; exists {
-			t.Error("empty MCP session entry should be removed")
-		}
-	})
-
-	t.Run("only removes target session when MCP has multiple sessions", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool).(*manager)
-		ctx := context.Background()
-
-		session1, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		session2, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-
-		_ = mgr.CloseSession(ctx, "mcp-1", session1.ID)
+		_ = mgr.CloseSession(ctx, session1.ID)
 
 		if _, exists := mgr.sessions[session2.ID]; !exists {
 			t.Error("other sessions should not be affected")
 		}
-		sessionIDs := mgr.mcpSessions["mcp-1"]
-		if len(sessionIDs) != 1 || sessionIDs[0] != session2.ID {
-			t.Error("only target session should be removed from index")
-		}
-	})
-}
-
-func TestListSessions(t *testing.T) {
-	t.Run("returns empty slice for unknown MCP session", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool)
-
-		result := mgr.ListSessions("unknown-mcp")
-		if result == nil {
-			t.Error("should return empty slice, not nil")
-		}
-		if len(result) != 0 {
-			t.Errorf("expected empty slice, got %d items", len(result))
+		if len(mgr.sessions) != 1 {
+			t.Errorf("sessions after close = %d, want 1", len(mgr.sessions))
 		}
 	})
 
-	t.Run("returns session info for MCP connection", func(t *testing.T) {
-		mockCtx := &mockBrowserContext{}
-		mockPage := &mockPage{url: "https://example.com", title: "Example"}
-		mockCtx.newPageFunc = func() (playwright.Page, error) {
-			return mockPage, nil
-		}
-		pool := &mockBrowserPool{
-			newContextFunc: func(ctx context.Context, bt browser.BrowserType, opts browser.ContextOptions) (playwright.BrowserContext, error) {
-				return mockCtx, nil
-			},
-		}
-		mgr := NewManager(pool)
+	t.Run("closed handle is not found again", func(t *testing.T) {
+		mgr := NewManager(&mockBrowserPool{})
 		ctx := context.Background()
 
-		created, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{
-			BrowserType: browser.BrowserFirefox,
-		})
-
-		result := mgr.ListSessions("mcp-1")
-		if len(result) != 1 {
-			t.Fatalf("expected 1 session, got %d", len(result))
+		created, _ := mgr.CreateSession(ctx, SessionOptions{})
+		if err := mgr.CloseSession(ctx, created.ID); err != nil {
+			t.Fatalf("CloseSession failed: %v", err)
 		}
-
-		info := result[0]
-		if info.ID != created.ID {
-			t.Errorf("ID mismatch: got %s, want %s", info.ID, created.ID)
+		if got, ok := mgr.GetSession(created.ID); ok || got != nil {
+			t.Errorf("GetSession after close = %v, %v; want nil, false", got, ok)
 		}
-		if info.BrowserType != browser.BrowserFirefox {
-			t.Errorf("BrowserType mismatch: got %s, want %s", info.BrowserType, browser.BrowserFirefox)
-		}
-		if info.URL != "https://example.com" {
-			t.Errorf("URL mismatch: got %s, want %s", info.URL, "https://example.com")
-		}
-		if info.Title != "Example" {
-			t.Errorf("Title mismatch: got %s, want %s", info.Title, "Example")
-		}
-	})
-
-	t.Run("returns multiple sessions for MCP connection", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool)
-		ctx := context.Background()
-
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-
-		result := mgr.ListSessions("mcp-1")
-		if len(result) != 3 {
-			t.Errorf("expected 3 sessions, got %d", len(result))
-		}
-	})
-}
-
-func TestCloseAllForMCP(t *testing.T) {
-	t.Run("returns nil when MCP session has no browser sessions", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool)
-		ctx := context.Background()
-
-		err := mgr.CloseAllForMCP(ctx, "nonexistent")
-		if err != nil {
-			t.Errorf("expected nil error, got %v", err)
-		}
-	})
-
-	t.Run("closes all sessions for MCP connection", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool).(*manager)
-		ctx := context.Background()
-
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-
-		err := mgr.CloseAllForMCP(ctx, "mcp-1")
-		if err != nil {
-			t.Fatalf("CloseAllForMCP failed: %v", err)
-		}
-
-		if len(mgr.sessions) != 0 {
-			t.Errorf("expected 0 sessions, got %d", len(mgr.sessions))
-		}
-	})
-
-	t.Run("removes MCP session entry from mcpSessions", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool).(*manager)
-		ctx := context.Background()
-
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		_ = mgr.CloseAllForMCP(ctx, "mcp-1")
-
-		if _, exists := mgr.mcpSessions["mcp-1"]; exists {
-			t.Error("MCP session entry should be removed")
-		}
-	})
-
-	t.Run("does not affect other MCP connections", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool).(*manager)
-		ctx := context.Background()
-
-		session1, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		session2, _ := mgr.CreateSession(ctx, "mcp-2", SessionOptions{})
-
-		_ = mgr.CloseAllForMCP(ctx, "mcp-1")
-
-		if _, exists := mgr.sessions[session1.ID]; exists {
-			t.Error("mcp-1 session should be closed")
-		}
-		if _, exists := mgr.sessions[session2.ID]; !exists {
-			t.Error("mcp-2 session should not be affected")
+		if err := mgr.CloseSession(ctx, created.ID); !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("second CloseSession = %v, want ErrSessionNotFound", err)
 		}
 	})
 }
@@ -783,7 +563,7 @@ func TestCleanup(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		mgr.CreateSession(ctx, SessionOptions{})
 
 		count, err := mgr.Cleanup(ctx, 0)
 		if err != nil {
@@ -813,7 +593,7 @@ func TestCleanup(t *testing.T) {
 		mgr := NewManager(pool).(*manager)
 		ctx := context.Background()
 
-		session, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		session, _ := mgr.CreateSession(ctx, SessionOptions{})
 
 		// Manually set LastAccess to the past
 		mgr.mu.Lock()
@@ -837,7 +617,7 @@ func TestCleanup(t *testing.T) {
 		mgr := NewManager(pool).(*manager)
 		ctx := context.Background()
 
-		session, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		session, _ := mgr.CreateSession(ctx, SessionOptions{})
 
 		count, err := mgr.Cleanup(ctx, time.Hour)
 		if err != nil {
@@ -877,7 +657,7 @@ func TestConcurrentAccess(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				session, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+				session, err := mgr.CreateSession(ctx, SessionOptions{})
 				if err != nil {
 					t.Errorf("CreateSession failed: %v", err)
 					return
@@ -907,14 +687,14 @@ func TestConcurrentAccess(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		session, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		session, _ := mgr.CreateSession(ctx, SessionOptions{})
 
 		var wg sync.WaitGroup
 		for i := 0; i < 100; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				retrieved, ok := mgr.GetSession("mcp-1", session.ID)
+				retrieved, ok := mgr.GetSession(session.ID)
 				if !ok || retrieved == nil {
 					t.Error("GetSession should succeed")
 				}
@@ -933,66 +713,22 @@ func TestConcurrentAccess(t *testing.T) {
 		// Create sessions
 		for i := 0; i < 10; i++ {
 			wg.Add(1)
-			go func(mcpID string) {
+			go func() {
 				defer wg.Done()
 				for j := 0; j < 10; j++ {
-					_, err := mgr.CreateSession(ctx, mcpID, SessionOptions{})
+					_, err := mgr.CreateSession(ctx, SessionOptions{})
 					if err != nil {
 						t.Errorf("CreateSession failed: %v", err)
 					}
 				}
-			}(string(rune('a' + i)))
+			}()
 		}
 
 		wg.Wait()
 
 		// Verify all sessions were created
-		totalSessions := 0
-		for i := 0; i < 10; i++ {
-			mcpID := string(rune('a' + i))
-			sessions := mgr.ListSessions(mcpID)
-			totalSessions += len(sessions)
-		}
-		if totalSessions != 100 {
+		if totalSessions := sessionCount(mgr); totalSessions != 100 {
 			t.Errorf("expected 100 total sessions, got %d", totalSessions)
-		}
-	})
-}
-
-func TestRemoveFromMCPIndex(t *testing.T) {
-	t.Run("removes session ID from middle of slice", func(t *testing.T) {
-		pool := &mockBrowserPool{}
-		mgr := NewManager(pool).(*manager)
-		ctx := context.Background()
-
-		s1, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		s2, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		s3, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-
-		mgr.mu.Lock()
-		mgr.removeFromMCPIndex("mcp-1", s2.ID)
-		mgr.mu.Unlock()
-
-		sessionIDs := mgr.mcpSessions["mcp-1"]
-		if len(sessionIDs) != 2 {
-			t.Errorf("expected 2 sessions, got %d", len(sessionIDs))
-		}
-		for _, id := range sessionIDs {
-			if id == s2.ID {
-				t.Error("removed session ID should not be in slice")
-			}
-		}
-		hasS1, hasS3 := false, false
-		for _, id := range sessionIDs {
-			if id == s1.ID {
-				hasS1 = true
-			}
-			if id == s3.ID {
-				hasS3 = true
-			}
-		}
-		if !hasS1 || !hasS3 {
-			t.Error("remaining sessions should still be in slice")
 		}
 	})
 }
@@ -1116,22 +852,17 @@ func TestAttachConsoleHandler(t *testing.T) {
 }
 
 func TestCloseAll(t *testing.T) {
-	t.Run("closes all sessions regardless of MCP connection", func(t *testing.T) {
+	t.Run("closes all sessions", func(t *testing.T) {
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
-		// Create sessions in multiple MCP connections
-		s1, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		s2, _ := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
-		s3, _ := mgr.CreateSession(ctx, "mcp-2", SessionOptions{})
+		s1, _ := mgr.CreateSession(ctx, SessionOptions{})
+		s2, _ := mgr.CreateSession(ctx, SessionOptions{})
+		s3, _ := mgr.CreateSession(ctx, SessionOptions{})
 
-		// Verify sessions exist
-		if len(mgr.ListSessions("mcp-1")) != 2 {
-			t.Fatal("expected 2 sessions for mcp-1")
-		}
-		if len(mgr.ListSessions("mcp-2")) != 1 {
-			t.Fatal("expected 1 session for mcp-2")
+		if n := sessionCount(mgr); n != 3 {
+			t.Fatalf("expected 3 sessions, got %d", n)
 		}
 
 		// Close all sessions
@@ -1140,24 +871,20 @@ func TestCloseAll(t *testing.T) {
 			t.Fatalf("CloseAll failed: %v", err)
 		}
 
-		// Verify all sessions are closed
-		if len(mgr.ListSessions("mcp-1")) != 0 {
-			t.Error("expected 0 sessions for mcp-1 after CloseAll")
-		}
-		if len(mgr.ListSessions("mcp-2")) != 0 {
-			t.Error("expected 0 sessions for mcp-2 after CloseAll")
+		if n := sessionCount(mgr); n != 0 {
+			t.Errorf("expected 0 sessions after CloseAll, got %d", n)
 		}
 
 		// Verify sessions are not accessible
-		_, ok := mgr.GetSession("mcp-1", s1.ID)
+		_, ok := mgr.GetSession(s1.ID)
 		if ok {
 			t.Error("session s1 should not be accessible after CloseAll")
 		}
-		_, ok = mgr.GetSession("mcp-1", s2.ID)
+		_, ok = mgr.GetSession(s2.ID)
 		if ok {
 			t.Error("session s2 should not be accessible after CloseAll")
 		}
-		_, ok = mgr.GetSession("mcp-2", s3.ID)
+		_, ok = mgr.GetSession(s3.ID)
 		if ok {
 			t.Error("session s3 should not be accessible after CloseAll")
 		}
@@ -1190,7 +917,7 @@ func TestCloseAll(t *testing.T) {
 		mgr := NewManager(pool)
 		ctx := context.Background()
 		for i := 0; i < 3; i++ {
-			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+			if _, err := mgr.CreateSession(ctx, SessionOptions{}); err != nil {
 				t.Fatalf("CreateSession %d failed: %v", i+1, err)
 			}
 		}
@@ -1203,85 +930,50 @@ func TestCloseAll(t *testing.T) {
 				t.Errorf("context %d was not closed", i+1)
 			}
 		}
-		if len(mgr.ListSessions("mcp-1")) != 0 {
-			t.Error("expected 0 sessions for mcp-1 after CloseAll")
+		if n := sessionCount(mgr); n != 0 {
+			t.Errorf("expected 0 sessions after CloseAll, got %d", n)
 		}
 	})
 }
 
-// TestCreateSessionLimits covers the per-connection and total limits.
+// TestCreateSessionLimits covers the maxTotal limit. It is the only limit:
+// with no MCP session to count per, there is no per-connection limit.
 func TestCreateSessionLimits(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("third session for one connection is refused", func(t *testing.T) {
-		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 2})
+	t.Run("session past maxTotal is refused", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxTotal: 2})
 
 		for i := 0; i < 2; i++ {
-			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+			if _, err := mgr.CreateSession(ctx, SessionOptions{}); err != nil {
 				t.Fatalf("CreateSession %d failed: %v", i+1, err)
 			}
 		}
-		_, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		_, err := mgr.CreateSession(ctx, SessionOptions{})
 		if !errors.Is(err, ErrSessionLimit) {
 			t.Fatalf("third CreateSession error = %v, want ErrSessionLimit", err)
 		}
 		var limitErr *LimitError
-		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxPerConnection || limitErr.Value != 2 {
-			t.Errorf("error = %#v, want LimitError{maxPerConnection, 2}", err)
+		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxTotal || limitErr.Value != 2 {
+			t.Errorf("error = %#v, want LimitError{maxTotal, 2}", err)
 		}
-
-		if _, err := mgr.CreateSession(ctx, "mcp-2", SessionOptions{}); err != nil {
-			t.Errorf("another connection's CreateSession failed: %v", err)
+		if !strings.Contains(err.Error(), "maxTotal") {
+			t.Errorf("error %q does not name maxTotal", err)
 		}
 	})
 
 	t.Run("closing a session frees its slot", func(t *testing.T) {
-		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 1})
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxTotal: 1})
 
-		first, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		first, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err != nil {
 			t.Fatalf("CreateSession failed: %v", err)
 		}
-		if err := mgr.CloseSession(ctx, "mcp-1", first.ID); err != nil {
+		if err := mgr.CloseSession(ctx, first.ID); err != nil {
 			t.Fatalf("CloseSession failed: %v", err)
 		}
-		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+		if _, err := mgr.CreateSession(ctx, SessionOptions{}); err != nil {
 			t.Errorf("CreateSession after close failed: %v", err)
-		}
-	})
-
-	t.Run("total limit applies across connections", func(t *testing.T) {
-		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 5, MaxTotal: 2})
-
-		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := mgr.CreateSession(ctx, "mcp-2", SessionOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		_, err := mgr.CreateSession(ctx, "mcp-3", SessionOptions{})
-		var limitErr *LimitError
-		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxTotal || limitErr.Value != 2 {
-			t.Errorf("error = %v, want LimitError{maxTotal, 2}", err)
-		}
-	})
-
-	t.Run("temporary sessions count toward maxTotal only", func(t *testing.T) {
-		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 1, MaxTotal: 3})
-
-		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		// At the per-connection limit, temporary sessions still fit under maxTotal.
-		for i := 0; i < 2; i++ {
-			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{Temporary: true}); err != nil {
-				t.Fatalf("temporary CreateSession %d failed: %v", i+1, err)
-			}
-		}
-		_, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{Temporary: true})
-		var limitErr *LimitError
-		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxTotal {
-			t.Errorf("error = %v, want LimitError{maxTotal}", err)
 		}
 	})
 
@@ -1295,13 +987,13 @@ func TestCreateSessionLimits(t *testing.T) {
 				return &mockBrowserContext{}, nil
 			},
 		}
-		mgr := NewManagerWithOptions(pool, ManagerOptions{MaxPerConnection: 1, MaxTotal: 1})
+		mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1})
 
-		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err == nil || errors.Is(err, ErrSessionLimit) {
+		if _, err := mgr.CreateSession(ctx, SessionOptions{}); err == nil || errors.Is(err, ErrSessionLimit) {
 			t.Fatalf("CreateSession error = %v, want the pool's error", err)
 		}
 		fail = false
-		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+		if _, err := mgr.CreateSession(ctx, SessionOptions{}); err != nil {
 			t.Errorf("CreateSession after failed create = %v, want success", err)
 		}
 	})
@@ -1318,11 +1010,11 @@ func TestCreateSessionLimits(t *testing.T) {
 		}
 		mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1})
 
-		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err == nil {
+		if _, err := mgr.CreateSession(ctx, SessionOptions{}); err == nil {
 			t.Fatal("CreateSession should fail when the initial page cannot be created")
 		}
 		fail = false
-		if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+		if _, err := mgr.CreateSession(ctx, SessionOptions{}); err != nil {
 			t.Errorf("CreateSession after failed page = %v, want success", err)
 		}
 	})
@@ -1330,26 +1022,26 @@ func TestCreateSessionLimits(t *testing.T) {
 	t.Run("zero means unlimited", func(t *testing.T) {
 		mgr := NewManager(&mockBrowserPool{})
 		for i := 0; i < 60; i++ {
-			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+			if _, err := mgr.CreateSession(ctx, SessionOptions{}); err != nil {
 				t.Fatalf("CreateSession %d failed: %v", i+1, err)
 			}
 		}
 	})
 
-	t.Run("CloseAllForMCP and Cleanup free slots", func(t *testing.T) {
-		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerConnection: 2, MaxTotal: 2}).(*manager)
+	t.Run("CloseAll and Cleanup free slots", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxTotal: 2}).(*manager)
 
 		for i := 0; i < 2; i++ {
-			if _, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{}); err != nil {
+			if _, err := mgr.CreateSession(ctx, SessionOptions{}); err != nil {
 				t.Fatalf("CreateSession %d failed: %v", i+1, err)
 			}
 		}
-		if err := mgr.CloseAllForMCP(ctx, "mcp-1"); err != nil {
+		if err := mgr.CloseAll(ctx); err != nil {
 			t.Fatal(err)
 		}
-		s, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		s, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err != nil {
-			t.Fatalf("CreateSession after CloseAllForMCP failed: %v", err)
+			t.Fatalf("CreateSession after CloseAll failed: %v", err)
 		}
 		s.mu.Lock()
 		s.LastAccess = time.Now().Add(-time.Hour)
@@ -1357,8 +1049,8 @@ func TestCreateSessionLimits(t *testing.T) {
 		if n, err := mgr.Cleanup(ctx, time.Minute); err != nil || n != 1 {
 			t.Fatalf("Cleanup = %d, %v; want 1, nil", n, err)
 		}
-		if mgr.total != 0 || len(mgr.perConnection) != 0 {
-			t.Errorf("counters after cleanup: total=%d perConnection=%v, want 0 and empty", mgr.total, mgr.perConnection)
+		if mgr.total != 0 {
+			t.Errorf("total after cleanup = %d, want 0", mgr.total)
 		}
 	})
 }
@@ -1385,7 +1077,7 @@ func TestCreateSessionLimitsConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, err := mgr.CreateSession(ctx, fmt.Sprintf("mcp-%d", i), SessionOptions{})
+			_, err := mgr.CreateSession(ctx, SessionOptions{})
 			switch {
 			case err == nil:
 				created.Add(1)
@@ -1417,7 +1109,7 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 
 	t.Run("concurrent GetSession and Cleanup", func(t *testing.T) {
 		mgr := NewManager(&mockBrowserPool{})
-		s, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		s, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1432,7 +1124,7 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					mgr.GetSession("mcp-1", s.ID)
+					mgr.GetSession(s.ID)
 				}
 			}
 		}()
@@ -1440,23 +1132,23 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 			if _, err := mgr.Cleanup(ctx, time.Hour); err != nil {
 				t.Errorf("Cleanup failed: %v", err)
 			}
-			mgr.ListSessions("mcp-1")
+			sessionCount(mgr)
 		}
 		close(stop)
 		wg.Wait()
 
-		if _, ok := mgr.GetSession("mcp-1", s.ID); !ok {
+		if _, ok := mgr.GetSession(s.ID); !ok {
 			t.Error("session in use should not have been cleaned up")
 		}
 	})
 
 	t.Run("session touched after scan stays open", func(t *testing.T) {
 		mgr := NewManager(&mockBrowserPool{}).(*manager)
-		touched, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		touched, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		idle, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+		idle, err := mgr.CreateSession(ctx, SessionOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1468,7 +1160,7 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 
 		// Both sessions are expired at the scan; one is used before the close.
 		mgr.afterCleanupScan = func() {
-			if _, ok := mgr.GetSession("mcp-1", touched.ID); !ok {
+			if _, ok := mgr.GetSession(touched.ID); !ok {
 				t.Error("GetSession failed between scan and close")
 			}
 		}
@@ -1519,17 +1211,17 @@ func TestCloseSessionDoesNotBlockOthers(t *testing.T) {
 		},
 	}
 	mgr := NewManager(pool)
-	slow, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+	slow, err := mgr.CreateSession(ctx, SessionOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := mgr.CreateSession(ctx, "mcp-1", SessionOptions{})
+	other, err := mgr.CreateSession(ctx, SessionOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	closed := make(chan error, 1)
-	go func() { closed <- mgr.CloseSession(ctx, "mcp-1", slow.ID) }()
+	go func() { closed <- mgr.CloseSession(ctx, slow.ID) }()
 	<-blocking.closing
 	defer func() {
 		close(blocking.release)
@@ -1541,7 +1233,7 @@ func TestCloseSessionDoesNotBlockOthers(t *testing.T) {
 	t.Run("other session is not blocked", func(t *testing.T) {
 		got := make(chan bool, 1)
 		go func() {
-			_, ok := mgr.GetSession("mcp-1", other.ID)
+			_, ok := mgr.GetSession(other.ID)
 			got <- ok
 		}()
 		select {
@@ -1553,20 +1245,20 @@ func TestCloseSessionDoesNotBlockOthers(t *testing.T) {
 			t.Error("GetSession for another session blocked behind a closing context")
 		}
 
-		listed := make(chan int, 1)
-		go func() { listed <- len(mgr.ListSessions("mcp-1")) }()
+		counted := make(chan int, 1)
+		go func() { counted <- sessionCount(mgr) }()
 		select {
-		case n := <-listed:
+		case n := <-counted:
 			if n != 1 {
-				t.Errorf("ListSessions returned %d sessions, want 1", n)
+				t.Errorf("manager holds %d sessions, want 1", n)
 			}
 		case <-time.After(2 * time.Second):
-			t.Error("ListSessions blocked behind a closing context")
+			t.Error("reading the session map blocked behind a closing context")
 		}
 	})
 
 	t.Run("closing session is gone", func(t *testing.T) {
-		if _, ok := mgr.GetSession("mcp-1", slow.ID); ok {
+		if _, ok := mgr.GetSession(slow.ID); ok {
 			t.Error("GetSession found a session whose close has started")
 		}
 	})
@@ -1597,14 +1289,14 @@ func TestCloseUsesDetachedContext(t *testing.T) {
 	pool := &countingClosePool{}
 	mgr := NewManager(pool)
 
-	s, err := mgr.CreateSession(context.Background(), "mcp-1", SessionOptions{})
+	s, err := mgr.CreateSession(context.Background(), SessionOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if err := mgr.CloseSession(expired, "mcp-1", s.ID); err != nil {
+	if err := mgr.CloseSession(expired, s.ID); err != nil {
 		t.Fatalf("CloseSession with expired context failed: %v", err)
 	}
 	if n := pool.closed.Load(); n != 1 {
@@ -1624,20 +1316,20 @@ func TestCloseSessionTimeout(t *testing.T) {
 	mgr := NewManager(pool).(*manager)
 	mgr.closeWait = 20 * time.Millisecond
 
-	s, err := mgr.CreateSession(context.Background(), "mcp-1", SessionOptions{})
+	s, err := mgr.CreateSession(context.Background(), SessionOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	start := time.Now()
-	err = mgr.CloseSession(context.Background(), "mcp-1", s.ID)
+	err = mgr.CloseSession(context.Background(), s.ID)
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("CloseSession waited %v for a hung context, want about %v", elapsed, mgr.closeWait)
 	}
 	if err == nil {
 		t.Error("CloseSession returned nil for a close that did not finish")
 	}
-	if _, ok := mgr.GetSession("mcp-1", s.ID); ok {
+	if _, ok := mgr.GetSession(s.ID); ok {
 		t.Error("session still listed after its close timed out")
 	}
 
@@ -1656,7 +1348,7 @@ func TestCloseSessionTimeout(t *testing.T) {
 func createIdleSessions(t *testing.T, mgr *manager, n int) {
 	t.Helper()
 	for i := 0; i < n; i++ {
-		s, err := mgr.CreateSession(context.Background(), "mcp-1", SessionOptions{})
+		s, err := mgr.CreateSession(context.Background(), SessionOptions{})
 		if err != nil {
 			t.Fatalf("CreateSession %d failed: %v", i+1, err)
 		}
@@ -1666,23 +1358,22 @@ func createIdleSessions(t *testing.T, mgr *manager, n int) {
 	}
 }
 
-// assertNoSessions checks that the maps are empty and every slot was released.
+// assertNoSessions checks that the map is empty and every slot was released.
 func assertNoSessions(t *testing.T, mgr *manager) {
 	t.Helper()
 	mgr.mu.RLock()
 	defer mgr.mu.RUnlock()
-	if len(mgr.sessions) != 0 || len(mgr.mcpSessions) != 0 {
-		t.Errorf("maps after close: %d sessions, %d MCP entries, want none", len(mgr.sessions), len(mgr.mcpSessions))
+	if len(mgr.sessions) != 0 {
+		t.Errorf("map after close: %d sessions, want none", len(mgr.sessions))
 	}
-	if mgr.total != 0 || len(mgr.perConnection) != 0 {
-		t.Errorf("counters after close: total=%d perConnection=%v, want 0 and empty", mgr.total, mgr.perConnection)
+	if mgr.total != 0 {
+		t.Errorf("total after close = %d, want 0", mgr.total)
 	}
 }
 
 // multiClosePaths are the close paths that close several sessions at once.
 var multiClosePaths = map[string]func(ctx context.Context, mgr *manager) error{
-	"CloseAllForMCP": func(ctx context.Context, mgr *manager) error { return mgr.CloseAllForMCP(ctx, "mcp-1") },
-	"CloseAll":       func(ctx context.Context, mgr *manager) error { return mgr.CloseAll(ctx) },
+	"CloseAll": func(ctx context.Context, mgr *manager) error { return mgr.CloseAll(ctx) },
 	"Cleanup": func(ctx context.Context, mgr *manager) error {
 		_, err := mgr.Cleanup(ctx, time.Minute)
 		return err
@@ -1701,7 +1392,7 @@ func TestClosePathsFailures(t *testing.T) {
 					return &mockBrowserContext{closeErr: closeErr}, nil
 				},
 			}
-			mgr := NewManagerWithOptions(pool, ManagerOptions{MaxPerConnection: 2, MaxTotal: 2}).(*manager)
+			mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 2}).(*manager)
 			createIdleSessions(t, mgr, 2)
 
 			err := closeAll(context.Background(), mgr)
@@ -1845,4 +1536,12 @@ func TestCloseAllHonoursDeadline(t *testing.T) {
 		t.Errorf("CloseAll error = %v, want context.DeadlineExceeded", err)
 	}
 	assertNoSessions(t, mgr)
+}
+
+// sessionCount returns how many sessions the manager holds.
+func sessionCount(mgr BrowserSessionManager) int {
+	m := mgr.(*manager)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.sessions)
 }

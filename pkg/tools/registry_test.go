@@ -56,7 +56,6 @@ func TestToolAnnotations(t *testing.T) {
 	want := map[string]hints{
 		"get_console_logs":          readOnlyLocal,
 		"get_network_logs":          readOnlyLocal,
-		"session_list":              readOnlyLocal,
 		"screenshot":                readOnlyPage,
 		"extract_text":              readOnlyPage,
 		"get_html":                  readOnlyPage,

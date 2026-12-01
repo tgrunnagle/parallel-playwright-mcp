@@ -44,7 +44,7 @@ func tabTestPages(t *testing.T) *httptest.Server {
 // session returns the harness's browser session.
 func (h *refHarness) session() *session.BrowserSession {
 	h.t.Helper()
-	sess, ok := h.mgr.GetSession("", h.sessionID)
+	sess, ok := h.mgr.GetSession(h.sessionID)
 	if !ok {
 		h.t.Fatal("Expected the session")
 	}
@@ -78,20 +78,14 @@ func actionSummary(t *testing.T, result *mcp.CallToolResult) (summary stateSumma
 	return summary, raw
 }
 
-// tabCountOf returns the tabCount session_list reports for the harness's session.
+// tabCountOf returns how many tabs the harness's session tracks.
 func tabCountOf(t *testing.T, h *refHarness) int {
 	t.Helper()
-	var list SessionListResponse
-	if err := json.Unmarshal([]byte(extractTextContent(h.mustCall("session_list", map[string]any{}).Content)), &list); err != nil {
-		t.Fatalf("session_list is not JSON: %v", err)
+	sess, ok := h.mgr.GetSession(h.sessionID)
+	if !ok {
+		t.Fatalf("session %s not found", h.sessionID)
 	}
-	for _, item := range list.Sessions {
-		if item.SessionID == h.sessionID {
-			return item.TabCount
-		}
-	}
-	t.Fatalf("session_list does not list %s", h.sessionID)
-	return 0
+	return sess.PageCount()
 }
 
 // TestNewTabIntegration checks that tabs a page opens are tracked, that a tab
@@ -167,7 +161,7 @@ func TestNewTabIntegration(t *testing.T) {
 			t.Errorf("extract_text after a script opened a tab = %q, want the original page", text)
 		}
 		if got := tabCountOf(t, h); got != 2 {
-			t.Errorf("session_list tabCount = %d, want 2", got)
+			t.Errorf("tabCount = %d, want 2", got)
 		}
 	})
 
@@ -207,11 +201,11 @@ func TestNewTabIntegration(t *testing.T) {
 		h := newRefHarness(t)
 		h.mustCall("navigate", map[string]any{"url": ts.URL + "/opener"})
 		if got := tabCountOf(t, h); got != 1 {
-			t.Errorf("session_list tabCount before the click = %d, want 1", got)
+			t.Errorf("tabCount before the click = %d, want 1", got)
 		}
 		h.mustCall("click", map[string]any{"selector": "#report"})
 		if got := tabCountOf(t, h); got != 2 {
-			t.Errorf("session_list tabCount after the click = %d, want 2", got)
+			t.Errorf("tabCount after the click = %d, want 2", got)
 		}
 	})
 
@@ -237,12 +231,12 @@ func TestNewTabIntegration(t *testing.T) {
 					default:
 						_ = sess.ActivePage()
 						_ = sess.PageCount()
-						h.mgr.ListSessions("")
+						h.mgr.GetSession(h.sessionID)
 					}
 				}
 			}()
 		}
-		if err := h.mgr.CloseSession(context.Background(), "", h.sessionID); err != nil {
+		if err := h.mgr.CloseSession(context.Background(), h.sessionID); err != nil {
 			t.Errorf("CloseSession: %v", err)
 		}
 		close(stop)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -17,15 +18,28 @@ const (
 	DefaultClientTimeout = 120 * time.Second
 
 	// MCPProtocolVersion is the MCP protocol version used in initialize requests.
-	MCPProtocolVersion = "2024-11-05"
+	MCPProtocolVersion = "2025-11-25"
+
+	// ModernProtocolVersion is the sessionless MCP protocol version a modern
+	// client declares on every request.
+	ModernProtocolVersion = "2026-07-28"
 )
 
 // MCPClient provides methods for interacting with the MCP server.
+//
+// By default it is a legacy client: it sends initialize and then carries the
+// Mcp-Session-Id the server returns. WithModernProtocol makes it a 2026-07-28
+// client: it sends no initialize, puts the protocol version, client info, and
+// client capabilities in every request's _meta, and sends the
+// MCP-Protocol-Version, Mcp-Method, and Mcp-Name headers.
 type MCPClient struct {
 	baseURL    string
 	httpClient *http.Client
-	sessionID  string // MCP session ID from Mcp-Session-Id header
+	sessionID  string // MCP session ID from Mcp-Session-Id header (legacy only)
+	modern     bool
 	requestID  atomic.Int64
+	// sawSessionHeader records that a response carried Mcp-Session-Id.
+	sawSessionHeader atomic.Bool
 }
 
 // MCPClientOption configures an MCPClient.
@@ -42,6 +56,14 @@ func WithHTTPClient(client *http.Client) MCPClientOption {
 func WithTimeout(timeout time.Duration) MCPClientOption {
 	return func(c *MCPClient) {
 		c.httpClient.Timeout = timeout
+	}
+}
+
+// WithModernProtocol makes the client speak the sessionless 2026-07-28
+// protocol instead of initialize and Mcp-Session-Id.
+func WithModernProtocol() MCPClientOption {
+	return func(c *MCPClient) {
+		c.modern = true
 	}
 }
 
@@ -133,15 +155,50 @@ type ContentBlock struct {
 	Data     string `json:"data,omitempty"` // For base64 image data
 }
 
-// Initialize performs the MCP initialization handshake.
+// clientInfo identifies the test client in initialize and in modern _meta.
+var clientInfo = ClientInfo{Name: "e2e-test-client", Version: "1.0.0"}
+
+// DiscoverResult is the result of a server/discover request.
+type DiscoverResult struct {
+	SupportedVersions []string       `json:"supportedVersions"`
+	Capabilities      map[string]any `json:"capabilities"`
+}
+
+// Discover sends server/discover, the modern probe that replaces initialize.
+func (c *MCPClient) Discover(ctx context.Context) (*DiscoverResult, error) {
+	if !c.modern {
+		return nil, fmt.Errorf("server/discover is for modern clients")
+	}
+	resp, err := c.sendRequest(ctx, "server/discover", map[string]any{})
+	if err != nil {
+		return nil, fmt.Errorf("server/discover request failed: %w", err)
+	}
+	if resp.Error != nil {
+		return nil, resp.Error
+	}
+	var result DiscoverResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal server/discover result: %w", err)
+	}
+	return &result, nil
+}
+
+// SawSessionHeader reports whether any response so far carried an
+// Mcp-Session-Id header.
+func (c *MCPClient) SawSessionHeader() bool {
+	return c.sawSessionHeader.Load()
+}
+
+// Initialize performs the MCP initialization handshake. A modern client has
+// no handshake, and Initialize returns an error.
 func (c *MCPClient) Initialize(ctx context.Context) (*InitializeResult, error) {
+	if c.modern {
+		return nil, fmt.Errorf("modern clients do not initialize; use Discover")
+	}
 	params := InitializeParams{
 		ProtocolVersion: MCPProtocolVersion,
 		Capabilities:    map[string]any{},
-		ClientInfo: ClientInfo{
-			Name:    "e2e-test-client",
-			Version: "1.0.0",
-		},
+		ClientInfo:      clientInfo,
 	}
 
 	resp, err := c.sendRequest(ctx, "initialize", params)
@@ -216,9 +273,10 @@ type Tool struct {
 	InputSchema map[string]any `json:"inputSchema,omitempty"`
 }
 
-// Close terminates the MCP session.
+// Close terminates the MCP session. A modern client has no session, so it is
+// a no-op there.
 func (c *MCPClient) Close(ctx context.Context) error {
-	if c.sessionID == "" {
+	if c.modern || c.sessionID == "" {
 		return nil
 	}
 
@@ -252,6 +310,15 @@ func (c *MCPClient) SessionID() string {
 func (c *MCPClient) sendRequest(ctx context.Context, method string, params any) (*JSONRPCResponse, error) {
 	reqID := c.requestID.Add(1)
 
+	var name string
+	if c.modern {
+		var err error
+		params, name, err = modernParams(params)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	rpcReq := JSONRPCRequest{
 		JSONRPC: "2.0",
 		ID:      reqID,
@@ -270,7 +337,13 @@ func (c *MCPClient) sendRequest(ctx context.Context, method string, params any) 
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	if c.sessionID != "" {
+	if c.modern {
+		req.Header.Set("MCP-Protocol-Version", ModernProtocolVersion)
+		req.Header.Set("Mcp-Method", method)
+		if name != "" {
+			req.Header.Set("Mcp-Name", name)
+		}
+	} else if c.sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", c.sessionID)
 	}
 
@@ -280,9 +353,13 @@ func (c *MCPClient) sendRequest(ctx context.Context, method string, params any) 
 	}
 	defer resp.Body.Close()
 
-	// Store session ID from response header
+	// Store session ID from response header. A modern client never sends
+	// one back, and records that it saw it.
 	if sessionID := resp.Header.Get("Mcp-Session-Id"); sessionID != "" {
-		c.sessionID = sessionID
+		c.sawSessionHeader.Store(true)
+		if !c.modern {
+			c.sessionID = sessionID
+		}
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -296,6 +373,29 @@ func (c *MCPClient) sendRequest(ctx context.Context, method string, params any) 
 	}
 
 	return &rpcResp, nil
+}
+
+// modernParams returns params as a JSON object with the modern _meta added:
+// the protocol version, client info, and client capabilities. It also returns
+// params.name, which tools/call mirrors in the Mcp-Name header.
+func modernParams(params any) (map[string]any, string, error) {
+	out := map[string]any{}
+	if params != nil {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to marshal params: %w", err)
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, "", fmt.Errorf("params are not a JSON object: %w", err)
+		}
+	}
+	out["_meta"] = map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    ModernProtocolVersion,
+		"io.modelcontextprotocol/clientInfo":         clientInfo,
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+	}
+	name, _ := out["name"].(string)
+	return out, name, nil
 }
 
 // CreateSession is a convenience method to create a browser session.
@@ -337,29 +437,22 @@ func (c *MCPClient) CreateSessionWithArgs(ctx context.Context, args map[string]a
 	return sessionID, nil
 }
 
-// ListSessions calls session_list and returns the IDs of the listed sessions.
-func (c *MCPClient) ListSessions(ctx context.Context) ([]string, error) {
-	result, err := c.CallTool(ctx, "session_list", nil)
+// SessionAlive reports whether a browser session answers by its handle: it
+// calls get_console_logs and reports false on a [-32001] session-not-found
+// error. Any other failure is an error. The call touches the session and
+// restarts its idle timer, so do not poll it to wait for idle expiry.
+func (c *MCPClient) SessionAlive(ctx context.Context, sessionID string) (bool, error) {
+	result, err := c.CallTool(ctx, "get_console_logs", map[string]any{"sessionId": sessionID})
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	if result.IsError || len(result.Content) == 0 {
-		return nil, fmt.Errorf("session_list failed: %v", result.Content)
+	if !result.IsError {
+		return true, nil
 	}
-
-	var listed struct {
-		Sessions []struct {
-			SessionID string `json:"sessionId"`
-		} `json:"sessions"`
+	if len(result.Content) > 0 && strings.HasPrefix(result.Content[0].Text, "[-32001]") {
+		return false, nil
 	}
-	if err := json.Unmarshal([]byte(result.Content[0].Text), &listed); err != nil {
-		return nil, fmt.Errorf("failed to parse session_list: %w", err)
-	}
-	ids := make([]string, 0, len(listed.Sessions))
-	for _, s := range listed.Sessions {
-		ids = append(ids, s.SessionID)
-	}
-	return ids, nil
+	return false, fmt.Errorf("get_console_logs failed: %v", result.Content)
 }
 
 // Navigate is a convenience method to navigate to a URL.

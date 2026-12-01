@@ -5,6 +5,11 @@
 server:
   host: "127.0.0.1"  # Server bind address (use "0.0.0.0" to accept connections from any IP)
   port: 3000         # HTTP server port
+  # Browser origins (exact scheme://host[:port]) allowed to call /mcp. A browser
+  # request from any other origin gets 403. Empty (the default) allows the
+  # loopback origins http://localhost, http://127.0.0.1, and http://[::1] on any
+  # port, which covers MCP Inspector. Clients that send no Origin are unaffected.
+  allowedOrigins: []
 
 # Browser Configuration
 browser:
@@ -28,13 +33,12 @@ browser:
 
 # Session Management Configuration
 session:
-  maxPerConnection: 10  # Maximum browser sessions per MCP connection (temporary sessions excluded)
-  maxTotal: 50          # Maximum total browser sessions across all connections (temporary sessions included)
+  maxTotal: 50          # Maximum browser sessions the server holds at once, across all clients (temporary sessions included)
   defaultTimeout: 30s   # Default timeout for session operations
   idleTimeout: 15m      # Idle sessions are closed after this long without a tool call
   # Directory for saved sign-ins (profiles) written by session_save_profile and
   # loaded by session_create's profile parameter. Empty (the default) disables
-  # profiles. Profile files hold live session cookies, and every MCP connection
+  # profiles. Profile files hold live session cookies, and every client
   # can load or overwrite any profile, so use a directory only the server can read.
   # The server refuses a symlink or a directory group or others can write to.
   profileDir: ""

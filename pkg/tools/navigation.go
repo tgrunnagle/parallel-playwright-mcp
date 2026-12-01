@@ -52,9 +52,6 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate required sessionId parameter
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -65,23 +62,23 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		// Parse and validate required url parameter
 		url := req.GetString("url", "")
 		if url == "" {
-			slog.Error("missing required url", "tool", "navigate", "sessionID", sessionID)
+			slog.Error("missing required url", "tool", "navigate", "sessionID", session.LogID(sessionID))
 			return requiredParamResult("url"), nil
 		}
 
-		slog.Debug("navigating", "tool", "navigate", "sessionID", sessionID, "url", url)
+		slog.Debug("navigating", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)
 
-		// Retrieve browser session (validates ownership)
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Retrieve browser session
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
-			slog.Error("session not found", "tool", "navigate", "sessionID", sessionID)
+			slog.Error("session not found", "tool", "navigate", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
 		}
 
 		// Get the active page from the session
 		page := sess.ActivePage()
 		if page == nil {
-			slog.Error("no active page in session", "tool", "navigate", "sessionID", sessionID)
+			slog.Error("no active page in session", "tool", "navigate", "sessionID", session.LogID(sessionID))
 			return noActivePageResult(), nil
 		}
 
@@ -97,15 +94,15 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		resp, err := page.Goto(url, opts)
 		if err != nil {
 			if ctxErr := HandleContextError(ctx, fmt.Sprintf("navigation to %s", url)); ctxErr != nil {
-				slog.Error("navigation context error", "tool", "navigate", "sessionID", sessionID, "url", url, "error", ctxErr)
+				slog.Error("navigation context error", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", ctxErr)
 				return errorResult(ctxErr), nil
 			}
-			slog.Error("navigation failed", "tool", "navigate", "sessionID", sessionID, "url", url, "error", err)
+			slog.Error("navigation failed", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", err)
 			return handleNavigationError(err, url), nil
 		}
 		rec.navigated(resp)
 
-		slog.Info("navigation completed", "tool", "navigate", "sessionID", sessionID, "url", url)
+		slog.Info("navigation completed", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)
 		return rec.finish(ctx, fmt.Sprintf("Navigated to %s", url)), nil
 	}
 }
@@ -144,9 +141,6 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate required sessionId parameter
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -154,17 +148,17 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return requiredParamResult("sessionId"), nil
 		}
 
-		// Retrieve browser session (validates ownership)
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Retrieve browser session
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
-			slog.Error("session not found", "tool", "go_back", "sessionID", sessionID)
+			slog.Error("session not found", "tool", "go_back", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
 		}
 
 		// Get the active page from the session
 		page := sess.ActivePage()
 		if page == nil {
-			slog.Error("no active page in session", "tool", "go_back", "sessionID", sessionID)
+			slog.Error("no active page in session", "tool", "go_back", "sessionID", session.LogID(sessionID))
 			return noActivePageResult(), nil
 		}
 
@@ -180,21 +174,21 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		resp, err := page.GoBack(opts)
 		if err != nil {
 			if ctxErr := HandleContextError(ctx, "go_back"); ctxErr != nil {
-				slog.Error("go_back context error", "tool", "go_back", "sessionID", sessionID, "error", ctxErr)
+				slog.Error("go_back context error", "tool", "go_back", "sessionID", session.LogID(sessionID), "error", ctxErr)
 				return errorResult(ctxErr), nil
 			}
-			slog.Error("go_back failed", "tool", "go_back", "sessionID", sessionID, "error", err)
+			slog.Error("go_back failed", "tool", "go_back", "sessionID", session.LogID(sessionID), "error", err)
 			return handleNavigationError(err, "back"), nil
 		}
 		rec.navigated(resp)
 
 		// Handle case where no previous page exists
 		if resp == nil {
-			slog.Debug("no previous page in history", "tool", "go_back", "sessionID", sessionID)
+			slog.Debug("no previous page in history", "tool", "go_back", "sessionID", session.LogID(sessionID))
 			return rec.finish(ctx, "No previous page in history"), nil
 		}
 
-		slog.Debug("navigated back", "tool", "go_back", "sessionID", sessionID, "url", resp.URL())
+		slog.Debug("navigated back", "tool", "go_back", "sessionID", session.LogID(sessionID), "url", resp.URL())
 		return rec.finish(ctx, fmt.Sprintf("Navigated back to %s", resp.URL())), nil
 	}
 }
@@ -233,9 +227,6 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate required sessionId parameter
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -243,17 +234,17 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 			return requiredParamResult("sessionId"), nil
 		}
 
-		// Retrieve browser session (validates ownership)
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Retrieve browser session
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
-			slog.Error("session not found", "tool", "go_forward", "sessionID", sessionID)
+			slog.Error("session not found", "tool", "go_forward", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
 		}
 
 		// Get the active page from the session
 		page := sess.ActivePage()
 		if page == nil {
-			slog.Error("no active page in session", "tool", "go_forward", "sessionID", sessionID)
+			slog.Error("no active page in session", "tool", "go_forward", "sessionID", session.LogID(sessionID))
 			return noActivePageResult(), nil
 		}
 
@@ -269,21 +260,21 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 		resp, err := page.GoForward(opts)
 		if err != nil {
 			if ctxErr := HandleContextError(ctx, "go_forward"); ctxErr != nil {
-				slog.Error("go_forward context error", "tool", "go_forward", "sessionID", sessionID, "error", ctxErr)
+				slog.Error("go_forward context error", "tool", "go_forward", "sessionID", session.LogID(sessionID), "error", ctxErr)
 				return errorResult(ctxErr), nil
 			}
-			slog.Error("go_forward failed", "tool", "go_forward", "sessionID", sessionID, "error", err)
+			slog.Error("go_forward failed", "tool", "go_forward", "sessionID", session.LogID(sessionID), "error", err)
 			return handleNavigationError(err, "forward"), nil
 		}
 		rec.navigated(resp)
 
 		// Handle case where no forward page exists
 		if resp == nil {
-			slog.Debug("no forward page in history", "tool", "go_forward", "sessionID", sessionID)
+			slog.Debug("no forward page in history", "tool", "go_forward", "sessionID", session.LogID(sessionID))
 			return rec.finish(ctx, "No forward page in history"), nil
 		}
 
-		slog.Debug("navigated forward", "tool", "go_forward", "sessionID", sessionID, "url", resp.URL())
+		slog.Debug("navigated forward", "tool", "go_forward", "sessionID", session.LogID(sessionID), "url", resp.URL())
 		return rec.finish(ctx, fmt.Sprintf("Navigated forward to %s", resp.URL())), nil
 	}
 }
@@ -322,9 +313,6 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate required sessionId parameter
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -332,17 +320,17 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return requiredParamResult("sessionId"), nil
 		}
 
-		// Retrieve browser session (validates ownership)
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		// Retrieve browser session
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
-			slog.Error("session not found", "tool", "reload", "sessionID", sessionID)
+			slog.Error("session not found", "tool", "reload", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
 		}
 
 		// Get the active page from the session
 		page := sess.ActivePage()
 		if page == nil {
-			slog.Error("no active page in session", "tool", "reload", "sessionID", sessionID)
+			slog.Error("no active page in session", "tool", "reload", "sessionID", session.LogID(sessionID))
 			return noActivePageResult(), nil
 		}
 
@@ -358,15 +346,15 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		resp, err := page.Reload(opts)
 		if err != nil {
 			if ctxErr := HandleContextError(ctx, "reload"); ctxErr != nil {
-				slog.Error("reload context error", "tool", "reload", "sessionID", sessionID, "error", ctxErr)
+				slog.Error("reload context error", "tool", "reload", "sessionID", session.LogID(sessionID), "error", ctxErr)
 				return errorResult(ctxErr), nil
 			}
-			slog.Error("reload failed", "tool", "reload", "sessionID", sessionID, "error", err)
+			slog.Error("reload failed", "tool", "reload", "sessionID", session.LogID(sessionID), "error", err)
 			return handleNavigationError(err, "reload"), nil
 		}
 		rec.navigated(resp)
 
-		slog.Debug("page reloaded", "tool", "reload", "sessionID", sessionID, "url", page.URL())
+		slog.Debug("page reloaded", "tool", "reload", "sessionID", session.LogID(sessionID), "url", page.URL())
 		return rec.finish(ctx, fmt.Sprintf("Reloaded page: %s", page.URL())), nil
 	}
 }

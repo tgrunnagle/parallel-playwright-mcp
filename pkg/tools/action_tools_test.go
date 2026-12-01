@@ -75,7 +75,7 @@ func runActionTool(t *testing.T, tool actionTool, rc *ResponseConfig, snapshot s
 		}
 	}
 	sess := &session.BrowserSession{ID: "sess-123", ActiveTabID: "tab-1", Pages: map[string]playwright.Page{"tab-1": page}}
-	mgr := &mockSessionManager{getSessionFunc: func(string, string) (*session.BrowserSession, bool) { return sess, true }}
+	mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) { return sess, true }}
 
 	args := map[string]any{"sessionId": "sess-123"}
 	for k, v := range tool.args {

@@ -105,7 +105,7 @@ func TestFetchIntegration(t *testing.T) {
 		t.Fatalf("create failed: %s", extractTextContent(createResult.Content))
 	}
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
-	defer mgr.CloseSession(ctx, "", sessionID)
+	defer mgr.CloseSession(ctx, sessionID)
 
 	t.Run("json", func(t *testing.T) {
 		// No sessionId: the fetch runs in a temporary session.
@@ -128,8 +128,8 @@ func TestFetchIntegration(t *testing.T) {
 		if src.ContentType != "application/json" || src.HTTPStatus == nil || *src.HTTPStatus != 200 {
 			t.Errorf("unexpected source block: %s", texts[1])
 		}
-		if sessions := mgr.ListSessions(""); len(sessions) != 1 {
-			t.Errorf("temporary session left open: %d sessions", len(sessions))
+		if n := openContexts(pool); n != 1 {
+			t.Errorf("temporary session left open: %d browser contexts, want the 1 session's", n)
 		}
 	})
 
@@ -143,7 +143,7 @@ func TestFetchIntegration(t *testing.T) {
 			if err != nil || nav.IsError {
 				t.Fatalf("navigate to %s failed: %v %s", url, err, extractTextContent(nav.Content))
 			}
-			sess, _ := mgr.GetSession("", sessionID)
+			sess, _ := mgr.GetSession(sessionID)
 			text, err := sess.ActivePage().InnerText("body")
 			if err != nil {
 				t.Fatal(err)
@@ -179,7 +179,7 @@ func TestFetchIntegration(t *testing.T) {
 		}
 
 		// The response's Set-Cookie was not written back to the session.
-		sess, _ := mgr.GetSession("", sessionID)
+		sess, _ := mgr.GetSession(sessionID)
 		cookies, err := sess.Context.Cookies(ts.URL)
 		if err != nil {
 			t.Fatal(err)
@@ -227,7 +227,7 @@ func TestFetchIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sess, ok := mgr.GetSession("", sessionID)
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			t.Fatal("session is gone")
 		}
@@ -293,7 +293,7 @@ func TestFetchIntegration(t *testing.T) {
 	})
 
 	t.Run("pdf non-ASCII text truncated at the limit", func(t *testing.T) {
-		sess, ok := mgr.GetSession("", sessionID)
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			t.Fatal("session is gone")
 		}
@@ -376,7 +376,7 @@ func TestFetchIntegration(t *testing.T) {
 					t.Fatalf("%s session failed: %s", browserType, extractTextContent(created.Content))
 				}
 				id := strings.TrimPrefix(extractTextContent(created.Content), "Created session: ")
-				defer mgr.CloseSession(ctx, "", id)
+				defer mgr.CloseSession(ctx, id)
 
 				result := call(t, map[string]any{"url": ts.URL + "/report.pdf", "sessionId": id})
 				if result.IsError {
@@ -444,7 +444,7 @@ func TestFetchIntegration(t *testing.T) {
 // session's own page, so no PDF extraction page was left open.
 func assertExtractionPageClosed(t *testing.T, mgr session.BrowserSessionManager, sessionID string) {
 	t.Helper()
-	sess, ok := mgr.GetSession("", sessionID)
+	sess, ok := mgr.GetSession(sessionID)
 	if !ok {
 		t.Fatal("session is gone")
 	}

@@ -55,39 +55,8 @@ func TestServerStartsAndAcceptsConnections(t *testing.T) {
 	}
 }
 
-// TestSessionListReturnsEmptyInitially verifies that a fresh server
-// has no browser sessions.
-func TestSessionListReturnsEmptyInitially(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	defer cancel()
-
-	server := helpers.NewTestServer(t)
-	if err := server.Start(ctx); err != nil {
-		t.Fatalf("failed to start server: %v", err)
-	}
-	defer server.Stop()
-
-	client := helpers.NewMCPClient(server.MCPURL())
-	if _, err := client.Initialize(ctx); err != nil {
-		t.Fatalf("failed to initialize: %v", err)
-	}
-	defer client.Close(ctx)
-
-	// List sessions - should return empty or zero sessions
-	result, err := client.CallTool(ctx, "session_list", nil)
-	if err != nil {
-		t.Fatalf("failed to call session_list: %v", err)
-	}
-
-	if result.IsError {
-		t.Errorf("session_list returned error: %v", result.Content)
-	}
-}
-
-// TestListToolsReturnsRegisteredTools verifies that the server
-// returns all registered tools.
+// TestListToolsReturnsRegisteredTools verifies that the server returns all
+// registered tools, and not session_list, which is disabled until auth.
 func TestListToolsReturnsRegisteredTools(t *testing.T) {
 	t.Parallel()
 
@@ -114,8 +83,8 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 	// Verify we have the expected tools
 	expectedTools := []string{
 		"session_create",
-		"session_list",
 		"session_close",
+		"session_save_profile",
 		"navigate",
 		"go_back",
 		"go_forward",
@@ -137,6 +106,7 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 		"query_selector",
 		"get_accessibility_tree",
 		"navigate_and_extract_text",
+		"get_links",
 		"fetch",
 	}
 
@@ -150,10 +120,17 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 			t.Errorf("expected tool '%s' not found in tools list", expected)
 		}
 	}
+	if toolNames["session_list"] {
+		t.Error("tools/list includes session_list, which is disabled until auth")
+	}
+	if len(tools) != len(expectedTools) {
+		t.Errorf("tools/list returned %d tools, want %d", len(tools), len(expectedTools))
+	}
 }
 
-// TestCreateAndCloseSession verifies the basic session lifecycle:
-// create a session, verify it exists, and close it.
+// TestCreateAndCloseSession verifies the basic session lifecycle: create a
+// session, check it answers by its handle, close it, and check the handle is
+// then not found.
 func TestCreateAndCloseSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
@@ -176,18 +153,19 @@ func TestCreateAndCloseSession(t *testing.T) {
 		t.Fatalf("failed to create session: %v", err)
 	}
 
-	// Verify session exists in list
-	result, err := client.CallTool(ctx, "session_list", nil)
-	if err != nil {
-		t.Fatalf("failed to list sessions: %v", err)
-	}
-	if result.IsError {
-		t.Errorf("session_list returned error: %v", result.Content)
+	// The session answers by its handle
+	if alive, err := client.SessionAlive(ctx, sessionID); err != nil || !alive {
+		t.Fatalf("SessionAlive = %v, %v; want the new session to answer", alive, err)
 	}
 
 	// Close the session
 	if err := client.CloseSession(ctx, sessionID); err != nil {
 		t.Fatalf("failed to close session: %v", err)
+	}
+
+	// The closed handle is not found
+	if alive, err := client.SessionAlive(ctx, sessionID); err != nil || alive {
+		t.Errorf("SessionAlive after close = %v, %v; want not found", alive, err)
 	}
 }
 
@@ -235,7 +213,7 @@ func TestNavigateToPage(t *testing.T) {
 }
 
 // TestMultipleSessionsCanCoexist verifies that multiple browser sessions
-// can be created and used concurrently within the same MCP connection.
+// can be created and used concurrently by one client.
 // Each session can navigate to different URLs independently.
 func TestMultipleSessionsCanCoexist(t *testing.T) {
 	t.Parallel()
@@ -549,7 +527,8 @@ func TestNavigateAndExtractTextSourceBlock(t *testing.T) {
 }
 
 // TestIdleSessionsAreClosed verifies that the idle sweeper closes a session
-// left untouched past idleTimeout, and leaves a session in use open.
+// left untouched past idleTimeout, so session_close then reports it not found,
+// and leaves a session in use open.
 func TestIdleSessionsAreClosed(t *testing.T) {
 	t.Parallel()
 
@@ -596,34 +575,103 @@ func TestIdleSessionsAreClosed(t *testing.T) {
 		}
 	}
 
-	listed, err := client.ListSessions(ctx)
-	if err != nil {
-		t.Fatalf("session_list failed: %v", err)
-	}
-
 	t.Run("idle session is closed", func(t *testing.T) {
-		if slices.Contains(listed, idle) {
-			t.Errorf("session_list still shows the idle session %s: %v", idle, listed)
-		}
-		result, err := client.CallTool(ctx, "get_console_logs", map[string]any{"sessionId": idle})
+		result, err := client.CallTool(ctx, "session_close", map[string]any{"sessionId": idle})
 		if err != nil {
-			t.Fatalf("get_console_logs failed: %v", err)
+			t.Fatalf("session_close failed: %v", err)
 		}
 		if !result.IsError || !strings.HasPrefix(getErrorText(result), "[-32001]") {
-			t.Errorf("idle session call = %v, want a [-32001] session-not-found error", result.Content)
+			t.Errorf("session_close of the idle session = %v, want a [-32001] session-not-found error", result.Content)
 		}
 	})
 
 	t.Run("active session survives", func(t *testing.T) {
-		if !slices.Contains(listed, active) {
-			t.Errorf("session_list does not show the active session %s: %v", active, listed)
+		if err := client.CloseSession(ctx, active); err != nil {
+			t.Errorf("session_close of the active session failed: %v", err)
 		}
 	})
 }
 
-// TestMCPSessionDeleteClosesBrowserSessions verifies that ending an MCP
-// session with DELETE closes the browser sessions it owns, and only those.
-func TestMCPSessionDeleteClosesBrowserSessions(t *testing.T) {
+// TestDeleteDoesNotCloseBrowserSessions verifies that a legacy client ending
+// its MCP session with DELETE leaves its browser sessions open: no MCP session
+// owns them. They close on session_close or at idleTimeout.
+func TestDeleteDoesNotCloseBrowserSessions(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte("session:\n  idleTimeout: 2s\n"), 0o600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_CONFIG_PATH="+configPath))
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	closed, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
+	idle, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
+
+	if err := client.Close(ctx); err != nil {
+		t.Fatalf("DELETE failed: %v", err)
+	}
+
+	// A second client reaches both sessions by their handles.
+	other := helpers.NewMCPClient(server.MCPURL())
+	if _, err := other.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize other client: %v", err)
+	}
+	defer other.Close(ctx)
+
+	t.Run("sessions survive DELETE", func(t *testing.T) {
+		for _, id := range []string{closed, idle} {
+			if alive, err := other.SessionAlive(ctx, id); err != nil || !alive {
+				t.Errorf("SessionAlive(%s) after DELETE = %v, %v; want it open", id, alive, err)
+			}
+		}
+	})
+
+	t.Run("session_close closes one", func(t *testing.T) {
+		if err := other.CloseSession(ctx, closed); err != nil {
+			t.Fatalf("session_close failed: %v", err)
+		}
+		if alive, err := other.SessionAlive(ctx, closed); err != nil || alive {
+			t.Errorf("SessionAlive(%s) after session_close = %v, %v; want it gone", closed, alive, err)
+		}
+	})
+
+	t.Run("idleTimeout closes the other", func(t *testing.T) {
+		// The sweeper runs at least every idleTimeout, so 3 untouched
+		// idleTimeouts are plenty.
+		time.Sleep(6 * time.Second)
+		result, err := other.CallTool(ctx, "session_close", map[string]any{"sessionId": idle})
+		if err != nil {
+			t.Fatalf("session_close failed: %v", err)
+		}
+		if !result.IsError || !strings.HasPrefix(getErrorText(result), "[-32001]") {
+			t.Errorf("session_close after idleTimeout = %v, want a [-32001] session-not-found error", result.Content)
+		}
+	})
+}
+
+// TestSessionHandleWithoutAuth verifies that, with auth off, a browser session
+// created by one legacy client is driven by navigate and closed by
+// session_close from a second legacy client with a different Mcp-Session-Id.
+// This is auth-off behaviour, not a contract: auth will scope a session to its
+// principal (iss, sub).
+func TestSessionHandleWithoutAuth(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
@@ -635,65 +683,44 @@ func TestMCPSessionDeleteClosesBrowserSessions(t *testing.T) {
 	}
 	defer server.Stop()
 
-	t.Run("delete closes the client's sessions", func(t *testing.T) {
-		client := helpers.NewMCPClient(server.MCPURL())
-		if _, err := client.Initialize(ctx); err != nil {
-			t.Fatalf("failed to initialize: %v", err)
-		}
-		for i := 0; i < 2; i++ {
-			if _, err := client.CreateSession(ctx, "chromium", true); err != nil {
-				t.Fatalf("failed to create session %d: %v", i+1, err)
-			}
-		}
-		if listed, err := client.ListSessions(ctx); err != nil || len(listed) != 2 {
-			t.Fatalf("session_list before DELETE = %v, %v; want 2 sessions", listed, err)
-		}
+	fixture := helpers.NewInlineFixtureServer("<html><head><title>Handle</title></head><body><p>handle fixture</p></body></html>")
+	defer fixture.Close()
 
-		if err := client.Close(ctx); err != nil {
-			t.Fatalf("DELETE failed: %v", err)
-		}
+	creator := helpers.NewMCPClient(server.MCPURL())
+	if _, err := creator.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize creator: %v", err)
+	}
+	defer creator.Close(ctx)
+	sessionID, err := creator.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
 
-		// mcp-go still accepts the ended session's ID; its sessions are gone.
-		listed, err := client.ListSessions(ctx)
-		if err != nil {
-			t.Fatalf("session_list after DELETE failed: %v", err)
-		}
-		if len(listed) != 0 {
-			t.Errorf("session_list after DELETE = %v, want none", listed)
-		}
-	})
+	user := helpers.NewMCPClient(server.MCPURL())
+	if _, err := user.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize second client: %v", err)
+	}
+	defer user.Close(ctx)
+	if user.SessionID() == "" || user.SessionID() == creator.SessionID() {
+		t.Fatalf("the two clients' Mcp-Session-Ids are %q and %q, want two different IDs", creator.SessionID(), user.SessionID())
+	}
 
-	t.Run("other id", func(t *testing.T) {
-		client := helpers.NewMCPClient(server.MCPURL())
-		if _, err := client.Initialize(ctx); err != nil {
-			t.Fatalf("failed to initialize: %v", err)
-		}
-		defer client.Close(ctx)
-		sessionID, err := client.CreateSession(ctx, "chromium", true)
-		if err != nil {
-			t.Fatalf("failed to create session: %v", err)
-		}
-
-		// A second client ends its own MCP session.
-		other := helpers.NewMCPClient(server.MCPURL())
-		if _, err := other.Initialize(ctx); err != nil {
-			t.Fatalf("failed to initialize other client: %v", err)
-		}
-		if other.SessionID() == client.SessionID() {
-			t.Fatal("the two clients share an MCP session ID")
-		}
-		if err := other.Close(ctx); err != nil {
-			t.Fatalf("other client's DELETE failed: %v", err)
-		}
-
-		listed, err := client.ListSessions(ctx)
-		if err != nil {
-			t.Fatalf("session_list failed: %v", err)
-		}
-		if !slices.Contains(listed, sessionID) {
-			t.Errorf("session_list = %v, want it to still show %s", listed, sessionID)
-		}
-	})
+	if err := user.Navigate(ctx, sessionID, fixture.URL()); err != nil {
+		t.Fatalf("second client's navigate failed: %v", err)
+	}
+	result, err := user.CallTool(ctx, "extract_text", map[string]any{"sessionId": sessionID})
+	if err != nil || result.IsError {
+		t.Fatalf("second client's extract_text failed: %v %v", err, result)
+	}
+	if !strings.Contains(extractTextContent(result), "handle fixture") {
+		t.Errorf("extract_text = %q, want the fixture text", extractTextContent(result))
+	}
+	if err := user.CloseSession(ctx, sessionID); err != nil {
+		t.Fatalf("second client's session_close failed: %v", err)
+	}
+	if alive, err := creator.SessionAlive(ctx, sessionID); err != nil || alive {
+		t.Errorf("creator's SessionAlive after the close = %v, %v; want not found", alive, err)
+	}
 }
 
 // TestFetchTool verifies that fetch downloads a fixture JSON file over the
@@ -918,10 +945,39 @@ func requestMCP(ctx context.Context, t *testing.T, method, mcpURL, host string, 
 	return resp.StatusCode, respBody
 }
 
-// TestModernClientsAreRefused verifies that the server refuses MCP 2026-07-28
-// requests in the transport, listing only the legacy protocol versions, and
-// that a client then falling back to initialize is served.
-func TestModernClientsAreRefused(t *testing.T) {
+// runSessionWorkflow runs session_create, navigate, extract_text, and
+// session_close on url, each as a separate request, and checks each succeeds
+// and names the client's own session.
+func runSessionWorkflow(ctx context.Context, client *helpers.MCPClient, url, wantText string) error {
+	sessionID, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		return fmt.Errorf("session_create: %w", err)
+	}
+	if err := client.Navigate(ctx, sessionID, url); err != nil {
+		return fmt.Errorf("navigate: %w", err)
+	}
+	result, err := client.CallTool(ctx, "extract_text", map[string]any{"sessionId": sessionID})
+	if err != nil {
+		return fmt.Errorf("extract_text: %w", err)
+	}
+	if result.IsError || !strings.Contains(extractTextContent(result), wantText) {
+		return fmt.Errorf("extract_text = %q, want it to contain %q", extractTextContent(result), wantText)
+	}
+	result, err = client.CallTool(ctx, "session_close", map[string]any{"sessionId": sessionID})
+	if err != nil {
+		return fmt.Errorf("session_close: %w", err)
+	}
+	if want := "Closed session: " + sessionID; result.IsError || extractTextContent(result) != want {
+		return fmt.Errorf("session_close = %q, want %q", extractTextContent(result), want)
+	}
+	return nil
+}
+
+// TestModernClientWorkflow verifies that an MCP 2026-07-28 client, with no
+// initialize and no Mcp-Session-Id, discovers the server and drives a browser
+// session across separate requests, alongside a legacy client on the same
+// server.
+func TestModernClientWorkflow(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
@@ -933,107 +989,80 @@ func TestModernClientsAreRefused(t *testing.T) {
 	}
 	defer server.Stop()
 
-	const modern = "2026-07-28"
-	modernHeader := http.Header{"Mcp-Protocol-Version": {modern}}
-	meta := `"_meta":{"io.modelcontextprotocol/protocolVersion":"` + modern + `"}`
-
-	type refusal struct {
-		Error *struct {
-			Code int `json:"code"`
-			Data struct {
-				Supported []string `json:"supported"`
-			} `json:"data"`
-		} `json:"error"`
-	}
-	assertRefused := func(t *testing.T, status int, body []byte) {
-		t.Helper()
-		if status != http.StatusBadRequest {
-			t.Fatalf("status = %d, want 400; body: %s", status, body)
-		}
-		var got refusal
-		if err := json.Unmarshal(body, &got); err != nil {
-			t.Fatalf("response is not JSON-RPC: %v; body: %s", err, body)
-		}
-		if got.Error == nil || got.Error.Code != -32022 {
-			t.Fatalf("error = %s, want JSON-RPC error -32022", body)
-		}
-		supported := got.Error.Data.Supported
-		if len(supported) == 0 || supported[0] != "2025-11-25" {
-			t.Errorf("error.data.supported = %v, want 2025-11-25 first", supported)
-		}
-		if slices.Contains(supported, modern) {
-			t.Errorf("error.data.supported = %v, must not contain %s", supported, modern)
-		}
-	}
+	const fixtureText = "modern client fixture"
+	fixture := helpers.NewInlineFixtureServer("<html><head><title>Modern</title></head><body><p>" + fixtureText + "</p></body></html>")
+	defer fixture.Close()
 
 	t.Run("server/discover", func(t *testing.T) {
-		status, body := postMCP(ctx, t, server.MCPURL(), "", modernHeader,
-			`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{`+meta+`}}`)
-		assertRefused(t, status, body)
-	})
-
-	t.Run("tools/call", func(t *testing.T) {
-		status, body := postMCP(ctx, t, server.MCPURL(), "", modernHeader,
-			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_list","arguments":{},`+meta+`}}`)
-		assertRefused(t, status, body)
-	})
-
-	// mcp-go refuses a modern GET or DELETE before it looks at the session. A
-	// short timeout keeps a regression that opens a GET stream from hanging.
-	t.Run("GET", func(t *testing.T) {
-		getCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		status, body := requestMCP(getCtx, t, http.MethodGet, server.MCPURL(), "", modernHeader, "")
-		if status < 400 || status >= 500 {
-			t.Errorf("status = %d, want 4xx; body: %s", status, body)
-		}
-	})
-
-	t.Run("DELETE keeps browser sessions", func(t *testing.T) {
-		client := helpers.NewMCPClient(server.MCPURL())
-		if _, err := client.Initialize(ctx); err != nil {
-			t.Fatalf("failed to initialize: %v", err)
-		}
-		defer client.Close(ctx)
-		sessionID, err := client.CreateSession(ctx, "chromium", true)
+		client := helpers.NewMCPClient(server.MCPURL(), helpers.WithModernProtocol())
+		result, err := client.Discover(ctx)
 		if err != nil {
-			t.Fatalf("failed to create session: %v", err)
+			t.Fatalf("server/discover failed: %v", err)
 		}
-
-		header := modernHeader.Clone()
-		header.Set("Mcp-Session-Id", client.SessionID())
-		status, body := requestMCP(ctx, t, http.MethodDelete, server.MCPURL(), "", header, "")
-		if status < 400 || status >= 500 {
-			t.Errorf("status = %d, want 4xx; body: %s", status, body)
+		for _, want := range []string{helpers.ModernProtocolVersion, "2025-11-25"} {
+			if !slices.Contains(result.SupportedVersions, want) {
+				t.Errorf("supportedVersions = %v, want it to contain %s", result.SupportedVersions, want)
+			}
 		}
-
-		listed, err := client.ListSessions(ctx)
-		if err != nil {
-			t.Fatalf("session_list failed: %v", err)
-		}
-		if !slices.Contains(listed, sessionID) {
-			t.Errorf("session_list after modern DELETE = %v, want it to still show %s", listed, sessionID)
+		if client.SawSessionHeader() {
+			t.Error("server/discover response carried Mcp-Session-Id")
 		}
 	})
 
-	t.Run("fallback to initialize", func(t *testing.T) {
-		status, body := postMCP(ctx, t, server.MCPURL(), "", nil,
-			`{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e-test-client","version":"1.0.0"}}}`)
-		if status != http.StatusOK {
-			t.Fatalf("initialize status = %d, want 200; body: %s", status, body)
+	t.Run("modern workflow", func(t *testing.T) {
+		client := helpers.NewMCPClient(server.MCPURL(), helpers.WithModernProtocol())
+		if err := runSessionWorkflow(ctx, client, fixture.URL(), fixtureText); err != nil {
+			t.Fatal(err)
 		}
-		var got struct {
-			Result struct {
-				ProtocolVersion string `json:"protocolVersion"`
-			} `json:"result"`
-		}
-		if err := json.Unmarshal(body, &got); err != nil {
-			t.Fatalf("initialize response is not JSON: %v; body: %s", err, body)
-		}
-		if got.Result.ProtocolVersion != "2025-11-25" {
-			t.Errorf("negotiated protocolVersion = %q, want 2025-11-25; body: %s", got.Result.ProtocolVersion, body)
+		if client.SawSessionHeader() {
+			t.Error("a response to the modern client carried Mcp-Session-Id")
 		}
 	})
+
+	t.Run("legacy and modern together", func(t *testing.T) {
+		modern := helpers.NewMCPClient(server.MCPURL(), helpers.WithModernProtocol())
+		legacy := helpers.NewMCPClient(server.MCPURL())
+		if _, err := legacy.Initialize(ctx); err != nil {
+			t.Fatalf("legacy initialize failed: %v", err)
+		}
+		defer legacy.Close(ctx)
+		if legacy.SessionID() == "" {
+			t.Fatal("legacy client got no Mcp-Session-Id")
+		}
+
+		errs := make(chan error, 2)
+		for name, client := range map[string]*helpers.MCPClient{"modern": modern, "legacy": legacy} {
+			go func() {
+				if err := runSessionWorkflow(ctx, client, fixture.URL(), fixtureText); err != nil {
+					errs <- fmt.Errorf("%s client: %w", name, err)
+					return
+				}
+				errs <- nil
+			}()
+		}
+		for i := 0; i < 2; i++ {
+			if err := <-errs; err != nil {
+				t.Error(err)
+			}
+		}
+		if modern.SawSessionHeader() {
+			t.Error("a response to the modern client carried Mcp-Session-Id")
+		}
+	})
+
+	// 2026-07-28 removes the GET stream and DELETE. A short timeout keeps a
+	// regression that opens a GET stream from hanging.
+	modernHeader := http.Header{"Mcp-Protocol-Version": {helpers.ModernProtocolVersion}}
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		t.Run(method+" is not allowed", func(t *testing.T) {
+			reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			status, body := requestMCP(reqCtx, t, method, server.MCPURL(), "", modernHeader, "")
+			if status != http.StatusMethodNotAllowed {
+				t.Errorf("status = %d, want 405; body: %s", status, body)
+			}
+		})
+	}
 }
 
 // TestDNSRebindingRejected verifies that, with the server on 127.0.0.1, a
@@ -1063,6 +1092,45 @@ func TestDNSRebindingRejected(t *testing.T) {
 	t.Run("localhost", func(t *testing.T) {
 		host := fmt.Sprintf("localhost:%d", server.Port())
 		status, body := postMCP(ctx, t, server.MCPURL(), host, nil, initialize)
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200; body: %s", status, body)
+		}
+	})
+}
+
+// TestCORSOriginAllowlist verifies that, with the default allowlist, a browser
+// request to /mcp from a foreign origin is refused with 403, while a loopback
+// origin such as MCP Inspector's and a request with no Origin are served.
+func TestCORSOriginAllowlist(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e-test-client","version":"1.0.0"}}}`
+
+	t.Run("foreign origin", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "", http.Header{"Origin": {"https://evil.example"}}, initialize)
+		if status != http.StatusForbidden {
+			t.Errorf("status = %d, want 403; body: %s", status, body)
+		}
+	})
+
+	t.Run("MCP Inspector origin", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "", http.Header{"Origin": {"http://localhost:6274"}}, initialize)
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200; body: %s", status, body)
+		}
+	})
+
+	t.Run("no origin", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "", nil, initialize)
 		if status != http.StatusOK {
 			t.Errorf("status = %d, want 200; body: %s", status, body)
 		}

@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -19,53 +18,33 @@ import (
 
 // mockSessionManager is a mock implementation of session.BrowserSessionManager for testing.
 type mockSessionManager struct {
-	createSessionFunc    func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error)
-	getSessionFunc       func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
-	closeSessionFunc     func(ctx context.Context, mcpSessionID, browserSessionID string) error
-	listSessionsFunc     func(mcpSessionID string) []*session.SessionInfo
-	closeAllForMCPFunc   func(ctx context.Context, mcpSessionID string) error
+	createSessionFunc    func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error)
+	getSessionFunc       func(browserSessionID string) (*session.BrowserSession, bool)
+	closeSessionFunc     func(ctx context.Context, browserSessionID string) error
 	cleanupFunc          func(ctx context.Context, idleTimeout time.Duration) (int, error)
 	lastCreateOpts       session.SessionOptions
-	lastMCPSessionID     string
 	lastBrowserSessionID string
 }
 
-func (m *mockSessionManager) CreateSession(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
-	m.lastMCPSessionID = mcpSessionID
+func (m *mockSessionManager) CreateSession(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 	m.lastCreateOpts = opts
 	if m.createSessionFunc != nil {
-		return m.createSessionFunc(ctx, mcpSessionID, opts)
+		return m.createSessionFunc(ctx, opts)
 	}
 	return &session.BrowserSession{ID: "sess-test-123"}, nil
 }
 
-func (m *mockSessionManager) GetSession(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+func (m *mockSessionManager) GetSession(browserSessionID string) (*session.BrowserSession, bool) {
 	if m.getSessionFunc != nil {
-		return m.getSessionFunc(mcpSessionID, browserSessionID)
+		return m.getSessionFunc(browserSessionID)
 	}
 	return nil, false
 }
 
-func (m *mockSessionManager) CloseSession(ctx context.Context, mcpSessionID, browserSessionID string) error {
-	m.lastMCPSessionID = mcpSessionID
+func (m *mockSessionManager) CloseSession(ctx context.Context, browserSessionID string) error {
 	m.lastBrowserSessionID = browserSessionID
 	if m.closeSessionFunc != nil {
-		return m.closeSessionFunc(ctx, mcpSessionID, browserSessionID)
-	}
-	return nil
-}
-
-func (m *mockSessionManager) ListSessions(mcpSessionID string) []*session.SessionInfo {
-	m.lastMCPSessionID = mcpSessionID
-	if m.listSessionsFunc != nil {
-		return m.listSessionsFunc(mcpSessionID)
-	}
-	return []*session.SessionInfo{}
-}
-
-func (m *mockSessionManager) CloseAllForMCP(ctx context.Context, mcpSessionID string) error {
-	if m.closeAllForMCPFunc != nil {
-		return m.closeAllForMCPFunc(ctx, mcpSessionID)
+		return m.closeSessionFunc(ctx, browserSessionID)
 	}
 	return nil
 }
@@ -116,19 +95,6 @@ func TestSessionCreateTool(t *testing.T) {
 	}
 }
 
-// TestSessionListTool tests the session_list tool definition.
-func TestSessionListTool(t *testing.T) {
-	tool := SessionListTool()
-
-	if tool.Name != "session_list" {
-		t.Errorf("Expected tool name 'session_list', got '%s'", tool.Name)
-	}
-
-	if tool.Description == "" {
-		t.Error("Tool description should not be empty")
-	}
-}
-
 // TestSessionCloseTool tests the session_close tool definition.
 func TestSessionCloseTool(t *testing.T) {
 	tool := SessionCloseTool()
@@ -160,7 +126,7 @@ func TestSessionCreateHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		createFunc     func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error)
+		createFunc     func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error)
 		expectedResult string
 		expectError    bool
 		checkOpts      func(t *testing.T, opts session.SessionOptions)
@@ -306,7 +272,7 @@ func TestSessionCreateHandler(t *testing.T) {
 			arguments: map[string]any{
 				"timezoneId": "Not/AZone",
 			},
-			createFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+			createFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return nil, errors.New("failed to create browser context: browser.newContext: Invalid timezone ID: Not/AZone")
 			},
 			expectedResult: "[-32602] Invalid parameters (parameter: timezoneId)",
@@ -388,7 +354,7 @@ func TestSessionCreateHandler(t *testing.T) {
 		{
 			name:      "manager error",
 			arguments: map[string]any{},
-			createFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
+			createFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return nil, errors.New("pool not running")
 			},
 			expectedResult: "Failed to create session",
@@ -453,21 +419,21 @@ func TestSessionCreateHandler(t *testing.T) {
 		wantAbsent string
 	}{
 		{
-			name:      "limit reached: maxPerConnection",
-			err:       fmt.Errorf("wrapped: %w", &session.LimitError{Limit: session.LimitMaxPerConnection, Value: 2}),
-			wantNames: []string{"maxPerConnection", "(2)", "session_close"},
-		},
-		{
 			name:       "limit reached: maxTotal",
 			err:        &session.LimitError{Limit: session.LimitMaxTotal, Value: 50},
-			wantNames:  []string{"maxTotal", "(50)", "Retry later"},
-			wantAbsent: "session_close",
+			wantNames:  []string{"maxTotal", "(50)", "session_close", "retry later", "other clients"},
+			wantAbsent: "maxPerConnection",
+		},
+		{
+			name:      "limit reached: wrapped",
+			err:       fmt.Errorf("wrapped: %w", &session.LimitError{Limit: session.LimitMaxTotal, Value: 2}),
+			wantNames: []string{"maxTotal", "(2)"},
 		},
 	}
 	for _, tc := range limitCases {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr := &mockSessionManager{
-				createSessionFunc: func(context.Context, string, session.SessionOptions) (*session.BrowserSession, error) {
+				createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
 					return nil, tc.err
 				},
 			}
@@ -493,109 +459,12 @@ func TestSessionCreateHandler(t *testing.T) {
 	}
 }
 
-// TestSessionListHandler tests the session_list handler.
-func TestSessionListHandler(t *testing.T) {
-	tests := []struct {
-		name        string
-		sessions    []*session.SessionInfo
-		expectEmpty bool
-		expectCount int
-	}{
-		{
-			name:        "empty sessions",
-			sessions:    []*session.SessionInfo{},
-			expectEmpty: true,
-		},
-		{
-			name: "single session",
-			sessions: []*session.SessionInfo{
-				{
-					ID:          "sess-123",
-					BrowserType: browser.BrowserChromium,
-					URL:         "https://example.com",
-					Title:       "Example",
-					CreatedAt:   time.Now(),
-				},
-			},
-			expectCount: 1,
-		},
-		{
-			name: "multiple sessions",
-			sessions: []*session.SessionInfo{
-				{
-					ID:          "sess-123",
-					BrowserType: browser.BrowserChromium,
-					URL:         "https://example.com",
-					Title:       "Example",
-					CreatedAt:   time.Now(),
-				},
-				{
-					ID:          "sess-456",
-					BrowserType: browser.BrowserFirefox,
-					URL:         "https://test.com",
-					Title:       "Test",
-					CreatedAt:   time.Now(),
-				},
-			},
-			expectCount: 2,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mgr := &mockSessionManager{
-				listSessionsFunc: func(mcpSessionID string) []*session.SessionInfo {
-					return tt.sessions
-				},
-			}
-			handler := SessionListHandler(mgr, DefaultTimeoutConfig())
-
-			req := mcp.CallToolRequest{
-				Params: mcp.CallToolParams{
-					Name:      "session_list",
-					Arguments: map[string]any{},
-				},
-			}
-
-			ctx := context.Background()
-			result, err := handler(ctx, req)
-
-			if err != nil {
-				t.Fatalf("Handler returned unexpected error: %v", err)
-			}
-
-			if result == nil {
-				t.Fatal("Expected result, got nil")
-			}
-
-			if result.IsError {
-				t.Errorf("Expected success result, got error")
-			}
-
-			// Extract text from content
-			text := extractTextContent(result.Content)
-			var response SessionListResponse
-			if err := json.Unmarshal([]byte(text), &response); err != nil {
-				t.Fatalf("Failed to parse response JSON: %v (content: %s)", err, text)
-			}
-
-			if tt.expectEmpty && len(response.Sessions) != 0 {
-				t.Errorf("Expected empty sessions, got %d", len(response.Sessions))
-			}
-
-			if tt.expectCount > 0 && len(response.Sessions) != tt.expectCount {
-				t.Errorf("Expected %d sessions, got %d", tt.expectCount, len(response.Sessions))
-			}
-		})
-	}
-}
-
 // TestSessionCloseHandler tests the session_close handler.
 func TestSessionCloseHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		closeFunc      func(ctx context.Context, mcpSessionID, browserSessionID string) error
+		closeFunc      func(ctx context.Context, browserSessionID string) error
 		expectError    bool
 		expectedResult string
 	}{
@@ -625,7 +494,7 @@ func TestSessionCloseHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			closeFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error {
+			closeFunc: func(ctx context.Context, browserSessionID string) error {
 				return session.ErrSessionNotFound
 			},
 			expectError:    true,
@@ -678,196 +547,46 @@ func TestSessionCloseHandler(t *testing.T) {
 }
 
 // TestMCPSessionIsolation tests that handlers correctly pass MCP session IDs to manager
-// methods for ownership tracking and isolation between MCP connections.
-func TestMCPSessionIsolation(t *testing.T) {
-	t.Run("CreateSession passes MCP session ID to manager", func(t *testing.T) {
-		var capturedMCPSessionID string
+// TestSessionHandleWithoutOwner checks that the session tools pass the
+// handle straight to the manager, with no MCP session to scope it: while auth
+// is off, holding the handle is the only authority needed.
+func TestSessionHandleWithoutOwner(t *testing.T) {
+	t.Run("session_close closes whatever session the handle names", func(t *testing.T) {
+		var closed string
 		mgr := &mockSessionManager{
-			createSessionFunc: func(ctx context.Context, mcpSessionID string, opts session.SessionOptions) (*session.BrowserSession, error) {
-				capturedMCPSessionID = mcpSessionID
-				return &session.BrowserSession{ID: "sess-test"}, nil
-			},
-		}
-		handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
-
-		req := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name:      "session_create",
-				Arguments: map[string]any{},
-			},
-		}
-
-		// Handler extracts MCP session ID from context and passes to manager
-		// With context.Background(), getMCPSessionID returns empty string
-		ctx := context.Background()
-		_, _ = handler(ctx, req)
-
-		// Verify the manager received the MCP session ID (empty from context.Background())
-		if capturedMCPSessionID != "" {
-			t.Errorf("Expected empty MCP session ID from context.Background(), got %q", capturedMCPSessionID)
-		}
-	})
-
-	t.Run("ListSessions only returns sessions for specific MCP connection", func(t *testing.T) {
-		// Simulate sessions owned by different MCP connections
-		sessionsForMCPA := []*session.SessionInfo{
-			{ID: "sess-mcp-a-1", BrowserType: browser.BrowserChromium, URL: "https://a.com", CreatedAt: time.Now()},
-		}
-		sessionsForMCPB := []*session.SessionInfo{
-			{ID: "sess-mcp-b-1", BrowserType: browser.BrowserFirefox, URL: "https://b.com", CreatedAt: time.Now()},
-			{ID: "sess-mcp-b-2", BrowserType: browser.BrowserChromium, URL: "https://b2.com", CreatedAt: time.Now()},
-		}
-
-		var capturedMCPSessionID string
-		mgr := &mockSessionManager{
-			listSessionsFunc: func(mcpSessionID string) []*session.SessionInfo {
-				capturedMCPSessionID = mcpSessionID
-				// Return different sessions based on MCP session ID
-				if mcpSessionID == "mcp-session-A" {
-					return sessionsForMCPA
-				} else if mcpSessionID == "mcp-session-B" {
-					return sessionsForMCPB
-				}
-				return []*session.SessionInfo{}
-			},
-		}
-		handler := SessionListHandler(mgr, DefaultTimeoutConfig())
-
-		req := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name:      "session_list",
-				Arguments: map[string]any{},
-			},
-		}
-
-		// Call handler and verify manager receives the MCP session ID parameter
-		ctx := context.Background()
-		result, _ := handler(ctx, req)
-
-		// Verify handler called manager with the extracted MCP session ID
-		if capturedMCPSessionID != "" {
-			t.Errorf("Expected empty MCP session ID from context.Background(), got %q", capturedMCPSessionID)
-		}
-
-		// Result should be empty since no MCP session in context
-		text := extractTextContent(result.Content)
-		var response SessionListResponse
-		if err := json.Unmarshal([]byte(text), &response); err != nil {
-			t.Fatalf("Failed to parse response: %v", err)
-		}
-		if len(response.Sessions) != 0 {
-			t.Errorf("Expected empty sessions for empty MCP session ID, got %d", len(response.Sessions))
-		}
-	})
-
-	t.Run("CloseSession validates MCP ownership", func(t *testing.T) {
-		// Test that CloseSession passes both MCP session ID and browser session ID to manager
-		var capturedMCPSessionID, capturedBrowserSessionID string
-		mgr := &mockSessionManager{
-			closeSessionFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error {
-				capturedMCPSessionID = mcpSessionID
-				capturedBrowserSessionID = browserSessionID
-				// Simulate ownership check - if MCP session ID doesn't match, return unauthorized
-				if mcpSessionID != "owner-mcp-session" {
-					return session.ErrUnauthorized
-				}
+			closeSessionFunc: func(ctx context.Context, browserSessionID string) error {
+				closed = browserSessionID
 				return nil
 			},
 		}
 		handler := SessionCloseHandler(mgr, DefaultTimeoutConfig())
-
-		req := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "session_close",
-				Arguments: map[string]any{
-					"sessionId": "sess-to-close",
-				},
-			},
+		result, err := handler(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "session_close", Arguments: map[string]any{"sessionId": "sess-created-elsewhere"}},
+		})
+		if err != nil || result.IsError {
+			t.Fatalf("session_close = %v, %v; want success", result, err)
 		}
-
-		ctx := context.Background()
-		result, _ := handler(ctx, req)
-
-		// Verify both IDs were passed to manager
-		if capturedMCPSessionID != "" {
-			t.Errorf("Expected empty MCP session ID from context.Background(), got %q", capturedMCPSessionID)
-		}
-		if capturedBrowserSessionID != "sess-to-close" {
-			t.Errorf("Expected browser session ID 'sess-to-close', got %q", capturedBrowserSessionID)
-		}
-
-		// Result should be error since MCP session ID (empty) doesn't match owner
-		if !result.IsError {
-			t.Error("Expected error result when MCP session doesn't own the browser session")
+		if closed != "sess-created-elsewhere" {
+			t.Errorf("manager closed %q, want sess-created-elsewhere", closed)
 		}
 	})
 
-	t.Run("CloseSession fails with wrong MCP ownership", func(t *testing.T) {
-		// Verify that unauthorized access is properly handled
+	t.Run("unknown handle is session not found", func(t *testing.T) {
 		mgr := &mockSessionManager{
-			closeSessionFunc: func(ctx context.Context, mcpSessionID, browserSessionID string) error {
-				return session.ErrUnauthorized
+			closeSessionFunc: func(ctx context.Context, browserSessionID string) error {
+				return session.ErrSessionNotFound
 			},
 		}
 		handler := SessionCloseHandler(mgr, DefaultTimeoutConfig())
-
-		req := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "session_close",
-				Arguments: map[string]any{
-					"sessionId": "sess-owned-by-other",
-				},
-			},
-		}
-
-		ctx := context.Background()
-		result, err := handler(ctx, req)
-
+		result, err := handler(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "session_close", Arguments: map[string]any{"sessionId": "sess-unknown"}},
+		})
 		if err != nil {
 			t.Fatalf("Handler returned unexpected error: %v", err)
 		}
-
-		if !result.IsError {
-			t.Error("Expected error result when closing session owned by different MCP connection")
-		}
-
 		text := extractTextContent(result.Content)
-		if !strings.Contains(text, "[-32001]") || !strings.Contains(text, "Session not found") {
-			t.Errorf("Expected '[-32001] Session not found' in error message, got %q", text)
-		}
-	})
-
-	t.Run("Session created by MCP-A not visible to MCP-B", func(t *testing.T) {
-		// This test verifies the conceptual isolation even though we can't inject
-		// real MCP session IDs into context. The mock manager demonstrates that
-		// different MCP sessions receive different session lists.
-
-		sessionsByMCP := map[string][]*session.SessionInfo{
-			"mcp-A": {{ID: "sess-A1", BrowserType: browser.BrowserChromium, CreatedAt: time.Now()}},
-			"mcp-B": {{ID: "sess-B1", BrowserType: browser.BrowserFirefox, CreatedAt: time.Now()}},
-			"":      {}, // Empty MCP session ID gets empty list
-		}
-
-		mgr := &mockSessionManager{
-			listSessionsFunc: func(mcpSessionID string) []*session.SessionInfo {
-				return sessionsByMCP[mcpSessionID]
-			},
-		}
-
-		handler := SessionListHandler(mgr, DefaultTimeoutConfig())
-		req := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{Name: "session_list", Arguments: map[string]any{}},
-		}
-
-		// With context.Background(), handler gets empty MCP session ID
-		result, _ := handler(context.Background(), req)
-		text := extractTextContent(result.Content)
-		var response SessionListResponse
-		json.Unmarshal([]byte(text), &response)
-
-		// Empty MCP session ID should get empty list (isolates from mcp-A and mcp-B)
-		if len(response.Sessions) != 0 {
-			t.Errorf("Sessions from mcp-A and mcp-B should not be visible to empty MCP session, got %d sessions", len(response.Sessions))
+		if !result.IsError || !strings.Contains(text, "[-32001]") || !strings.Contains(text, "sess-unknown") {
+			t.Errorf("result = %q, want a [-32001] session-not-found error naming sess-unknown", text)
 		}
 	})
 }
@@ -965,105 +684,6 @@ func TestParseViewport(t *testing.T) {
 	}
 }
 
-// TestFormatSessionList tests the formatSessionList helper function.
-func TestFormatSessionList(t *testing.T) {
-	tests := []struct {
-		name        string
-		sessions    []*session.SessionInfo
-		expectEmpty bool
-	}{
-		{
-			name:        "empty list",
-			sessions:    []*session.SessionInfo{},
-			expectEmpty: true,
-		},
-		{
-			name: "single session",
-			sessions: []*session.SessionInfo{
-				{
-					ID:          "sess-123",
-					BrowserType: browser.BrowserChromium,
-					URL:         "https://example.com",
-					Title:       "Example",
-					CreatedAt:   time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC),
-				},
-			},
-		},
-		{
-			name: "multiple sessions",
-			sessions: []*session.SessionInfo{
-				{
-					ID:          "sess-123",
-					BrowserType: browser.BrowserChromium,
-					URL:         "https://example.com",
-					Title:       "Example",
-					CreatedAt:   time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC),
-				},
-				{
-					ID:          "sess-456",
-					BrowserType: browser.BrowserFirefox,
-					URL:         "https://test.com",
-					Title:       "Test",
-					CreatedAt:   time.Date(2024, 1, 15, 10, 31, 0, 0, time.UTC),
-					TabCount:    3,
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := formatSessionList(tt.sessions)
-			if err != nil {
-				t.Fatalf("Unexpected error: %v", err)
-			}
-
-			// Verify it's valid JSON
-			var response SessionListResponse
-			if err := json.Unmarshal([]byte(result), &response); err != nil {
-				t.Fatalf("Result is not valid JSON: %v", err)
-			}
-
-			if tt.expectEmpty {
-				if len(response.Sessions) != 0 {
-					t.Errorf("Expected empty sessions array, got %d items", len(response.Sessions))
-				}
-				return
-			}
-
-			if len(response.Sessions) != len(tt.sessions) {
-				t.Errorf("Expected %d sessions, got %d", len(tt.sessions), len(response.Sessions))
-			}
-
-			// Verify each session has required fields
-			for i, sess := range response.Sessions {
-				if sess.SessionID != tt.sessions[i].ID {
-					t.Errorf("Session %d: expected ID %s, got %s", i, tt.sessions[i].ID, sess.SessionID)
-				}
-				if sess.BrowserType != string(tt.sessions[i].BrowserType) {
-					t.Errorf("Session %d: expected browserType %s, got %s", i, tt.sessions[i].BrowserType, sess.BrowserType)
-				}
-				if sess.URL != tt.sessions[i].URL {
-					t.Errorf("Session %d: expected URL %s, got %s", i, tt.sessions[i].URL, sess.URL)
-				}
-				if sess.Title != tt.sessions[i].Title {
-					t.Errorf("Session %d: expected title %s, got %s", i, tt.sessions[i].Title, sess.Title)
-				}
-				if sess.CreatedAt == "" {
-					t.Errorf("Session %d: createdAt should not be empty", i)
-				}
-				if sess.TabCount != tt.sessions[i].TabCount {
-					t.Errorf("Session %d: expected tabCount %d, got %d", i, tt.sessions[i].TabCount, sess.TabCount)
-				}
-				if !strings.Contains(result, `"tabCount"`) {
-					t.Errorf("Session list %s has no tabCount field", result)
-				}
-			}
-		})
-	}
-}
-
-// extractTextContent extracts the text from a Content slice.
 // Returns the text from the first TextContent item found.
 func extractTextContent(content []mcp.Content) string {
 	for _, c := range content {
@@ -1095,14 +715,14 @@ func TestSessionCreateHandlerLoadsSavedProfile(t *testing.T) {
 // TestSessionSaveProfileHandler covers session_save_profile's argument checks,
 // none of which reach the browser.
 func TestSessionSaveProfileHandler(t *testing.T) {
-	found := func(string, string) (*session.BrowserSession, bool) {
+	found := func(string) (*session.BrowserSession, bool) {
 		return &session.BrowserSession{ID: "sess-1"}, true
 	}
 	tests := []struct {
 		name     string
 		args     map[string]any
 		profiles func(dir string) *ProfileConfig
-		getFunc  func(string, string) (*session.BrowserSession, bool)
+		getFunc  func(string) (*session.BrowserSession, bool)
 		want     string
 	}{
 		{

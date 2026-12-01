@@ -4,8 +4,8 @@ package e2e
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -71,32 +71,24 @@ func TestParallelSessionsWithDifferentBrowsers(t *testing.T) {
 
 	// Step 1b: Verify each session reports the correct browser type
 	t.Log("Verifying browser types for all sessions...")
-	listResult, err := client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err, "session_list failed")
-	require.False(t, listResult.IsError, "session_list returned error")
-	sessionListJSON := extractTextContent(listResult)
-
-	var sessionList struct {
-		Sessions []struct {
-			SessionID   string `json:"sessionId"`
-			BrowserType string `json:"browserType"`
-		} `json:"sessions"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(sessionListJSON), &sessionList),
-		"failed to parse session_list JSON")
-
-	// Build a lookup from sessionID -> browserType from the server response
-	reportedBrowserTypes := make(map[string]string)
-	for _, s := range sessionList.Sessions {
-		reportedBrowserTypes[s.SessionID] = s.BrowserType
-	}
-
 	for expectedBrowser, sessionID := range sessions {
-		reportedBrowser, ok := reportedBrowserTypes[sessionID]
-		require.True(t, ok, "session %s not found in session_list", sessionID)
-		assert.Equal(t, expectedBrowser, reportedBrowser,
-			"session %s should report browser type %s", sessionID, expectedBrowser)
-		t.Logf("Verified %s session %s reports correct browser type", expectedBrowser, sessionID)
+		result, err := client.CallTool(ctx, "evaluate", map[string]any{
+			"sessionId":  sessionID,
+			"expression": "navigator.userAgent",
+		})
+		require.NoError(t, err, "evaluate failed for %s session", expectedBrowser)
+		require.False(t, result.IsError, "evaluate returned error for %s session", expectedBrowser)
+		ua := extractTextContent(result)
+		switch expectedBrowser {
+		case "chromium":
+			assert.Contains(t, ua, "Chrome", "chromium session %s user agent", sessionID)
+		case "firefox":
+			assert.Contains(t, ua, "Firefox", "firefox session %s user agent", sessionID)
+		case "webkit":
+			assert.Contains(t, ua, "AppleWebKit", "webkit session %s user agent", sessionID)
+			assert.NotContains(t, ua, "Chrome", "webkit session %s user agent", sessionID)
+		}
+		t.Logf("Verified %s session %s reports a matching user agent", expectedBrowser, sessionID)
 	}
 
 	// Step 2: Run parallel workflows on all sessions
@@ -163,13 +155,10 @@ func TestParallelSessionsWithDifferentBrowsers(t *testing.T) {
 
 	// Step 5: Verify all sessions are cleaned up
 	t.Log("Verifying session cleanup...")
-	result, err := client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err, "session_list tool call failed")
-	require.False(t, result.IsError, "session_list returned error")
-	sessionListText := extractTextContent(result)
 	for _, sid := range closedIDs {
-		assert.NotContains(t, sessionListText, sid,
-			"closed session should not appear in session list")
+		alive, err := client.SessionAlive(ctx, sid)
+		require.NoError(t, err)
+		assert.False(t, alive, "closed session %s should not be found", sid)
 	}
 
 	if len(workflowErrors) == 0 {
@@ -234,8 +223,11 @@ func runBrowserWorkflow(ctx context.Context, client *helpers.MCPClient, fixtures
 	return nil
 }
 
-// TestParallelSessionsIsolation verifies that sessions don't interfere with each other
-// by checking that form input values are isolated between sessions.
+// TestParallelSessionsIsolation verifies that ten concurrent modern (2026-07-28)
+// clients, with no MCP session between them, each create, use, and close their
+// own browser session: every result names the client's own session, each
+// session keeps its own form state, and no client's close reaches another's
+// session.
 func TestParallelSessionsIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -246,74 +238,115 @@ func TestParallelSessionsIsolation(t *testing.T) {
 
 	fixtures := helpers.NewFixtureServer(t)
 	t.Cleanup(func() { fixtures.Close() })
-
-	client := helpers.NewMCPClient(server.MCPURL())
-	_, err := client.Initialize(ctx)
-	require.NoError(t, err)
-	t.Cleanup(func() { client.Close(ctx) })
-
-	// Create two Chromium sessions to test same-browser isolation
-	session1, err := client.CreateSession(ctx, "chromium", true)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		client.CloseSession(cleanupCtx, session1)
-	})
-
-	session2, err := client.CreateSession(ctx, "chromium", true)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		client.CloseSession(cleanupCtx, session2)
-	})
-
-	// Navigate both sessions to the same page
 	formURL := fixtures.URL("form.html")
 
-	require.NoError(t, client.Navigate(ctx, session1, formURL))
-	require.NoError(t, client.Navigate(ctx, session2, formURL))
+	const clients = 10
+	sessionIDs := make([]string, clients)
+	modern := make([]*helpers.MCPClient, clients)
+	for i := range modern {
+		modern[i] = helpers.NewMCPClient(server.MCPURL(), helpers.WithModernProtocol())
+	}
 
-	// Fill different values in each session
-	result, err := client.CallTool(ctx, "fill", map[string]any{
-		"sessionId": session1,
-		"selector":  "#username",
-		"value":     "user_session_1",
+	// run runs step for every client at once and fails the test on any error.
+	run := func(step string, fn func(i int, client *helpers.MCPClient) error) {
+		t.Helper()
+		var wg sync.WaitGroup
+		errs := make(chan error, clients)
+		for i, client := range modern {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := fn(i, client); err != nil {
+					errs <- fmt.Errorf("client %d: %s: %w", i, step, err)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Error(err)
+		}
+		if t.Failed() {
+			t.FailNow()
+		}
+	}
+
+	// Each client creates its own session and fills in its own value.
+	run("create and fill", func(i int, client *helpers.MCPClient) error {
+		sessionID, err := client.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			return err
+		}
+		sessionIDs[i] = sessionID
+		if err := client.Navigate(ctx, sessionID, formURL); err != nil {
+			return err
+		}
+		result, err := client.CallTool(ctx, "fill", map[string]any{
+			"sessionId": sessionID,
+			"selector":  "#username",
+			"value":     fmt.Sprintf("user_client_%d", i),
+		})
+		if err != nil {
+			return err
+		}
+		if result.IsError {
+			return fmt.Errorf("fill failed: %s", extractTextContent(result))
+		}
+		return nil
 	})
-	require.NoError(t, err)
-	require.False(t, result.IsError, "fill session 1 failed: %s", extractTextContent(result))
+	require.Len(t, slices.Compact(slices.Sorted(slices.Values(sessionIDs))), clients, "every client should get its own session ID")
 
-	result, err = client.CallTool(ctx, "fill", map[string]any{
-		"sessionId": session2,
-		"selector":  "#username",
-		"value":     "user_session_2",
+	// Each session still holds its own client's value.
+	run("read back", func(i int, client *helpers.MCPClient) error {
+		result, err := client.CallTool(ctx, "evaluate", map[string]any{
+			"sessionId":  sessionIDs[i],
+			"expression": "document.getElementById('username').value",
+		})
+		if err != nil {
+			return err
+		}
+		if want := fmt.Sprintf("\"user_client_%d\"", i); result.IsError || extractTextContent(result) != want {
+			return fmt.Errorf("value = %s, want %s", extractTextContent(result), want)
+		}
+		return nil
 	})
-	require.NoError(t, err)
-	require.False(t, result.IsError, "fill session 2 failed: %s", extractTextContent(result))
 
-	// Verify each session has its own value using evaluate
-	result1, err := client.CallTool(ctx, "evaluate", map[string]any{
-		"sessionId":  session1,
-		"expression": "document.getElementById('username').value",
+	// Half the clients close their sessions; the other half's stay open.
+	run("close even", func(i int, client *helpers.MCPClient) error {
+		if i%2 != 0 {
+			return nil
+		}
+		result, err := client.CallTool(ctx, "session_close", map[string]any{"sessionId": sessionIDs[i]})
+		if err != nil {
+			return err
+		}
+		if want := "Closed session: " + sessionIDs[i]; result.IsError || extractTextContent(result) != want {
+			return fmt.Errorf("session_close = %q, want %q", extractTextContent(result), want)
+		}
+		return nil
 	})
-	require.NoError(t, err)
-	require.False(t, result1.IsError)
-	value1 := extractTextContent(result1)
-	assert.Contains(t, value1, "user_session_1", "session 1 should have its own value")
-	assert.NotContains(t, value1, "user_session_2", "session 1 should not have session 2's value")
-
-	result2, err := client.CallTool(ctx, "evaluate", map[string]any{
-		"sessionId":  session2,
-		"expression": "document.getElementById('username').value",
+	run("odd sessions survive", func(i int, client *helpers.MCPClient) error {
+		alive, err := client.SessionAlive(ctx, sessionIDs[i])
+		if err != nil {
+			return err
+		}
+		if alive != (i%2 != 0) {
+			return fmt.Errorf("session %s alive = %v, want %v", sessionIDs[i], alive, i%2 != 0)
+		}
+		return nil
 	})
-	require.NoError(t, err)
-	require.False(t, result2.IsError)
-	value2 := extractTextContent(result2)
-	assert.Contains(t, value2, "user_session_2", "session 2 should have its own value")
-	assert.NotContains(t, value2, "user_session_1", "session 2 should not have session 1's value")
+	run("close odd", func(i int, client *helpers.MCPClient) error {
+		if i%2 == 0 {
+			return nil
+		}
+		return client.CloseSession(ctx, sessionIDs[i])
+	})
 
-	t.Log("Session isolation verified: each session maintains independent state")
+	for i, client := range modern {
+		if client.SawSessionHeader() {
+			t.Errorf("client %d: a response carried Mcp-Session-Id", i)
+		}
+	}
 }
 
 // TestParallelSessionsConcurrentCreation tests creating multiple sessions concurrently.
@@ -375,15 +408,12 @@ func TestParallelSessionsConcurrentCreation(t *testing.T) {
 		}
 	})
 
-	// Verify all sessions appear in session_list
-	result, err := client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err)
-	require.False(t, result.IsError)
-
-	sessionListText := extractTextContent(result)
+	// Verify every created session answers by its handle
+	assert.Len(t, slices.Compact(slices.Sorted(slices.Values(createdSessions))), len(createdSessions), "session IDs should be unique")
 	for _, sessionID := range createdSessions {
-		assert.Contains(t, sessionListText, sessionID,
-			"created session should appear in session list")
+		alive, err := client.SessionAlive(ctx, sessionID)
+		require.NoError(t, err)
+		assert.True(t, alive, "created session %s should answer", sessionID)
 	}
 
 	t.Logf("Successfully created %d sessions concurrently", len(createdSessions))
@@ -413,13 +443,11 @@ func TestParallelSessionsResourceCleanup(t *testing.T) {
 		sessions = append(sessions, sessionID)
 	}
 
-	// Verify all sessions are listed
-	result, err := client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err)
-	sessionListBefore := extractTextContent(result)
+	// Verify all sessions answer before close
 	for _, sessionID := range sessions {
-		require.Contains(t, sessionListBefore, sessionID,
-			"session should be in list before close")
+		alive, err := client.SessionAlive(ctx, sessionID)
+		require.NoError(t, err)
+		require.True(t, alive, "session %s should answer before close", sessionID)
 	}
 
 	// Close all sessions in parallel
@@ -444,14 +472,11 @@ func TestParallelSessionsResourceCleanup(t *testing.T) {
 		t.Errorf("session close error: %v", err)
 	}
 
-	// Verify all sessions are removed from the list
-	result, err = client.CallTool(ctx, "session_list", nil)
-	require.NoError(t, err)
-	sessionListAfter := extractTextContent(result)
-
+	// Verify all closed handles are not found
 	for _, sessionID := range sessions {
-		assert.NotContains(t, sessionListAfter, sessionID,
-			"closed session should not appear in list")
+		alive, err := client.SessionAlive(ctx, sessionID)
+		require.NoError(t, err)
+		assert.False(t, alive, "closed session %s should not be found", sessionID)
 	}
 
 	t.Log("Resource cleanup verified: all sessions removed after parallel close")
@@ -566,4 +591,3 @@ func TestParallelWorkflowsPartialFailure(t *testing.T) {
 
 	t.Log("Partial failure test passed: good session unaffected by other session's error")
 }
-

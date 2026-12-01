@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
@@ -172,64 +171,17 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		return fmt.Errorf("failed to start browser pool: %w", err)
 	}
 
-	// Create session manager with the configured session limits
+	// Create session manager with the configured session limit
 	sessionMgr := session.NewManagerWithOptions(pool, session.ManagerOptions{
-		MaxPerConnection: cfg.Session.MaxPerConnection,
-		MaxTotal:         cfg.Session.MaxTotal,
+		MaxTotal: cfg.Session.MaxTotal,
 	})
-
-	// Create timeout config from loaded configuration
-	timeoutConfig := cfg.Session.Timeout.ToTimeoutConfig()
-
-	// Create response budget config for content tools
-	responseConfig := cfg.Tools.ToResponseConfig()
-
-	// Create MCP server with tool capabilities
-	mcpServer := server.NewMCPServer(
-		serverName,
-		serverVersion,
-		server.WithToolCapabilities(true),
-	)
-
-	// Build enabled tools set for filtering
-	enabledSet := make(map[string]bool, len(cfg.EnabledTools))
-	for _, name := range cfg.EnabledTools {
-		enabledSet[name] = true
-	}
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.Session.ToProfileConfig()) {
-		if len(enabledSet) > 0 && !enabledSet[st.Tool.Name] {
-			slog.Debug("tool disabled by configuration", "tool", st.Tool.Name)
-			continue
-		}
-		mcpServer.AddTool(st.Tool, st.Handler)
-	}
-
-	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
-
-	// Create HTTP server (supports both JSON-RPC POST and SSE).
-	//
-	// Serve only the legacy protocol versions (2025-11-25 and earlier). MCP
-	// 2026-07-28 removes Mcp-Session-Id, and mcp-go serves a modern request with
-	// an ephemeral session whose ID is "". Browser sessions are owned by the MCP
-	// session ID, so every modern client would share one owner and one
-	// maxPerConnection budget. Restricting the versions makes mcp-go refuse
-	// modern requests in the transport, listing these versions, so a client
-	// falls back to initialize. #148 removes the ownership and this restriction.
-	mcpHandler := server.NewStreamableHTTPServer(mcpServer,
-		server.WithStreamableHTTPProtocolVersions(mcp.LegacyProtocolVersions()...),
-	)
 
 	// Create request tracker for connection draining
 	requestTracker := shutdown.NewRequestTracker()
 
-	// Create custom HTTP mux with health endpoint and MCP handler
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", healthHandler(serverVersion))
-	// Ending an MCP session with DELETE closes the browser sessions it owns
-	mux.Handle("/mcp", middleware.SessionEnd(sessionMgr, mcpHandler))
+	handler := newHTTPHandler(cfg, sessionMgr, requestTracker)
 
-	// Wrap with middleware: CORS -> panic recovery -> request tracking -> mux
-	handler := middleware.CORS(middleware.PanicRecovery(requestTracker.Middleware(mux)))
+	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 
 	// Create HTTP server
 	httpServer := &http.Server{
@@ -279,6 +231,48 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		}
 		return nil
 	}
+}
+
+// newHTTPHandler builds the server's HTTP handler: the MCP server with the
+// enabled tools at /mcp and the health endpoint at /health, behind CORS, panic
+// recovery, and request tracking.
+func newHTTPHandler(cfg *config.Config, sessionMgr session.BrowserSessionManager, requestTracker *shutdown.RequestTracker) http.Handler {
+	// Create timeout config from loaded configuration
+	timeoutConfig := cfg.Session.Timeout.ToTimeoutConfig()
+
+	// Create response budget config for content tools
+	responseConfig := cfg.Tools.ToResponseConfig()
+
+	// Create MCP server with tool capabilities
+	mcpServer := server.NewMCPServer(
+		serverName,
+		serverVersion,
+		server.WithToolCapabilities(true),
+	)
+
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.Session.ToProfileConfig()) {
+		if !cfg.ToolEnabled(st.Tool.Name) {
+			slog.Debug("tool disabled by configuration", "tool", st.Tool.Name)
+			continue
+		}
+		mcpServer.AddTool(st.Tool, st.Handler)
+	}
+
+	// Create the MCP transport. mcp-go decides each request's protocol era:
+	// a legacy client initializes and carries Mcp-Session-Id; a 2026-07-28
+	// client sends neither, and GET and DELETE answer it with 405. Both eras
+	// are served together, since no tool depends on an MCP session: a browser
+	// session's ID is its only handle.
+	mcpHandler := server.NewStreamableHTTPServer(mcpServer)
+
+	// Create custom HTTP mux with health endpoint and MCP handler
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", healthHandler(serverVersion))
+	mux.Handle("/mcp", mcpHandler)
+
+	// Wrap with middleware: CORS -> panic recovery -> request tracking -> mux.
+	// CORS refuses browser requests to /mcp from origins outside the allowlist.
+	return middleware.CORS(cfg.Server.AllowedOrigins, middleware.PanicRecovery(requestTracker.Middleware(mux)))
 }
 
 // setupSignalHandler configures OS signal handling for graceful shutdown.

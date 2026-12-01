@@ -36,22 +36,17 @@ func noActivePageResult() *mcp.CallToolResult {
 	return internalErrorResult("no active page in session")
 }
 
-// sessionLimitResult returns the -32603 error for a create refused by a
-// session limit, and false when err is not a limit error. The per-connection
-// message points the agent at session_close; the total limit may be held by
-// other connections, so its message says to retry later instead.
+// sessionLimitResult returns the -32603 error for a create refused by the
+// session limit, and false when err is not a limit error. The limit is
+// server-wide and may be held by other clients, so the message says to close a
+// session the agent no longer needs or retry later.
 func sessionLimitResult(err error) (*mcp.CallToolResult, bool) {
 	var limitErr *session.LimitError
 	if !stderrors.As(err, &limitErr) {
 		return nil, false
 	}
-	var text string
-	if limitErr.Limit == session.LimitMaxPerConnection {
-		text = fmt.Sprintf("[%d] Session limit reached: this connection already holds maxPerConnection (%d) browser sessions. "+
-			"Close one of its sessions with session_close, then retry.", errors.CodeInternalError, limitErr.Value)
-	} else {
-		text = fmt.Sprintf("[%d] Session limit reached: the server-wide limit of maxTotal (%d) browser sessions is in use. "+
-			"Retry later; the sessions may belong to other connections.", errors.CodeInternalError, limitErr.Value)
-	}
+	text := fmt.Sprintf("[%d] Session limit reached: the server-wide limit of %s (%d) browser sessions is in use. "+
+		"Close a session you no longer need with session_close, or retry later; the sessions may belong to other clients.",
+		errors.CodeInternalError, limitErr.Limit, limitErr.Value)
 	return mcp.NewToolResultError(text), true
 }

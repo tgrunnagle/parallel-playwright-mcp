@@ -133,18 +133,9 @@ func TestFullAutomationWorkflow(t *testing.T) {
 		t.Fatalf("failed to close browser session: %v", err)
 	}
 
-	// Verify session is cleaned up
-	result, err = client.CallTool(ctx, "session_list", nil)
-	if err != nil {
-		t.Fatalf("session_list tool call failed: %v", err)
-	}
-	if result.IsError {
-		t.Fatalf("session_list returned error: %v", result.Content)
-	}
-
-	sessionListText := extractTextContent(result)
-	if strings.Contains(sessionListText, sessionID) {
-		t.Errorf("closed session should not appear in session list")
+	// Verify session is cleaned up: its handle is not found
+	if alive, err := client.SessionAlive(ctx, sessionID); err != nil || alive {
+		t.Errorf("SessionAlive after close = %v, %v; want not found", alive, err)
 	}
 }
 
@@ -274,7 +265,7 @@ func TestWorkflowWithElementScreenshot(t *testing.T) {
 
 // TestClickOpensNewTab checks the new-tab flow over the server: a click on a
 // target="_blank" link reports the new tab in its summary, later tools read
-// the new tab, and session_list counts both tabs.
+// the new tab.
 func TestClickOpensNewTab(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
@@ -341,32 +332,6 @@ func TestClickOpensNewTab(t *testing.T) {
 	}
 	if got := extractTextContent(result); !strings.Contains(got, "Annual report on Form 10-K") {
 		t.Errorf("extract_text after the click = %q, want the new tab", got)
-	}
-
-	result, err = client.CallTool(ctx, "session_list", map[string]any{})
-	if err != nil || result.IsError {
-		t.Fatalf("session_list failed: %v %s", err, extractTextContent(result))
-	}
-	var list struct {
-		Sessions []struct {
-			SessionID string `json:"sessionId"`
-			TabCount  int    `json:"tabCount"`
-		} `json:"sessions"`
-	}
-	if err := json.Unmarshal([]byte(extractTextContent(result)), &list); err != nil {
-		t.Fatalf("session_list is not JSON: %v", err)
-	}
-	found := false
-	for _, s := range list.Sessions {
-		if s.SessionID == sessionID {
-			found = true
-			if s.TabCount != 2 {
-				t.Errorf("session_list tabCount = %d, want 2", s.TabCount)
-			}
-		}
-	}
-	if !found {
-		t.Errorf("session_list does not list %s", sessionID)
 	}
 }
 

@@ -18,7 +18,7 @@ import (
 func newTabSession(t *testing.T) (BrowserSessionManager, *BrowserSession, *mockBrowserContext, *mockPage) {
 	t.Helper()
 	mgr := NewManager(&mockBrowserPool{})
-	sess, err := mgr.CreateSession(context.Background(), "mcp-1", SessionOptions{})
+	sess, err := mgr.CreateSession(context.Background(), SessionOptions{})
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -51,8 +51,8 @@ func TestPageOpenedOutsideActionIsTrackedNotActivated(t *testing.T) {
 	if sess.ActivePage() != first {
 		t.Error("a tab opened outside an action became the active tab")
 	}
-	if infos := mgr.ListSessions("mcp-1"); len(infos) != 1 || infos[0].TabCount != 2 {
-		t.Errorf("ListSessions = %+v, want one session with TabCount 2", infos)
+	if got, ok := mgr.GetSession(sess.ID); !ok || got.PageCount() != 2 {
+		t.Errorf("GetSession = %v, %v; want the session with 2 tabs", got, ok)
 	}
 
 	// The same page reported again is not tracked twice.
@@ -275,7 +275,7 @@ func TestCloseSessionWhileTabsClose(t *testing.T) {
 			p.fireClose()
 		}(p)
 	}
-	if err := mgr.CloseSession(context.Background(), "mcp-1", sess.ID); err != nil {
+	if err := mgr.CloseSession(context.Background(), sess.ID); err != nil {
 		t.Errorf("CloseSession: %v", err)
 	}
 	wg.Wait()

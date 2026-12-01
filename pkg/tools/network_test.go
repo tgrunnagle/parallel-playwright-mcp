@@ -109,7 +109,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 	tests := []struct {
 		name           string
 		arguments      map[string]any
-		getSessionFunc func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool)
+		getSessionFunc func(browserSessionID string) (*session.BrowserSession, bool)
 		expectError    bool
 		expectedResult string
 		checkResult    func(t *testing.T, result *mcp.CallToolResult)
@@ -135,7 +135,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-invalid",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return nil, false
 			},
 			expectError:    true,
@@ -146,7 +146,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{
 					ID:          "sess-test",
 					NetworkLogs: nil,
@@ -164,7 +164,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createSessionWithLogs([]session.NetworkLogEntry{}), true
 			},
 			checkResult: func(t *testing.T, result *mcp.CallToolResult) {
@@ -183,7 +183,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := []session.NetworkLogEntry{
 					{Timestamp: time.Now(), Method: "GET", URL: "https://example.com/1", Status: 200},
 					{Timestamp: time.Now(), Method: "POST", URL: "https://example.com/2", Status: 201},
@@ -207,7 +207,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := []session.NetworkLogEntry{
 					{Timestamp: time.Now().Add(-2 * time.Second), Method: "GET", URL: "https://example.com/first", Status: 200},
 					{Timestamp: time.Now().Add(-1 * time.Second), Method: "GET", URL: "https://example.com/second", Status: 200},
@@ -239,7 +239,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 				"sessionId": "sess-test",
 				"limit":     float64(2),
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := []session.NetworkLogEntry{
 					{Timestamp: time.Now(), Method: "GET", URL: "https://example.com/1", Status: 200},
 					{Timestamp: time.Now(), Method: "GET", URL: "https://example.com/2", Status: 200},
@@ -287,7 +287,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createSessionWithLogs(numberedNetworkEntries(80)), true
 			},
 			checkResult: func(t *testing.T, result *mcp.CallToolResult) {
@@ -309,7 +309,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 				"sessionId": "sess-test",
 				"offset":    float64(50),
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return createSessionWithLogs(numberedNetworkEntries(80)), true
 			},
 			checkResult: func(t *testing.T, result *mcp.CallToolResult) {
@@ -332,7 +332,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 				"limit":     float64(5),
 				"filter":    map[string]any{"statusMin": float64(400)},
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := numberedNetworkEntries(20)
 				for i := range entries {
 					if i%2 == 0 {
@@ -356,7 +356,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				return &session.BrowserSession{ID: "sess-test"}, true
 			},
 			checkResult: func(t *testing.T, result *mcp.CallToolResult) {
@@ -371,7 +371,7 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			arguments: map[string]any{
 				"sessionId": "sess-test",
 			},
-			getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 				entries := []session.NetworkLogEntry{
 					{
 						Timestamp:    time.Date(2024, 1, 15, 10, 30, 45, 123000000, time.UTC),
@@ -528,7 +528,7 @@ func TestGetNetworkLogsHandler_URLPatternFilter(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mgr := &mockSessionManager{
-				getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+				getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 					return createSessionWithLogs(), true
 				},
 			}
@@ -657,7 +657,7 @@ func TestGetNetworkLogsHandler_StatusFilters(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mgr := &mockSessionManager{
-				getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+				getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 					return createSessionWithLogs(), true
 				},
 			}
@@ -749,7 +749,7 @@ func TestGetNetworkLogsHandler_CombinedFilters(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mgr := &mockSessionManager{
-				getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+				getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 					return createSessionWithLogs(), true
 				},
 			}
@@ -801,7 +801,7 @@ func TestGetNetworkLogsHandler_SmallBudget(t *testing.T) {
 		})
 	}
 	mgr := &mockSessionManager{
-		getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+		getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 			return &session.BrowserSession{ID: "sess-test", NetworkLogs: buf}, true
 		},
 	}
@@ -987,7 +987,7 @@ func TestGetNetworkLogsHandler_EmptyFilter(t *testing.T) {
 	}
 
 	mgr := &mockSessionManager{
-		getSessionFunc: func(mcpSessionID, browserSessionID string) (*session.BrowserSession, bool) {
+		getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 			return &session.BrowserSession{
 				ID:          "sess-test",
 				NetworkLogs: buf,

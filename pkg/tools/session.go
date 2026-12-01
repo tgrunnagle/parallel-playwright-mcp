@@ -3,12 +3,10 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -30,7 +28,7 @@ func SessionCreateTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Create an isolated browser session, with its own cookies and storage, and return 'Created session: <id>'. "+
 			"Pass the ID as sessionId to the other tools and close the session with session_close when done; a session unused for the server's idle timeout (15 minutes by default) is closed, and its ID then returns a session-not-found error. "+
-			"A connection holds a limited number of sessions, and over the limit this returns an error naming the limit. "+
+			"The server holds a limited number of sessions across all clients, and over the limit this returns an error naming the limit. "+
 			"For a one-off read of a single URL, navigate_and_extract_text needs no session."),
 		mcp.WithString("browserType",
 			mcp.Description("Browser engine to use (chromium, firefox, or webkit)"),
@@ -91,9 +89,6 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership tracking
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse arguments with defaults
 		opts := session.SessionOptions{
 			BrowserType: browser.BrowserChromium,
@@ -137,63 +132,24 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			return bad, nil
 		}
 
-		slog.Debug("creating session", "tool", "session_create", "mcpSessionID", mcpSessionID, "browserType", opts.BrowserType)
+		slog.Debug("creating session", "tool", "session_create", "browserType", opts.BrowserType)
 
 		// Create the browser session
-		sess, err := mgr.CreateSession(ctx, mcpSessionID, opts)
+		sess, err := mgr.CreateSession(ctx, opts)
 		if err != nil {
 			if result, ok := sessionLimitResult(err); ok {
-				slog.Warn("session limit reached", "tool", "session_create", "mcpSessionID", mcpSessionID, "error", err)
+				slog.Warn("session limit reached", "tool", "session_create", "error", err)
 				return result, nil
 			}
 			if opts.TimezoneID != "" && isInvalidTimezoneError(err) {
 				return paramErrorResult("timezoneId", fmt.Sprintf("Invalid timezoneId %q: %v", opts.TimezoneID, err)), nil
 			}
-			slog.Error("failed to create session", "tool", "session_create", "mcpSessionID", mcpSessionID, "error", err)
+			slog.Error("failed to create session", "tool", "session_create", "error", err)
 			return internalErrorResult("Failed to create session: %v", err), nil
 		}
 
-		slog.Info("session created via tool", "tool", "session_create", "sessionID", sess.ID, "mcpSessionID", mcpSessionID)
+		slog.Info("session created via tool", "tool", "session_create", "sessionID", session.LogID(sess.ID))
 		return mcp.NewToolResultText(fmt.Sprintf("Created session: %s", sess.ID)), nil
-	}
-}
-
-// SessionListTool returns the session_list MCP tool definition.
-func SessionListTool() mcp.Tool {
-	return mcp.NewTool("session_list",
-		readOnlyLocalHints.option(),
-		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("List the browser sessions this connection owns, as JSON with each session's ID, browser type, current URL, title, creation time, and tabCount, the number of open tabs it tracks. "+
-			"Use it to recover a session ID; session_create starts a new session. Sessions of other connections are never listed."),
-	)
-}
-
-// SessionListHandler returns the handler function for session_list.
-func SessionListHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
-	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		slog.Debug("tool handler called", "tool", "session_list")
-
-		// Apply timeout with default category
-		args := req.GetArguments()
-		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
-		defer cancel()
-
-		// Extract MCP session ID from context for ownership scoping
-		mcpSessionID := getMCPSessionID(ctx)
-
-		// Get all sessions for this MCP connection
-		sessions := mgr.ListSessions(mcpSessionID)
-
-		slog.Debug("sessions listed", "tool", "session_list", "mcpSessionID", mcpSessionID, "count", len(sessions))
-
-		// Format response as JSON
-		response, err := formatSessionList(sessions)
-		if err != nil {
-			slog.Error("failed to format session list", "tool", "session_list", "error", err)
-			return internalErrorResult("Failed to format session list: %v", err), nil
-		}
-
-		return mcp.NewToolResultText(response), nil
 	}
 }
 
@@ -222,9 +178,6 @@ func SessionCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
 		defer cancel()
 
-		// Extract MCP session ID from context for ownership validation
-		mcpSessionID := getMCPSessionID(ctx)
-
 		// Parse and validate sessionId argument
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
@@ -232,15 +185,15 @@ func SessionCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 			return requiredParamResult("sessionId"), nil
 		}
 
-		slog.Debug("closing session via tool", "tool", "session_close", "sessionID", sessionID, "mcpSessionID", mcpSessionID)
+		slog.Debug("closing session via tool", "tool", "session_close", "sessionID", session.LogID(sessionID))
 
-		// Close the session (manager handles ownership validation and cleanup)
-		if err := mgr.CloseSession(ctx, mcpSessionID, sessionID); err != nil {
-			slog.Error("failed to close session", "tool", "session_close", "sessionID", sessionID, "error", err)
+		// Any caller holding the handle may close the session while auth is off
+		if err := mgr.CloseSession(ctx, sessionID); err != nil {
+			slog.Error("failed to close session", "tool", "session_close", "sessionID", session.LogID(sessionID), "error", err)
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
 		}
 
-		slog.Info("session closed via tool", "tool", "session_close", "sessionID", sessionID)
+		slog.Info("session closed via tool", "tool", "session_close", "sessionID", session.LogID(sessionID))
 		return mcp.NewToolResultText(fmt.Sprintf("Closed session: %s", sessionID)), nil
 	}
 }
@@ -274,8 +227,6 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			return requiredParamResult("sessionId"), nil
@@ -292,29 +243,19 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 			return bad, nil
 		}
 
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
 		}
 
 		if err := saveProfile(sess.Context, path); err != nil {
-			slog.Error("failed to save profile", "tool", "session_save_profile", "sessionID", sessionID, "profile", profile, "error", err)
+			slog.Error("failed to save profile", "tool", "session_save_profile", "sessionID", session.LogID(sessionID), "profile", profile, "error", err)
 			return internalErrorResult("Failed to save profile %s: %v", profile, err), nil
 		}
 
-		slog.Info("profile saved", "tool", "session_save_profile", "sessionID", sessionID, "profile", profile)
+		slog.Info("profile saved", "tool", "session_save_profile", "sessionID", session.LogID(sessionID), "profile", profile)
 		return mcp.NewToolResultText(fmt.Sprintf("Saved profile: %s", profile)), nil
 	}
-}
-
-// getMCPSessionID extracts the MCP session ID from the context.
-// The mcp-go library stores session information in the context during request handling.
-func getMCPSessionID(ctx context.Context) string {
-	clientSession := server.ClientSessionFromContext(ctx)
-	if clientSession != nil {
-		return clientSession.SessionID()
-	}
-	return ""
 }
 
 // parseContextOptions reads session_create's browser context options into
@@ -449,68 +390,28 @@ func parseViewport(vp map[string]any) *browser.Viewport {
 	return &browser.Viewport{Width: width, Height: height}
 }
 
-// SessionListResponse represents the JSON response structure for session_list.
-type SessionListResponse struct {
-	Sessions []SessionListItem `json:"sessions"`
-}
-
-// SessionListItem represents a single session in the list response.
-type SessionListItem struct {
-	SessionID   string `json:"sessionId"`
-	BrowserType string `json:"browserType"`
-	URL         string `json:"url"`
-	Title       string `json:"title"`
-	CreatedAt   string `json:"createdAt"`
-	TabCount    int    `json:"tabCount"`
-}
-
-// formatSessionList converts SessionInfo slice to JSON string response.
-func formatSessionList(sessions []*session.SessionInfo) (string, error) {
-	items := make([]SessionListItem, 0, len(sessions))
-
-	for _, sess := range sessions {
-		items = append(items, SessionListItem{
-			SessionID:   sess.ID,
-			BrowserType: string(sess.BrowserType),
-			URL:         sess.URL,
-			Title:       sess.Title,
-			CreatedAt:   sess.CreatedAt.Format(time.RFC3339),
-			TabCount:    sess.TabCount,
-		})
-	}
-
-	response := SessionListResponse{Sessions: items}
-
-	jsonBytes, err := json.MarshalIndent(response, "", "  ")
-	if err != nil {
-		return "", err
-	}
-
-	return string(jsonBytes), nil
-}
-
 // createTemporarySession creates the headless temporary session a tool runs
 // in when it is called without a sessionId, and returns it with the function
-// that closes it. The close runs without ctx's deadline, which may have passed
-// by then. When the session cannot be created it returns the error result
-// instead: the session-limit error, or [-32603].
-func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManager, mcpSessionID, tool string, browserType browser.BrowserType) (*session.BrowserSession, func(), *mcp.CallToolResult) {
+// that closes it. It counts toward maxTotal like any session. The close runs
+// without ctx's deadline, which may have passed by then. When the session
+// cannot be created it returns the error result instead: the session-limit
+// error, or [-32603].
+func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManager, tool string, browserType browser.BrowserType) (*session.BrowserSession, func(), *mcp.CallToolResult) {
 	slog.Debug("creating temporary session", "tool", tool, "browserType", browserType)
-	sess, err := mgr.CreateSession(ctx, mcpSessionID, session.SessionOptions{
+	sess, err := mgr.CreateSession(ctx, session.SessionOptions{
 		BrowserType: browserType,
 		Headless:    true,
-		Temporary:   true,
 	})
 	if err != nil {
 		if result, ok := sessionLimitResult(err); ok {
-			slog.Warn("session limit reached", "tool", tool, "mcpSessionID", mcpSessionID, "error", err)
+			slog.Warn("session limit reached", "tool", tool, "error", err)
 			return nil, nil, result
 		}
 		slog.Error("failed to create temporary session", "tool", tool, "error", err)
 		return nil, nil, internalErrorResult("Failed to create temporary session: %v", err)
 	}
 	release := func() {
-		_ = mgr.CloseSession(context.WithoutCancel(ctx), mcpSessionID, sess.ID)
+		_ = mgr.CloseSession(context.WithoutCancel(ctx), sess.ID)
 	}
 	return sess, release, nil
 }

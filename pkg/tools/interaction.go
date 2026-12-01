@@ -63,8 +63,6 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "click")
@@ -77,9 +75,9 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		}
 		label := target.Label
 
-		slog.Debug("clicking element", "tool", "click", "sessionID", sessionID, "target", label)
+		slog.Debug("clicking element", "tool", "click", "sessionID", session.LogID(sessionID), "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "click", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "click", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -93,13 +91,13 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 
 		if err := locator.Click(opts); err != nil {
 			if ctxErr := HandleContextError(ctx, fmt.Sprintf("click on %s", label)); ctxErr != nil {
-				slog.Error("click context error", "tool", "click", "sessionID", sessionID, "target", label, "error", ctxErr)
+				slog.Error("click context error", "tool", "click", "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
 				return errorResult(ctxErr), nil
 			}
 			return handleInteractionError(err, "click", label, locator), nil
 		}
 
-		slog.Debug("element clicked", "tool", "click", "sessionID", sessionID, "target", label)
+		slog.Debug("element clicked", "tool", "click", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Clicked element: %s", label)), nil
 	}
 }
@@ -147,8 +145,6 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "type")
@@ -163,13 +159,13 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 
 		text := req.GetString("text", "")
 		if text == "" {
-			slog.Error("missing required text", "tool", "type", "sessionID", sessionID)
+			slog.Error("missing required text", "tool", "type", "sessionID", session.LogID(sessionID))
 			return requiredParamResult("text"), nil
 		}
 
-		slog.Debug("typing into element", "tool", "type", "sessionID", sessionID, "target", label)
+		slog.Debug("typing into element", "tool", "type", "sessionID", session.LogID(sessionID), "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "type", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "type", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -178,13 +174,13 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 
 		if err := locator.PressSequentially(text, opts); err != nil {
 			if ctxErr := HandleContextError(ctx, fmt.Sprintf("type on %s", label)); ctxErr != nil {
-				slog.Error("type context error", "tool", "type", "sessionID", sessionID, "target", label, "error", ctxErr)
+				slog.Error("type context error", "tool", "type", "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
 				return errorResult(ctxErr), nil
 			}
 			return handleInteractionError(err, "type", label, locator), nil
 		}
 
-		slog.Debug("typed into element", "tool", "type", "sessionID", sessionID, "target", label)
+		slog.Debug("typed into element", "tool", "type", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Typed text into element: %s", label)), nil
 	}
 }
@@ -229,8 +225,6 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "fill")
@@ -246,9 +240,9 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 		value := req.GetString("value", "")
 		// Note: Allow empty value since user may want to clear input
 
-		slog.Debug("filling element", "tool", "fill", "sessionID", sessionID, "target", label)
+		slog.Debug("filling element", "tool", "fill", "sessionID", session.LogID(sessionID), "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "fill", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "fill", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -257,13 +251,13 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 
 		if err := locator.Fill(value, opts); err != nil {
 			if ctxErr := HandleContextError(ctx, fmt.Sprintf("fill on %s", label)); ctxErr != nil {
-				slog.Error("fill context error", "tool", "fill", "sessionID", sessionID, "target", label, "error", ctxErr)
+				slog.Error("fill context error", "tool", "fill", "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
 				return errorResult(ctxErr), nil
 			}
 			return handleInteractionError(err, "fill", label, locator), nil
 		}
 
-		slog.Debug("element filled", "tool", "fill", "sessionID", sessionID, "target", label)
+		slog.Debug("element filled", "tool", "fill", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Filled element: %s", label)), nil
 	}
 }
@@ -312,8 +306,6 @@ func SelectOptionHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "select_option")
@@ -328,15 +320,15 @@ func SelectOptionHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 
 		value := req.GetString("value", "")
 		if value == "" {
-			slog.Error("missing required value", "tool", "select_option", "sessionID", sessionID)
+			slog.Error("missing required value", "tool", "select_option", "sessionID", session.LogID(sessionID))
 			return requiredParamResult("value"), nil
 		}
 
 		selectBy := req.GetString("selectBy", "value")
 
-		slog.Debug("selecting option", "tool", "select_option", "sessionID", sessionID, "target", label, "selectBy", selectBy)
+		slog.Debug("selecting option", "tool", "select_option", "sessionID", session.LogID(sessionID), "target", label, "selectBy", selectBy)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "select_option", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "select_option", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -415,8 +407,6 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "hover")
@@ -429,9 +419,9 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		}
 		label := target.Label
 
-		slog.Debug("hovering over element", "tool", "hover", "sessionID", sessionID, "target", label)
+		slog.Debug("hovering over element", "tool", "hover", "sessionID", session.LogID(sessionID), "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "hover", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "hover", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -440,13 +430,13 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 
 		if err := locator.Hover(opts); err != nil {
 			if ctxErr := HandleContextError(ctx, fmt.Sprintf("hover on %s", label)); ctxErr != nil {
-				slog.Error("hover context error", "tool", "hover", "sessionID", sessionID, "target", label, "error", ctxErr)
+				slog.Error("hover context error", "tool", "hover", "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
 				return errorResult(ctxErr), nil
 			}
 			return handleInteractionError(err, "hover", label, locator), nil
 		}
 
-		slog.Debug("hovered over element", "tool", "hover", "sessionID", sessionID, "target", label)
+		slog.Debug("hovered over element", "tool", "hover", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Hovered over element: %s", label)), nil
 	}
 }
@@ -498,8 +488,6 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "press_key")
@@ -508,7 +496,7 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		key := req.GetString("key", "")
 		if key == "" {
-			slog.Error("missing required key", "tool", "press_key", "sessionID", sessionID)
+			slog.Error("missing required key", "tool", "press_key", "sessionID", session.LogID(sessionID))
 			return requiredParamResult("key"), nil
 		}
 
@@ -521,9 +509,9 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		// Build key string with modifiers if provided
 		keyWithModifiers := buildKeyWithModifiers(key, args)
 
-		slog.Debug("pressing key", "tool", "press_key", "sessionID", sessionID, "key", keyWithModifiers, "target", label)
+		slog.Debug("pressing key", "tool", "press_key", "sessionID", session.LogID(sessionID), "key", keyWithModifiers, "target", label)
 
-		act, errResult := beginElementAction(ctx, mgr, mcpSessionID, sessionID, "press_key", target, args, timeoutConfig, responseConfig)
+		act, errResult := beginElementAction(ctx, mgr, sessionID, "press_key", target, args, timeoutConfig, responseConfig)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -535,26 +523,26 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 			if err := locator.Press(keyWithModifiers, opts); err != nil {
 				if ctxErr := HandleContextError(ctx, fmt.Sprintf("press_key on %s", label)); ctxErr != nil {
-					slog.Error("press_key context error", "tool", "press_key", "sessionID", sessionID, "key", keyWithModifiers, "error", ctxErr)
+					slog.Error("press_key context error", "tool", "press_key", "sessionID", session.LogID(sessionID), "key", keyWithModifiers, "error", ctxErr)
 					return errorResult(ctxErr), nil
 				}
 				return handleInteractionError(err, "press_key", label, locator), nil
 			}
 
-			slog.Debug("key pressed on element", "tool", "press_key", "sessionID", sessionID, "key", keyWithModifiers, "target", label)
+			slog.Debug("key pressed on element", "tool", "press_key", "sessionID", session.LogID(sessionID), "key", keyWithModifiers, "target", label)
 			return rec.finish(ctx, fmt.Sprintf("Pressed key '%s' on element: %s", keyWithModifiers, label)), nil
 		}
 
 		// Press key without focusing specific element
 		if err := act.page.Keyboard().Press(keyWithModifiers); err != nil {
 			if ctxErr := HandleContextError(ctx, "press_key"); ctxErr != nil {
-				slog.Error("press_key context error", "tool", "press_key", "sessionID", sessionID, "key", keyWithModifiers, "error", ctxErr)
+				slog.Error("press_key context error", "tool", "press_key", "sessionID", session.LogID(sessionID), "key", keyWithModifiers, "error", ctxErr)
 				return errorResult(ctxErr), nil
 			}
 			return handleInteractionError(err, "press_key", "page", nil), nil
 		}
 
-		slog.Debug("key pressed on page", "tool", "press_key", "sessionID", sessionID, "key", keyWithModifiers)
+		slog.Debug("key pressed on page", "tool", "press_key", "sessionID", session.LogID(sessionID), "key", keyWithModifiers)
 		return rec.finish(ctx, fmt.Sprintf("Pressed key '%s'", keyWithModifiers)), nil
 	}
 }
@@ -612,8 +600,6 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "wait_for")
@@ -630,7 +616,7 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		}
 		if given != 1 {
-			slog.Error("wait_for needs exactly one condition", "tool", "wait_for", "sessionID", sessionID, "given", given)
+			slog.Error("wait_for needs exactly one condition", "tool", "wait_for", "sessionID", session.LogID(sessionID), "given", given)
 			return paramErrorResult(waitForParams, "provide exactly one of selector, ref, or text"), nil
 		}
 
@@ -650,14 +636,14 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		}
 
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
-			slog.Error("session not found", "tool", "wait_for", "sessionID", sessionID)
+			slog.Error("session not found", "tool", "wait_for", "sessionID", session.LogID(sessionID))
 			return newInteractionSessionNotFoundError(sessionID), nil
 		}
 		page := sess.ActivePage()
 		if page == nil {
-			slog.Error("no active page in session", "tool", "wait_for", "sessionID", sessionID)
+			slog.Error("no active page in session", "tool", "wait_for", "sessionID", session.LogID(sessionID))
 			return noActivePageResult(), nil
 		}
 
@@ -667,7 +653,7 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 		}
 		condition := fmt.Sprintf("%s to be %s", label, state)
 
-		slog.Debug("waiting for condition", "tool", "wait_for", "sessionID", sessionID, "condition", condition)
+		slog.Debug("waiting for condition", "tool", "wait_for", "sessionID", session.LogID(sessionID), "condition", condition)
 
 		// The error reports the timeout Playwright was given, which an earlier
 		// deadline on the incoming context can make shorter than configured.
@@ -683,15 +669,15 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 				timeoutMs = int(*pwTimeout)
 			}
 			if ctx.Err() != nil || stderrors.Is(err, playwright.ErrTimeout) {
-				slog.Error("wait_for timed out", "tool", "wait_for", "sessionID", sessionID, "condition", condition, "error", err)
+				slog.Error("wait_for timed out", "tool", "wait_for", "sessionID", session.LogID(sessionID), "condition", condition, "error", err)
 				return errorResult(errors.WrapTimeoutError("waiting for "+condition, timeoutMs, err)), nil
 			}
-			slog.Error("wait_for failed", "tool", "wait_for", "sessionID", sessionID, "condition", condition, "error", err)
+			slog.Error("wait_for failed", "tool", "wait_for", "sessionID", session.LogID(sessionID), "condition", condition, "error", err)
 			return errorResult(errors.WrapInteractionError("wait_for", label, err)), nil
 		}
 
 		elapsed := time.Since(start).Milliseconds()
-		slog.Debug("condition met", "tool", "wait_for", "sessionID", sessionID, "condition", condition, "elapsedMs", elapsed)
+		slog.Debug("condition met", "tool", "wait_for", "sessionID", session.LogID(sessionID), "condition", condition, "elapsedMs", elapsed)
 		return mcp.NewToolResultText(fmt.Sprintf("Condition met after %dms: %s is %s\nURL: %s", elapsed, label, state, page.URL())), nil
 	}
 }
@@ -820,8 +806,6 @@ func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutElement, timeoutConfig)
 		defer cancel()
 
-		mcpSessionID := getMCPSessionID(ctx)
-
 		sessionID := req.GetString("sessionId", "")
 		if sessionID == "" {
 			slog.Error("missing required sessionId", "tool", "scroll")
@@ -849,14 +833,14 @@ func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			label = "to=" + to
 		}
 
-		sess, ok := mgr.GetSession(mcpSessionID, sessionID)
+		sess, ok := mgr.GetSession(sessionID)
 		if !ok {
-			slog.Error("session not found", "tool", "scroll", "sessionID", sessionID)
+			slog.Error("session not found", "tool", "scroll", "sessionID", session.LogID(sessionID))
 			return newInteractionSessionNotFoundError(sessionID), nil
 		}
 		page := sess.ActivePage()
 		if page == nil {
-			slog.Error("no active page in session", "tool", "scroll", "sessionID", sessionID)
+			slog.Error("no active page in session", "tool", "scroll", "sessionID", session.LogID(sessionID))
 			return noActivePageResult(), nil
 		}
 
@@ -878,10 +862,10 @@ func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		}
 		data, err := json.Marshal(result)
 		if err != nil {
-			slog.Error("failed to serialize scroll result", "tool", "scroll", "sessionID", sessionID, "error", err)
+			slog.Error("failed to serialize scroll result", "tool", "scroll", "sessionID", session.LogID(sessionID), "error", err)
 			return internalErrorResult("failed to serialize scroll result: %v", err), nil
 		}
-		slog.Debug("scrolled", "tool", "scroll", "sessionID", sessionID, "target", label, "scrollY", result.ScrollY, "heightGrew", result.HeightGrew)
+		slog.Debug("scrolled", "tool", "scroll", "sessionID", session.LogID(sessionID), "target", label, "scrollY", result.ScrollY, "heightGrew", result.HeightGrew)
 		return mcp.NewToolResultStructured(result, string(data)), nil
 	}
 }
@@ -890,7 +874,7 @@ func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 func scrollToElement(ctx context.Context, page playwright.Page, target elementTarget, sessionID string) *mcp.CallToolResult {
 	locator, err := target.locate(page)
 	if err != nil {
-		slog.Error("element target did not resolve", "tool", "scroll", "sessionID", sessionID, "target", target.Label, "error", err)
+		slog.Error("element target did not resolve", "tool", "scroll", "sessionID", session.LogID(sessionID), "target", target.Label, "error", err)
 		return errorResult(err)
 	}
 	opts := playwright.LocatorScrollIntoViewIfNeededOptions{Timeout: PlaywrightTimeoutFromContext(ctx)}
@@ -918,7 +902,7 @@ func readScrollResult(ctx context.Context, page playwright.Page, before any, ses
 		err = json.Unmarshal(data, &result)
 	}
 	if err != nil {
-		slog.Error("failed to read scroll position", "tool", "scroll", "sessionID", sessionID, "result", raw, "error", err)
+		slog.Error("failed to read scroll position", "tool", "scroll", "sessionID", session.LogID(sessionID), "result", raw, "error", err)
 		return result, internalErrorResult("failed to read scroll position: %v", err)
 	}
 	return result, nil
@@ -929,13 +913,13 @@ func readScrollResult(ctx context.Context, page playwright.Page, before any, ses
 // handleInteractionError, and a failed page script is an interaction error.
 func scrollError(ctx context.Context, sessionID, label, step string, err error, locator playwright.Locator) *mcp.CallToolResult {
 	if ctxErr := HandleContextError(ctx, "scroll "+label); ctxErr != nil {
-		slog.Error("scroll context error", "tool", "scroll", "sessionID", sessionID, "target", label, "step", step, "error", ctxErr)
+		slog.Error("scroll context error", "tool", "scroll", "sessionID", session.LogID(sessionID), "target", label, "step", step, "error", ctxErr)
 		return errorResult(ctxErr)
 	}
 	if locator != nil {
 		return handleInteractionError(err, "scroll", label, locator)
 	}
-	slog.Error("scroll failed", "tool", "scroll", "sessionID", sessionID, "target", label, "step", step, "error", err)
+	slog.Error("scroll failed", "tool", "scroll", "sessionID", session.LogID(sessionID), "target", label, "step", step, "error", err)
 	return errorResult(errors.WrapInteractionError("scroll", label, err))
 }
 

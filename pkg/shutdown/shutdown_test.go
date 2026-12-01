@@ -80,58 +80,34 @@ func (m *mockBrowserPool) wasStopCalled() bool {
 
 // mockSessionManager implements session.BrowserSessionManager for testing
 type mockSessionManager struct {
-	mu                   sync.Mutex
-	closeAllForMCPCalled map[string]bool
-	closeAllForMCPErr    error
-	closeAllForMCPDelay  time.Duration
-	closeAllCalled       bool
-	closeAllErr          error
-	createSessionErr     error
-	closeSessionErr      error
-	sessions             map[string]*session.BrowserSession
+	mu               sync.Mutex
+	closeAllCalled   bool
+	closeAllErr      error
+	createSessionErr error
+	closeSessionErr  error
+	sessions         map[string]*session.BrowserSession
 }
 
 func newMockSessionManager() *mockSessionManager {
 	return &mockSessionManager{
-		closeAllForMCPCalled: make(map[string]bool),
-		sessions:             make(map[string]*session.BrowserSession),
+		sessions: make(map[string]*session.BrowserSession),
 	}
 }
 
-func (m *mockSessionManager) CreateSession(_ context.Context, _ string, _ session.SessionOptions) (*session.BrowserSession, error) {
+func (m *mockSessionManager) CreateSession(_ context.Context, _ session.SessionOptions) (*session.BrowserSession, error) {
 	if m.createSessionErr != nil {
 		return nil, m.createSessionErr
 	}
 	return nil, nil
 }
 
-func (m *mockSessionManager) GetSession(_, browserSessionID string) (*session.BrowserSession, bool) {
+func (m *mockSessionManager) GetSession(browserSessionID string) (*session.BrowserSession, bool) {
 	s, ok := m.sessions[browserSessionID]
 	return s, ok
 }
 
-func (m *mockSessionManager) CloseSession(_ context.Context, _, _ string) error {
+func (m *mockSessionManager) CloseSession(_ context.Context, _ string) error {
 	return m.closeSessionErr
-}
-
-func (m *mockSessionManager) ListSessions(_ string) []*session.SessionInfo {
-	return nil
-}
-
-func (m *mockSessionManager) CloseAllForMCP(ctx context.Context, mcpSessionID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.closeAllForMCPDelay > 0 {
-		select {
-		case <-time.After(m.closeAllForMCPDelay):
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-
-	m.closeAllForMCPCalled[mcpSessionID] = true
-	return m.closeAllForMCPErr
 }
 
 func (m *mockSessionManager) CloseAll(_ context.Context) error {
@@ -149,12 +125,6 @@ func (m *mockSessionManager) wasCloseAllCalled() bool {
 
 func (m *mockSessionManager) Cleanup(_ context.Context, _ time.Duration) (int, error) {
 	return 0, nil
-}
-
-func (m *mockSessionManager) wasCloseAllForMCPCalled(mcpSessionID string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.closeAllForMCPCalled[mcpSessionID]
 }
 
 func TestNewCoordinator(t *testing.T) {
@@ -192,40 +162,6 @@ func TestNewCoordinator_NilTracker(t *testing.T) {
 
 	if coord.RequestTracker() == nil {
 		t.Error("expected coordinator to create tracker when nil provided")
-	}
-}
-
-func TestCoordinator_RegisterMCPSession(t *testing.T) {
-	coord := NewCoordinator(DefaultConfig(), nil, nil, nil, nil)
-
-	coord.RegisterMCPSession("mcp-1")
-	coord.RegisterMCPSession("mcp-2")
-
-	if count := coord.ActiveMCPSessionCount(); count != 2 {
-		t.Errorf("expected 2 sessions, got %d", count)
-	}
-}
-
-func TestCoordinator_UnregisterMCPSession(t *testing.T) {
-	coord := NewCoordinator(DefaultConfig(), nil, nil, nil, nil)
-
-	coord.RegisterMCPSession("mcp-1")
-	coord.RegisterMCPSession("mcp-2")
-	coord.UnregisterMCPSession("mcp-1")
-
-	if count := coord.ActiveMCPSessionCount(); count != 1 {
-		t.Errorf("expected 1 session, got %d", count)
-	}
-}
-
-func TestCoordinator_UnregisterMCPSession_NonExistent(t *testing.T) {
-	coord := NewCoordinator(DefaultConfig(), nil, nil, nil, nil)
-
-	coord.RegisterMCPSession("mcp-1")
-	coord.UnregisterMCPSession("mcp-nonexistent")
-
-	if count := coord.ActiveMCPSessionCount(); count != 1 {
-		t.Errorf("expected 1 session, got %d", count)
 	}
 }
 
@@ -283,7 +219,6 @@ func TestCoordinator_Shutdown_ExecutesPhasesInOrder(t *testing.T) {
 		pool,
 		nil,
 	)
-	coord.RegisterMCPSession("mcp-1")
 
 	ctx := context.Background()
 	coord.Shutdown(ctx)
@@ -348,17 +283,13 @@ type orderedMockSessionManager struct {
 	mu    *sync.Mutex
 }
 
-func (m *orderedMockSessionManager) CreateSession(_ context.Context, _ string, _ session.SessionOptions) (*session.BrowserSession, error) {
+func (m *orderedMockSessionManager) CreateSession(_ context.Context, _ session.SessionOptions) (*session.BrowserSession, error) {
 	return nil, nil
 }
-func (m *orderedMockSessionManager) GetSession(_, _ string) (*session.BrowserSession, bool) {
+func (m *orderedMockSessionManager) GetSession(_ string) (*session.BrowserSession, bool) {
 	return nil, false
 }
-func (m *orderedMockSessionManager) CloseSession(_ context.Context, _, _ string) error { return nil }
-func (m *orderedMockSessionManager) ListSessions(_ string) []*session.SessionInfo      { return nil }
-func (m *orderedMockSessionManager) CloseAllForMCP(_ context.Context, _ string) error {
-	return nil
-}
+func (m *orderedMockSessionManager) CloseSession(_ context.Context, _ string) error { return nil }
 func (m *orderedMockSessionManager) CloseAll(_ context.Context) error {
 	m.mu.Lock()
 	*m.order = append(*m.order, "sessions")
@@ -441,7 +372,7 @@ func TestCoordinator_Shutdown_Idempotent(t *testing.T) {
 	}
 }
 
-func TestCoordinator_Shutdown_NoMCPSessions(t *testing.T) {
+func TestCoordinator_Shutdown_NoSessions(t *testing.T) {
 	pool := newMockBrowserPool()
 	mgr := newMockSessionManager()
 

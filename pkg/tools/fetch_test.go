@@ -89,7 +89,7 @@ func fetchMockManager(userAgent string, headers map[string]string) *mockSessionM
 		ExtraHeaders: headers,
 	}
 	return &mockSessionManager{
-		getSessionFunc: func(_, id string) (*session.BrowserSession, bool) {
+		getSessionFunc: func(id string) (*session.BrowserSession, bool) {
 			if id == sess.ID {
 				return sess, true
 			}
@@ -187,7 +187,7 @@ func TestFetchHandler(t *testing.T) {
 		// A manager with no sessions and no create function: reaching either
 		// would fail the test differently, so [-32602] proves no request.
 		created := false
-		m := &mockSessionManager{createSessionFunc: func(context.Context, string, session.SessionOptions) (*session.BrowserSession, error) {
+		m := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
 			created = true
 			return nil, fmt.Errorf("must not be called")
 		}}
@@ -346,7 +346,7 @@ func TestFetchHandler(t *testing.T) {
 		block := make(chan struct{})
 		defer close(block)
 		busy := fetchMockManager("", nil)
-		sess, _ := busy.GetSession("", "sess-fetch")
+		sess, _ := busy.GetSession("sess-fetch")
 		sess.Pages["tab-1"] = &fetchMockPage{block: block}
 		result := callFetch(t, busy, map[string]any{"url": ts.URL + "/data.json", "sessionId": "sess-fetch", "timeout": float64(5000)})
 		if result.IsError {

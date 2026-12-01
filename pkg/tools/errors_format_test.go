@@ -26,7 +26,6 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 	rc := DefaultResponseConfig()
 	return map[string]server.ToolHandlerFunc{
 		"session_create":            SessionCreateHandler(mgr, tc, nil),
-		"session_list":              SessionListHandler(mgr, tc),
 		"session_close":             SessionCloseHandler(mgr, tc),
 		"session_save_profile":      SessionSaveProfileHandler(mgr, tc, nil),
 		"navigate":                  NavigateHandler(mgr, tc, rc),
@@ -138,7 +137,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 	}
 
 	mgr := &mockSessionManager{
-		getSessionFunc: func(_, browserSessionID string) (*session.BrowserSession, bool) {
+		getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
 			if browserSessionID != sid {
 				return nil, false
 			}
@@ -182,7 +181,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		if _, ok := handlers[name]; !ok {
 			t.Errorf("tool %s has no handler in allToolHandlers", name)
 		}
-		if !covered[name] && name != "session_list" {
+		if !covered[name] {
 			t.Errorf("tool %s has no error case", name)
 		}
 	}
