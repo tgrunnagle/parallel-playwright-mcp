@@ -6,6 +6,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -875,4 +876,195 @@ func TestProfileSharedAcrossConnections(t *testing.T) {
 	default:
 		t.Fatal("fixture saw no request for /account")
 	}
+}
+
+// postMCP sends one raw JSON-RPC POST to the server's /mcp endpoint. A
+// non-empty host overrides the request's Host header. It returns the HTTP
+// status and the response body.
+func postMCP(ctx context.Context, t *testing.T, mcpURL, host string, header http.Header, body string) (int, []byte) {
+	t.Helper()
+	return requestMCP(ctx, t, http.MethodPost, mcpURL, host, header, body)
+}
+
+// requestMCP sends one raw request with the given method to the server's /mcp
+// endpoint, as postMCP does.
+func requestMCP(ctx context.Context, t *testing.T, method, mcpURL, host string, header http.Header, body string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, method, mcpURL, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("failed to create request: %v", err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, vs := range header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	if host != "" {
+		req.Host = host
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s failed: %v", method, mcpURL, err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("failed to read response body: %v", err)
+	}
+	return resp.StatusCode, respBody
+}
+
+// TestModernClientsAreRefused verifies that the server refuses MCP 2026-07-28
+// requests in the transport, listing only the legacy protocol versions, and
+// that a client then falling back to initialize is served.
+func TestModernClientsAreRefused(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	const modern = "2026-07-28"
+	modernHeader := http.Header{"Mcp-Protocol-Version": {modern}}
+	meta := `"_meta":{"io.modelcontextprotocol/protocolVersion":"` + modern + `"}`
+
+	type refusal struct {
+		Error *struct {
+			Code int `json:"code"`
+			Data struct {
+				Supported []string `json:"supported"`
+			} `json:"data"`
+		} `json:"error"`
+	}
+	assertRefused := func(t *testing.T, status int, body []byte) {
+		t.Helper()
+		if status != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body: %s", status, body)
+		}
+		var got refusal
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("response is not JSON-RPC: %v; body: %s", err, body)
+		}
+		if got.Error == nil || got.Error.Code != -32022 {
+			t.Fatalf("error = %s, want JSON-RPC error -32022", body)
+		}
+		supported := got.Error.Data.Supported
+		if len(supported) == 0 || supported[0] != "2025-11-25" {
+			t.Errorf("error.data.supported = %v, want 2025-11-25 first", supported)
+		}
+		if slices.Contains(supported, modern) {
+			t.Errorf("error.data.supported = %v, must not contain %s", supported, modern)
+		}
+	}
+
+	t.Run("server/discover", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "", modernHeader,
+			`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{`+meta+`}}`)
+		assertRefused(t, status, body)
+	})
+
+	t.Run("tools/call", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "", modernHeader,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_list","arguments":{},`+meta+`}}`)
+		assertRefused(t, status, body)
+	})
+
+	// mcp-go refuses a modern GET or DELETE before it looks at the session. A
+	// short timeout keeps a regression that opens a GET stream from hanging.
+	t.Run("GET", func(t *testing.T) {
+		getCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		status, body := requestMCP(getCtx, t, http.MethodGet, server.MCPURL(), "", modernHeader, "")
+		if status < 400 || status >= 500 {
+			t.Errorf("status = %d, want 4xx; body: %s", status, body)
+		}
+	})
+
+	t.Run("DELETE keeps browser sessions", func(t *testing.T) {
+		client := helpers.NewMCPClient(server.MCPURL())
+		if _, err := client.Initialize(ctx); err != nil {
+			t.Fatalf("failed to initialize: %v", err)
+		}
+		defer client.Close(ctx)
+		sessionID, err := client.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			t.Fatalf("failed to create session: %v", err)
+		}
+
+		header := modernHeader.Clone()
+		header.Set("Mcp-Session-Id", client.SessionID())
+		status, body := requestMCP(ctx, t, http.MethodDelete, server.MCPURL(), "", header, "")
+		if status < 400 || status >= 500 {
+			t.Errorf("status = %d, want 4xx; body: %s", status, body)
+		}
+
+		listed, err := client.ListSessions(ctx)
+		if err != nil {
+			t.Fatalf("session_list failed: %v", err)
+		}
+		if !slices.Contains(listed, sessionID) {
+			t.Errorf("session_list after modern DELETE = %v, want it to still show %s", listed, sessionID)
+		}
+	})
+
+	t.Run("fallback to initialize", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "", nil,
+			`{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e-test-client","version":"1.0.0"}}}`)
+		if status != http.StatusOK {
+			t.Fatalf("initialize status = %d, want 200; body: %s", status, body)
+		}
+		var got struct {
+			Result struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("initialize response is not JSON: %v; body: %s", err, body)
+		}
+		if got.Result.ProtocolVersion != "2025-11-25" {
+			t.Errorf("negotiated protocolVersion = %q, want 2025-11-25; body: %s", got.Result.ProtocolVersion, body)
+		}
+	})
+}
+
+// TestDNSRebindingRejected verifies that, with the server on 127.0.0.1, a
+// request whose Host header is not a loopback name is refused with 403 and a
+// loopback Host is served.
+func TestDNSRebindingRejected(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e-test-client","version":"1.0.0"}}}`
+
+	t.Run("foreign host", func(t *testing.T) {
+		status, body := postMCP(ctx, t, server.MCPURL(), "evil.example", nil, initialize)
+		if status != http.StatusForbidden {
+			t.Errorf("status = %d, want 403; body: %s", status, body)
+		}
+	})
+
+	t.Run("localhost", func(t *testing.T) {
+		host := fmt.Sprintf("localhost:%d", server.Port())
+		status, body := postMCP(ctx, t, server.MCPURL(), host, nil, initialize)
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200; body: %s", status, body)
+		}
+	})
 }

@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
@@ -205,8 +206,18 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 
-	// Create HTTP server (supports both JSON-RPC POST and SSE)
-	mcpHandler := server.NewStreamableHTTPServer(mcpServer)
+	// Create HTTP server (supports both JSON-RPC POST and SSE).
+	//
+	// Serve only the legacy protocol versions (2025-11-25 and earlier). MCP
+	// 2026-07-28 removes Mcp-Session-Id, and mcp-go serves a modern request with
+	// an ephemeral session whose ID is "". Browser sessions are owned by the MCP
+	// session ID, so every modern client would share one owner and one
+	// maxPerConnection budget. Restricting the versions makes mcp-go refuse
+	// modern requests in the transport, listing these versions, so a client
+	// falls back to initialize. #148 removes the ownership and this restriction.
+	mcpHandler := server.NewStreamableHTTPServer(mcpServer,
+		server.WithStreamableHTTPProtocolVersions(mcp.LegacyProtocolVersions()...),
+	)
 
 	// Create request tracker for connection draining
 	requestTracker := shutdown.NewRequestTracker()
