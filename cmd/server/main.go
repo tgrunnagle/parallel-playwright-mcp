@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
@@ -259,13 +258,12 @@ func newHTTPHandler(cfg *config.Config, sessionMgr session.BrowserSessionManager
 		mcpServer.AddTool(st.Tool, st.Handler)
 	}
 
-	// Create HTTP server (supports both JSON-RPC POST and SSE).
-	//
-	// Serve only the legacy protocol versions (2025-11-25 and earlier) for now;
-	// lifting this restriction is the last step of #148.
-	mcpHandler := server.NewStreamableHTTPServer(mcpServer,
-		server.WithStreamableHTTPProtocolVersions(mcp.LegacyProtocolVersions()...),
-	)
+	// Create the MCP transport. mcp-go decides each request's protocol era:
+	// a legacy client initializes and carries Mcp-Session-Id; a 2026-07-28
+	// client sends neither, and GET and DELETE answer it with 405. Both eras
+	// are served together, since no tool depends on an MCP session: a browser
+	// session's ID is its only handle.
+	mcpHandler := server.NewStreamableHTTPServer(mcpServer)
 
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()
