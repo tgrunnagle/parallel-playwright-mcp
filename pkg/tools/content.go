@@ -188,6 +188,9 @@ type sourceBlock struct {
 	// HTTPStatus is the main document's response status; nil when the tool did
 	// not navigate or the navigation had no response (data: URLs, about:blank).
 	HTTPStatus *int `json:"httpStatus,omitempty"`
+	// ContentType is the response's media type, without parameters; set by
+	// fetch only, and omitted when the response did not declare one.
+	ContentType string `json:"contentType,omitempty"`
 	// FetchedAt is when the content was extracted, in RFC 3339 UTC.
 	FetchedAt string `json:"fetchedAt"`
 	// TotalChars is the rune count of the full extraction, before slicing.

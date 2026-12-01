@@ -136,6 +136,7 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 		"query_selector",
 		"get_accessibility_tree",
 		"navigate_and_extract_text",
+		"fetch",
 	}
 
 	toolNames := make(map[string]bool)
@@ -692,6 +693,57 @@ func TestMCPSessionDeleteClosesBrowserSessions(t *testing.T) {
 			t.Errorf("session_list = %v, want it to still show %s", listed, sessionID)
 		}
 	})
+}
+
+// TestFetchTool verifies that fetch downloads a fixture JSON file over the
+// server and returns its content re-indented, with the source block last.
+func TestFetchTool(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	fixtures := helpers.NewFixtureServer(t)
+	defer fixtures.Close()
+
+	result, err := client.CallTool(ctx, "fetch", map[string]any{"url": fixtures.URL("data.json")})
+	if err != nil {
+		t.Fatalf("fetch call failed: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("fetch returned error: %v", result.Content)
+	}
+	if len(result.Content) < 2 {
+		t.Fatalf("got %d content blocks, want the content and the source block", len(result.Content))
+	}
+	if !strings.Contains(result.Content[0].Text, `"company": "Example Corp"`) {
+		t.Errorf("first block is not the re-indented fixture: %q", result.Content[0].Text)
+	}
+
+	var src struct {
+		URL         string `json:"url"`
+		HTTPStatus  int    `json:"httpStatus"`
+		ContentType string `json:"contentType"`
+	}
+	last := result.Content[len(result.Content)-1]
+	if err := json.Unmarshal([]byte(last.Text), &src); err != nil {
+		t.Fatalf("last block is not the JSON source block: %v: %q", err, last.Text)
+	}
+	if src.URL != fixtures.URL("data.json") || src.HTTPStatus != http.StatusOK || src.ContentType != "application/json" {
+		t.Errorf("source block = %+v, want the fixture URL, status 200, and application/json", src)
+	}
 }
 
 // TestSessionCreateWithUserAgent verifies that a userAgent passed to

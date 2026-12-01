@@ -41,6 +41,10 @@ type BrowserSession struct {
 	LastAccess time.Time
 	// Metadata holds additional session-specific data.
 	Metadata map[string]any
+	// ExtraHeaders are the HTTP headers the session's context adds to every
+	// request. Tools that make requests outside the browser, such as fetch,
+	// send them too.
+	ExtraHeaders map[string]string
 	// networkCleanups holds cleanup functions for each page's network logging.
 	networkCleanups map[string]func()
 	// temporary marks a session one tool call opens and closes. It counts
