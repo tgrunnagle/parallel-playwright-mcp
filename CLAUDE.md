@@ -30,7 +30,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 | File | Tools |
 |------|-------|
-| [session.go](pkg/tools/session.go) | `session_create`, `session_list`, `session_close`, `session_save_profile` |
+| [session.go](pkg/tools/session.go) | `session_create`, `session_close`, `session_save_profile` |
 | [navigation.go](pkg/tools/navigation.go) | `navigate`, `go_back`, `go_forward`, `reload` |
 | [interaction.go](pkg/tools/interaction.go) | `click`, `type`, `fill`, `select_option`, `hover`, `press_key`, `wait_for`, `scroll` |
 | [inspection.go](pkg/tools/inspection.go) | `get_console_logs`, `screenshot`, `extract_text`, `get_html`, `evaluate`, `query_selector`, `get_accessibility_tree`, `get_links`, `navigate_and_extract_text` |
@@ -44,7 +44,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | Package | Purpose |
 |---------|---------|
 | [pkg/shutdown/](pkg/shutdown/) | Graceful shutdown coordination, request draining, idle session sweeper (`sweeper.go`) |
-| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS, closing an MCP session's browser sessions on `DELETE /mcp` (`session_end.go`) |
+| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist (`cors.go`) |
 | [pkg/errors/](pkg/errors/) | Standardized MCP error formatting |
 
 ## Validation Commands
@@ -73,7 +73,7 @@ task run           # Build and run the server
 
 ## Architecture Notes
 
-- **1:N Model**: One MCP session can manage multiple browser sessions
+- **Session handles**: A browser session's ID (`sess-` + random UUID) is its only handle; no MCP session owns it, so it works for sessionless MCP 2026-07-28 and legacy clients alike. With auth off, any request that presents the ID can use or close the session. Log a session ID only through `session.LogID`
 - **Browser Pool**: Lazy-initializes browser engines (Chromium, Firefox, WebKit)
 - **Session Isolation**: Each browser session has its own context with separate cookies/storage
 - **Graceful Shutdown**: Coordinated cleanup with request draining and emergency cleanup on panic

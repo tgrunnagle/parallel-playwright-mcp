@@ -6,7 +6,7 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 
 **Key Design Decisions:**
 - **Multi-browser**: Supports Chromium, Firefox, and WebKit (configurable per session)
-- **1:N Session Model**: A single MCP client can manage multiple independent browser sessions
+- **Session handles**: A client can drive many independent browser sessions, each reached by the handle `session_create` returns; no MCP session owns them
 - **Launch-only**: Server launches its own browser instances (no CDP connect mode)
 
 ---
@@ -26,17 +26,17 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 | **FR-1.7** | Handle form interactions (select dropdowns, checkboxes, file uploads) |
 | **FR-1.8** | Support keyboard and mouse events (hover, drag, key combinations) |
 
-### 1.2 Session Management (1:N Model)
+### 1.2 Session Management (Session Handles)
 
 | Requirement | Description |
 |-------------|-------------|
-| **FR-2.1** | Single MCP connection can create/manage multiple browser sessions |
+| **FR-2.1** | A client can create and manage multiple browser sessions |
 | **FR-2.2** | Each browser session is isolated (separate context, cookies, storage) |
 | **FR-2.3** | Browser sessions identified by unique `sessionId` parameter in tool calls |
 | **FR-2.4** | Support different browser types per session (chromium/firefox/webkit) |
-| **FR-2.5** | Graceful session cleanup on explicit close, MCP disconnect, or timeout |
-| **FR-2.6** | List active sessions with metadata (browser, URL, title, creation time) |
-| **FR-2.7** | Session state persists across tool calls within the same MCP connection |
+| **FR-2.5** | Graceful session cleanup on explicit close, idle timeout, or shutdown |
+| **FR-2.6** | *Suspended until auth.* List the caller's sessions with metadata. With no owner to scope it to, a list would hand out every handle, so `session_list` is not served while auth is off |
+| **FR-2.7** | Session state persists across tool calls that present the session's handle |
 
 ### 1.3 Multi-Tab Support
 
@@ -47,15 +47,15 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 | **FR-3.3** | Close specific tabs |
 | **FR-3.4** | Execute operations targeting specific tabs |
 
-Tools act on the session's active tab. A tab the page opens (`target="_blank"`, `window.open`) is tracked with console and network logging attached, up to 20 tabs per session; a page opened past that is closed at once and not tracked, with one `warn` log line per session. A tab opened while an agent action runs (from the start of an action that returns a state summary, every §5.2 and §5.3 tool except `wait_for` and `scroll`, to that summary) becomes the active tab, and the summary reports it as `openedTab`; the tool descriptions say so. A tab opened during `wait_for` or `scroll` is tracked but not made active. When two actions run at once on one session, a tab belongs to the action running on the page that opened it, or to every running action when none runs on its opener, so an unrelated action's summary does not claim it. A tab opened at any other time, such as by a page timer, is tracked but leaves the active tab alone, so a page script cannot change what the next tool reads. When the active tab closes, the tab that opened it becomes active if still open, otherwise the most recently opened tab; with every tab closed, tools return the no-active-page error. `session_list` reports each session's `tabCount`. Snapshot refs belong to the tab they came from: a ref taken before the active tab changed returns the stale-ref error. Listing, switching, and closing tabs (§5.5) are not built yet.
+Tools act on the session's active tab. A tab the page opens (`target="_blank"`, `window.open`) is tracked with console and network logging attached, up to 20 tabs per session; a page opened past that is closed at once and not tracked, with one `warn` log line per session. A tab opened while an agent action runs (from the start of an action that returns a state summary, every §5.2 and §5.3 tool except `wait_for` and `scroll`, to that summary) becomes the active tab, and the summary reports it as `openedTab`; the tool descriptions say so. A tab opened during `wait_for` or `scroll` is tracked but not made active. When two actions run at once on one session, a tab belongs to the action running on the page that opened it, or to every running action when none runs on its opener, so an unrelated action's summary does not claim it. A tab opened at any other time, such as by a page timer, is tracked but leaves the active tab alone, so a page script cannot change what the next tool reads. When the active tab closes, the tab that opened it becomes active if still open, otherwise the most recently opened tab; with every tab closed, tools return the no-active-page error. Snapshot refs belong to the tab they came from: a ref taken before the active tab changed returns the stale-ref error. Listing, switching, and closing tabs (§5.5) are not built yet.
 
 ### 1.4 MCP Protocol Compliance
 
 | Requirement | Description |
 |-------------|-------------|
-| **FR-4.1** | Implement MCP initialization handshake with capability negotiation |
+| **FR-4.1** | Serve MCP 2026-07-28 clients, which probe with `server/discover` and carry the protocol version, client info, and capabilities in each request's `_meta`, and legacy clients (2025-11-25 and earlier), which use the `initialize` handshake |
 | **FR-4.2** | Expose browser tools via `tools/list` and `tools/call` |
-| **FR-4.3** | Support streamable-http transport with session management |
+| **FR-4.3** | Support the streamable-http transport for both eras on one endpoint: sessionless 2026-07-28 requests (no `Mcp-Session-Id`; GET and DELETE answer 405) and legacy requests with `Mcp-Session-Id` |
 | **FR-4.4** | Handle JSON-RPC 2.0 requests, responses, and notifications |
 | **FR-4.5** | Support request cancellation via `notifications/cancellation` |
 | **FR-4.6** | Emit progress notifications for long-running operations |
@@ -85,21 +85,24 @@ Tools act on the session's active tab. A tab the page opens (`target="_blank"`, 
 
 ## 3. Architecture Overview
 
-### 3.1 Two-Level Session Model
+### 3.1 Session Handles
 
-The server uses a two-level session model:
+MCP 2026-07-28 has no protocol-level session ([changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)), and, as [SEP-2567](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2567-sessionless-mcp.md) recommends, the server keeps its application state behind explicit handles that tools return and take as arguments. A browser session's ID is that handle.
 
-| Level | ID | Scope | Lifecycle |
+| Identifier | Form | Scope | Lifecycle |
 |-------|-----|-------|-----------|
-| **MCP Session** | `Mcp-Session-Id` header | Transport connection | Created on `initialize`, ends on `DELETE /mcp` |
-| **Browser Session** | `sessionId` tool param | Isolated browser context | Created via `session_create`, explicit or auto-cleanup |
+| **Session handle** | `sessionId` tool param: `sess-` and a random UUID | One isolated browser context | Created by `session_create`; ends on `session_close`, at `idleTimeout`, or at shutdown |
+| **MCP session** (legacy clients only) | `Mcp-Session-Id` header | The legacy transport connection | Managed by mcp-go; owns no browser sessions and its end (`DELETE /mcp`) closes none |
 
-**Example: One MCP client managing three parallel browser sessions:**
+**Ownership.** With auth off, ownership is deliberately unenforced: any request that presents a handle can use or close that session, whichever client created it and whichever protocol era it speaks. A UUIDv4 handle is not guessable, `session_list` is not served, and logs carry only a handle's first 8 characters after `sess-`, so no path enumerates handles. With auth on (a separate plan), a session is owned by the principal that created it, identified by (`iss`, `sub`), and only that principal can use, close, or list it.
+
+**Example: two clients, one of each era, driving three parallel browser sessions:**
 ```
-MCP Connection (Mcp-Session-Id: "conn-abc123")
-├── Browser Session "sess-001" (Chromium) → github.com
-├── Browser Session "sess-002" (Firefox)  → localhost:3000
-└── Browser Session "sess-003" (Chromium) → docs.example.com
+Modern client (2026-07-28, no Mcp-Session-Id)
+├── sessionId "sess-1a2b…" (Chromium) → github.com
+└── sessionId "sess-3c4d…" (Firefox)  → localhost:3000
+Legacy client (Mcp-Session-Id: "conn-abc123")
+└── sessionId "sess-5e6f…" (Chromium) → docs.example.com
 ```
 
 ### 3.2 System Architecture
@@ -112,13 +115,13 @@ MCP Connection (Mcp-Session-Id: "conn-abc123")
                           ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                    HTTP Transport Layer                         │
-│    POST /mcp (requests)  │  GET /mcp (SSE)  │  DELETE /mcp      │
+│      POST /mcp (requests; both protocol eras, one endpoint)     │
 └─────────────────────────┬───────────────────────────────────────┘
                           │
                           ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                    MCP Protocol Handler                         │
-│         JSON-RPC Router  │  MCP Session Store  │  Capabilities  │
+│    JSON-RPC Router  │  Era detection (_meta)  │  Capabilities    │
 └─────────────────────────┬───────────────────────────────────────┘
                           │
                           ▼
@@ -131,7 +134,7 @@ MCP Connection (Mcp-Session-Id: "conn-abc123")
 ┌─────────────────────────────────────────────────────────────────┐
 │               Browser Session Manager                           │
 │  ┌───────────────────────────────────────────────────────────┐  │
-│  │  Per MCP-Connection Session Pool                          │  │
+│  │  Sessions by handle (no owner while auth is off)          │  │
 │  │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐          │  │
 │  │  │ sess-001    │ │ sess-002    │ │ sess-003    │          │  │
 │  │  │ Chromium    │ │ Firefox     │ │ WebKit      │          │  │
@@ -239,34 +242,30 @@ func Navigate(mgr *session.Manager) mcp.Tool {
 
 ### 4.3 Browser Session Manager
 
-Manages browser sessions within an MCP connection (1:N model).
+Manages browser sessions by their handles (§3.1). No method takes an MCP session ID: ownership is absent while auth is off.
 
 ```go
 // session/manager.go
 
 type BrowserSessionManager interface {
-    // CreateSession creates a new browser session for an MCP connection
-    CreateSession(ctx context.Context, mcpSessionID string, opts SessionOptions) (*BrowserSession, error)
+    // CreateSession creates a new browser session; its ID is the handle
+    CreateSession(ctx context.Context, opts SessionOptions) (*BrowserSession, error)
 
-    // GetSession retrieves a browser session (validates MCP ownership)
-    GetSession(mcpSessionID, browserSessionID string) (*BrowserSession, bool)
+    // GetSession retrieves a browser session by its handle
+    GetSession(browserSessionID string) (*BrowserSession, bool)
 
-    // CloseSession terminates a specific browser session
-    CloseSession(ctx context.Context, mcpSessionID, browserSessionID string) error
+    // CloseSession terminates a browser session by its handle
+    CloseSession(ctx context.Context, browserSessionID string) error
 
-    // ListSessions returns all browser sessions for an MCP connection
-    ListSessions(mcpSessionID string) []*SessionInfo
+    // CloseAll closes every browser session (shutdown)
+    CloseAll(ctx context.Context) error
 
-    // CloseAllForMCP closes all browser sessions when MCP connection ends
-    CloseAllForMCP(ctx context.Context, mcpSessionID string) error
-
-    // Cleanup removes expired/orphaned sessions
-    Cleanup(ctx context.Context) error
+    // Cleanup closes sessions idle longer than idleTimeout
+    Cleanup(ctx context.Context, idleTimeout time.Duration) (int, error)
 }
 
 type BrowserSession struct {
-    ID            string                     // Browser session ID (e.g., "sess-001")
-    MCPSessionID  string                     // Owning MCP connection
+    ID            string                     // Session handle: "sess-" + random UUID
     BrowserType   BrowserType                // chromium, firefox, webkit
     Context       playwright.BrowserContext
     Pages         map[string]playwright.Page // tabID -> Page
@@ -359,7 +358,7 @@ type BrowserStats struct {
 
 ## 5. Tool Definitions
 
-> **Note:** All tools except `session_create`, `session_list`, `navigate_and_extract_text`, and `fetch` require the `sessionId` parameter. `navigate_and_extract_text` and `fetch` take it optionally and otherwise run in a temporary session.
+> **Note:** All tools except `session_create`, `navigate_and_extract_text`, and `fetch` require the `sessionId` parameter. `navigate_and_extract_text` and `fetch` take it optionally and otherwise run in a temporary session.
 
 Every tool takes an optional `timeout` in milliseconds. Its default is the server's timeout for the tool's category (`session.timeout` in config): navigation (30000) for `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `fetch` (download and PDF extraction together); element (5000) for the interaction tools, `extract_text`, `get_html`, and `query_selector`; script (30000) for `evaluate`; and default (30000) for the rest. Each tool's `timeout` description names its category.
 
@@ -367,7 +366,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 | Tools | readOnly | destructive | idempotent | openWorld |
 |---|---|---|---|---|
-| `get_console_logs`, `get_network_logs`, `session_list` | true | false | false | false |
+| `get_console_logs`, `get_network_logs` | true | false | false | false |
 | `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `wait_for`, `fetch` | true | false | false | true |
 | `session_create` | false | false | false | false |
 | `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover`, `scroll` | false | false | false | true |
@@ -384,10 +383,11 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 |------|-------------|----------------|
 | `session_create` | Create new browser session | `browserType`, `headless`, `viewport`, `userAgent`, `extraHeaders`, `locale`, `timezoneId`, `profile`, `blockResources` (all optional), `timeout` |
 | `session_close` | Close a browser session | `sessionId`*, `timeout` |
-| `session_list` | List active sessions, with each one's `tabCount` | `timeout` |
 | `session_save_profile` | Save a session's sign-in as a named profile | `sessionId`*, `profile`*, `timeout` |
 
 *Required parameter
+
+`session_list` is not served while auth is off (FR-2.6): with no owner to scope it to, it could only list every session and hand out every handle. The auth plan brings it back, scoped to the principal. Listed in `enabled_tools` (or `MCP_ENABLED_TOOLS`), it is skipped with one `warn` at startup.
 
 `session_create` context options:
 
@@ -397,7 +397,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 - `timezoneId` (for example `America/New_York`) sets the page's time zone. A zone Playwright rejects returns `[-32602]`.
 - `blockResources` is an array from `image`, `media`, `font`, `stylesheet` (anything else, `script` included, returns `[-32602]`). When it is non-empty the context registers one route that aborts requests of those resource types and continues the rest; when it is empty no route is registered. A blocked request appears in `get_network_logs` with status 0 and `blocked: true` (the field is omitted otherwise) and is left out of the state summary's `failedRequests`. Routing turns off the browser's HTTP cache for the context, so unblocked scripts and documents are refetched on every load. There is no server-wide default; each session opts in.
 
-**Profiles.** A profile is a named, saved Playwright storage state (cookies, local storage, and IndexedDB) kept as `<session.profileDir>/<profile>.json`. `session_save_profile` writes the session's state to a temporary file with mode 0600 and renames it over any earlier profile of that name. `session_create` with `profile` loads the file into the new session's context when it exists and starts a clean context when it does not, so the first sign-in can create it; the loaded state is a copy, never shared with another live session. Names match `^[a-z0-9_-]{1,64}$`; any other name, or `profile` on either tool while `session.profileDir` is empty (the default), returns `[-32602]`. Both tools refuse a `session.profileDir` that is a symlink or is writable by group or others (on Windows only the symlink check applies), since another local user could otherwise swap the temporary file for a symlink or plant a forged profile; a directory that does not exist yet is created with mode 0700. Profiles are server-wide: any MCP connection can load or overwrite any profile by name, which is what lets a sign-in outlive the connection that made it. `sessionStorage` is not part of the storage state and does not persist.
+**Profiles.** A profile is a named, saved Playwright storage state (cookies, local storage, and IndexedDB) kept as `<session.profileDir>/<profile>.json`. `session_save_profile` writes the session's state to a temporary file with mode 0600 and renames it over any earlier profile of that name. `session_create` with `profile` loads the file into the new session's context when it exists and starts a clean context when it does not, so the first sign-in can create it; the loaded state is a copy, never shared with another live session. Names match `^[a-z0-9_-]{1,64}$`; any other name, or `profile` on either tool while `session.profileDir` is empty (the default), returns `[-32602]`. Both tools refuse a `session.profileDir` that is a symlink or is writable by group or others (on Windows only the symlink check applies), since another local user could otherwise swap the temporary file for a symlink or plant a forged profile; a directory that does not exist yet is created with mode 0700. Profiles are server-wide: any client can load or overwrite any profile by name, which is what lets a sign-in outlive the connection that made it. `sessionStorage` is not part of the storage state and does not persist.
 
 ### 5.2 Navigation Tools
 
@@ -695,6 +695,7 @@ If retry is later wired to `retry.retryableErrors` (default `[-32002, -32003]`),
 server:
   host: "127.0.0.1"
   port: 3000
+  allowedOrigins: []      # Browser origins allowed to call /mcp; empty = http loopback origins on any port
 
 browser:
   # Default browser if not specified in session_create
@@ -710,8 +711,7 @@ browser:
     args: []
 
 session:
-  maxPerConnection: 10    # Max browser sessions per MCP connection (temporary sessions excluded)
-  maxTotal: 50            # Max total browser sessions across all connections (temporary sessions included)
+  maxTotal: 50            # Max browser sessions held at once, across all clients (temporary sessions included)
   defaultTimeout: 30s
   idleTimeout: 15m        # Auto-close sessions idle this long
   profileDir: ""          # Directory for saved sign-ins (profiles); empty disables them
@@ -726,10 +726,15 @@ tools:
 
 Session limits and lifecycle:
 
-- `maxPerConnection` and `maxTotal` are enforced when a session is created; a slot is reserved before the browser context is created, so concurrent creates cannot exceed a limit. Over a limit, `session_create` (and, at `maxTotal`, `navigate_and_extract_text` and `fetch`) returns a `[-32603]` error naming the limit and its value.
-- The temporary session `navigate_and_extract_text` or `fetch` opens counts toward `maxTotal` only, so a connection at `maxPerConnection` can still use it.
+- `maxTotal` is the hard bound on browser resources. It is enforced when a session is created; a slot is reserved before the browser context is created, so concurrent creates cannot exceed it. At the limit, `session_create`, `navigate_and_extract_text`, and `fetch` return a `[-32603]` error naming `maxTotal` and its value. The temporary session `navigate_and_extract_text` or `fetch` opens counts toward it like any other.
+- There is no per-client limit: without auth there is no client key to count by. `session.maxPerConnection` is removed; a config file that still sets it loads with one `warn` at startup saying `maxTotal` is the bound.
 - `idleTimeout` (default `15m`) is enforced by a sweep every `min(idleTimeout/2, 1m)`; a session with no tool call for that long is closed. The shutdown coordinator stops the sweep before it closes all sessions.
-- A `DELETE /mcp` carrying `Mcp-Session-Id` closes the browser sessions that MCP session owns (FR-2.5, MCP disconnect).
+- A session ends only on `session_close`, at `idleTimeout`, or at shutdown (FR-2.5). A legacy client's `DELETE /mcp` closes no browser sessions, and a modern client never sends one, so a session a client abandons holds its `maxTotal` slot until `idleTimeout`.
+
+Origins and logs:
+
+- `server.allowedOrigins` lists the exact browser origins (`scheme://host[:port]`) that may call the server. Empty, the default, allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on any port, which covers MCP Inspector. A request whose `Origin` is outside the list gets no `Access-Control-Allow-*` headers, and a request to `/mcp` with that `Origin` gets 403, so a page in a browser on the host cannot drive sessions. A request with no `Origin`, a non-browser client, is unaffected. Preflights allow `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and, for legacy clients, `Mcp-Session-Id`.
+- At every log level a session handle is logged only as `sess-` and its next 8 characters. Errors returned to the caller keep the full handle, since only the caller sees them.
 
 ### 7.1 Environment Variable Overrides
 
@@ -755,11 +760,11 @@ playwright-mcp/
 │   ├── browser/
 │   │   └── pool.go           # Browser instance pool (Chromium, Firefox, WebKit)
 │   ├── session/
-│   │   ├── manager.go        # Browser session manager (1:N model)
+│   │   ├── manager.go        # Browser session manager (sessions by handle)
 │   │   ├── session.go        # BrowserSession struct and methods
 │   │   └── network.go        # Network log capture
 │   └── tools/
-│       ├── session.go        # session_create, session_close, session_list
+│       ├── session.go        # session_create, session_close, session_save_profile
 │       ├── navigation.go     # navigate, go_back, go_forward, reload
 │       ├── interaction.go    # click, type, fill, select_option, hover, press_key, wait_for, scroll
 │       ├── inspection.go     # screenshot, extract_text, get_html, evaluate
@@ -848,7 +853,7 @@ playwright-mcp/
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | Browser support | Chromium, Firefox, WebKit | Maximum compatibility |
-| Session model | 1:N (MCP → many browser sessions) | Flexibility for parallel workflows |
+| Session model | Session handles; no MCP-session ownership (enforced by (`iss`, `sub`) once auth lands) | Works for sessionless MCP 2026-07-28 and legacy clients alike; parallel workflows |
 | Browser mode | Launch only (no CDP connect) | Simpler, more isolated |
 | Screenshot format | PNG only | Universal, lossless |
 | Network logging | Basic request/response capture | Useful for debugging without complexity |

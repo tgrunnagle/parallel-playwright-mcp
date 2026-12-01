@@ -4,7 +4,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server for br
 
 Key capabilities:
 
-- **Parallel sessions** — one MCP connection can manage many independent browser sessions across Chromium, Firefox, and WebKit
+- **Parallel sessions** — a client can drive many independent browser sessions across Chromium, Firefox, and WebKit, each reached by the session ID `session_create` returns
 - **Full browser control** — navigate, click, type, screenshot, extract text, evaluate JavaScript, and more
 - **Streamable HTTP transport** — communicates over HTTP using the MCP Streamable HTTP protocol, no stdio piping required; see [Protocol versions](#protocol-versions)
 - **Configurable** — YAML config with environment variable overrides for host, port, timeouts, browser flags, and logging
@@ -58,7 +58,6 @@ go build -o bin/playwright-mcp-server ./cmd/server
 | Tool | Description |
 |------|-------------|
 | `session_create` | Create a new isolated browser session |
-| `session_list` | List all active browser sessions for this connection, with each session's `tabCount` |
 | `session_close` | Close a browser session and release its resources |
 | `session_save_profile` | Save a session's sign-in as a named profile (see [Profiles](#profiles)) |
 
@@ -66,25 +65,31 @@ go build -o bin/playwright-mcp-server ./cmd/server
 
 #### Session lifecycle
 
+A session's ID (`sess-` and a random UUID) is its handle: every tool that takes `sessionId` acts on the session it names. No MCP session owns a browser session, so the handle works across requests, connections, and protocol versions.
+
+> **With auth off, a session ID is a bearer handle.** Any client that presents it can use or close the session, whichever client created it. IDs are random and not guessable, no tool lists them, and logs carry only their first 8 characters after `sess-`, so keep the IDs your agent holds to yourself. A planned auth mode will tie each session to the principal that created it.
+
 A browser session lives until one of these closes it:
 
 - **`session_close`** — the agent closes it explicitly.
 - **Idle timeout** — a session with no tool call for `session.idleTimeout` (default `15m`) is closed by a background sweep, which runs every `min(idleTimeout/2, 1m)`. A later call with its ID returns a `[-32001]` session-not-found error.
-- **End of the MCP session** — when the client ends its MCP session with `DELETE /mcp` and its `Mcp-Session-Id`, every browser session that MCP session owns is closed. A dropped `GET` notification stream does not count as an end.
 - **Server shutdown** — all sessions are closed after in-flight requests drain.
 
-Two limits cap how many sessions are open at once:
+Nothing else closes a session: a legacy client ending its MCP session with `DELETE /mcp` leaves its browser sessions open. A session an agent abandons, or whose ID it loses, holds a slot until the idle timeout, so close sessions when done.
+
+One limit caps how many sessions are open at once:
 
 | Setting | Default | Counts | Over the limit |
 |---------|---------|--------|----------------|
-| `session.maxPerConnection` | `10` | Sessions one MCP connection holds, not counting the temporary sessions of `navigate_and_extract_text` and `fetch` | `session_create` returns a `[-32603]` error naming `maxPerConnection`; close one of the connection's sessions with `session_close` |
-| `session.maxTotal` | `50` | Sessions across all connections, temporary sessions included | `session_create`, `navigate_and_extract_text`, and `fetch` return a `[-32603]` error naming `maxTotal`; retry later |
+| `session.maxTotal` | `50` | Sessions across all clients, the temporary sessions of `navigate_and_extract_text` and `fetch` included | `session_create`, `navigate_and_extract_text`, and `fetch` return a `[-32603]` error naming `maxTotal`; close a session you no longer need, or retry later |
 
-`maxTotal` is the hard bound on browser resources. `maxPerConnection` is a fairness limit for well-behaved agents: it is keyed on the client's `Mcp-Session-Id`, which a client can change.
+`maxTotal` is the hard bound on browser resources. There is no per-client limit: `session.maxPerConnection` is removed, and a config file that still sets it logs a warning at startup and is otherwise ignored.
+
+`session_list` is disabled until auth: with no owner to scope it to, it could only list every session and hand out every ID. `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped.
 
 #### Profiles
 
-A **profile** is a named, saved sign-in: the Playwright storage state (cookies, local storage, and IndexedDB) of a session, kept as `<session.profileDir>/<profile>.json`. Profiles let a sign-in to a subscription site outlive the session and the connection that made it.
+A **profile** is a named, saved sign-in: the Playwright storage state (cookies, local storage, and IndexedDB) of a session, kept as `<session.profileDir>/<profile>.json`. Profiles let a sign-in to a subscription site outlive the session that made it.
 
 1. Set `session.profileDir` (or `MCP_PROFILE_DIR`) to a directory. It is empty by default, which disables profiles: `profile` on either tool then returns a `[-32602]` error naming `session.profileDir`.
 2. Create a session with `"profile": "<name>"` and sign in. A name with no saved profile starts a clean session.
@@ -93,7 +98,7 @@ A **profile** is a named, saved sign-in: the Playwright storage state (cookies, 
 
 Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage state, so a sign-in kept only there does not persist.
 
-> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: the server refuses a `profileDir` that is a symlink or that group or others can write to. Profiles are shared server-wide: **any MCP connection can load or overwrite any profile by name.** Enable them only when every client of the server may use every saved sign-in.
+> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: the server refuses a `profileDir` that is a symlink or that group or others can write to. Profiles are shared server-wide: **any client can load or overwrite any profile by name.** Enable them only when every client of the server may use every saved sign-in.
 
 ### Navigation
 
@@ -223,11 +228,11 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
-| `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools | all tools |
+| `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` is skipped with a warning; see [Session lifecycle](#session-lifecycle)) | all tools |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; positive integer) | `40000` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); see [Profiles](#profiles) | empty (profiles disabled) |
 
-Session limits and the idle timeout are set in `config.yaml` under `session` (`maxPerConnection`, `maxTotal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle).
+The session limit and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins).
 
 See [config.yaml](config.yaml) for the full configuration reference.
 
@@ -235,7 +240,21 @@ See [config.yaml](config.yaml) for the full configuration reference.
 
 ### Protocol versions
 
-The server speaks MCP protocol versions 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05, which use the `initialize` handshake and `Mcp-Session-Id`. Browser sessions are owned by the MCP session that created them, so the server does not accept 2026-07-28, which removes protocol-level sessions. A 2026-07-28 request gets HTTP 400 with JSON-RPC error `-32022` listing the supported versions; a client that follows the spec falls back to `initialize`.
+The server speaks MCP protocol versions 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05 on the one `/mcp` endpoint, deciding each request's version as it arrives:
+
+- **2026-07-28** clients send no `initialize` and no `Mcp-Session-Id`. They may probe with `server/discover`, which lists the supported versions, and carry the protocol version, client info, and capabilities in each request's `_meta`, with the `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers. `GET` and `DELETE` on `/mcp` answer 405.
+- **Earlier versions** use the `initialize` handshake and `Mcp-Session-Id`.
+
+Browser sessions work the same for both, since a session's ID is its only handle (see [Session lifecycle](#session-lifecycle)).
+
+### Browser origins
+
+A browser page can only call the server from an allowed origin. `server.allowedOrigins` lists exact origins (`scheme://host[:port]`); empty, the default, allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on any port, which covers MCP Inspector. A request whose `Origin` header is outside the list gets no CORS headers, and a request to `/mcp` with that `Origin` gets 403, so a page you visit cannot drive your sessions. Clients that send no `Origin`, which is every non-browser client, are unaffected.
+
+```yaml
+server:
+  allowedOrigins: ["https://app.example"]   # replaces the loopback default
+```
 
 ### Host header check
 
