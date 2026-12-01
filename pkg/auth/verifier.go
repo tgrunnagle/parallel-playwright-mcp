@@ -106,7 +106,11 @@ type issuerState struct {
 
 	mu          sync.Mutex
 	keys        keyfunc.Keyfunc // nil until obtained
-	stopRefresh func()          // ends the keys' background refresh
+	// stopRefresh cancels the keys' refresh context. It is kept only so the
+	// cancel func is not lost; nothing calls it, since the refresh runs for
+	// the verifier's lifetime and ends when the context given to NewVerifier
+	// is done.
+	stopRefresh func()
 	jwksURI     string          // discovered jwks_uri, kept across failed key fetches
 	attempted   bool
 	lastAttempt time.Time
