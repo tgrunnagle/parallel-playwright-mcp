@@ -392,9 +392,10 @@ func parseViewport(vp map[string]any) *browser.Viewport {
 
 // createTemporarySession creates the headless temporary session a tool runs
 // in when it is called without a sessionId, and returns it with the function
-// that closes it. It counts toward maxTotal like any session. The close runs without ctx's deadline, which may have passed
-// by then. When the session cannot be created it returns the error result
-// instead: the session-limit error, or [-32603].
+// that closes it. It counts toward maxTotal like any session. The close runs
+// without ctx's deadline, which may have passed by then. When the session
+// cannot be created it returns the error result instead: the session-limit
+// error, or [-32603].
 func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManager, tool string, browserType browser.BrowserType) (*session.BrowserSession, func(), *mcp.CallToolResult) {
 	slog.Debug("creating temporary session", "tool", tool, "browserType", browserType)
 	sess, err := mgr.CreateSession(ctx, session.SessionOptions{

@@ -438,8 +438,9 @@ func (c *MCPClient) CreateSessionWithArgs(ctx context.Context, args map[string]a
 }
 
 // SessionAlive reports whether a browser session answers by its handle: it
-// calls get_console_logs, a read that changes nothing, and reports false on a
-// [-32001] session-not-found error. Any other failure is an error.
+// calls get_console_logs and reports false on a [-32001] session-not-found
+// error. Any other failure is an error. The call touches the session and
+// restarts its idle timer, so do not poll it to wait for idle expiry.
 func (c *MCPClient) SessionAlive(ctx context.Context, sessionID string) (bool, error) {
 	result, err := c.CallTool(ctx, "get_console_logs", map[string]any{"sessionId": sessionID})
 	if err != nil {

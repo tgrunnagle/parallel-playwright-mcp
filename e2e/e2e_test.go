@@ -213,7 +213,7 @@ func TestNavigateToPage(t *testing.T) {
 }
 
 // TestMultipleSessionsCanCoexist verifies that multiple browser sessions
-// can be created and used concurrently within the same MCP connection.
+// can be created and used concurrently by one client.
 // Each session can navigate to different URLs independently.
 func TestMultipleSessionsCanCoexist(t *testing.T) {
 	t.Parallel()
@@ -646,6 +646,9 @@ func TestDeleteDoesNotCloseBrowserSessions(t *testing.T) {
 	t.Run("session_close closes one", func(t *testing.T) {
 		if err := other.CloseSession(ctx, closed); err != nil {
 			t.Fatalf("session_close failed: %v", err)
+		}
+		if alive, err := other.SessionAlive(ctx, closed); err != nil || alive {
+			t.Errorf("SessionAlive(%s) after session_close = %v, %v; want it gone", closed, alive, err)
 		}
 	})
 

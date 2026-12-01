@@ -181,8 +181,8 @@ func (c *Coordinator) stopIdleSweeper(ctx context.Context) error {
 	return sweeper.Stop(phaseCtx)
 }
 
-// closeBrowserSessions closes all browser sessions using the session manager's CloseAll method.
-// This ensures all sessions are closed regardless of MCP session tracking.
+// closeBrowserSessions closes every browser session the manager holds, using
+// its CloseAll method.
 func (c *Coordinator) closeBrowserSessions(ctx context.Context) error {
 	if c.sessionMgr == nil {
 		slog.Info("shutdown: no session manager to clean up")
