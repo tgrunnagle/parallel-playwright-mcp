@@ -367,9 +367,11 @@ func TestAuthKeyRemovedAfterRefresh(t *testing.T) {
 	}
 }
 
-// TestAuthMiddlewareNeverLogsToken runs the AC1.5 cases with debug logging and
-// checks that no log line contains a token or any of its signature, and that
-// every line a rejection logs is at debug.
+// TestAuthMiddlewareNeverLogsToken runs the AC1.5 cases, a token with a
+// caller-chosen kid, and a token for an issuer that is down, with debug
+// logging. It checks that no log line contains any segment of a token or the
+// kid, that each rejection logs one debug line, and that only the failed key
+// fetch logs above debug.
 func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -377,10 +379,15 @@ func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 	slog.SetDefault(logger)
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	iss := authtest.NewIssuer(t)
-	h := newAuthHarness(t, auth.Options{Logger: logger}, iss)
+	iss, down := authtest.NewIssuer(t), authtest.NewIssuer(t)
+	down.SetDown(true)
+	h := newAuthHarness(t, auth.Options{Logger: logger}, iss, down)
 
-	cases := tokenCases(t, iss)
+	const canaryKID = "kid-canary-7f3a91"
+	cases := append(tokenCases(t, iss),
+		tokenCase{name: "caller-chosen kid", token: iss.SignWithKID(t, iss.SigningKID(), canaryKID, iss.Claims("alice", testAudience))},
+		tokenCase{name: "issuer down", token: down.Token(t, "alice", testAudience)},
+	)
 	rejected := 0
 	for _, tc := range cases {
 		h.bearer(tc.token)
@@ -390,12 +397,19 @@ func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	debugRejections := 0
+	debugRejections, warnings := 0, 0
 	for _, line := range lines {
+		if strings.Contains(line, canaryKID) {
+			t.Errorf("log line contains the caller-chosen kid: %s", line)
+		}
 		for _, tc := range cases {
-			parts := strings.Split(tc.token, ".")
-			if strings.Contains(line, tc.token) || (len(parts) == 3 && parts[2] != "" && strings.Contains(line, parts[2])) {
+			if strings.Contains(line, tc.token) {
 				t.Errorf("log line contains the %q token: %s", tc.name, line)
+			}
+			for i, part := range strings.Split(tc.token, ".") {
+				if len(part) >= 8 && strings.Contains(line, part) {
+					t.Errorf("log line contains segment %d of the %q token: %s", i, tc.name, line)
+				}
 			}
 		}
 		var rec struct {
@@ -405,8 +419,11 @@ func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			t.Fatalf("unparseable log line %q: %v", line, err)
 		}
-		if rec.Level != "DEBUG" {
-			t.Errorf("log line at %s, want DEBUG only: %s", rec.Level, line)
+		switch {
+		case rec.Msg == "auth: could not obtain issuer signing keys" && rec.Level == "WARN":
+			warnings++
+		case rec.Level != "DEBUG":
+			t.Errorf("log line at %s, want DEBUG: %s", rec.Level, line)
 		}
 		if rec.Msg == "auth: rejected bearer token" {
 			debugRejections++
@@ -414,5 +431,8 @@ func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 	}
 	if debugRejections != rejected {
 		t.Errorf("rejection log lines = %d, want one per rejected token (%d)", debugRejections, rejected)
+	}
+	if warnings != 1 {
+		t.Errorf("key fetch warnings = %d, want 1 for the issuer that is down", warnings)
 	}
 }

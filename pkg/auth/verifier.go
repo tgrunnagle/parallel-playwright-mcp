@@ -79,7 +79,8 @@ type Options struct {
 
 // TokenError is a rejected token. Issuer is the token's iss claim as sent,
 // unverified, for logging; it is empty when the token could not be decoded.
-// The error never includes any part of the token.
+// The error's message can quote values the caller chose, such as an unknown
+// kid, so log Reason(err) rather than the message.
 type TokenError struct {
 	Issuer string
 	Err    error
@@ -87,6 +88,45 @@ type TokenError struct {
 
 func (e *TokenError) Error() string { return e.Err.Error() }
 func (e *TokenError) Unwrap() error { return e.Err }
+
+// Reason returns a fixed description of why Verify rejected a token, chosen
+// from err's chain. It never includes anything the caller sent, so it is safe
+// to log.
+func Reason(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrKeysUnavailable):
+		return "issuer signing keys unavailable"
+	case errors.Is(err, errUnknownIssuer):
+		return "issuer not configured"
+	case errors.Is(err, errNoAudiences):
+		return "issuer has no accepted audiences"
+	case errors.Is(err, errMissingSubject):
+		return "missing sub claim"
+	case errors.Is(err, jwt.ErrTokenMalformed):
+		return "malformed token"
+	case errors.Is(err, jwt.ErrTokenSignatureInvalid):
+		return "invalid signature or algorithm"
+	case errors.Is(err, jwkset.ErrKeyNotFound):
+		return "unknown signing key"
+	case errors.Is(err, jwt.ErrTokenUnverifiable):
+		return "token unverifiable"
+	case errors.Is(err, jwt.ErrTokenExpired):
+		return "token expired"
+	case errors.Is(err, jwt.ErrTokenNotValidYet), errors.Is(err, jwt.ErrTokenUsedBeforeIssued):
+		return "token not valid yet"
+	case errors.Is(err, jwt.ErrTokenInvalidAudience):
+		return "audience not accepted"
+	case errors.Is(err, jwt.ErrTokenInvalidIssuer):
+		return "issuer mismatch"
+	case errors.Is(err, jwt.ErrTokenRequiredClaimMissing):
+		return "required claim missing"
+	case errors.Is(err, jwt.ErrTokenInvalidClaims):
+		return "invalid claims"
+	}
+	return "token rejected"
+}
 
 // Verifier checks bearer JWTs against a fixed set of issuers. Each issuer's
 // keys are discovered and fetched lazily, on the first token that names it, so

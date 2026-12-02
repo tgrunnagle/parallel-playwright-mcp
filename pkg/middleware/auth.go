@@ -45,7 +45,7 @@ func Auth(verifier TokenVerifier, metadataURL string, next http.Handler) http.Ha
 			if errors.As(err, &tokenErr) {
 				claimedIssuer = tokenErr.Issuer
 			}
-			slog.Debug("auth: rejected bearer token", "reason", err.Error(), "iss", claimedIssuer)
+			slog.Debug("auth: rejected bearer token", "reason", auth.Reason(err), "iss", claimedIssuer)
 			if errors.Is(err, auth.ErrKeysUnavailable) {
 				http.Error(w, "Service Unavailable: the token issuer's keys cannot be obtained", http.StatusServiceUnavailable)
 				return
