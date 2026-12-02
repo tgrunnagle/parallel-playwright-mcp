@@ -224,9 +224,10 @@ func NewManagerWithOptions(pool browser.BrowserPool, opts ManagerOptions) Browse
 
 // dropLostContexts removes the sessions whose browser context is in lost,
 // which a lost engine took with it, and releases their slots. Their pages and
-// contexts went with the engine, so nothing is closed. It returns the number
-// of sessions dropped. Sessions are matched by context, never by browser type.
-func (m *manager) dropLostContexts(browserType browser.BrowserType, lost []playwright.BrowserContext) int {
+// contexts went with the engine, so nothing is closed. It returns the contexts
+// it dropped a session for. Sessions are matched by context, never by browser
+// type.
+func (m *manager) dropLostContexts(browserType browser.BrowserType, lost []playwright.BrowserContext) []playwright.BrowserContext {
 	gone := make(map[playwright.BrowserContext]struct{}, len(lost))
 	for _, c := range lost {
 		gone[c] = struct{}{}
@@ -244,10 +245,12 @@ func (m *manager) dropLostContexts(browserType browser.BrowserType, lost []playw
 	}
 	m.mu.Unlock()
 
+	contexts := make([]playwright.BrowserContext, 0, len(dropped))
 	for _, session := range dropped {
 		slog.Info("session dropped: its browser engine was lost", "sessionID", LogID(session.ID), "browserType", browserType)
+		contexts = append(contexts, session.Context)
 	}
-	return len(dropped)
+	return contexts
 }
 
 // reserve takes a slot for a session owner is about to create, or returns a
@@ -321,9 +324,10 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 	defer m.mu.Unlock()
 	// The engine may have been lost after the pool handed over the context
 	// and before the session joined the map, where dropLostContexts would
-	// have found it. The pool stops tracking a lost context before it calls
-	// dropLostContexts, which waits for this lock, so checking here closes
-	// that gap.
+	// have found it. The pool records a lost context before it calls
+	// dropLostContexts, which waits for this lock, and keeps it until checked
+	// when no session was dropped for it, so checking here closes that gap.
+	// CheckContext never waits on the pool lock, which a launch holds.
 	if err := m.pool.CheckContext(session.Context); err != nil {
 		m.releaseLocked(owner)
 		slog.Warn("browser session lost before it was ready", "sessionID", LogID(session.ID), "browserType", session.BrowserType, "error", err)
@@ -456,7 +460,7 @@ func (m *manager) openInitialPage(ctx context.Context, browserType browser.Brows
 	case r := <-done:
 		if r.err != nil {
 			// A lost engine fails the page too; say so, as the pool does
-			// for a context. The pool has then already stopped tracking it.
+			// for a context. Its context went with the engine.
 			if errors.Is(m.pool.CheckContext(browserContext), browser.ErrEngineLost) {
 				return nil, fmt.Errorf("%w: %w", r.err, browser.ErrEngineLost)
 			}

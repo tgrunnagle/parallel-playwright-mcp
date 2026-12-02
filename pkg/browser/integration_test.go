@@ -4,6 +4,7 @@ package browser
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -637,10 +638,13 @@ func TestEngineRelaunchIntegration(t *testing.T) {
 	}
 
 	// The disconnect is handled in the background.
-	for start := time.Now(); pool.CheckContext(first) == nil; time.Sleep(20 * time.Millisecond) {
+	for start := time.Now(); pool.Engines()[BrowserChromium] != ""; time.Sleep(20 * time.Millisecond) {
 		if time.Since(start) > 10*time.Second {
 			t.Fatal("the pool did not drop the closed engine")
 		}
+	}
+	if err := pool.CheckContext(first); !errors.Is(err, ErrEngineLost) {
+		t.Errorf("CheckContext(lost) = %v, want %v", err, ErrEngineLost)
 	}
 	if stats := pool.Stats().Browsers[BrowserChromium]; stats.Running || stats.ActiveContexts != 0 {
 		t.Errorf("stats after the loss = %+v, want not running with no active contexts", stats)

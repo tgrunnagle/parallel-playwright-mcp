@@ -2172,8 +2172,8 @@ func TestDropLostContexts(t *testing.T) {
 		t.Fatalf("CreateSession: %v", err)
 	}
 
-	if got := pool.lostHandler(browser.BrowserChromium, []playwright.BrowserContext{lost.Context}); got != 1 {
-		t.Errorf("handler returned %d dropped sessions, want 1", got)
+	if got := pool.lostHandler(browser.BrowserChromium, []playwright.BrowserContext{lost.Context}); len(got) != 1 || got[0] != lost.Context {
+		t.Errorf("handler returned %v, want only the lost session's context", got)
 	}
 	if _, ok := mgr.GetSession(ctx, lost.ID); ok {
 		t.Error("session on the lost context is still found")

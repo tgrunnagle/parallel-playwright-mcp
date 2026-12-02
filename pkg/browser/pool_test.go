@@ -913,20 +913,28 @@ func TestCreationHandshake(t *testing.T) {
 	})
 }
 
-// lostRecorder is a ContextsLostHandler that records each call.
+// lostRecorder is a ContextsLostHandler that records each call and reports
+// the contexts in drop as dropped.
 type lostRecorder struct {
 	mu    sync.Mutex
 	calls map[BrowserType][]playwright.BrowserContext
+	drop  map[playwright.BrowserContext]bool
 }
 
-func (r *lostRecorder) handle(browserType BrowserType, lost []playwright.BrowserContext) int {
+func (r *lostRecorder) handle(browserType BrowserType, lost []playwright.BrowserContext) []playwright.BrowserContext {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.calls == nil {
 		r.calls = make(map[BrowserType][]playwright.BrowserContext)
 	}
 	r.calls[browserType] = append(r.calls[browserType], lost...)
-	return len(lost)
+	var dropped []playwright.BrowserContext
+	for _, c := range lost {
+		if r.drop[c] {
+			dropped = append(dropped, c)
+		}
+	}
+	return dropped
 }
 
 func (r *lostRecorder) count() int {
@@ -943,6 +951,7 @@ func TestLateDisconnectIgnored(t *testing.T) {
 	current := &readyBrowser{}
 	firefox := &readyBrowser{}
 	chromiumCtx := &fakeBrowserContext{}
+	inFlightCtx := &fakeBrowserContext{}
 	firefoxCtx := &fakeBrowserContext{}
 
 	p := NewBrowserPool().(*browserPool)
@@ -951,10 +960,14 @@ func TestLateDisconnectIgnored(t *testing.T) {
 	p.browsers[BrowserFirefox] = firefox
 	p.userAgents[BrowserChromium] = "built-default"
 	p.contextTypes[chromiumCtx] = BrowserChromium
+	p.contextTypes[inFlightCtx] = BrowserChromium
 	p.contextTypes[firefoxCtx] = BrowserFirefox
-	p.stats[BrowserChromium] = &BrowserStats{Running: true, ActiveContexts: 1, TotalCreated: 1}
+	p.stats[BrowserChromium] = &BrowserStats{Running: true, ActiveContexts: 2, TotalCreated: 2}
 	p.stats[BrowserFirefox] = &BrowserStats{Running: true, ActiveContexts: 1, TotalCreated: 1}
-	rec := &lostRecorder{}
+	p.publishEnginesLocked()
+	// The handler drops a session for chromiumCtx; inFlightCtx stands for a
+	// creation not yet in the manager's map.
+	rec := &lostRecorder{drop: map[playwright.BrowserContext]bool{chromiumCtx: true}}
 	p.SetContextsLostHandler(rec.handle)
 
 	t.Run("replaced browser", func(t *testing.T) {
@@ -964,8 +977,8 @@ func TestLateDisconnectIgnored(t *testing.T) {
 		if p.browsers[BrowserChromium] != current {
 			t.Error("a late disconnect removed the current Chromium browser")
 		}
-		if len(p.contextTypes) != 2 {
-			t.Errorf("contextTypes has %d entries, want 2", len(p.contextTypes))
+		if len(p.contextTypes) != 3 {
+			t.Errorf("contextTypes has %d entries, want 3", len(p.contextTypes))
 		}
 		if rec.count() != 0 {
 			t.Errorf("lost handler called %d times, want none", rec.count())
@@ -1001,11 +1014,25 @@ func TestLateDisconnectIgnored(t *testing.T) {
 		if got := stats[BrowserFirefox].ActiveContexts; got != 1 {
 			t.Errorf("Firefox ActiveContexts = %d, want 1", got)
 		}
-		if got := rec.calls[BrowserChromium]; len(got) != 1 || got[0] != chromiumCtx {
-			t.Errorf("lost handler got %v for Chromium, want only its context", got)
+		if got := rec.calls[BrowserChromium]; len(got) != 2 {
+			t.Errorf("lost handler got %v for Chromium, want its two contexts", got)
 		}
-		if err := p.CheckContext(chromiumCtx); !errors.Is(err, ErrEngineLost) {
-			t.Errorf("CheckContext(lost) = %v, want %v", err, ErrEngineLost)
+		if _, ok := p.contextTypes[inFlightCtx]; ok {
+			t.Error("lost in-flight context is still tracked")
+		}
+		// A context the handler dropped a session for is forgotten; one it
+		// did not is reported once, to the creation that holds it.
+		if err := p.CheckContext(chromiumCtx); err != nil {
+			t.Errorf("CheckContext(dropped) = %v, want nil", err)
+		}
+		if err := p.CheckContext(inFlightCtx); !errors.Is(err, ErrEngineLost) {
+			t.Errorf("CheckContext(in flight) = %v, want %v", err, ErrEngineLost)
+		}
+		if err := p.CheckContext(inFlightCtx); err != nil {
+			t.Errorf("second CheckContext(in flight) = %v, want nil: the loss is reported once", err)
+		}
+		if err := p.CheckContext(firefoxCtx); err != nil {
+			t.Errorf("CheckContext(firefox) = %v, want nil", err)
 		}
 		if _, ok := p.Engines()[BrowserChromium]; ok {
 			t.Error("Engines() still reports the lost engine")
@@ -1131,6 +1158,7 @@ func TestUnresponsiveEngine(t *testing.T) {
 		p.running = true
 		p.browsers[BrowserChromium] = b
 		p.stats[BrowserChromium] = &BrowserStats{Running: true}
+		p.publishEnginesLocked()
 		p.probeTimeout = 100 * time.Millisecond
 		clock := &fakeClock{t: time.Unix(1_000_000, 0)}
 		p.now = clock.now
@@ -1300,4 +1328,32 @@ func TestUnresponsiveEngine(t *testing.T) {
 			t.Errorf("engine status after a successful creation = %q, want %q", got, EngineOK)
 		}
 	})
+}
+
+// TestStatusDuringLaunch checks that CheckContext and Engines answer while a
+// launch holds the pool lock, so neither the session manager's lock nor
+// /health waits on a browser launch.
+func TestStatusDuringLaunch(t *testing.T) {
+	p := NewBrowserPool().(*browserPool)
+	p.running = true
+	p.browsers[BrowserChromium] = &readyBrowser{}
+	p.publishEnginesLocked()
+
+	// Hold the pool lock as prepareContext does across a launch.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = p.CheckContext(&fakeBrowserContext{})
+		if got := p.Engines()[BrowserChromium]; got != EngineOK {
+			t.Errorf("Engines()[chromium] = %q, want %q", got, EngineOK)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("CheckContext or Engines waited on the pool lock")
+	}
 }
