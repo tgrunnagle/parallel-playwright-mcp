@@ -184,6 +184,8 @@ type manager struct {
 	perPrincipal map[auth.Principal]int
 	// closeWait bounds how long a close path waits for one session to close.
 	closeWait time.Duration
+	// titleWait bounds how long ListSessions waits for one page's title.
+	titleWait time.Duration
 	// afterCleanupScan, when set, runs between Cleanup's scan and its closes.
 	// Tests use it to touch a session in that window.
 	afterCleanupScan func()
@@ -204,6 +206,7 @@ func NewManagerWithOptions(pool browser.BrowserPool, opts ManagerOptions) Browse
 		pool:         pool,
 		opts:         opts,
 		closeWait:    closeTimeout,
+		titleWait:    listTitleWait,
 		sessions:     make(map[string]*BrowserSession),
 		perPrincipal: make(map[auth.Principal]int),
 	}
@@ -459,7 +462,7 @@ func (m *manager) ListSessions(ctx context.Context) []*SessionInfo {
 		wg.Add(1)
 		go func(info *SessionInfo, session *BrowserSession) {
 			defer wg.Done()
-			info.URL, info.Title = session.activePageInfo(ctx, listTitleWait)
+			info.URL, info.Title = session.activePageInfo(ctx, m.titleWait)
 		}(result[i], session)
 	}
 	wg.Wait()

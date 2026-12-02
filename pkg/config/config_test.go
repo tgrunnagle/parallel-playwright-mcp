@@ -1575,3 +1575,19 @@ auth:
 		t.Error("auth is enabled by default")
 	}
 }
+
+// TestToolEnabledAuthOnly checks that ToolEnabled leaves out an auth-only tool
+// with auth off, even with every tool enabled, and serves it with auth on.
+func TestToolEnabledAuthOnly(t *testing.T) {
+	cfg := LoadWithDefaults()
+	if cfg.ToolEnabled("session_list") {
+		t.Error("ToolEnabled(session_list) with auth off = true, want false")
+	}
+	if !cfg.ToolEnabled("navigate") {
+		t.Error("ToolEnabled(navigate) with auth off = false, want true")
+	}
+	cfg.Auth.Enabled = true
+	if !cfg.ToolEnabled("session_list") {
+		t.Error("ToolEnabled(session_list) with auth on = false, want true")
+	}
+}

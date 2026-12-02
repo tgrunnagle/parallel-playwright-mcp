@@ -89,6 +89,8 @@ type mockPage struct {
 	// titleBlock, when non-nil, makes Title wait until it is closed, as a
 	// page busy running script does.
 	titleBlock chan struct{}
+	// titleCalls counts Title calls.
+	titleCalls atomic.Int32
 }
 
 func (m *mockPage) OnClose(fn func(playwright.Page)) {
@@ -111,6 +113,7 @@ func (m *mockPage) URL() string {
 }
 
 func (m *mockPage) Title() (string, error) {
+	m.titleCalls.Add(1)
 	if m.titleBlock != nil {
 		<-m.titleBlock
 	}
@@ -2003,4 +2006,32 @@ func TestListSessionsBusyPage(t *testing.T) {
 	if got[1].URL != "https://idle.example/" || got[1].Title != "Idle" {
 		t.Errorf("idle session = %q, %q; want its URL and title", got[1].URL, got[1].Title)
 	}
+
+	t.Run("title wait caps the list without a deadline", func(t *testing.T) {
+		mgr.(*manager).titleWait = 50 * time.Millisecond
+		start := time.Now()
+		got := mgr.ListSessions(as(alice))
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("ListSessions took %v with a busy page, want it bounded by the 50ms title wait", elapsed)
+		}
+		if len(got) != 2 || got[0].ID != busy.ID || got[0].Title != "" {
+			t.Fatalf("list = %v, want the busy session first with no title", infoIDs(got))
+		}
+		if got[1].Title != "Idle" {
+			t.Errorf("idle session title = %q, want Idle", got[1].Title)
+		}
+	})
+
+	t.Run("one title read in flight per session", func(t *testing.T) {
+		mgr.(*manager).titleWait = time.Millisecond
+		for range 5 {
+			mgr.ListSessions(as(alice))
+		}
+		if n := pages[0].titleCalls.Load(); n != 1 {
+			t.Errorf("busy page Title called %d times, want 1 while the first read is pending", n)
+		}
+		if n := pages[1].titleCalls.Load(); n < 2 {
+			t.Errorf("idle page Title called %d times, want a fresh read per list", n)
+		}
+	})
 }

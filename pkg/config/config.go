@@ -390,7 +390,7 @@ func (c *Config) skipAuthOnlyTools() {
 	kept := make([]string, 0, len(c.EnabledTools))
 	warned := make(map[string]bool)
 	for _, name := range c.EnabledTools {
-		if msg, disabled := authOnlyTools[name]; disabled {
+		if msg, authOnly := authOnlyTools[name]; authOnly {
 			if !warned[name] {
 				slog.Warn(msg, "tool", name)
 				warned[name] = true
@@ -404,7 +404,11 @@ func (c *Config) skipAuthOnlyTools() {
 
 // ToolEnabled reports whether the configuration serves the named tool. A nil
 // EnabledTools serves every tool; otherwise only the tools it lists are served.
+// An authOnlyTools tool is never served with auth off.
 func (c *Config) ToolEnabled(name string) bool {
+	if _, authOnly := authOnlyTools[name]; authOnly && !c.Auth.Enabled {
+		return false
+	}
 	return c.EnabledTools == nil || slices.Contains(c.EnabledTools, name)
 }
 

@@ -351,20 +351,26 @@ func TestPrincipalOwnership(t *testing.T) {
 
 		// Hold a temporary session open while alice lists: the slow page
 		// keeps navigate_and_extract_text's session alive until released.
+		// Release runs before Close, so a failing assertion below cannot leave
+		// the handler parked and Close waiting on it.
 		reached := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseSlow := func() { releaseOnce.Do(func() { close(release) }) }
 		slowServer := newBlockingServer(reached, release)
 		defer slowServer.Close()
+		defer releaseSlow()
+		// The client and token are built here: they can call t.Fatalf, which
+		// must run on the test goroutine.
+		temp := modernAuthClient(ctx, t, server, iss.Token(t, "alice", resource))
 		tempDone := make(chan struct{})
 		go func() {
 			defer close(tempDone)
-			temp := modernAuthClient(ctx, t, server, iss.Token(t, "alice", resource))
 			_, _ = temp.CallTool(ctx, "navigate_and_extract_text", map[string]any{"url": slowServer.URL})
 		}()
 		select {
 		case <-reached:
 		case <-time.After(60 * time.Second):
-			close(release)
 			t.Fatal("navigate_and_extract_text never reached the slow page")
 		}
 
@@ -374,7 +380,7 @@ func TestPrincipalOwnership(t *testing.T) {
 		if got := listSessionIDs(ctx, t, bob); !slices.Equal(got, []string{bobID}) {
 			t.Errorf("bob's session_list = %v, want [%s]", got, bobID)
 		}
-		close(release)
+		releaseSlow()
 		<-tempDone
 	})
 }
@@ -481,12 +487,16 @@ func TestProfilePerPrincipal(t *testing.T) {
 }
 
 // newBlockingServer serves a page that signals reached on its first request,
-// then holds the response until release is closed.
+// then holds the response until release is closed or the request ends.
 func newBlockingServer(reached, release chan struct{}) *httptest.Server {
 	var once sync.Once
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		once.Do(func() { close(reached) })
-		<-release
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "text/html")
 		io.WriteString(w, "<html><body>slow</body></html>")
 	}))

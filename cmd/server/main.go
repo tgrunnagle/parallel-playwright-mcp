@@ -48,9 +48,6 @@ func healthHandler(version string) http.HandlerFunc {
 	}
 }
 
-// sessionListTool is served only with auth enabled.
-const sessionListTool = "session_list"
-
 const (
 	serverName    = "playwright-mcp"
 	serverVersion = "0.1.0"
@@ -257,11 +254,8 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) 
 	)
 
 	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig()) {
-		// session_list needs an owner to scope the list to, so it is served
-		// only with auth enabled.
-		if st.Tool.Name == sessionListTool && !cfg.Auth.Enabled {
-			continue
-		}
+		// ToolEnabled also leaves out the auth-only tools, such as
+		// session_list, when auth is off.
 		if !cfg.ToolEnabled(st.Tool.Name) {
 			slog.Debug("tool disabled by configuration", "tool", st.Tool.Name)
 			continue

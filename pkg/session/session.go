@@ -63,8 +63,11 @@ type BrowserSession struct {
 	tabWatches map[*TabWatch]struct{}
 	// tabCapWarned records that the MaxTabs warning has been logged.
 	tabCapWarned bool
-	// mu protects concurrent access to Pages, ActiveTabID, LastAccess, and the
-	// tab tracking fields.
+	// titleRead is the activePageInfo title read in flight, or nil when none
+	// is. Later reads wait on it rather than starting another.
+	titleRead *titleRead
+	// mu protects concurrent access to Pages, ActiveTabID, LastAccess,
+	// titleRead, and the tab tracking fields.
 	mu sync.RWMutex
 }
 
@@ -298,33 +301,59 @@ func (s *BrowserSession) ActivePageInfo() (url, title string) {
 	return url, title
 }
 
+// titleRead is one page.Title call running in the background. title is set
+// before done is closed.
+type titleRead struct {
+	page  playwright.Page
+	done  chan struct{}
+	title string
+}
+
 // activePageInfo is ActivePageInfo bounded in time. The URL is read locally
 // and never blocks; the title is evaluated in the page, which waits for the
 // page's main thread, so it is left empty when ctx ends or wait passes first.
-// The title read finishes in the background.
+// The title read finishes in the background, and a session has at most one
+// in flight: a later call waits on that read, or, when the active tab has
+// changed since it started, leaves the title empty.
 func (s *BrowserSession) activePageInfo(ctx context.Context, wait time.Duration) (url, title string) {
-	s.mu.RLock()
+	s.mu.Lock()
 	page := s.Pages[s.ActiveTabID]
-	s.mu.RUnlock()
-
 	if page == nil {
+		s.mu.Unlock()
 		return "", ""
 	}
-	url = page.URL()
+	read := s.titleRead
+	if read == nil {
+		read = &titleRead{page: page, done: make(chan struct{})}
+		s.titleRead = read
+		go s.readTitle(read)
+	}
+	s.mu.Unlock()
 
-	titles := make(chan string, 1)
-	go func() {
-		t, _ := page.Title()
-		titles <- t
-	}()
+	url = page.URL()
+	if read.page != page {
+		return url, ""
+	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
-	case title = <-titles:
+	case <-read.done:
+		title = read.title
 	case <-ctx.Done():
 	case <-timer.C:
 	}
 	return url, title
+}
+
+// readTitle runs read's page.Title call and clears it from the session.
+func (s *BrowserSession) readTitle(read *titleRead) {
+	read.title, _ = read.page.Title()
+	s.mu.Lock()
+	if s.titleRead == read {
+		s.titleRead = nil
+	}
+	s.mu.Unlock()
+	close(read.done)
 }
 
 // UpdateLastAccess updates the LastAccess timestamp to the current time.
