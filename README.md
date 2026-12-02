@@ -42,6 +42,18 @@ task docker:run:min-tools
 task docker:run MCP_CONFIG_PATH=./custom.yaml
 ```
 
+#### Health and restarts
+
+`GET /health` answers `200` with `{"status":"ok","version":"...","engines":{"chromium":"ok"}}`, one entry under `engines` per browser engine launched so far (none before the first session). When an engine stops answering, a session creation on it that times out starts a probe; if the probe fails, the engine is reported as `"unresponsive"` and `/health` answers `503` with `"status":"unhealthy"`. While it is unresponsive, `session_create` and the temporary-session tools on that browser type fail at once with `[-32003]` and `the <type> engine is not responding`. A later probe that succeeds clears it.
+
+The image's `HEALTHCHECK` requests `/health`, so `docker ps` shows the container as unhealthy, but a plain `docker run` restarts a container only when its process exits, never because it is unhealthy. A hung engine is not replaced while the server runs, so to recover from one without an orchestrator that acts on the health check, set `MCP_EXIT_WHEN_UNRESPONSIVE=true` (`browser.exitWhenUnresponsive`) and run with a restart policy:
+
+```bash
+docker run -d --restart on-failure -p 3000:3000 -e MCP_EXIT_WHEN_UNRESPONSIVE=true playwright-mcp
+```
+
+The server then shuts down and exits with status 1 once an engine has been unresponsive for 60 seconds. The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
+
 ### Manual Setup
 
 ```bash
@@ -79,6 +91,7 @@ A browser session lives until one of these closes it:
 - **`session_close`** — the agent closes it explicitly. The session is gone as soon as the call returns; if the browser takes longer than 10 seconds to clean up, the result says `browser cleanup is still finishing in the background` rather than reporting an error.
 - **Idle timeout** — a session with no tool call for `session.idleTimeout` (default `15m`) is closed by a background sweep, which runs every `min(idleTimeout/2, 1m)`. A later call with its ID returns a `[-32001]` session-not-found error.
 - **Server shutdown** — all sessions are closed after in-flight requests drain.
+- **Browser crash** — if a browser engine's process exits, every session on that engine ends with it; sessions on the other engines keep working. Their IDs then return a `[-32001]` session-not-found error, and the next `session_create` for that browser type starts a new engine. A creation caught in the crash returns `[-32603]` with `the browser engine was lost`. Pages and cookies are not restored; a saved [profile](#profiles) keeps a sign-in.
 
 Nothing else closes a session: a legacy client ending its MCP session with `DELETE /mcp` leaves its browser sessions open. A session an agent abandons, or whose ID it loses, holds a slot until the idle timeout, so close sessions when done.
 
@@ -237,6 +250,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_HOST` | Server bind address | `127.0.0.1` |
 | `MCP_PORT` | Server port | `3000` |
 | `MCP_BROWSER_HEADLESS` | Headless mode | `true` |
+| `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has been unresponsive for 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |

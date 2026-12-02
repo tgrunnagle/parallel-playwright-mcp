@@ -25,7 +25,7 @@ FROM ubuntu:24.04
 # ensures browser versions match the library expectations.
 COPY --from=builder /build/playwright-cli /usr/local/bin/playwright
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
     playwright install --with-deps && \
     rm /usr/local/bin/playwright && \
     apt-get clean && \
@@ -54,5 +54,11 @@ ENV MCP_HOST=0.0.0.0
 ENV MCP_PORT=3000
 
 EXPOSE ${MCP_PORT}
+
+# /health answers 503 while a browser engine is unresponsive. Docker only
+# reports the state; to restart on it, set MCP_EXIT_WHEN_UNRESPONSIVE=true and
+# run with a restart policy (see README "Health and restarts").
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${MCP_PORT}/health" > /dev/null || exit 1
 
 CMD ["./playwright-mcp-server"]

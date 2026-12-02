@@ -9,15 +9,17 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/shutdown"
 )
 
 func TestHealthHandler_ReturnsOKStatus(t *testing.T) {
-	handler := healthHandler("0.1.0")
+	handler := healthHandler("0.1.0", nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
@@ -30,7 +32,7 @@ func TestHealthHandler_ReturnsOKStatus(t *testing.T) {
 }
 
 func TestHealthHandler_ReturnsJSONContentType(t *testing.T) {
-	handler := healthHandler("0.1.0")
+	handler := healthHandler("0.1.0", nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
@@ -44,7 +46,7 @@ func TestHealthHandler_ReturnsJSONContentType(t *testing.T) {
 }
 
 func TestHealthHandler_ReturnsCorrectStatusField(t *testing.T) {
-	handler := healthHandler("0.1.0")
+	handler := healthHandler("0.1.0", nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
@@ -63,7 +65,7 @@ func TestHealthHandler_ReturnsCorrectStatusField(t *testing.T) {
 
 func TestHealthHandler_ReturnsCorrectVersion(t *testing.T) {
 	testVersion := "1.2.3"
-	handler := healthHandler(testVersion)
+	handler := healthHandler(testVersion, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
@@ -81,7 +83,7 @@ func TestHealthHandler_ReturnsCorrectVersion(t *testing.T) {
 }
 
 func TestHealthHandler_RejectsNonGetMethods(t *testing.T) {
-	handler := healthHandler("0.1.0")
+	handler := healthHandler("0.1.0", nil)
 
 	methods := []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch}
 	for _, method := range methods {
@@ -397,4 +399,119 @@ func TestSetupSignalHandler_ForcesExitOnSecondSignal(t *testing.T) {
 		cmd.Process.Kill()
 		t.Error("Subprocess did not exit within timeout after second signal")
 	}
+}
+
+// TestHealthHandler_ReportsEngines checks the engines object and the status
+// /health answers with, for a stub engine report.
+func TestHealthHandler_ReportsEngines(t *testing.T) {
+	tests := []struct {
+		name       string
+		engines    map[browser.BrowserType]browser.EngineStatus
+		wantCode   int
+		wantStatus string
+		wantBody   string
+	}{
+		{
+			name:       "no engine launched",
+			engines:    map[browser.BrowserType]browser.EngineStatus{},
+			wantCode:   http.StatusOK,
+			wantStatus: "ok",
+			wantBody:   `"engines":{}`,
+		},
+		{
+			name:       "engine ok",
+			engines:    map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineOK},
+			wantCode:   http.StatusOK,
+			wantStatus: "ok",
+			wantBody:   `"engines":{"chromium":"ok"}`,
+		},
+		{
+			name:       "engine unresponsive",
+			engines:    map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineUnresponsive},
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+			wantBody:   `"engines":{"chromium":"unresponsive"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := healthHandler("0.1.0", func() map[browser.BrowserType]browser.EngineStatus { return tt.engines })
+			rec := httptest.NewRecorder()
+			handler(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+
+			if rec.Code != tt.wantCode {
+				t.Errorf("code = %d, want %d", rec.Code, tt.wantCode)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, `"status":"`+tt.wantStatus+`"`) || !strings.Contains(body, tt.wantBody) {
+				t.Errorf("body = %s, want status %q and %s", body, tt.wantStatus, tt.wantBody)
+			}
+		})
+	}
+}
+
+// TestExitWhenUnresponsive checks that, with exitWhenUnresponsive on, an
+// engine unresponsive past the limit calls the exit function once with a
+// non-zero status, that an engine that recovers starts over, and that with
+// it off the exit function is never called.
+func TestExitWhenUnresponsive(t *testing.T) {
+	type watch struct {
+		w     *unresponsiveExit
+		now   time.Time
+		state browser.EngineStatus
+		exits []int
+	}
+	newWatch := func(enabled bool) *watch {
+		wt := &watch{now: time.Unix(1_000_000, 0), state: browser.EngineUnresponsive}
+		wt.w = newUnresponsiveExit(enabled,
+			func() map[browser.BrowserType]browser.EngineStatus {
+				return map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: wt.state}
+			},
+			func(code int) { wt.exits = append(wt.exits, code) })
+		wt.w.now = func() time.Time { return wt.now }
+		return wt
+	}
+	// step advances the clock by d and checks.
+	step := func(wt *watch, d time.Duration) {
+		wt.now = wt.now.Add(d)
+		wt.w.check()
+	}
+
+	t.Run("on", func(t *testing.T) {
+		wt := newWatch(true)
+		step(wt, 0)
+		step(wt, unresponsiveLimit-time.Second)
+		if len(wt.exits) != 0 {
+			t.Fatalf("exit called %v before the limit", wt.exits)
+		}
+		step(wt, time.Second)
+		step(wt, unresponsiveLimit)
+		if len(wt.exits) != 1 || wt.exits[0] == 0 {
+			t.Errorf("exit calls = %v, want one with a non-zero status", wt.exits)
+		}
+	})
+
+	t.Run("recovery starts over", func(t *testing.T) {
+		wt := newWatch(true)
+		step(wt, 0)
+		step(wt, unresponsiveLimit-time.Second)
+		wt.state = browser.EngineOK
+		step(wt, time.Second)
+		wt.state = browser.EngineUnresponsive
+		step(wt, time.Second)
+		step(wt, unresponsiveLimit-time.Second)
+		if len(wt.exits) != 0 {
+			t.Errorf("exit called %v for an engine that recovered within the limit", wt.exits)
+		}
+	})
+
+	t.Run("off", func(t *testing.T) {
+		wt := newWatch(false)
+		for range 5 {
+			step(wt, unresponsiveLimit)
+		}
+		if len(wt.exits) != 0 {
+			t.Errorf("exit called %v with exitWhenUnresponsive off", wt.exits)
+		}
+	})
 }

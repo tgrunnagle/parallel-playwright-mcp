@@ -25,7 +25,7 @@ func TestHTTPHandlerUsesConfiguredAllowedOrigins(t *testing.T) {
 	cfg := config.LoadWithDefaults()
 	cfg.Server.AllowedOrigins = []string{"https://app.example"}
 	// The requests never create a browser session, so no pool is needed.
-	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker(), nil)
 
 	post := func(origin string) *httptest.ResponseRecorder {
 		body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",` +
@@ -94,7 +94,7 @@ func serve(h http.Handler, req *http.Request) *httptest.ResponseRecorder {
 // Authorization header is served as before and no metadata is published.
 func TestAuthDisabledPassesThrough(t *testing.T) {
 	cfg := config.LoadWithDefaults()
-	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker(), nil)
 
 	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",` +
 		`"capabilities":{},"clientInfo":{"name":"handler-test","version":"1.0.0"}}}`
@@ -131,7 +131,7 @@ func TestPrincipalReachesToolHandler(t *testing.T) {
 		}
 		return mcp.NewToolResultText("ok"), nil
 	})
-	handler := newHTTPHandler(t.Context(), cfg, mcpServer, shutdown.NewRequestTracker())
+	handler := newHTTPHandler(t.Context(), cfg, mcpServer, shutdown.NewRequestTracker(), nil)
 
 	req := modernToolCall("whoami", iss.Token(t, "alice", handlerTestResource))
 	rec := serve(handler, req)
@@ -162,7 +162,7 @@ func TestProtectedResourceMetadataMount(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.resource, func(t *testing.T) {
 			cfg := authConfig(tt.resource, iss)
-			handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+			handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker(), nil)
 
 			rec := serve(handler, httptest.NewRequest(http.MethodGet, tt.path, nil))
 			if rec.Code != http.StatusOK {
@@ -199,7 +199,7 @@ func TestProtectedResourceMetadataMount(t *testing.T) {
 func TestAuthChallengeIgnoresHost(t *testing.T) {
 	iss := authtest.NewIssuer(t)
 	cfg := authConfig(handlerTestResource, iss)
-	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker(), nil)
 
 	for _, token := range []string{"", "not-a-jwt"} {
 		req := modernToolCall("session_create", token)
@@ -221,7 +221,7 @@ func TestAuthChallengeIgnoresHost(t *testing.T) {
 func TestAuthCoversEveryMethod(t *testing.T) {
 	iss := authtest.NewIssuer(t)
 	cfg := authConfig(handlerTestResource, iss)
-	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker(), nil)
 
 	want := `Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
@@ -259,7 +259,7 @@ func modernToolsList(token string) *http.Request {
 func TestSessionListRegistration(t *testing.T) {
 	listed := func(t *testing.T, cfg *config.Config, token string) bool {
 		t.Helper()
-		handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+		handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker(), nil)
 		rec := serve(handler, modernToolsList(token))
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"session_create"`) {
 			t.Fatalf("tools/list: status = %d, body: %s", rec.Code, rec.Body)

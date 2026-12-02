@@ -40,6 +40,10 @@ const (
 	DefaultMaxResponseChars = tools.DefaultMaxResponseChars
 )
 
+// DefaultExitWhenUnresponsive leaves the server running when a browser engine
+// stops responding.
+const DefaultExitWhenUnresponsive = false
+
 // Valid values for validation.
 var (
 	ValidBrowserTypes = []string{"chromium", "firefox", "webkit"}
@@ -119,6 +123,10 @@ type BrowserConfig struct {
 	Chromium    BrowserLaunchConfig `yaml:"chromium"`
 	Firefox     BrowserLaunchConfig `yaml:"firefox"`
 	WebKit      BrowserLaunchConfig `yaml:"webkit"`
+	// ExitWhenUnresponsive makes the server shut down and exit with a
+	// non-zero status once a browser engine has been unresponsive for a
+	// minute, so a supervisor that restarts it on exit replaces the engine.
+	ExitWhenUnresponsive bool `yaml:"exitWhenUnresponsive"`
 }
 
 // BrowserLaunchConfig contains per-browser launch arguments.
@@ -272,6 +280,8 @@ func LoadWithDefaults() *Config {
 			Chromium:    BrowserLaunchConfig{Args: []string{}},
 			Firefox:     BrowserLaunchConfig{Args: []string{}},
 			WebKit:      BrowserLaunchConfig{Args: []string{}},
+
+			ExitWhenUnresponsive: DefaultExitWhenUnresponsive,
 		},
 		Session: SessionConfig{
 			MaxTotal:        DefaultMaxTotal,
@@ -436,6 +446,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 			errs = append(errs, fmt.Errorf("invalid MCP_BROWSER_HEADLESS %q: must be true/false, 1/0, yes/no, or on/off", headless))
 		} else {
 			c.Browser.Headless = val
+		}
+	}
+
+	if exit := os.Getenv("MCP_EXIT_WHEN_UNRESPONSIVE"); exit != "" {
+		val, ok := parseBool(exit)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_EXIT_WHEN_UNRESPONSIVE %q: must be true/false, 1/0, yes/no, or on/off", exit))
+		} else {
+			c.Browser.ExitWhenUnresponsive = val
 		}
 	}
 
