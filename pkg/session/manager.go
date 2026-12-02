@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
@@ -32,6 +33,10 @@ var (
 	// ErrSessionLimit indicates a session limit is reached. The error returned by
 	// CreateSession is a *LimitError naming the limit; errors.Is matches it.
 	ErrSessionLimit = errors.New("session limit reached")
+	// ErrNoPrincipal indicates ownership is enforced but the request carries
+	// no principal. CreateSession refuses it rather than create an unowned
+	// session.
+	ErrNoPrincipal = errors.New("no authenticated principal in the request")
 )
 
 // LimitMaxTotal names the session limit, as the configuration spells it.
@@ -55,11 +60,16 @@ func (e *LimitError) Is(target error) bool {
 	return target == ErrSessionLimit
 }
 
-// ManagerOptions configures the session limit. Zero means unlimited.
+// ManagerOptions configures session ownership and the session limits. A zero
+// limit means unlimited.
 type ManagerOptions struct {
 	// MaxTotal caps the sessions the server holds at once, the temporary
 	// sessions tools open for a single call included.
 	MaxTotal int
+	// EnforceOwnership makes a session usable only by the principal that
+	// created it. It is set when auth is enabled. A caller whose context
+	// carries no principal can then neither create nor find a session.
+	EnforceOwnership bool
 }
 
 // SessionOptions configures a new browser session.
@@ -92,24 +102,29 @@ type SessionOptions struct {
 }
 
 // BrowserSessionManager manages isolated browser sessions. A session's ID is
-// its handle: any request that presents it can use or close the session.
+// its handle. MCP 2026-07-28 has no protocol-level session to key on, so no MCP
+// session owns a browser session.
 //
-// Ownership is deliberately absent, whether or not auth is on, until principal
-// ownership (#154) lands. MCP 2026-07-28 has no protocol-level session to key
-// on, so the handle, an unguessable random UUID, is the only authority. With
-// #154, ownership is enforced by the caller's principal (iss, sub).
+// With auth off, the handle, an unguessable random UUID, is the only
+// authority: any request that presents it can use or close the session. With
+// ManagerOptions.EnforceOwnership (auth on), a session belongs to the principal
+// (iss, sub) whose request created it, and a handle presented by any other
+// caller reads exactly as an unknown handle does.
 type BrowserSessionManager interface {
 	// CreateSession creates a new browser session and returns it; its ID is
-	// the session handle. Over the session limit it returns a *LimitError
-	// matching ErrSessionLimit.
+	// the session handle and its owner is ctx's principal. Over a session
+	// limit it returns a *LimitError matching ErrSessionLimit. With ownership
+	// enforced and no principal in ctx it returns ErrNoPrincipal.
 	CreateSession(ctx context.Context, opts SessionOptions) (*BrowserSession, error)
 
 	// GetSession retrieves a browser session by its handle.
-	// Returns the session and true if found, or nil and false otherwise.
+	// Returns the session and true if found and visible to ctx's principal,
+	// or nil and false otherwise.
 	GetSession(ctx context.Context, browserSessionID string) (*BrowserSession, bool)
 
 	// CloseSession terminates a browser session by its handle.
-	// Returns ErrSessionNotFound if no session has that ID.
+	// Returns ErrSessionNotFound if no session with that ID is visible to
+	// ctx's principal.
 	CloseSession(ctx context.Context, browserSessionID string) error
 
 	// CloseAll closes all browser sessions.
@@ -189,6 +204,12 @@ func (m *manager) release() {
 func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*BrowserSession, error) {
 	slog.Debug("creating browser session", "browserType", opts.BrowserType)
 
+	owner, ok := m.caller(ctx)
+	if !ok {
+		slog.Warn("refusing to create a session: ownership is enforced and the request carries no principal")
+		return nil, ErrNoPrincipal
+	}
+
 	if err := m.reserve(); err != nil {
 		slog.Warn("session limit reached", "error", err)
 		return nil, err
@@ -199,12 +220,17 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 		m.release()
 		return nil, err
 	}
+	session.Owner = owner
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sessions[session.ID] = session
 
-	slog.Info("browser session created", "sessionID", LogID(session.ID), "browserType", session.BrowserType)
+	attrs := []any{"sessionID", LogID(session.ID), "browserType", session.BrowserType}
+	if owner != (auth.Principal{}) {
+		attrs = append(attrs, "ownerIssuer", owner.Issuer, "ownerSubject", owner.Subject)
+	}
+	slog.Info("browser session created", attrs...)
 	return session, nil
 }
 
@@ -217,9 +243,9 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		browserType = browser.BrowserChromium
 	}
 
-	// Generate the session handle: the "sess-" prefix and a random UUID. Until
-	// principal ownership (#154) lands it is the only authority over the
-	// session, whether or not auth is on, so it must not be guessable.
+	// Generate the session handle: the "sess-" prefix and a random UUID. With
+	// auth off it is the only authority over the session, so it must not be
+	// guessable.
 	sessionID := sessionIDPrefix + uuid.New().String()
 
 	// Translate SessionOptions to ContextOptions
@@ -296,15 +322,16 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 // GetSession retrieves a browser session by its handle.
 // Returns the session and true if found, or nil and false otherwise.
 //
-// No ownership check: until principal ownership (#154) lands, presenting the
-// handle is the only authority needed, whether or not auth is on. #154
-// enforces ownership by the principal (iss, sub).
+// With ownership enforced, a session owned by another principal, or any
+// session when ctx carries no principal, is not found: the lookup logs what an
+// unknown handle logs and leaves LastAccess alone, so a foreign caller can
+// neither tell the session exists nor keep it alive.
 func (m *manager) GetSession(ctx context.Context, browserSessionID string) (*BrowserSession, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	session, exists := m.sessions[browserSessionID]
-	if !exists {
+	if !exists || !m.visible(ctx, session) {
 		slog.Debug("session not found", "sessionID", LogID(browserSessionID))
 		return nil, false
 	}
@@ -321,14 +348,14 @@ func (m *manager) GetSession(ctx context.Context, browserSessionID string) (*Bro
 // context through the pool after releasing the lock, so other sessions' tools
 // are not blocked.
 //
-// As with GetSession, any caller holding the handle may close the session
-// until principal ownership (#154) lands.
+// As with GetSession, a session another principal owns is not found when
+// ownership is enforced.
 func (m *manager) CloseSession(ctx context.Context, browserSessionID string) error {
 	slog.Debug("closing session", "sessionID", LogID(browserSessionID))
 
 	m.mu.Lock()
 	session, exists := m.sessions[browserSessionID]
-	if !exists {
+	if !exists || !m.visible(ctx, session) {
 		m.mu.Unlock()
 		slog.Error("cannot close session: not found", "sessionID", LogID(browserSessionID))
 		return ErrSessionNotFound
@@ -465,6 +492,27 @@ func (m *manager) Cleanup(ctx context.Context, idleTimeout time.Duration) (int, 
 
 	slog.Debug("session cleanup completed", "cleanedCount", cleanedCount)
 	return cleanedCount, nil
+}
+
+// caller returns the owner to record for a session ctx creates: ctx's
+// principal, or the zero Principal when ownership is not enforced. It reports
+// false when ownership is enforced and ctx carries no principal.
+func (m *manager) caller(ctx context.Context) (auth.Principal, bool) {
+	if !m.opts.EnforceOwnership {
+		return auth.Principal{}, true
+	}
+	return auth.PrincipalFromContext(ctx)
+}
+
+// visible reports whether ctx's caller may reach session: always when
+// ownership is not enforced, otherwise only when ctx carries the session's
+// owner. It fails closed for a ctx with no principal.
+func (m *manager) visible(ctx context.Context, session *BrowserSession) bool {
+	if !m.opts.EnforceOwnership {
+		return true
+	}
+	p, ok := auth.PrincipalFromContext(ctx)
+	return ok && p == session.Owner
 }
 
 // removeLocked removes a session from the map and releases its slot.

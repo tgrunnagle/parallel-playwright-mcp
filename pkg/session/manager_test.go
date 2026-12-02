@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
@@ -460,8 +461,8 @@ func TestGetSession(t *testing.T) {
 	})
 
 	t.Run("any caller holding the handle gets the session", func(t *testing.T) {
-		// Ownership is deliberately absent until #154: the handle alone
-		// is enough, so a second lookup with no other context succeeds too.
+		// Without EnforceOwnership (auth off) the handle alone is enough, so
+		// a second lookup with no other context succeeds too.
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
 		ctx := context.Background()
@@ -645,6 +646,8 @@ func TestCleanup(t *testing.T) {
 }
 
 func TestConcurrentAccess(t *testing.T) {
+	t.Run("two principals never get each other's sessions", concurrentTwoPrincipals)
+
 	t.Run("concurrent CreateSession calls are thread-safe", func(t *testing.T) {
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
@@ -1544,4 +1547,192 @@ func sessionCount(mgr BrowserSessionManager) int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.sessions)
+}
+
+// Principals used by the ownership tests: alice and bob from one issuer, and
+// alice again from a second issuer, which is a different owner.
+var (
+	alice      = auth.Principal{Issuer: "https://idp-a.example", Subject: "alice"}
+	bob        = auth.Principal{Issuer: "https://idp-a.example", Subject: "bob"}
+	aliceOther = auth.Principal{Issuer: "https://idp-b.example", Subject: "alice"}
+)
+
+// as returns a context carrying p.
+func as(p auth.Principal) context.Context {
+	return auth.WithPrincipal(context.Background(), p)
+}
+
+// TestOwnershipEnforced checks that with EnforceOwnership a session handle
+// works only for the principal that created it.
+func TestOwnershipEnforced(t *testing.T) {
+	newMgr := func(pool *mockBrowserPool) *manager {
+		return NewManagerWithOptions(pool, ManagerOptions{EnforceOwnership: true}).(*manager)
+	}
+
+	t.Run("owner is recorded and can get and close", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		s, err := mgr.CreateSession(as(alice), SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if s.Owner != alice {
+			t.Errorf("Owner = %+v, want %+v", s.Owner, alice)
+		}
+		if got, ok := mgr.GetSession(as(alice), s.ID); !ok || got != s {
+			t.Errorf("owner GetSession = %v, %v; want the session", got, ok)
+		}
+		if err := mgr.CloseSession(as(alice), s.ID); err != nil {
+			t.Errorf("owner CloseSession: %v", err)
+		}
+	})
+
+	t.Run("foreign handle is not found", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		s, _ := mgr.CreateSession(as(alice), SessionOptions{})
+		if got, ok := mgr.GetSession(as(bob), s.ID); ok || got != nil {
+			t.Errorf("foreign GetSession = %v, %v; want nil, false", got, ok)
+		}
+		if err := mgr.CloseSession(as(bob), s.ID); !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("foreign CloseSession = %v, want ErrSessionNotFound", err)
+		}
+		// The foreign close left the session open for its owner.
+		if _, ok := mgr.GetSession(as(alice), s.ID); !ok {
+			t.Error("owner lost the session after a foreign close")
+		}
+	})
+
+	t.Run("same subject from two issuers is two owners", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		s, _ := mgr.CreateSession(as(alice), SessionOptions{})
+		if _, ok := mgr.GetSession(as(aliceOther), s.ID); ok {
+			t.Error("alice from another issuer got the session")
+		}
+		if err := mgr.CloseSession(as(aliceOther), s.ID); !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("CloseSession from another issuer = %v, want ErrSessionNotFound", err)
+		}
+	})
+
+	t.Run("no principal fails closed", func(t *testing.T) {
+		var calls atomic.Int32
+		pool := &mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				calls.Add(1)
+				return &mockBrowserContext{}, nil
+			},
+		}
+		mgr := newMgr(pool)
+		if _, err := mgr.CreateSession(context.Background(), SessionOptions{}); !errors.Is(err, ErrNoPrincipal) {
+			t.Errorf("CreateSession with no principal = %v, want ErrNoPrincipal", err)
+		}
+		if n := calls.Load(); n != 0 {
+			t.Errorf("pool.NewContext called %d times, want 0", n)
+		}
+		if mgr.total != 0 {
+			t.Errorf("total = %d after a refused create, want 0", mgr.total)
+		}
+
+		s, err := mgr.CreateSession(as(alice), SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if _, ok := mgr.GetSession(context.Background(), s.ID); ok {
+			t.Error("GetSession with no principal found the session")
+		}
+		if err := mgr.CloseSession(context.Background(), s.ID); !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("CloseSession with no principal = %v, want ErrSessionNotFound", err)
+		}
+	})
+
+	t.Run("foreign lookup does not touch", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		s, _ := mgr.CreateSession(as(alice), SessionOptions{})
+		past := time.Now().Add(-time.Hour)
+		s.mu.Lock()
+		s.LastAccess = past
+		s.mu.Unlock()
+
+		mgr.GetSession(as(bob), s.ID)
+		mgr.GetSession(context.Background(), s.ID)
+		if got := s.LastAccessTime(); !got.Equal(past) {
+			t.Errorf("LastAccess = %v after foreign lookups, want %v", got, past)
+		}
+		// So the idle sweep still closes it.
+		if n, err := mgr.Cleanup(context.Background(), time.Minute); err != nil || n != 1 {
+			t.Errorf("Cleanup = %d, %v; want 1, nil", n, err)
+		}
+	})
+
+	t.Run("without enforcement no owner is recorded", func(t *testing.T) {
+		mgr := NewManager(&mockBrowserPool{})
+		s, err := mgr.CreateSession(as(alice), SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if s.Owner != (auth.Principal{}) {
+			t.Errorf("Owner = %+v, want zero with ownership off", s.Owner)
+		}
+		if _, ok := mgr.GetSession(as(bob), s.ID); !ok {
+			t.Error("with ownership off, another caller should get the session")
+		}
+	})
+}
+
+// concurrentTwoPrincipals runs creates, gets, and closes by two principals at
+// once (run it under -race) and checks that neither ever gets the other's
+// session. It is TestConcurrentAccess's two-principal variant.
+func concurrentTwoPrincipals(t *testing.T) {
+	mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{EnforceOwnership: true})
+
+	var (
+		mu    sync.Mutex
+		owned = map[auth.Principal][]string{}
+	)
+	var wg sync.WaitGroup
+	for _, p := range []auth.Principal{alice, bob} {
+		for i := 0; i < 20; i++ {
+			wg.Add(1)
+			go func(p auth.Principal) {
+				defer wg.Done()
+				s, err := mgr.CreateSession(as(p), SessionOptions{})
+				if err != nil {
+					t.Errorf("CreateSession(%s): %v", p.Subject, err)
+					return
+				}
+				mu.Lock()
+				owned[p] = append(owned[p], s.ID)
+				mu.Unlock()
+			}(p)
+		}
+	}
+	wg.Wait()
+
+	other := map[auth.Principal]auth.Principal{alice: bob, bob: alice}
+	for _, p := range []auth.Principal{alice, bob} {
+		for i, id := range owned[p] {
+			wg.Add(1)
+			go func(p auth.Principal, id string, closeIt bool) {
+				defer wg.Done()
+				if s, ok := mgr.GetSession(as(other[p]), id); ok {
+					t.Errorf("%s got %s's session %s", other[p].Subject, s.Owner.Subject, LogID(id))
+				}
+				if err := mgr.CloseSession(as(other[p]), id); !errors.Is(err, ErrSessionNotFound) {
+					t.Errorf("%s closing %s's session = %v, want ErrSessionNotFound", other[p].Subject, p.Subject, err)
+				}
+				s, ok := mgr.GetSession(as(p), id)
+				if !ok || s.Owner != p {
+					t.Errorf("%s GetSession(own %s) = %v, %v", p.Subject, LogID(id), s, ok)
+				}
+				if closeIt {
+					if err := mgr.CloseSession(as(p), id); err != nil {
+						t.Errorf("%s CloseSession(own): %v", p.Subject, err)
+					}
+				}
+			}(p, id, i%2 == 0)
+		}
+	}
+	wg.Wait()
+
+	if n := sessionCount(mgr); n != 20 {
+		t.Errorf("%d sessions left, want 20", n)
+	}
 }

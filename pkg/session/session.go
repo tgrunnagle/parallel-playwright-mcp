@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
@@ -18,10 +19,13 @@ const MaxTabs = 20
 // BrowserSession represents an isolated browser session, reached by its ID.
 // Each session contains a Playwright browser context with one or more pages (tabs).
 type BrowserSession struct {
-	// ID is the session handle: "sess-" and a random UUID. Until principal
-	// ownership (#154) lands, holding it is the only authority needed to use
-	// or close the session, whether or not auth is on.
+	// ID is the session handle: "sess-" and a random UUID. With auth off,
+	// holding it is the only authority needed to use or close the session;
+	// with ownership enforced, it works only for Owner.
 	ID string
+	// Owner is the principal whose request created the session. It is the
+	// zero Principal when auth is off.
+	Owner auth.Principal
 	// BrowserType is the browser engine (chromium, firefox, or webkit).
 	BrowserType browser.BrowserType
 	// Context is the Playwright browser context for this session.

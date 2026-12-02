@@ -173,9 +173,11 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		return fmt.Errorf("failed to start browser pool: %w", err)
 	}
 
-	// Create session manager with the configured session limit
+	// Create the session manager with the configured session limit. With auth
+	// on, each session belongs to the principal that created it.
 	sessionMgr := session.NewManagerWithOptions(pool, session.ManagerOptions{
-		MaxTotal: cfg.Session.MaxTotal,
+		MaxTotal:         cfg.Session.MaxTotal,
+		EnforceOwnership: cfg.Auth.Enabled,
 	})
 
 	// Create request tracker for connection draining
