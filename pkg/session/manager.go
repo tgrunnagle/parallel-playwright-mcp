@@ -217,9 +217,9 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		browserType = browser.BrowserChromium
 	}
 
-	// Generate the session handle: the "sess-" prefix and a random UUID. With
-	// auth off it is the only authority over the session, so it must not be
-	// guessable.
+	// Generate the session handle: the "sess-" prefix and a random UUID. Until
+	// principal ownership (#154) lands it is the only authority over the
+	// session, whether or not auth is on, so it must not be guessable.
 	sessionID := sessionIDPrefix + uuid.New().String()
 
 	// Translate SessionOptions to ContextOptions

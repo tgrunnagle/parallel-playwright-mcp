@@ -67,7 +67,7 @@ go build -o bin/playwright-mcp-server ./cmd/server
 
 A session's ID (`sess-` and a random UUID) is its handle: every tool that takes `sessionId` acts on the session it names. No MCP session owns a browser session, so the handle works across requests, connections, and protocol versions.
 
-> **With auth off, a session ID is a bearer handle.** Any client that presents it can use or close the session, whichever client created it. IDs are random and not guessable, no tool lists them, and logs carry only their first 8 characters after `sess-`, so keep the IDs your agent holds to yourself. A planned auth mode will tie each session to the principal that created it.
+> **A session ID is a bearer handle, whether or not auth is on.** Until principal ownership (#154) lands, any client that presents it can use or close the session, whichever client created it. IDs are random and not guessable, no tool lists them, and logs carry only their first 8 characters after `sess-`, so keep the IDs your agent holds to yourself.
 
 A browser session lives until one of these closes it:
 

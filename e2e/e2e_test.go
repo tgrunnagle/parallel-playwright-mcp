@@ -669,8 +669,8 @@ func TestDeleteDoesNotCloseBrowserSessions(t *testing.T) {
 // TestSessionHandleWithoutAuth verifies that, with auth off, a browser session
 // created by one legacy client is driven by navigate and closed by
 // session_close from a second legacy client with a different Mcp-Session-Id.
-// This is auth-off behaviour, not a contract: auth will scope a session to its
-// principal (iss, sub).
+// This is behaviour until principal ownership (#154), not a contract: #154
+// scopes a session to its principal (iss, sub).
 func TestSessionHandleWithoutAuth(t *testing.T) {
 	t.Parallel()
 
