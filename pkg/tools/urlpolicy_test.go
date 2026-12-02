@@ -45,6 +45,8 @@ func TestURLPolicyCheck(t *testing.T) {
 		{"example.com/page", noSchemeReason},
 		{"about:srcdoc", `scheme "about"`},
 		{"https:///path", "URL has no host"},
+		{"java\tscript:alert(1)", `scheme "javascript"`},
+		{" \njavascript:alert(1)", `scheme "javascript"`},
 	}
 	for _, tool := range tools {
 		for _, u := range urls {
@@ -88,6 +90,8 @@ func TestCheckURLAccepts(t *testing.T) {
 	}{
 		{"about:blank", useBrowser, true},
 		{"data:text/html,<p>hi</p>", useBrowser, true},
+		{"data:text/html,<script>\n\tfetch('/x');\n</script>", useBrowser, true},
+		{" about:blank\n", useBrowser, true},
 		{"https://example.com/", useBrowser, true},
 		{"http://example.com:8080/x?y=1", useBrowser, true},
 		{"about:blank", useFetch, false},

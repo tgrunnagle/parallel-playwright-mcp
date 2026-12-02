@@ -370,6 +370,9 @@ const noSchemeReason = "URL has no scheme; start it with https://"
 // touches a page or creates a session; for a browser URL, while p refuses
 // private network addresses, it may look the host up.
 func (p *URLPolicy) checkURL(ctx context.Context, rawURL string, use urlUse) (*url.URL, error) {
+	if use == useBrowser {
+		rawURL = browserURLText(rawURL)
+	}
 	if use == useBrowser && rawURL == aboutBlank {
 		return &url.URL{Scheme: "about", Opaque: "blank"}, nil
 	}
@@ -400,6 +403,21 @@ func (p *URLPolicy) checkURL(ctx context.Context, rawURL string, use urlUse) (*u
 		}
 	}
 	return u, nil
+}
+
+// browserURLText returns rawURL as the browser reads it: the WHATWG URL
+// parser drops leading and trailing C0 controls and spaces, and every tab,
+// line feed, and carriage return. A data: URL written over several lines is
+// therefore accepted, and "java\tscript:" is judged as the javascript: URL
+// the browser would run.
+func browserURLText(rawURL string) string {
+	rawURL = strings.TrimFunc(rawURL, func(r rune) bool { return r <= ' ' })
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, rawURL)
 }
 
 // checkBrowserURL refuses a URL a browser tool must not load: one whose

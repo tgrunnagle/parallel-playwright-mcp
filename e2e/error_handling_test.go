@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -348,7 +349,15 @@ func TestNavigationFailed(t *testing.T) {
 		client.CloseSession(cleanupCtx, sessionID)
 	})
 
-	invalidURL := "invalid://not-a-real-protocol/page"
+	// A closed port on loopback fails the navigation once it has started.
+	// (An unsupported scheme is refused earlier, with [-32602], by the URL
+	// policy.)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to reserve a port: %v", err)
+	}
+	invalidURL := "http://" + listener.Addr().String() + "/page"
+	listener.Close()
 
 	result, err := client.CallTool(ctx, "navigate", map[string]any{
 		"sessionId": sessionID,
