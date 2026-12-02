@@ -1509,11 +1509,14 @@ func TestCloseSessionTimeout(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("CloseSession waited %v for a hung context, want about %v", elapsed, mgr.closeWait)
 	}
-	if err == nil {
-		t.Error("CloseSession returned nil for a close that did not finish")
+	if !errors.Is(err, ErrCloseTimeout) {
+		t.Errorf("CloseSession error = %v, want %v", err, ErrCloseTimeout)
 	}
 	if _, ok := mgr.GetSession(context.Background(), s.ID); ok {
 		t.Error("session still listed after its close timed out")
+	}
+	if err := mgr.CloseSession(context.Background(), s.ID); !errors.Is(err, ErrSessionNotFound) {
+		t.Errorf("second CloseSession error = %v, want %v", err, ErrSessionNotFound)
 	}
 
 	close(blocking.release)
@@ -1715,8 +1718,8 @@ func TestCloseAllHonoursDeadline(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("CloseAll waited %v past a 50ms deadline", elapsed)
 	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("CloseAll error = %v, want context.DeadlineExceeded", err)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrCloseTimeout) {
+		t.Errorf("CloseAll error = %v, want context.DeadlineExceeded and %v", err, ErrCloseTimeout)
 	}
 	assertNoSessions(t, mgr)
 }

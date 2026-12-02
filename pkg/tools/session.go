@@ -4,6 +4,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -181,7 +182,7 @@ func SessionCloseTool() mcp.Tool {
 		sessionCloseHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Close a browser session and release its browser context, pages, and logs. "+
-			"The session ID stops working afterwards, and closing it again returns a session-not-found error. "+
+			"The session ID stops working afterwards, and closing it again returns a session-not-found error; when the browser is slow to clean up, the result says so, but the session is already closed. "+
 			"Use it when done with a session; navigate_and_extract_text closes its temporary session itself."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -210,10 +211,21 @@ func SessionCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 		slog.Debug("closing session via tool", "tool", "session_close", "sessionID", session.LogID(sessionID))
 
 		// With auth on, another principal's session is not found, and gets
-		// the same error as an unknown handle
-		if err := mgr.CloseSession(ctx, sessionID); err != nil {
-			slog.Error("failed to close session", "tool", "session_close", "sessionID", session.LogID(sessionID), "error", err)
+		// the same error as an unknown handle. Any other error comes after the
+		// session was removed, so the close succeeded as far as the caller is
+		// concerned and only the browser cleanup is reported.
+		err := mgr.CloseSession(ctx, sessionID)
+		switch {
+		case err == nil:
+		case stderrors.Is(err, session.ErrSessionNotFound):
+			slog.Debug("cannot close session: not found", "tool", "session_close", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+		case stderrors.Is(err, session.ErrCloseTimeout):
+			slog.Warn("session closed; browser cleanup is still running", "tool", "session_close", "sessionID", session.LogID(sessionID), "error", err)
+			return mcp.NewToolResultText(fmt.Sprintf("Session %s closed; browser cleanup is still finishing in the background", sessionID)), nil
+		default:
+			slog.Warn("session closed; browser cleanup failed", "tool", "session_close", "sessionID", session.LogID(sessionID), "error", err)
+			return mcp.NewToolResultText(fmt.Sprintf("Session %s closed; browser cleanup reported an error: %v", sessionID, err)), nil
 		}
 
 		slog.Info("session closed via tool", "tool", "session_close", "sessionID", session.LogID(sessionID))

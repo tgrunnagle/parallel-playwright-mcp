@@ -38,6 +38,11 @@ var (
 	// no principal. CreateSession refuses it rather than create an unowned
 	// session.
 	ErrNoPrincipal = errors.New("no authenticated principal in the request")
+	// ErrCloseTimeout indicates a session's browser cleanup did not finish
+	// in time: it ran past closeTimeout, or the caller's context ended
+	// first. The session is already removed and its slot released; the
+	// cleanup finishes in the background.
+	ErrCloseTimeout = errors.New("session close did not finish in time")
 )
 
 // Names of the session limits, as the configuration spells them.
@@ -667,8 +672,9 @@ func (m *manager) removeLocked(session *BrowserSession) {
 // refuses an expired context, and a navigate_and_extract_text call that timed
 // out closes its temporary session with one. Playwright's close calls take no
 // context, so the wait is bounded here instead: after m.closeWait, or when a
-// ctx that was live at the start ends, the caller gets an error and the close
-// finishes in the background. Ending with ctx keeps CloseAll within the
+// ctx that was live at the start ends, the caller gets an error matching
+// ErrCloseTimeout (and, for an ended ctx, ctx's error) and the close finishes
+// in the background. Ending with ctx keeps CloseAll within the
 // shutdown phase's deadline. A ctx already done at the start gets the full
 // closeWait, so a timed-out tool call still waits for its close.
 func (m *manager) closeSessionResources(ctx context.Context, session *BrowserSession) error {
@@ -687,10 +693,10 @@ func (m *manager) closeSessionResources(ctx context.Context, session *BrowserSes
 		return err
 	case <-ctxDone:
 		slog.Warn("context ended while closing session; finishing in the background", "sessionID", LogID(session.ID), "error", ctx.Err())
-		return fmt.Errorf("closing session %s: %w", LogID(session.ID), ctx.Err())
+		return fmt.Errorf("closing session %s: %w: %w", LogID(session.ID), ErrCloseTimeout, ctx.Err())
 	case <-timer.C:
 		slog.Warn("session close is taking longer than the close timeout; finishing in the background", "sessionID", LogID(session.ID), "timeout", m.closeWait)
-		return fmt.Errorf("closing session %s did not finish within %v", LogID(session.ID), m.closeWait)
+		return fmt.Errorf("closing session %s: %w: still running after %v", LogID(session.ID), ErrCloseTimeout, m.closeWait)
 	}
 }
 

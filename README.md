@@ -76,7 +76,7 @@ A session's ID (`sess-` and a random UUID) is its handle: every tool that takes 
 
 A browser session lives until one of these closes it:
 
-- **`session_close`** — the agent closes it explicitly.
+- **`session_close`** — the agent closes it explicitly. The session is gone as soon as the call returns; if the browser takes longer than 10 seconds to clean up, the result says `browser cleanup is still finishing in the background` rather than reporting an error.
 - **Idle timeout** — a session with no tool call for `session.idleTimeout` (default `15m`) is closed by a background sweep, which runs every `min(idleTimeout/2, 1m)`. A later call with its ID returns a `[-32001]` session-not-found error.
 - **Server shutdown** — all sessions are closed after in-flight requests drain.
 

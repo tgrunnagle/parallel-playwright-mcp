@@ -571,6 +571,31 @@ func TestSessionCloseHandler(t *testing.T) {
 			expectError:    true,
 			expectedResult: "[-32001] Session not found",
 		},
+		{
+			name:      "wrapped session not found",
+			arguments: map[string]any{"sessionId": "sess-invalid"},
+			closeFunc: func(ctx context.Context, browserSessionID string) error {
+				return fmt.Errorf("lookup: %w", session.ErrSessionNotFound)
+			},
+			expectError:    true,
+			expectedResult: "[-32001] Session not found",
+		},
+		{
+			name:      "close times out",
+			arguments: map[string]any{"sessionId": "sess-123"},
+			closeFunc: func(ctx context.Context, browserSessionID string) error {
+				return fmt.Errorf("closing session sess-123: %w: still running after 10s", session.ErrCloseTimeout)
+			},
+			expectedResult: "Session sess-123 closed; browser cleanup is still finishing in the background",
+		},
+		{
+			name:      "cleanup error",
+			arguments: map[string]any{"sessionId": "sess-123"},
+			closeFunc: func(ctx context.Context, browserSessionID string) error {
+				return errors.New("failed to close browser context: target crashed")
+			},
+			expectedResult: "Session sess-123 closed; browser cleanup reported an error: failed to close browser context: target crashed",
+		},
 	}
 
 	for _, tt := range tests {

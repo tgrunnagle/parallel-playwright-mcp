@@ -423,6 +423,8 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 *Required parameter
 
+`session_close` removes the session and releases its slot first, then closes its pages and browser context, waiting up to 10 seconds. An unknown handle, or with auth on another principal's, returns `[-32001]`. Any other outcome is a success, since the session is already gone: a cleanup still running at 10 seconds (or when the call's context ends) returns `Session <id> closed; browser cleanup is still finishing in the background`, and a cleanup that failed returns `Session <id> closed; browser cleanup reported an error: <cause>`. The manager marks the first case with the `session.ErrCloseTimeout` sentinel.
+
 `session_list` (FR-2.6) is served only with auth on, and returns JSON `{"sessions": [...]}` with each of the caller's sessions' `sessionId`, `browserType`, active tab `url` and `title`, `createdAt`, and `lastAccess`, oldest first. Temporary sessions are never listed, and listing does not touch `LastAccess`. With auth off there is no owner to scope it to, so it is not registered; listed in `enabled_tools` (or `MCP_ENABLED_TOOLS`), it is skipped with one `warn` at startup saying it needs auth.
 
 `session_create` context options:
