@@ -2,10 +2,12 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +24,7 @@ type mockSessionManager struct {
 	getSessionFunc       func(browserSessionID string) (*session.BrowserSession, bool)
 	closeSessionFunc     func(ctx context.Context, browserSessionID string) error
 	cleanupFunc          func(ctx context.Context, idleTimeout time.Duration) (int, error)
+	listSessionsFunc     func(ctx context.Context) []*session.SessionInfo
 	lastCreateOpts       session.SessionOptions
 	lastBrowserSessionID string
 }
@@ -45,6 +48,13 @@ func (m *mockSessionManager) CloseSession(ctx context.Context, browserSessionID 
 	m.lastBrowserSessionID = browserSessionID
 	if m.closeSessionFunc != nil {
 		return m.closeSessionFunc(ctx, browserSessionID)
+	}
+	return nil
+}
+
+func (m *mockSessionManager) ListSessions(ctx context.Context) []*session.SessionInfo {
+	if m.listSessionsFunc != nil {
+		return m.listSessionsFunc(ctx)
 	}
 	return nil
 }
@@ -808,5 +818,40 @@ func TestSessionSaveProfileTool(t *testing.T) {
 	}
 	if !slices.Contains(tool.InputSchema.Required, "sessionId") || !slices.Contains(tool.InputSchema.Required, "profile") {
 		t.Errorf("required = %v, want sessionId and profile", tool.InputSchema.Required)
+	}
+}
+
+// TestSessionListHandler checks session_list's JSON for the manager's list.
+func TestSessionListHandler(t *testing.T) {
+	created := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	mgr := &mockSessionManager{
+		listSessionsFunc: func(context.Context) []*session.SessionInfo {
+			return []*session.SessionInfo{{
+				ID: "sess-1", BrowserType: "firefox", URL: "https://example.com/", Title: "Example",
+				CreatedAt: created, LastAccess: created.Add(time.Minute),
+			}}
+		},
+	}
+	result := callTool(t, SessionListHandler(mgr, DefaultTimeoutConfig()), "session_list", map[string]any{})
+	if result.IsError {
+		t.Fatalf("session_list returned an error: %v", result.Content)
+	}
+	var got struct {
+		Sessions []map[string]string `json:"sessions"`
+	}
+	if err := json.Unmarshal([]byte(extractTextContent(result.Content)), &got); err != nil {
+		t.Fatalf("decoding result: %v", err)
+	}
+	want := map[string]string{
+		"sessionId": "sess-1", "browserType": "firefox", "url": "https://example.com/", "title": "Example",
+		"createdAt": "2026-12-01T10:00:00Z", "lastAccess": "2026-12-01T10:01:00Z",
+	}
+	if len(got.Sessions) != 1 || !reflect.DeepEqual(got.Sessions[0], want) {
+		t.Errorf("sessions = %v, want [%v]", got.Sessions, want)
+	}
+
+	empty := callTool(t, SessionListHandler(&mockSessionManager{}, DefaultTimeoutConfig()), "session_list", map[string]any{})
+	if text := extractTextContent(empty.Content); !strings.Contains(text, `"sessions": []`) {
+		t.Errorf("empty list = %s, want an empty sessions array", text)
 	}
 }

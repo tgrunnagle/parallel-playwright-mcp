@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -99,6 +100,26 @@ type SessionOptions struct {
 	BlockResources []string
 	// Timeout sets the default timeout for operations in this session.
 	Timeout time.Duration
+	// Temporary marks a session a single tool call opens and closes, such as
+	// navigate_and_extract_text's. It counts toward the limits like any
+	// session but is never listed.
+	Temporary bool
+}
+
+// SessionInfo describes a browser session for session_list.
+type SessionInfo struct {
+	// ID is the session handle.
+	ID string
+	// BrowserType is the browser engine.
+	BrowserType browser.BrowserType
+	// URL is the active page's URL.
+	URL string
+	// Title is the active page's title.
+	Title string
+	// CreatedAt is when the session was created.
+	CreatedAt time.Time
+	// LastAccess is when a tool last used the session.
+	LastAccess time.Time
 }
 
 // BrowserSessionManager manages isolated browser sessions. A session's ID is
@@ -126,6 +147,12 @@ type BrowserSessionManager interface {
 	// Returns ErrSessionNotFound if no session with that ID is visible to
 	// ctx's principal.
 	CloseSession(ctx context.Context, browserSessionID string) error
+
+	// ListSessions returns the sessions ctx's principal owns, oldest first,
+	// temporary sessions left out, without touching their LastAccess. With
+	// ownership not enforced it returns nothing: with no owner to scope the
+	// list to, it would hand out every handle.
+	ListSessions(ctx context.Context) []*SessionInfo
 
 	// CloseAll closes all browser sessions.
 	// This should be called during server shutdown to ensure all sessions are closed.
@@ -221,6 +248,7 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 		return nil, err
 	}
 	session.Owner = owner
+	session.temporary = opts.Temporary
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -369,6 +397,43 @@ func (m *manager) CloseSession(ctx context.Context, browserSessionID string) err
 
 	slog.Info("session closed", "sessionID", LogID(browserSessionID))
 	return nil
+}
+
+// ListSessions returns the sessions ctx's principal owns. Page URLs and titles
+// are read after the lock is released, so a slow page cannot hold up other
+// sessions.
+func (m *manager) ListSessions(ctx context.Context) []*SessionInfo {
+	if !m.opts.EnforceOwnership {
+		return nil
+	}
+	p, ok := auth.PrincipalFromContext(ctx)
+	if !ok {
+		return nil
+	}
+
+	m.mu.RLock()
+	var owned []*BrowserSession
+	for _, session := range m.sessions {
+		if session.Owner == p && !session.temporary {
+			owned = append(owned, session)
+		}
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(owned, func(i, j int) bool { return owned[i].CreatedAt.Before(owned[j].CreatedAt) })
+	result := make([]*SessionInfo, 0, len(owned))
+	for _, session := range owned {
+		url, title := session.ActivePageInfo()
+		result = append(result, &SessionInfo{
+			ID:          session.ID,
+			BrowserType: session.BrowserType,
+			URL:         url,
+			Title:       title,
+			CreatedAt:   session.CreatedAt,
+			LastAccess:  session.LastAccessTime(),
+		})
+	}
+	return result
 }
 
 // CloseAll closes all browser sessions.

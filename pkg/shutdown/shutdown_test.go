@@ -110,6 +110,8 @@ func (m *mockSessionManager) CloseSession(_ context.Context, _ string) error {
 	return m.closeSessionErr
 }
 
+func (m *mockSessionManager) ListSessions(_ context.Context) []*session.SessionInfo { return nil }
+
 func (m *mockSessionManager) CloseAll(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -290,6 +292,10 @@ func (m *orderedMockSessionManager) GetSession(_ context.Context, _ string) (*se
 	return nil, false
 }
 func (m *orderedMockSessionManager) CloseSession(_ context.Context, _ string) error { return nil }
+func (m *orderedMockSessionManager) ListSessions(_ context.Context) []*session.SessionInfo {
+	return nil
+}
+
 func (m *orderedMockSessionManager) CloseAll(_ context.Context) error {
 	m.mu.Lock()
 	*m.order = append(*m.order, "sessions")

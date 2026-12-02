@@ -13,6 +13,7 @@ var AllToolNames = []string{
 	"session_create",
 	"session_close",
 	"session_save_profile",
+	"session_list",
 
 	// Navigation
 	"navigate",
@@ -46,13 +47,15 @@ var AllToolNames = []string{
 
 // Registry returns every MCP tool the server offers, each paired with its
 // handler. The server registers tools from this list, so it is the one place a
-// new tool is added. profiles locates saved sign-ins; nil disables them.
+// new tool is added. session_list is in it, but the server serves it only with
+// auth enabled. profiles locates saved sign-ins; nil disables them.
 func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig) []server.ServerTool {
 	return []server.ServerTool{
 		// Session management
 		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles)},
 		{Tool: SessionCloseTool(), Handler: SessionCloseHandler(mgr, timeoutConfig)},
 		{Tool: SessionSaveProfileTool(), Handler: SessionSaveProfileHandler(mgr, timeoutConfig, profiles)},
+		{Tool: SessionListTool(), Handler: SessionListHandler(mgr, timeoutConfig)},
 
 		// Inspection
 		{Tool: GetConsoleLogsTool(), Handler: GetConsoleLogsHandler(mgr, timeoutConfig, responseConfig)},

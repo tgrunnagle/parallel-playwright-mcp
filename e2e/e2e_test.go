@@ -56,7 +56,7 @@ func TestServerStartsAndAcceptsConnections(t *testing.T) {
 }
 
 // TestListToolsReturnsRegisteredTools verifies that the server returns all
-// registered tools, and not session_list, which is disabled until principal ownership (#154).
+// registered tools, and not session_list, which is served only with auth enabled.
 func TestListToolsReturnsRegisteredTools(t *testing.T) {
 	t.Parallel()
 
@@ -121,7 +121,7 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 		}
 	}
 	if toolNames["session_list"] {
-		t.Error("tools/list includes session_list, which is disabled until principal ownership (#154)")
+		t.Error("tools/list includes session_list, which is served only with auth enabled")
 	}
 	if len(tools) != len(expectedTools) {
 		t.Errorf("tools/list returned %d tools, want %d", len(tools), len(expectedTools))

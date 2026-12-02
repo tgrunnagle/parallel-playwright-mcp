@@ -3,10 +3,12 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -197,6 +199,74 @@ func SessionCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 		slog.Info("session closed via tool", "tool", "session_close", "sessionID", session.LogID(sessionID))
 		return mcp.NewToolResultText(fmt.Sprintf("Closed session: %s", sessionID)), nil
 	}
+}
+
+// SessionListTool returns the session_list MCP tool definition. The server
+// registers it only with auth enabled, since only then has a session an owner
+// to scope the list to.
+func SessionListTool() mcp.Tool {
+	return mcp.NewTool("session_list",
+		readOnlyLocalHints.option(),
+		timeoutParam(TimeoutDefault),
+		mcp.WithDescription("List the browser sessions your credentials own, oldest first, as JSON: each session's sessionId, browserType, the active tab's url and title, createdAt, and lastAccess. "+
+			"Use it to recover a session ID or to find a session to close with session_close. "+
+			"Sessions other callers own, and the temporary sessions navigate_and_extract_text and fetch open, are never listed. Listing does not keep a session from idling out."),
+	)
+}
+
+// SessionListHandler returns the handler function for session_list.
+func SessionListHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "session_list")
+
+		ctx, cancel := ApplyTimeout(ctx, req.GetArguments(), TimeoutDefault, timeoutConfig)
+		defer cancel()
+
+		sessions := mgr.ListSessions(ctx)
+		slog.Debug("sessions listed", "tool", "session_list", "count", len(sessions))
+
+		text, err := formatSessionList(sessions)
+		if err != nil {
+			slog.Error("failed to format session list", "tool", "session_list", "error", err)
+			return internalErrorResult("Failed to format session list: %v", err), nil
+		}
+		return mcp.NewToolResultText(text), nil
+	}
+}
+
+// sessionListResponse is session_list's JSON result.
+type sessionListResponse struct {
+	Sessions []sessionListItem `json:"sessions"`
+}
+
+// sessionListItem is one session in session_list's result.
+type sessionListItem struct {
+	SessionID   string `json:"sessionId"`
+	BrowserType string `json:"browserType"`
+	URL         string `json:"url"`
+	Title       string `json:"title"`
+	CreatedAt   string `json:"createdAt"`
+	LastAccess  string `json:"lastAccess"`
+}
+
+// formatSessionList renders sessions as session_list's JSON result.
+func formatSessionList(sessions []*session.SessionInfo) (string, error) {
+	items := make([]sessionListItem, 0, len(sessions))
+	for _, s := range sessions {
+		items = append(items, sessionListItem{
+			SessionID:   s.ID,
+			BrowserType: string(s.BrowserType),
+			URL:         s.URL,
+			Title:       s.Title,
+			CreatedAt:   s.CreatedAt.UTC().Format(time.RFC3339),
+			LastAccess:  s.LastAccess.UTC().Format(time.RFC3339),
+		})
+	}
+	b, err := json.MarshalIndent(sessionListResponse{Sessions: items}, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // SessionSaveProfileTool returns the session_save_profile MCP tool definition.
@@ -402,6 +472,7 @@ func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManag
 	sess, err := mgr.CreateSession(ctx, session.SessionOptions{
 		BrowserType: browserType,
 		Headless:    true,
+		Temporary:   true,
 	})
 	if err != nil {
 		if result, ok := sessionLimitResult(err); ok {

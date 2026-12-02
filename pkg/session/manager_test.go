@@ -1736,3 +1736,54 @@ func concurrentTwoPrincipals(t *testing.T) {
 		t.Errorf("%d sessions left, want 20", n)
 	}
 }
+
+// TestListSessions checks that ListSessions returns only the caller's own
+// sessions, oldest first, never temporary ones, without touching LastAccess,
+// and nothing when ownership is not enforced.
+func TestListSessions(t *testing.T) {
+	mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{EnforceOwnership: true})
+
+	a1, _ := mgr.CreateSession(as(alice), SessionOptions{})
+	time.Sleep(time.Millisecond)
+	a2, _ := mgr.CreateSession(as(alice), SessionOptions{BrowserType: browser.BrowserFirefox})
+	_, _ = mgr.CreateSession(as(alice), SessionOptions{Temporary: true})
+	b1, _ := mgr.CreateSession(as(bob), SessionOptions{})
+	_, _ = mgr.CreateSession(as(aliceOther), SessionOptions{})
+
+	past := time.Now().Add(-time.Hour)
+	a1.mu.Lock()
+	a1.LastAccess = past
+	a1.mu.Unlock()
+
+	got := mgr.ListSessions(as(alice))
+	if len(got) != 2 || got[0].ID != a1.ID || got[1].ID != a2.ID {
+		t.Fatalf("alice's list = %v, want [%s %s]", infoIDs(got), LogID(a1.ID), LogID(a2.ID))
+	}
+	if got[1].BrowserType != browser.BrowserFirefox || !got[0].CreatedAt.Equal(a1.CreatedAt) || !got[0].LastAccess.Equal(past) {
+		t.Errorf("alice's list entries = %+v, %+v", *got[0], *got[1])
+	}
+	if !a1.LastAccessTime().Equal(past) {
+		t.Error("ListSessions touched LastAccess")
+	}
+
+	if got := mgr.ListSessions(as(bob)); len(got) != 1 || got[0].ID != b1.ID {
+		t.Errorf("bob's list = %v, want [%s]", infoIDs(got), LogID(b1.ID))
+	}
+	if got := mgr.ListSessions(context.Background()); len(got) != 0 {
+		t.Errorf("list with no principal = %v, want empty", infoIDs(got))
+	}
+
+	off := NewManager(&mockBrowserPool{})
+	_, _ = off.CreateSession(as(alice), SessionOptions{})
+	if got := off.ListSessions(as(alice)); len(got) != 0 {
+		t.Errorf("list with ownership off = %v, want empty", infoIDs(got))
+	}
+}
+
+func infoIDs(infos []*SessionInfo) []string {
+	ids := make([]string, 0, len(infos))
+	for _, i := range infos {
+		ids = append(ids, LogID(i.ID))
+	}
+	return ids
+}

@@ -236,3 +236,57 @@ func TestAuthCoversEveryMethod(t *testing.T) {
 		}
 	}
 }
+
+// modernToolsList is a sessionless 2026-07-28 tools/list request.
+func modernToolsList(token string) *http.Request {
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` +
+		`"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",` +
+		`"io.modelcontextprotocol/clientInfo":{"name":"handler-test","version":"1.0.0"},` +
+		`"io.modelcontextprotocol/clientCapabilities":{}}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	req.Header.Set("Mcp-Method", "tools/list")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return req
+}
+
+// TestSessionListRegistration checks that newHTTPHandler serves session_list
+// with auth enabled, even when enabled_tools names it, and not with auth off.
+func TestSessionListRegistration(t *testing.T) {
+	listed := func(t *testing.T, cfg *config.Config, token string) bool {
+		t.Helper()
+		handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+		rec := serve(handler, modernToolsList(token))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"session_create"`) {
+			t.Fatalf("tools/list: status = %d, body: %s", rec.Code, rec.Body)
+		}
+		return strings.Contains(rec.Body.String(), `"session_list"`)
+	}
+
+	t.Run("auth enabled", func(t *testing.T) {
+		iss := authtest.NewIssuer(t)
+		cfg := authConfig(handlerTestResource, iss)
+		if !listed(t, cfg, iss.Token(t, "alice", handlerTestResource)) {
+			t.Error("tools/list with auth enabled does not include session_list")
+		}
+	})
+
+	t.Run("auth enabled, named in enabled_tools", func(t *testing.T) {
+		iss := authtest.NewIssuer(t)
+		cfg := authConfig(handlerTestResource, iss)
+		cfg.EnabledTools = []string{"session_create", "session_list"}
+		if !listed(t, cfg, iss.Token(t, "alice", handlerTestResource)) {
+			t.Error("tools/list does not include session_list named in enabled_tools")
+		}
+	})
+
+	t.Run("auth disabled", func(t *testing.T) {
+		if listed(t, config.LoadWithDefaults(), "") {
+			t.Error("tools/list with auth disabled includes session_list")
+		}
+	})
+}

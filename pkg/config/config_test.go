@@ -1304,6 +1304,26 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("session_list kept with auth enabled", func(t *testing.T) {
+		logs := captureWarnings(t)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		content := "auth:\n  enabled: true\n  resource: \"https://mcp.example.com/mcp\"\n  issuers:\n    - issuer: \"https://idp.example.com\"\n" +
+			"enabled_tools: [session_list, navigate]\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if want := []string{"session_list", "navigate"}; !reflect.DeepEqual(cfg.EnabledTools, want) {
+			t.Errorf("EnabledTools = %v, want %v", cfg.EnabledTools, want)
+		}
+		if warnings := logs.lines(); len(warnings) != 0 {
+			t.Errorf("got warnings %v, want none", warnings)
+		}
+	})
+
 	t.Run("unknown tool in enabled_tools still fails", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		if err := os.WriteFile(path, []byte("enabled_tools: [no_such_tool]\n"), 0o600); err != nil {
@@ -1407,8 +1427,8 @@ func assertOnlyNavigate(t *testing.T, cfg *Config, logs *filteredWarnings) {
 		t.Error("ToolEnabled: want navigate only")
 	}
 	warnings := logs.lines()
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "session_list") {
-		t.Errorf("warnings = %v, want one naming session_list", warnings)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "session_list") || !strings.Contains(warnings[0], "auth") {
+		t.Errorf("warnings = %v, want one naming session_list and saying it needs auth", warnings)
 	}
 }
 

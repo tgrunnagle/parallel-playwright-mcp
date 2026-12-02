@@ -48,6 +48,9 @@ type BrowserSession struct {
 	// request. Tools that make requests outside the browser, such as fetch,
 	// send them too.
 	ExtraHeaders map[string]string
+	// temporary marks a session a single tool call opens and closes; it is
+	// never listed.
+	temporary bool
 	// networkCleanups holds cleanup functions for each page's network logging.
 	networkCleanups map[string]func()
 	// tabOrder lists the open tab IDs, oldest first.
