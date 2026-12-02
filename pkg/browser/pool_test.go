@@ -1357,3 +1357,50 @@ func TestStatusDuringLaunch(t *testing.T) {
 		t.Fatal("CheckContext or Engines waited on the pool lock")
 	}
 }
+
+// TestCloseRacingDisconnect checks that a context closed around its engine's
+// disconnect leaves no lost entry behind, whichever runs first.
+func TestCloseRacingDisconnect(t *testing.T) {
+	setup := func() (*browserPool, *readyBrowser, *fakeBrowserContext) {
+		b := &readyBrowser{}
+		bc := &fakeBrowserContext{}
+		p := NewBrowserPool().(*browserPool)
+		p.running = true
+		p.browsers[BrowserChromium] = b
+		p.contextTypes[bc] = BrowserChromium
+		p.stats[BrowserChromium] = &BrowserStats{Running: true, ActiveContexts: 1, TotalCreated: 1}
+		// The manager has already removed the session, so it drops nothing.
+		p.SetContextsLostHandler((&lostRecorder{}).handle)
+		return p, b, bc
+	}
+	assertClean := func(t *testing.T, p *browserPool) {
+		t.Helper()
+		p.lostMu.Lock()
+		n := len(p.lost)
+		p.lostMu.Unlock()
+		if n != 0 {
+			t.Errorf("lost set has %d entries, want 0", n)
+		}
+		if got := p.Stats().Browsers[BrowserChromium].ActiveContexts; got != 0 {
+			t.Errorf("ActiveContexts = %d, want 0", got)
+		}
+	}
+
+	t.Run("close first", func(t *testing.T) {
+		p, b, bc := setup()
+		if err := p.CloseContext(context.Background(), bc); err != nil {
+			t.Fatalf("CloseContext: %v", err)
+		}
+		p.engineLost(BrowserChromium, b)
+		assertClean(t, p)
+	})
+
+	t.Run("disconnect first", func(t *testing.T) {
+		p, b, bc := setup()
+		p.engineLost(BrowserChromium, b)
+		if err := p.CloseContext(context.Background(), bc); err != nil {
+			t.Fatalf("CloseContext: %v", err)
+		}
+		assertClean(t, p)
+	})
+}

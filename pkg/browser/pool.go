@@ -731,9 +731,10 @@ func (p *browserPool) CloseContext(ctx context.Context, browserContext playwrigh
 		slog.Error("cannot close nil browser context")
 		return ErrNilBrowserContext
 	}
-	p.forgetLost(browserContext)
-
-	// Get browser type before closing (while we can still identify it)
+	// Stop tracking the context before closing it, under the lock, so a
+	// disconnect handled from here on cannot record it as lost; then forget
+	// it in case one already did. A context that fails to close is untracked
+	// all the same: nothing would close it later.
 	p.mu.Lock()
 	if !p.running {
 		p.mu.Unlock()
@@ -741,24 +742,21 @@ func (p *browserPool) CloseContext(ctx context.Context, browserContext playwrigh
 		return ErrPoolNotRunning
 	}
 	browserType, tracked := p.contextTypes[browserContext]
-	p.mu.Unlock()
-
-	// Close the context
-	if err := browserContext.Close(); err != nil {
-		slog.Error("failed to close browser context", "browserType", browserType, "error", err)
-		return fmt.Errorf("failed to close browser context: %w", err)
-	}
-
-	// Update statistics if this context was tracked
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if tracked {
 		delete(p.contextTypes, browserContext)
 		if stats, ok := p.stats[browserType]; ok {
 			stats.ActiveContexts--
 			stats.TotalClosed++
 		}
+	}
+	p.mu.Unlock()
+	p.forgetLost(browserContext)
+
+	if err := browserContext.Close(); err != nil {
+		slog.Error("failed to close browser context", "browserType", browserType, "error", err)
+		return fmt.Errorf("failed to close browser context: %w", err)
+	}
+	if tracked {
 		slog.Debug("browser context closed", "browserType", browserType)
 	}
 
