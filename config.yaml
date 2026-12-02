@@ -34,12 +34,15 @@ browser:
 # Session Management Configuration
 session:
   maxTotal: 50          # Maximum browser sessions the server holds at once, across all clients (temporary sessions included)
+  maxPerPrincipal: 10   # With auth on only: maximum sessions one principal (iss, sub) holds, temporary sessions included; 1..maxTotal
   defaultTimeout: 30s   # Default timeout for session operations
   idleTimeout: 15m      # Idle sessions are closed after this long without a tool call
   # Directory for saved sign-ins (profiles) written by session_save_profile and
   # loaded by session_create's profile parameter. Empty (the default) disables
-  # profiles. Profile files hold live session cookies, and every client
-  # can load or overwrite any profile, so use a directory only the server can read.
+  # profiles. Profile files hold live session cookies, and with auth off every
+  # client can load or overwrite any profile, so use a directory only the server
+  # can read. With auth on, each principal's profiles live in their own
+  # subdirectory (<profileDir>/<hex sha256(iss NUL sub)>/) and are its alone.
   # The server refuses a symlink or a directory group or others can write to.
   profileDir: ""
 
@@ -73,8 +76,10 @@ tools:
 # Authentication (off by default). When enabled, every request to /mcp must
 # carry "Authorization: Bearer <jwt>" from one of the issuers, issued for one of
 # its audiences. Clients bring their own token. The RFC 9728 metadata is served
-# at /.well-known/oauth-protected-resource plus the resource's path. No
-# environment variable overrides; mount a config file with MCP_CONFIG_PATH.
+# at /.well-known/oauth-protected-resource plus the resource's path. With auth
+# on, each browser session and saved profile belongs to the principal (iss, sub)
+# that created it, session_list is served, and session.maxPerPrincipal applies.
+# No environment variable overrides; mount a config file with MCP_CONFIG_PATH.
 # auth:
 #   enabled: true
 #   resource: "https://mcp.example.com/mcp"   # Canonical URL of /mcp; https unless loopback

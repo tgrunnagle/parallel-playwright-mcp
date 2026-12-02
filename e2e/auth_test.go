@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tgrunnagle/parallel-playwright-mcp/e2e/helpers"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth/authtest"
@@ -21,8 +25,15 @@ import (
 // own MCP URL, trusting issuers. It returns the server and the resource.
 func startAuthServer(ctx context.Context, t *testing.T, issuers ...*authtest.Issuer) (*helpers.TestServer, string) {
 	t.Helper()
+	return startAuthServerWithEnv(ctx, t, nil, issuers...)
+}
+
+// startAuthServerWithEnv is startAuthServer with extra environment variables
+// for the server, such as MCP_PROFILE_DIR.
+func startAuthServerWithEnv(ctx context.Context, t *testing.T, env []string, issuers ...*authtest.Issuer) (*helpers.TestServer, string) {
+	t.Helper()
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_CONFIG_PATH="+cfgPath))
+	server := helpers.NewTestServer(t, helpers.WithEnv(append([]string{"MCP_CONFIG_PATH=" + cfgPath}, env...)...))
 	resource := server.MCPURL()
 
 	var b strings.Builder
@@ -206,4 +217,277 @@ func TestProtectedResourceMetadata(t *testing.T) {
 	if len(doc.AuthorizationServers) != 2 || doc.AuthorizationServers[0] != a.URL() || doc.AuthorizationServers[1] != b.URL() {
 		t.Errorf("authorization_servers = %v, want [%s %s]", doc.AuthorizationServers, a.URL(), b.URL())
 	}
+}
+
+// modernAuthClient returns a 2026-07-28 client presenting token, after
+// server/discover.
+func modernAuthClient(ctx context.Context, t *testing.T, server *helpers.TestServer, token string) *helpers.MCPClient {
+	t.Helper()
+	client := helpers.NewMCPClient(server.MCPURL(), helpers.WithModernProtocol(), helpers.WithBearerToken(token))
+	if _, err := client.Discover(ctx); err != nil {
+		t.Fatalf("server/discover: %v", err)
+	}
+	return client
+}
+
+// callText calls tool and returns its text and whether it is an error result.
+func callText(ctx context.Context, t *testing.T, client *helpers.MCPClient, tool string, args map[string]any) (string, bool) {
+	t.Helper()
+	result, err := client.CallTool(ctx, tool, args)
+	if err != nil {
+		t.Fatalf("%s: %v", tool, err)
+	}
+	return extractTextContent(result), result.IsError
+}
+
+// listSessionIDs calls session_list and returns the listed session IDs.
+func listSessionIDs(ctx context.Context, t *testing.T, client *helpers.MCPClient) []string {
+	t.Helper()
+	text, isErr := callText(ctx, t, client, "session_list", map[string]any{})
+	if isErr {
+		t.Fatalf("session_list returned an error: %s", text)
+	}
+	var list struct {
+		Sessions []struct {
+			SessionID string `json:"sessionId"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal([]byte(text), &list); err != nil {
+		t.Fatalf("decoding session_list %q: %v", text, err)
+	}
+	ids := make([]string, 0, len(list.Sessions))
+	for _, s := range list.Sessions {
+		ids = append(ids, s.SessionID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// TestPrincipalOwnership verifies that with auth enabled a session handle
+// works only for the principal (iss, sub) that created it: another subject
+// presenting it gets exactly the error an unknown handle gets, and the owner
+// still drives it from a new client with a new token.
+func TestPrincipalOwnership(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	iss := authtest.NewIssuer(t)
+	profileDir := filepath.Join(t.TempDir(), "profiles")
+	server, resource := startAuthServerWithEnv(ctx, t, []string{"MCP_PROFILE_DIR=" + profileDir}, iss)
+
+	const fixtureText = "ownership fixture"
+	fixture := helpers.NewInlineFixtureServer("<html><head><title>Owned</title></head><body><p>" + fixtureText + "</p></body></html>")
+	defer fixture.Close()
+
+	alice := modernAuthClient(ctx, t, server, iss.Token(t, "alice", resource))
+	bob := modernAuthClient(ctx, t, server, iss.Token(t, "bob", resource))
+
+	owned, err := alice.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("alice's session_create: %v", err)
+	}
+	if err := alice.Navigate(ctx, owned, fixture.URL()); err != nil {
+		t.Fatalf("alice's navigate: %v", err)
+	}
+
+	// A random handle, the baseline every foreign handle must match.
+	unknown := "sess-0f1e2d3c-4b5a-4968-8776-655443322110"
+	calls := []struct {
+		tool string
+		args func(id string) map[string]any
+	}{
+		{"navigate", func(id string) map[string]any { return map[string]any{"sessionId": id, "url": fixture.URL()} }},
+		{"screenshot", func(id string) map[string]any { return map[string]any{"sessionId": id} }},
+		{"fetch", func(id string) map[string]any { return map[string]any{"sessionId": id, "url": fixture.URL()} }},
+		{"session_save_profile", func(id string) map[string]any { return map[string]any{"sessionId": id, "profile": "probe"} }},
+		{"session_close", func(id string) map[string]any { return map[string]any{"sessionId": id} }},
+	}
+	for _, c := range calls {
+		foreign, foreignErr := callText(ctx, t, bob, c.tool, c.args(owned))
+		random, randomErr := callText(ctx, t, bob, c.tool, c.args(unknown))
+		if !foreignErr || !randomErr {
+			t.Errorf("%s: foreign handle error = %v, unknown handle error = %v; want both errors (foreign: %q)", c.tool, foreignErr, randomErr, foreign)
+			continue
+		}
+		if got, want := strings.ReplaceAll(foreign, owned, "<handle>"), strings.ReplaceAll(random, unknown, "<handle>"); got != want {
+			t.Errorf("%s: foreign handle error %q differs from unknown handle error %q", c.tool, got, want)
+		}
+	}
+
+	// bob's session_save_profile wrote nothing.
+	_ = filepath.WalkDir(profileDir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			t.Errorf("session_save_profile on a foreign handle wrote %s", path)
+		}
+		return nil
+	})
+
+	// alice, from a new client with a new token, still drives and closes it.
+	again := modernAuthClient(ctx, t, server, iss.Token(t, "alice", resource))
+	text, isErr := callText(ctx, t, again, "extract_text", map[string]any{"sessionId": owned})
+	if isErr || !strings.Contains(text, fixtureText) {
+		t.Errorf("alice's extract_text from a new client = %q (error %v), want the fixture text", text, isErr)
+	}
+	if err := again.CloseSession(ctx, owned); err != nil {
+		t.Errorf("alice's session_close from a new client: %v", err)
+	}
+
+	t.Run("session_list", func(t *testing.T) {
+		var aliceIDs []string
+		for i := 0; i < 2; i++ {
+			id, err := alice.CreateSession(ctx, "chromium", true)
+			if err != nil {
+				t.Fatalf("alice's session_create: %v", err)
+			}
+			aliceIDs = append(aliceIDs, id)
+		}
+		bobID, err := bob.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			t.Fatalf("bob's session_create: %v", err)
+		}
+		slices.Sort(aliceIDs)
+
+		// Hold a temporary session open while alice lists: the slow page
+		// keeps navigate_and_extract_text's session alive until released.
+		reached := make(chan struct{})
+		release := make(chan struct{})
+		slowServer := newBlockingServer(reached, release)
+		defer slowServer.Close()
+		tempDone := make(chan struct{})
+		go func() {
+			defer close(tempDone)
+			temp := modernAuthClient(ctx, t, server, iss.Token(t, "alice", resource))
+			_, _ = temp.CallTool(ctx, "navigate_and_extract_text", map[string]any{"url": slowServer.URL})
+		}()
+		select {
+		case <-reached:
+		case <-time.After(60 * time.Second):
+			close(release)
+			t.Fatal("navigate_and_extract_text never reached the slow page")
+		}
+
+		if got := listSessionIDs(ctx, t, alice); !slices.Equal(got, aliceIDs) {
+			t.Errorf("alice's session_list = %v, want %v", got, aliceIDs)
+		}
+		if got := listSessionIDs(ctx, t, bob); !slices.Equal(got, []string{bobID}) {
+			t.Errorf("bob's session_list = %v, want [%s]", got, bobID)
+		}
+		close(release)
+		<-tempDone
+	})
+}
+
+// TestProfilePerPrincipal verifies that with auth enabled each principal's
+// profiles are its own: bob loading alice's profile name starts clean, and bob
+// saving it leaves alice's file alone.
+func TestProfilePerPrincipal(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	cookies := make(chan string, 8)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: r.URL.Query().Get("who"), Path: "/", Expires: time.Now().Add(time.Hour)})
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body>Signed in</body></html>")
+	})
+	mux.HandleFunc("/account", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case cookies <- r.Header.Get("Cookie"):
+		default:
+		}
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body>Account</body></html>")
+	})
+	fixture := httptest.NewServer(mux)
+	defer fixture.Close()
+
+	iss := authtest.NewIssuer(t)
+	profileDir := filepath.Join(t.TempDir(), "profiles")
+	server, resource := startAuthServerWithEnv(ctx, t, []string{"MCP_PROFILE_DIR=" + profileDir}, iss)
+	alice := modernAuthClient(ctx, t, server, iss.Token(t, "alice", resource))
+	bob := modernAuthClient(ctx, t, server, iss.Token(t, "bob", resource))
+
+	signInAndSave := func(client *helpers.MCPClient, who string) {
+		t.Helper()
+		id, err := client.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			t.Fatalf("%s session_create: %v", who, err)
+		}
+		if err := client.Navigate(ctx, id, fixture.URL+"/login?who="+who); err != nil {
+			t.Fatalf("%s navigate /login: %v", who, err)
+		}
+		if text, isErr := callText(ctx, t, client, "session_save_profile", map[string]any{"sessionId": id, "profile": "shop"}); isErr {
+			t.Fatalf("%s session_save_profile: %s", who, text)
+		}
+		_ = client.CloseSession(ctx, id)
+	}
+	accountCookie := func(client *helpers.MCPClient, who string) string {
+		t.Helper()
+		id, err := client.CreateSessionWithArgs(ctx, map[string]any{"profile": "shop"})
+		if err != nil {
+			t.Fatalf("%s session_create with profile: %v", who, err)
+		}
+		defer client.CloseSession(ctx, id)
+		if err := client.Navigate(ctx, id, fixture.URL+"/account"); err != nil {
+			t.Fatalf("%s navigate /account: %v", who, err)
+		}
+		select {
+		case c := <-cookies:
+			return c
+		case <-ctx.Done():
+			t.Fatal("no /account request seen")
+			return ""
+		}
+	}
+	profileFiles := func() []string {
+		matches, err := filepath.Glob(filepath.Join(profileDir, "*", "shop.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return matches
+	}
+
+	signInAndSave(alice, "alice")
+	files := profileFiles()
+	if len(files) != 1 {
+		t.Fatalf("profile files after alice's save = %v, want one in a per-principal directory", files)
+	}
+	aliceFile := files[0]
+	aliceBytes, err := os.ReadFile(aliceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := accountCookie(bob, "bob"); got != "" {
+		t.Errorf("bob's session from profile shop sent Cookie %q, want a clean session", got)
+	}
+
+	signInAndSave(bob, "bob")
+	if after, err := os.ReadFile(aliceFile); err != nil || string(after) != string(aliceBytes) {
+		t.Errorf("alice's profile changed after bob saved shop (err %v)", err)
+	}
+	if files := profileFiles(); len(files) != 2 {
+		t.Errorf("profile files after both saves = %v, want two", files)
+	}
+
+	if got := accountCookie(alice, "alice"); got != "sid=alice" {
+		t.Errorf("alice's session from profile shop sent Cookie %q, want sid=alice", got)
+	}
+}
+
+// newBlockingServer serves a page that signals reached on its first request,
+// then holds the response until release is closed.
+func newBlockingServer(reached, release chan struct{}) *httptest.Server {
+	var once sync.Once
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(reached) })
+		<-release
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body>slow</body></html>")
+	}))
 }

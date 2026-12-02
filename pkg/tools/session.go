@@ -30,7 +30,7 @@ func SessionCreateTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Create an isolated browser session, with its own cookies and storage, and return 'Created session: <id>'. "+
 			"Pass the ID as sessionId to the other tools and close the session with session_close when done; a session unused for the server's idle timeout (15 minutes by default) is closed, and its ID then returns a session-not-found error. "+
-			"The server holds a limited number of sessions across all clients, and over the limit this returns an error naming the limit. "+
+			"The server holds a limited number of sessions across all clients, and, when it requires sign-in tokens, per caller; over a limit this returns an error naming the limit. "+
 			"For a one-off read of a single URL, navigate_and_extract_text needs no session."),
 		mcp.WithString("browserType",
 			mcp.Description("Browser engine to use (chromium, firefox, or webkit)"),

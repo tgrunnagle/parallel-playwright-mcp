@@ -60,6 +60,7 @@ go build -o bin/playwright-mcp-server ./cmd/server
 | `session_create` | Create a new isolated browser session |
 | `session_close` | Close a browser session and release its resources |
 | `session_save_profile` | Save a session's sign-in as a named profile (see [Profiles](#profiles)) |
+| `session_list` | List the sessions your token's subject owns; served only with [auth](#authentication) on |
 
 `session_create` also takes `userAgent`, `extraHeaders`, `locale`, and `timezoneId`. Some research sites need them: SEC EDGAR, for one, refuses requests whose User-Agent does not name the requester with contact details (`"userAgent": "ResearchBot admin@example.com"`). `extraHeaders` go to every origin a page loads from, third-party hosts included, so never put credentials in them. `blockResources` (any of `image`, `media`, `font`, `stylesheet`) aborts those requests to load ad-heavy pages faster; blocked requests show in `get_network_logs` with `blocked: true` and are not reported as failed.
 
@@ -67,7 +68,9 @@ go build -o bin/playwright-mcp-server ./cmd/server
 
 A session's ID (`sess-` and a random UUID) is its handle: every tool that takes `sessionId` acts on the session it names. No MCP session owns a browser session, so the handle works across requests, connections, and protocol versions.
 
-> **A session ID is a bearer handle, whether or not auth is on.** Until principal ownership (#154) lands, any client that presents it can use or close the session, whichever client created it. IDs are random and not guessable, no tool lists them, and logs carry only their first 8 characters after `sess-`, so keep the IDs your agent holds to yourself.
+**With [auth](#authentication) on, a session belongs to its creator.** The owner is the principal, the token's (`iss`, `sub`), whose request created the session. Only that principal can use, close, or list it, from any connection, with any token it holds. Any other caller who presents the ID gets the same `[-32001]` session-not-found error as for an ID that does not exist, so it cannot tell another principal's session from no session. The same `sub` from two issuers is two principals.
+
+> **With auth off, a session ID is a bearer handle.** Any client that presents it can use or close the session, whichever client created it. IDs are random and not guessable, no tool lists them, and logs carry only their first 8 characters after `sess-`, so keep the IDs your agent holds to yourself.
 
 A browser session lives until one of these closes it:
 
@@ -77,19 +80,20 @@ A browser session lives until one of these closes it:
 
 Nothing else closes a session: a legacy client ending its MCP session with `DELETE /mcp` leaves its browser sessions open. A session an agent abandons, or whose ID it loses, holds a slot until the idle timeout, so close sessions when done.
 
-One limit caps how many sessions are open at once:
+Two limits cap how many sessions are open at once:
 
 | Setting | Default | Counts | Over the limit |
 |---------|---------|--------|----------------|
 | `session.maxTotal` | `50` | Sessions across all clients, the temporary sessions of `navigate_and_extract_text` and `fetch` included | `session_create`, `navigate_and_extract_text`, and `fetch` return a `[-32603]` error naming `maxTotal`; close a session you no longer need, or retry later |
+| `session.maxPerPrincipal` | `10` | With auth on only: the sessions one principal holds, temporary ones included | The same tools return a `[-32603]` error naming `maxPerPrincipal`; close one of your sessions with `session_close` (`session_list` lists them) |
 
-`maxTotal` is the hard bound on browser resources. There is no per-client limit: `session.maxPerConnection` is removed, and a config file that still sets it logs a warning at startup and is otherwise ignored.
+`maxTotal` is the hard bound on browser resources. `maxPerPrincipal` keeps one caller from holding every slot; it limits one `sub`, so an issuer that mints subjects freely is still bounded only by `maxTotal`. With auth on, it must be at least 1 and at most `maxTotal`; with auth off it is not used or checked, and there is no per-client limit, since there is no client key to count by. `session.maxPerConnection` is removed, and a config file that still sets it logs a warning at startup and is otherwise ignored.
 
-`session_list` is disabled until principal ownership (#154) lands, whether or not auth is on: with no owner to scope it to, it could only list every session and hand out every ID. `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped. If `session_list` was the only tool listed, the server enables no tools. An empty list would enable every tool, which is more than was asked for.
+`session_list` returns the caller's own sessions, oldest first, with each one's ID, browser type, active tab URL and title, and creation and last-use times. Temporary sessions are never listed, and listing does not reset a session's idle timer. It is served only with auth on: without an owner to scope it to, it would hand out every ID. With auth off, `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped. If `session_list` was the only tool listed, the server enables no tools. An empty list would enable every tool, which is more than was asked for.
 
 #### Profiles
 
-A **profile** is a named, saved sign-in: the Playwright storage state (cookies, local storage, and IndexedDB) of a session, kept as `<session.profileDir>/<profile>.json`. Profiles let a sign-in to a subscription site outlive the session that made it.
+A **profile** is a named, saved sign-in: the Playwright storage state (cookies, local storage, and IndexedDB) of a session, kept as `<session.profileDir>/<profile>.json`, or with auth on as `<session.profileDir>/<principal>/<profile>.json`. Profiles let a sign-in to a subscription site outlive the session that made it.
 
 1. Set `session.profileDir` (or `MCP_PROFILE_DIR`) to a directory. It is empty by default, which disables profiles: `profile` on either tool then returns a `[-32602]` error naming `session.profileDir`.
 2. Create a session with `"profile": "<name>"` and sign in. A name with no saved profile starts a clean session.
@@ -98,7 +102,14 @@ A **profile** is a named, saved sign-in: the Playwright storage state (cookies, 
 
 Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage state, so a sign-in kept only there does not persist.
 
-> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: the server refuses a `profileDir` that is a symlink or that group or others can write to. Profiles are shared server-wide: **any client can load or overwrite any profile by name.** Enable them only when every client of the server may use every saved sign-in.
+> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: the server refuses a `profileDir` that is a symlink or that group or others can write to. With auth off, profiles are shared server-wide: **any client can load or overwrite any profile by name.** Enable them without auth only when every client of the server may use every saved sign-in.
+
+With auth on, profiles are per principal. Each principal's profiles live in its own directory, `<profileDir>/<hex SHA-256 of iss, a NUL byte, and sub>/`, created with mode `0700` and held to the same symlink and permission checks as `profileDir`. Names are unchanged, but `shop` for one principal and `shop` for another are different files, and no principal can load or overwrite another's. Profiles saved flat in `profileDir` while auth was off are not visible to any principal. To keep one, move it into its owner's directory by hand, for example:
+
+```bash
+dir="$profileDir/$(printf '%s\0%s' "$ISS" "$SUB" | shasum -a 256 | cut -d' ' -f1)"
+mkdir -p -m 700 "$dir" && mv "$profileDir/shop.json" "$dir/"
+```
 
 ### Navigation
 
@@ -228,11 +239,11 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
-| `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` is skipped with a warning; see [Session lifecycle](#session-lifecycle)) | all tools |
+| `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` is served only with auth on, and skipped with a warning otherwise; see [Session lifecycle](#session-lifecycle)) | all tools |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; positive integer) | `40000` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); see [Profiles](#profiles) | empty (profiles disabled) |
 
-The session limit and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins).
+The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins).
 
 See [config.yaml](config.yaml) for the full configuration reference.
 
@@ -256,7 +267,7 @@ auth:
 - **Getting a token.** Clients bring their own; the server runs no login flow and registers no clients. An access token works when your issuer sets `aud` to `resource`. To accept an OIDC client's ID tokens, whose `aud` is the client ID, add that client ID to the issuer's `audiences`.
 - `http` URLs are accepted only on a loopback host. The `auth` section has no environment variable overrides; mount a config file with `MCP_CONFIG_PATH`.
 
-> **Auth does not yet isolate callers from each other.** Any authenticated caller holding a browser session's handle can drive that session, and any caller can load any saved profile by name, which hands over its live cookies. Do not enable auth for mutually untrusted subjects until ownership by principal (#154) lands.
+- **Ownership.** With auth on, each browser session and saved profile belongs to the principal, the token's (`iss`, `sub`), that created it. Another principal presenting its ID gets the same error as for an unknown ID, `session_list` is served and lists only the caller's sessions, and `session.maxPerPrincipal` caps each principal's sessions. See [Session lifecycle](#session-lifecycle) and [Profiles](#profiles). Turning auth on hides profiles saved while it was off until you move them.
 
 ## Protocol and security
 

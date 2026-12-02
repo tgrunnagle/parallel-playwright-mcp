@@ -35,7 +35,7 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 | **FR-2.3** | Browser sessions identified by unique `sessionId` parameter in tool calls |
 | **FR-2.4** | Support different browser types per session (chromium/firefox/webkit) |
 | **FR-2.5** | Graceful session cleanup on explicit close, idle timeout, or shutdown |
-| **FR-2.6** | *Suspended until principal ownership (#154).* List the caller's sessions with metadata. With no owner to scope it to, a list would hand out every handle, so `session_list` is not served, whether or not auth is on |
+| **FR-2.6** | With auth enabled, list the caller's own sessions with metadata (`session_list`). With auth off there is no owner to scope a list to, and it would hand out every handle, so `session_list` is not served |
 | **FR-2.7** | Session state persists across tool calls that present the session's handle |
 
 ### 1.3 Multi-Tab Support
@@ -94,9 +94,13 @@ MCP 2026-07-28 has no protocol-level session ([changelog](https://modelcontextpr
 | **Session handle** | `sessionId` tool param: `sess-` and a random UUID | One isolated browser context | Created by `session_create`; ends on `session_close`, at `idleTimeout`, or at shutdown |
 | **MCP session** (legacy clients only) | `Mcp-Session-Id` header | The legacy transport connection | Managed by mcp-go; owns no browser sessions and its end (`DELETE /mcp`) closes none |
 
-**Ownership.** Ownership is deliberately unenforced: any request that presents a handle can use or close that session, whichever client created it and whichever protocol era it speaks. A UUIDv4 handle is not guessable, `session_list` is not served, and logs carry only a handle's first 8 characters after `sess-`, so no path enumerates handles. With auth on (§ 7), every request to `/mcp` must carry a token, but auth decides only who may call the server; ownership by principal is the follow-up (#154), after which a session is owned by the principal that created it and only that principal can use, close, or list it.
-
 **Principal.** The verified caller of an authenticated request: the pair (`iss`, `sub`) from its bearer token. The same `sub` from two issuers is two principals. The auth middleware puts it in the request context (`auth.PrincipalFromContext`), which mcp-go passes to every tool handler.
+
+**Owner.** The principal recorded on a browser session when it is created (`BrowserSession.Owner`), temporary sessions included. It is empty when auth is off. No MCP session ever owns a browser session, and nothing reads `Mcp-Session-Id`.
+
+**Ownership.** With auth on (§ 7), a handle works only for its owner: the owner can use, close, or list the session from any connection with any token it holds. Any other caller who presents the handle is treated exactly as for an unknown handle: the same `[-32001]` error (differing only in the echoed handle), the same single `debug` log line, and no touch of the session's `LastAccess`, so the caller can neither tell the session exists nor keep it alive past `idleTimeout`. Ownership fails closed: with auth on, a request whose context carries no principal can neither create nor find a session. Saved profiles are scoped the same way (§ 5.1). The idle sweep and shutdown close sessions regardless of owner.
+
+With auth off, ownership is not enforced: any request that presents a handle can use or close that session, whichever client created it and whichever protocol era it speaks. A UUIDv4 handle is not guessable, `session_list` is not served, and logs carry only a handle's first 8 characters after `sess-`, so no path enumerates handles.
 
 **Example: two clients, one of each era, driving three parallel browser sessions:**
 ```
@@ -147,7 +151,7 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
 ┌─────────────────────────────────────────────────────────────────┐
 │               Browser Session Manager                           │
 │  ┌───────────────────────────────────────────────────────────┐  │
-│  │  Sessions by handle (no owner until #154)                 │  │
+│  │  Sessions by handle (owned by principal when auth is on)  │  │
 │  │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐          │  │
 │  │  │ sess-001    │ │ sess-002    │ │ sess-003    │          │  │
 │  │  │ Chromium    │ │ Firefox     │ │ WebKit      │          │  │
@@ -238,7 +242,7 @@ func Navigate(mgr *session.Manager) mcp.Tool {
         sessionID := req.Params.Arguments["sessionId"].(string)
         url := req.Params.Arguments["url"].(string)
 
-        sess, ok := mgr.GetSession(sessionID)
+        sess, ok := mgr.GetSession(ctx, sessionID)
         if !ok {
             return mcp.NewToolResultError("Session not found"), nil
         }
@@ -255,20 +259,28 @@ func Navigate(mgr *session.Manager) mcp.Tool {
 
 ### 4.3 Browser Session Manager
 
-Manages browser sessions by their handles (§3.1). No method takes an MCP session ID: ownership is absent, whether or not auth is on, until principal ownership (#154).
+Manages browser sessions by their handles (§3.1). No method takes an MCP session ID. Every lookup takes `ctx`, whose principal is the caller: with `ManagerOptions.EnforceOwnership` (auth on), a session is visible only to its owner, and `CreateSession` records the owner and enforces `MaxPerPrincipal` alongside `MaxTotal`.
 
 ```go
 // session/manager.go
 
 type BrowserSessionManager interface {
-    // CreateSession creates a new browser session; its ID is the handle
+    // CreateSession creates a new browser session; its ID is the handle and
+    // its owner is ctx's principal (ErrNoPrincipal when ownership is
+    // enforced and ctx has none)
     CreateSession(ctx context.Context, opts SessionOptions) (*BrowserSession, error)
 
-    // GetSession retrieves a browser session by its handle
-    GetSession(browserSessionID string) (*BrowserSession, bool)
+    // GetSession retrieves a browser session by its handle; another
+    // principal's session is not found and its LastAccess is not touched
+    GetSession(ctx context.Context, browserSessionID string) (*BrowserSession, bool)
 
     // CloseSession terminates a browser session by its handle
+    // (ErrSessionNotFound for an unknown or foreign handle)
     CloseSession(ctx context.Context, browserSessionID string) error
+
+    // ListSessions returns ctx's principal's sessions, temporary ones left
+    // out; nothing when ownership is not enforced
+    ListSessions(ctx context.Context) []*SessionInfo
 
     // CloseAll closes every browser session (shutdown)
     CloseAll(ctx context.Context) error
@@ -279,6 +291,7 @@ type BrowserSessionManager interface {
 
 type BrowserSession struct {
     ID            string                     // Session handle: "sess-" + random UUID
+    Owner         auth.Principal             // Creating principal (iss, sub); empty with auth off
     BrowserType   BrowserType                // chromium, firefox, webkit
     Context       playwright.BrowserContext
     Pages         map[string]playwright.Page // tabID -> Page
@@ -321,6 +334,13 @@ type SessionOptions struct {
     TimezoneID   string
     ExtraHeaders map[string]string
     Timeout      time.Duration
+    Temporary    bool // A single tool call's session; counted, never listed
+}
+
+type ManagerOptions struct {
+    MaxTotal         int  // Sessions held at once, server-wide
+    EnforceOwnership bool // Set from auth.enabled
+    MaxPerPrincipal  int  // Sessions one principal holds; only with EnforceOwnership
 }
 ```
 
@@ -397,10 +417,11 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `session_create` | Create new browser session | `browserType`, `headless`, `viewport`, `userAgent`, `extraHeaders`, `locale`, `timezoneId`, `profile`, `blockResources` (all optional), `timeout` |
 | `session_close` | Close a browser session | `sessionId`*, `timeout` |
 | `session_save_profile` | Save a session's sign-in as a named profile | `sessionId`*, `profile`*, `timeout` |
+| `session_list` | List the caller's own sessions (auth on only) | `timeout` |
 
 *Required parameter
 
-`session_list` is not served, whether or not auth is on (FR-2.6): with no owner to scope it to, it could only list every session and hand out every handle. Principal ownership (#154) brings it back, scoped to the principal. Listed in `enabled_tools` (or `MCP_ENABLED_TOOLS`), it is skipped with one `warn` at startup.
+`session_list` (FR-2.6) is served only with auth on, and returns JSON `{"sessions": [...]}` with each of the caller's sessions' `sessionId`, `browserType`, active tab `url` and `title`, `createdAt`, and `lastAccess`, oldest first. Temporary sessions are never listed, and listing does not touch `LastAccess`. With auth off there is no owner to scope it to, so it is not registered; listed in `enabled_tools` (or `MCP_ENABLED_TOOLS`), it is skipped with one `warn` at startup saying it needs auth.
 
 `session_create` context options:
 
@@ -410,7 +431,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 - `timezoneId` (for example `America/New_York`) sets the page's time zone. A zone Playwright rejects returns `[-32602]`.
 - `blockResources` is an array from `image`, `media`, `font`, `stylesheet` (anything else, `script` included, returns `[-32602]`). When it is non-empty the context registers one route that aborts requests of those resource types and continues the rest; when it is empty no route is registered. A blocked request appears in `get_network_logs` with status 0 and `blocked: true` (the field is omitted otherwise) and is left out of the state summary's `failedRequests`. Routing turns off the browser's HTTP cache for the context, so unblocked scripts and documents are refetched on every load. There is no server-wide default; each session opts in.
 
-**Profiles.** A profile is a named, saved Playwright storage state (cookies, local storage, and IndexedDB) kept as `<session.profileDir>/<profile>.json`. `session_save_profile` writes the session's state to a temporary file with mode 0600 and renames it over any earlier profile of that name. `session_create` with `profile` loads the file into the new session's context when it exists and starts a clean context when it does not, so the first sign-in can create it; the loaded state is a copy, never shared with another live session. Names match `^[a-z0-9_-]{1,64}$`; any other name, or `profile` on either tool while `session.profileDir` is empty (the default), returns `[-32602]`. Both tools refuse a `session.profileDir` that is a symlink or is writable by group or others (on Windows only the symlink check applies), since another local user could otherwise swap the temporary file for a symlink or plant a forged profile; a directory that does not exist yet is created with mode 0700. Profiles are server-wide: any client can load or overwrite any profile by name, which is what lets a sign-in outlive the connection that made it. `sessionStorage` is not part of the storage state and does not persist.
+**Profiles.** A profile is a named, saved Playwright storage state (cookies, local storage, and IndexedDB) kept as `<session.profileDir>/<profile>.json`. `session_save_profile` writes the session's state to a temporary file with mode 0600 and renames it over any earlier profile of that name. `session_create` with `profile` loads the file into the new session's context when it exists and starts a clean context when it does not, so the first sign-in can create it; the loaded state is a copy, never shared with another live session. Names match `^[a-z0-9_-]{1,64}$`; any other name, or `profile` on either tool while `session.profileDir` is empty (the default), returns `[-32602]`. Both tools refuse a `session.profileDir` that is a symlink or is writable by group or others (on Windows only the symlink check applies), since another local user could otherwise swap the temporary file for a symlink or plant a forged profile; a directory that does not exist yet is created with mode 0700. With auth off, profiles are server-wide: any client can load or overwrite any profile by name, which is what lets a sign-in outlive the connection that made it. With auth on, profiles are per principal: they resolve inside `<session.profileDir>/<hex sha256(iss NUL sub)>/`, created with mode 0700 and held to the same symlink and permission checks as `session.profileDir`, on load and on save. Names are unchanged; no principal can reach another's profiles, or the flat profiles saved with auth off (operators move those by hand). `sessionStorage` is not part of the storage state and does not persist.
 
 ### 5.2 Navigation Tools
 
@@ -725,6 +746,7 @@ browser:
 
 session:
   maxTotal: 50            # Max browser sessions held at once, across all clients (temporary sessions included)
+  maxPerPrincipal: 10     # With auth on only: max sessions one principal holds (temporary included); 1..maxTotal
   defaultTimeout: 30s
   idleTimeout: 15m        # Auto-close sessions idle this long
   profileDir: ""          # Directory for saved sign-ins (profiles); empty disables them
@@ -748,7 +770,8 @@ auth:
 Session limits and lifecycle:
 
 - `maxTotal` is the hard bound on browser resources. It is enforced when a session is created; a slot is reserved before the browser context is created, so concurrent creates cannot exceed it. At the limit, `session_create`, `navigate_and_extract_text`, and `fetch` return a `[-32603]` error naming `maxTotal` and its value. The temporary session `navigate_and_extract_text` or `fetch` opens counts toward it like any other.
-- There is no per-client limit: without auth there is no client key to count by. `session.maxPerConnection` is removed; a config file that still sets it loads with one `warn` at startup saying `maxTotal` is the bound.
+- `maxPerPrincipal` (default `10`) applies only with auth on: `CreateSession` reserves a per-principal slot under the manager lock alongside the total slot, counting every session the principal holds, temporary ones included, and releases it on every path that releases the total slot (`session_close`, the idle sweep, `CloseAll`, a failed create). At the limit the same tools return a `[-32603]` error naming `maxPerPrincipal` that tells the caller to close one of its sessions (`session_list` lists them). With auth on, `Validate` requires `1 <= maxPerPrincipal <= maxTotal`; with auth off it is not checked. It limits one `sub`, not an issuer that mints subjects freely; `maxTotal` stays the hard bound.
+- With auth off there is no per-client limit: there is no client key to count by. `session.maxPerConnection` is removed; a config file that still sets it loads with one `warn` at startup saying `maxTotal` is the bound.
 - `idleTimeout` (default `15m`) is enforced by a sweep every `min(idleTimeout/2, 1m)`; a session with no tool call for that long is closed. The shutdown coordinator stops the sweep before it closes all sessions.
 - A session ends only on `session_close`, at `idleTimeout`, or at shutdown (FR-2.5). A legacy client's `DELETE /mcp` closes no browser sessions, and a modern client never sends one, so a session a client abandons holds its `maxTotal` slot until `idleTimeout`.
 
@@ -887,7 +910,7 @@ playwright-mcp/
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | Browser support | Chromium, Firefox, WebKit | Maximum compatibility |
-| Session model | Session handles; no MCP-session ownership (enforced by (`iss`, `sub`) once principal ownership, #154, lands) | Works for sessionless MCP 2026-07-28 and legacy clients alike; parallel workflows |
+| Session model | Session handles; no MCP-session ownership; owned by the principal (`iss`, `sub`) when auth is on | Works for sessionless MCP 2026-07-28 and legacy clients alike; parallel workflows |
 | Browser mode | Launch only (no CDP connect) | Simpler, more isolated |
 | Screenshot format | PNG only | Universal, lossless |
 | Network logging | Basic request/response capture | Useful for debugging without complexity |
