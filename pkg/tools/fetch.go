@@ -59,7 +59,7 @@ func FetchTool() mcp.Tool {
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+byteSizeDescription(fetchMaxTextBytes)+" of text with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset). "+
-			"With sessionId the request carries that session's cookies, user agent, and extra headers, and the response's Set-Cookie headers are not saved to the session; without it the request is made from a temporary session that starts without cookies. "+
+			"With sessionId the request carries that session's cookies, user agent, and extra headers, and the response's Set-Cookie headers are not saved to the session; without it the request carries no cookies, sends the user agent a new Chromium session would, and opens a temporary browser session only to read a PDF. "+
 			"Use it for PDFs, JSON APIs, and other documents a browser downloads instead of rendering; use navigate and extract_text to read a rendered web page. "+
 			"Only http and https URLs are fetched, ports Chromium refuses are refused too, and a host that resolves to a private network address (loopback, localhost, RFC 1918, link-local) is refused when the connection is made while the server's tools.allowPrivateNetwork setting is off; up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked by the same rules, with a refused URL or redirect returning [-32602]; a status of 400 or above, a body over "+fetchMaxBodyDescription+", or an unsupported binary type returns a [-32004] error, and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
 		mcp.WithString("url",
@@ -67,7 +67,7 @@ func FetchTool() mcp.Tool {
 			mcp.Description("http or https URL to download"),
 		),
 		mcp.WithString("sessionId",
-			mcp.Description("Browser session whose cookies, user agent, and extra headers the request carries (default: a temporary session)"),
+			mcp.Description("Browser session whose cookies, user agent, and extra headers the request carries (default: none; the request carries no cookies)"),
 		),
 		mcp.WithNumber("maxChars",
 			mcp.Description("Maximum characters to return (default and upper bound: the server's response budget)"),
@@ -78,13 +78,64 @@ func FetchTool() mcp.Tool {
 	)
 }
 
+// fetchSlotOperation names the wait for a fetch slot in a timeout error.
+const fetchSlotOperation = "waiting for a fetch slot"
+
+// FetchOptions configures the fetch tool. A nil *FetchOptions sends the
+// built-in Chromium user agent and sets no concurrency limit.
+type FetchOptions struct {
+	// UserAgent returns the user agent a session-less fetch sends. It must not
+	// launch a browser or wait on one. Nil, or a function returning "", sends
+	// browser.BuiltinUserAgent(browser.BrowserChromium). The server passes
+	// browser.UserAgentFunc for Chromium.
+	UserAgent func() string
+	// MaxConcurrent is the most session-less fetches that run at once; a call
+	// over it waits for a place within its timeout. Zero or less is no limit.
+	// The server sets it to session.maxTotal.
+	MaxConcurrent int
+}
+
+// fetchSlots bounds the session-less fetches that run at once. A nil
+// fetchSlots is no limit.
+type fetchSlots chan struct{}
+
+// newFetchSlots returns room for n fetches at once, or nil for no limit when n
+// is zero or less.
+func newFetchSlots(n int) fetchSlots {
+	if n <= 0 {
+		return nil
+	}
+	return make(fetchSlots, n)
+}
+
+// acquire waits for a place and returns the function that releases it. When
+// ctx ends first it returns [-32003] naming the wait.
+func (s fetchSlots) acquire(ctx context.Context) (func(), error) {
+	if s == nil {
+		return func() {}, nil
+	}
+	select {
+	case s <- struct{}{}:
+		return func() { <-s }, nil
+	case <-ctx.Done():
+		slog.Warn("no fetch slot became free before the call's deadline", "tool", "fetch", "limit", cap(s))
+		return nil, errors.WrapTimeoutError(fetchSlotOperation, 0, ctx.Err())
+	}
+}
+
 // FetchHandler returns the handler function for fetch.
 // policy decides which URLs and addresses it may reach; nil applies the scheme
-// and port rules only.
-func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy) server.ToolHandlerFunc {
+// and port rules only. opts sets the session-less fetch limit; nil sets none.
+func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy, opts *FetchOptions) server.ToolHandlerFunc {
 	// The transport belongs to the handler and is shared by its calls, so
 	// connections are reused.
 	transport := policy.fetchTransport()
+	var slots fetchSlots
+	var userAgent func() string
+	if opts != nil {
+		slots = newFetchSlots(opts.MaxConcurrent)
+		userAgent = opts.UserAgent
+	}
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "fetch")
 
@@ -110,24 +161,49 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			return errorResult(err), nil
 		}
 
-		sess, closeSession, errResult := fetchSession(ctx, mgr, req.GetString("sessionId", ""))
-		if errResult != nil {
-			return errResult, nil
+		fr := fetchRequest{url: target, transport: transport}
+		// bctx is the browser context a PDF's text is extracted in: the
+		// session's, or for a session-less fetch, a temporary session's
+		// opened only once the body is known to be a PDF.
+		var bctx playwright.BrowserContext
+		sessionID := req.GetString("sessionId", "")
+		if sessionID != "" {
+			sess, ok := mgr.GetSession(ctx, sessionID)
+			if !ok {
+				slog.Error("session not found", "tool", "fetch", "sessionID", session.LogID(sessionID))
+				return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+			}
+			fr.userAgent = sessionUserAgent(ctx, sess)
+			fr.headers = sess.ExtraHeaders
+			fr.cookies = sess.Context
+			bctx = sess.Context
+		} else {
+			// Only session-less fetches are counted: one with a session is
+			// bounded by the session it runs in.
+			release, err := slots.acquire(ctx)
+			if err != nil {
+				return errorResult(err), nil
+			}
+			defer release()
+			fr.userAgent = sessionlessUserAgent(userAgent)
 		}
-		defer closeSession()
 
-		resp, err := doFetch(ctx, fetchRequest{
-			url:       target,
-			transport: transport,
-			userAgent: sessionUserAgent(ctx, sess),
-			headers:   sess.ExtraHeaders,
-			cookies:   sess.Context,
-		})
+		resp, err := doFetch(ctx, fr)
 		if err != nil {
 			return errorResult(err), nil
 		}
 
-		text, err := fetchedText(ctx, sess.Context, resp)
+		kind := fetchedKind(resp.mediaType, resp.body)
+		if kind == kindPDF && sessionID == "" {
+			tmp, closeTmp, errResult := createTemporarySession(ctx, mgr, "fetch", browser.BrowserChromium)
+			if errResult != nil {
+				return errResult, nil
+			}
+			defer closeTmp()
+			bctx = tmp.Context
+		}
+
+		text, err := fetchedText(ctx, bctx, kind, resp)
 		if err != nil {
 			return errorResult(err), nil
 		}
@@ -150,20 +226,16 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 	}
 }
 
-// fetchSession returns the session a fetch runs in and the function that
-// releases it. With a sessionID it is the session that handle names;
-// without one it is a temporary session the release function closes.
-func fetchSession(ctx context.Context, mgr session.BrowserSessionManager, sessionID string) (*session.BrowserSession, func(), *mcp.CallToolResult) {
-	if sessionID != "" {
-		sess, ok := mgr.GetSession(ctx, sessionID)
-		if !ok {
-			slog.Error("session not found", "tool", "fetch", "sessionID", session.LogID(sessionID))
-			return nil, nil, errorResult(errors.NewSessionNotFoundError(sessionID))
+// sessionlessUserAgent returns the user agent a fetch without a session
+// sends: userAgent's, or the built-in Chromium entry when userAgent is nil or
+// returns "", so the request never goes out with Go's default.
+func sessionlessUserAgent(userAgent func() string) string {
+	if userAgent != nil {
+		if ua := userAgent(); ua != "" {
+			return ua
 		}
-		return sess, func() {}, nil
 	}
-
-	return createTemporarySession(ctx, mgr, "fetch", browser.BrowserChromium)
+	return browser.BuiltinUserAgent(browser.BrowserChromium)
 }
 
 // sessionCookieTransport adds a browser context's cookies to each request it
@@ -414,11 +486,11 @@ func fetchRequestError(ctx context.Context, target string, err error) error {
 	return errors.WrapNavigationError(target, "", err)
 }
 
-// fetchedText returns the text of a fetched body: PDF text extracted in the
-// browser, JSON re-indented, and other text as served, decoded as UTF-8. Any
-// other type is refused with [-32004].
-func fetchedText(ctx context.Context, bctx playwright.BrowserContext, resp *fetchResponse) (string, error) {
-	switch fetchedKind(resp.mediaType, resp.body) {
+// fetchedText returns the text of a fetched body of the given kind: PDF text
+// extracted in a page of bctx, JSON re-indented, and other text as served,
+// decoded as UTF-8. Any other kind is refused with [-32004].
+func fetchedText(ctx context.Context, bctx playwright.BrowserContext, kind bodyKind, resp *fetchResponse) (string, error) {
+	switch kind {
 	case kindPDF:
 		return extractPDFText(ctx, bctx, resp.body, fetchMaxTextBytes)
 	case kindJSON:

@@ -22,6 +22,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -82,6 +83,13 @@ func TestSessionUserAgent(t *testing.T) {
 	}
 }
 
+// noPageContext is a browser context that cannot open a page.
+type noPageContext struct{ playwright.BrowserContext }
+
+func (noPageContext) NewPage() (playwright.Page, error) {
+	return nil, fmt.Errorf("target closed")
+}
+
 // fetchMockManager returns a manager holding one session, sess-fetch, with no
 // browser context and a page reporting userAgent.
 func fetchMockManager(userAgent string, headers map[string]string) *mockSessionManager {
@@ -103,7 +111,7 @@ func fetchMockManager(userAgent string, headers map[string]string) *mockSessionM
 
 func callFetch(t *testing.T, mgr session.BrowserSessionManager, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil)
+	handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, nil)
 	result, err := handler(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
 	})
@@ -161,6 +169,10 @@ func TestFetchHandler(t *testing.T) {
 		w.Header().Set("Content-Type", "image/png")
 		w.Write([]byte("\x89PNG\r\n\x1a\n"))
 	})
+	mux.HandleFunc("/doc.pdf", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		fmt.Fprint(w, "%PDF-1.4\n")
+	})
 	mux.HandleFunc("/empty", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 	})
@@ -186,14 +198,71 @@ func TestFetchHandler(t *testing.T) {
 
 	mgr := fetchMockManager("TestAgent/1.0", map[string]string{"X-Test": "extra"})
 
-	t.Run("session creation times out", func(t *testing.T) {
-		m := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+	// noCreate is a manager whose CreateSession fails the test.
+	noCreate := func(t *testing.T) *mockSessionManager {
+		return &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			t.Error("CreateSession called")
+			return nil, fmt.Errorf("must not be called")
+		}}
+	}
+
+	t.Run("session-less fetch does not create a session", func(t *testing.T) {
+		result := callFetch(t, noCreate(t), map[string]any{"url": ts.URL + "/data.json"})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if got := resultTexts(result)[0]; got != "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null\n  ]\n}" {
+			t.Errorf("content = %q, want the re-indented body", got)
+		}
+	})
+
+	t.Run("pdf session creation times out", func(t *testing.T) {
+		created := 0
+		m := &mockSessionManager{createSessionFunc: func(_ context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+			created++
+			if !opts.Temporary || opts.BrowserType != browser.BrowserChromium {
+				t.Errorf("session options = %+v, want a temporary Chromium session", opts)
+			}
 			return nil, fmt.Errorf("failed to create browser context: %w", context.DeadlineExceeded)
 		}}
-		result := callFetch(t, m, map[string]any{"url": ts.URL + "/data.json"})
+		result := callFetch(t, m, map[string]any{"url": ts.URL + "/doc.pdf"})
 		text := extractTextContent(result.Content)
 		if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, "creating a browser session") {
 			t.Fatalf("result = %q (error %v), want a [-32003] error naming creating a browser session", text, result.IsError)
+		}
+		if created != 1 {
+			t.Errorf("CreateSession called %d times, want once, after the download", created)
+		}
+	})
+
+	t.Run("pdf temporary session closed when extraction fails", func(t *testing.T) {
+		var closed []string
+		m := &mockSessionManager{
+			createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+				return &session.BrowserSession{ID: "sess-tmp", Context: noPageContext{}}, nil
+			},
+			closeSessionFunc: func(_ context.Context, id string) error {
+				closed = append(closed, id)
+				return nil
+			},
+		}
+		result := callFetch(t, m, map[string]any{"url": ts.URL + "/doc.pdf"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.Contains(text, "could not open a page for PDF extraction") {
+			t.Fatalf("result = %q (error %v), want the extraction error", text, result.IsError)
+		}
+		if len(closed) != 1 || closed[0] != "sess-tmp" {
+			t.Errorf("closed sessions = %q, want the temporary session closed once", closed)
+		}
+	})
+
+	t.Run("pdf at the session limit", func(t *testing.T) {
+		m := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			return nil, &session.LimitError{Limit: session.LimitMaxTotal, Value: 3}
+		}}
+		result := callFetch(t, m, map[string]any{"url": ts.URL + "/doc.pdf"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "maxTotal (3)") {
+			t.Fatalf("result = %q (error %v), want the session-limit error naming maxTotal (3)", text, result.IsError)
 		}
 	})
 
@@ -322,6 +391,36 @@ func TestFetchHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("session-less user agent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts *FetchOptions
+			want string
+		}{
+			{"from the function", &FetchOptions{UserAgent: func() string { return "Mozilla/5.0 Chrome/150.0.0.0" }}, "Mozilla/5.0 Chrome/150.0.0.0"},
+			{"no options", nil, browser.BuiltinUserAgent(browser.BrowserChromium)},
+			{"no function", &FetchOptions{}, browser.BuiltinUserAgent(browser.BrowserChromium)},
+			{"empty from the function", &FetchOptions{UserAgent: func() string { return "" }}, browser.BuiltinUserAgent(browser.BrowserChromium)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, tc.opts)
+				result, err := handler(context.Background(), mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Name: "fetch", Arguments: map[string]any{"url": ts.URL + "/echo"}},
+				})
+				if err != nil || result.IsError {
+					t.Fatalf("fetch failed: %v %s", err, extractTextContent(result.Content))
+				}
+				got := resultTexts(result)[0]
+				if got != "ua="+tc.want+" x=" {
+					t.Errorf("content = %q, want the user agent %q and no extra header", got, tc.want)
+				}
+				if strings.Contains(got, "Go-http-client") {
+					t.Errorf("request sent Go's default user agent: %q", got)
+				}
+			})
+		}
+	})
+
 	t.Run("paging", func(t *testing.T) {
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/echo", "sessionId": "sess-fetch", "maxChars": 3, "offset": 3})
 		texts := resultTexts(result)
@@ -335,6 +434,12 @@ func TestFetchHandler(t *testing.T) {
 		text := extractTextContent(result.Content)
 		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "404") || !strings.Contains(text, ts.URL+"/missing") {
 			t.Fatalf("want [-32004] naming 404 and the URL, got %q", text)
+		}
+
+		// Without a session, no session is created for it.
+		result = callFetch(t, noCreate(t), map[string]any{"url": ts.URL + "/missing"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "404") {
+			t.Fatalf("session-less: want [-32004] naming 404, got %q", text)
 		}
 	})
 
@@ -372,6 +477,157 @@ func TestFetchHandler(t *testing.T) {
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/empty", "sessionId": "sess-fetch"})
 		if got := resultTexts(result)[0]; got != emptyBodyNotice {
 			t.Errorf("content = %q, want %q", got, emptyBodyNotice)
+		}
+	})
+}
+
+// TestFetchConcurrencyLimit checks that session-less fetches over the limit
+// wait for a place within their timeout, that a place is freed however a
+// fetch ends, and that a limit of 0 is no limit.
+func TestFetchConcurrencyLimit(t *testing.T) {
+	// /hold answers once a value arrives on release, and reports each
+	// request on started.
+	started := make(chan struct{}, 20)
+	release := make(chan struct{}, 20)
+	// /barrier answers once barrierN requests have arrived.
+	var barrierMu sync.Mutex
+	barrierN := 0
+	barrierDone := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/hold", func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "held")
+	})
+	mux.HandleFunc("/fast", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "fast")
+	})
+	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/barrier", func(w http.ResponseWriter, r *http.Request) {
+		barrierMu.Lock()
+		barrierN++
+		if barrierN == 10 {
+			close(barrierDone)
+		}
+		barrierMu.Unlock()
+		select {
+		case <-barrierDone:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "together")
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	call := func(handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) *mcp.CallToolResult {
+		result, err := handler(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
+		})
+		if err != nil {
+			return mcp.NewToolResultError("handler returned error: " + err.Error())
+		}
+		return result
+	}
+	newHandler := func(limit int) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: limit})
+	}
+	wantSlotTimeout := func(t *testing.T, result *mcp.CallToolResult) {
+		t.Helper()
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, fetchSlotOperation) {
+			t.Fatalf("result = %q (error %v), want [-32003] naming %q", text, result.IsError, fetchSlotOperation)
+		}
+	}
+	wantOK := func(t *testing.T, result *mcp.CallToolResult, want string) {
+		t.Helper()
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if got := resultTexts(result)[0]; got != want {
+			t.Errorf("content = %q, want %q", got, want)
+		}
+	}
+
+	t.Run("over the limit times out, then a freed slot is used", func(t *testing.T) {
+		handler := newHandler(2)
+		held := make(chan *mcp.CallToolResult, 2)
+		for range 2 {
+			go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
+		}
+		for range 2 {
+			<-started
+		}
+
+		wantSlotTimeout(t, call(handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(500)}))
+
+		t.Run("slot released", func(t *testing.T) {
+			waiting := make(chan *mcp.CallToolResult, 1)
+			go func() { waiting <- call(handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(10000)}) }()
+			select {
+			case r := <-waiting:
+				t.Fatalf("third fetch finished while both slots were held: %q", extractTextContent(r.Content))
+			case <-time.After(200 * time.Millisecond):
+			}
+			release <- struct{}{}
+			wantOK(t, <-held, "held")
+			select {
+			case r := <-waiting:
+				wantOK(t, r, "fast")
+			case <-time.After(5 * time.Second):
+				t.Fatal("waiting fetch did not proceed after a slot was released")
+			}
+		})
+
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+	})
+
+	t.Run("released on error", func(t *testing.T) {
+		handler := newHandler(1)
+		result := call(handler, map[string]any{"url": ts.URL + "/missing"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32004]") {
+			t.Fatalf("want [-32004] for the 404, got %q", text)
+		}
+		result = call(handler, map[string]any{"url": ts.URL + "/hold", "timeout": float64(200)})
+		<-started
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32003]") || strings.Contains(text, fetchSlotOperation) {
+			t.Fatalf("want [-32003] for the slow fetch itself, got %q", text)
+		}
+		// Both places were given back, so a call with a short timeout
+		// still gets one.
+		wantOK(t, call(handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(1000)}), "fast")
+	})
+
+	t.Run("fetches with a session are not counted", func(t *testing.T) {
+		handler := FetchHandler(fetchMockManager("", nil), DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 1})
+		held := make(chan *mcp.CallToolResult, 1)
+		go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
+		<-started
+		wantOK(t, call(handler, map[string]any{"url": ts.URL + "/fast", "sessionId": "sess-fetch", "timeout": float64(1000)}), "fast")
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+	})
+
+	t.Run("unlimited", func(t *testing.T) {
+		handler := newHandler(0)
+		results := make(chan *mcp.CallToolResult, 10)
+		for range 10 {
+			go func() {
+				results <- call(handler, map[string]any{"url": ts.URL + "/barrier", "timeout": float64(10000)})
+			}()
+		}
+		for range 10 {
+			wantOK(t, <-results, "together")
 		}
 	})
 }
@@ -731,7 +987,7 @@ func TestFetchSendsSessionCookies(t *testing.T) {
 // callFetchWithPolicy calls fetch through a handler built with policy.
 func callFetchWithPolicy(t *testing.T, mgr session.BrowserSessionManager, policy *URLPolicy, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	result, err := FetchHandler(mgr, DefaultTimeoutConfig(), nil, policy)(context.Background(), mcp.CallToolRequest{
+	result, err := FetchHandler(mgr, DefaultTimeoutConfig(), nil, policy, nil)(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
 	})
 	if err != nil {

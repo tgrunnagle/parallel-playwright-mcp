@@ -52,6 +52,10 @@ func startFetchTestServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
+	mux.HandleFunc("/notes.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "plain notes")
+	})
 
 	twoPage, err := os.ReadFile(filepath.Join("testdata", "two-page.pdf"))
 	if err != nil {
@@ -84,7 +88,7 @@ func TestFetchIntegration(t *testing.T) {
 	ts := startFetchTestServer(t)
 	ctx := context.Background()
 
-	fetch := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil)
+	fetch := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, nil)
 	call := func(t *testing.T, args map[string]any) *mcp.CallToolResult {
 		t.Helper()
 		result, err := fetch(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fetch", Arguments: args}})
@@ -108,7 +112,8 @@ func TestFetchIntegration(t *testing.T) {
 	defer mgr.CloseSession(ctx, sessionID)
 
 	t.Run("json", func(t *testing.T) {
-		// No sessionId: the fetch runs in a temporary session.
+		// No sessionId: the fetch opens no browser context.
+		before := openContexts(pool)
 		result := call(t, map[string]any{"url": ts.URL + "/data.json"})
 		if result.IsError {
 			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
@@ -128,9 +133,46 @@ func TestFetchIntegration(t *testing.T) {
 		if src.ContentType != "application/json" || src.HTTPStatus == nil || *src.HTTPStatus != 200 {
 			t.Errorf("unexpected source block: %s", texts[1])
 		}
-		if n := openContexts(pool); n != 1 {
-			t.Errorf("temporary session left open: %d browser contexts, want the 1 session's", n)
+		if n := openContexts(pool); n != before {
+			t.Errorf("%d browser contexts after a session-less JSON fetch, want %d as before it", n, before)
 		}
+	})
+
+	t.Run("session limit", func(t *testing.T) {
+		// A manager on the same pool, limited to one session and holding it.
+		limited := session.NewManagerWithOptions(pool, session.ManagerOptions{MaxTotal: 1})
+		held, err := limited.CreateSession(ctx, session.SessionOptions{BrowserType: "chromium", Headless: true})
+		if err != nil {
+			t.Fatalf("creating the one session: %v", err)
+		}
+		defer limited.CloseSession(ctx, held.ID)
+		limitedFetch := FetchHandler(limited, DefaultTimeoutConfig(), nil, nil, nil)
+		callLimited := func(t *testing.T, args map[string]any) *mcp.CallToolResult {
+			t.Helper()
+			result, err := limitedFetch(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fetch", Arguments: args}})
+			if err != nil {
+				t.Fatalf("handler returned error: %v", err)
+			}
+			return result
+		}
+
+		t.Run("no session at the limit", func(t *testing.T) {
+			result := callLimited(t, map[string]any{"url": ts.URL + "/notes.txt"})
+			if result.IsError {
+				t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+			}
+			if got := resultTexts(result)[0]; got != "plain notes" {
+				t.Errorf("content = %q, want the text body", got)
+			}
+		})
+
+		t.Run("pdf at the session limit", func(t *testing.T) {
+			result := callLimited(t, map[string]any{"url": ts.URL + "/report.pdf"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "maxTotal (1)") {
+				t.Fatalf("want the session-limit error naming maxTotal (1), got %q", text)
+			}
+		})
 	})
 
 	t.Run("cookie values sent as the browser sends them", func(t *testing.T) {
@@ -190,10 +232,10 @@ func TestFetchIntegration(t *testing.T) {
 			}
 		}
 
-		// A temporary session starts without the cookie.
+		// A session-less fetch carries no cookie.
 		result = call(t, map[string]any{"url": ts.URL + "/echo-cookie"})
 		if got := resultTexts(result)[0]; got != "cookie=" {
-			t.Errorf("temporary session content = %q, want no cookie", got)
+			t.Errorf("session-less content = %q, want no cookie", got)
 		}
 	})
 
@@ -355,9 +397,16 @@ func TestFetchIntegration(t *testing.T) {
 	})
 
 	t.Run("pdf in temporary session", func(t *testing.T) {
+		before := openContexts(pool)
 		result := call(t, map[string]any{"url": ts.URL + "/report.pdf"})
-		if result.IsError || !strings.Contains(resultTexts(result)[0], "--- page 2 of 2 ---") {
-			t.Fatalf("unexpected result: %s", extractTextContent(result.Content))
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if text := resultTexts(result)[0]; !strings.Contains(text, "--- page 1 of 2 ---") || !strings.Contains(text, "--- page 2 of 2 ---") {
+			t.Errorf("content = %q, want both page markers", text)
+		}
+		if n := openContexts(pool); n != before {
+			t.Errorf("%d browser contexts after a session-less PDF fetch, want %d as before it", n, before)
 		}
 	})
 

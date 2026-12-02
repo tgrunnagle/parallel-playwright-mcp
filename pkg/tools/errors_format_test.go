@@ -51,7 +51,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"get_accessibility_tree":    GetAccessibilityTreeHandler(mgr, tc, rc),
 		"get_links":                 GetLinksHandler(mgr, tc, rc, nil),
 		"navigate_and_extract_text": NavigateAndExtractTextHandler(mgr, tc, rc, nil),
-		"fetch":                     FetchHandler(mgr, tc, rc, nil),
+		"fetch":                     FetchHandler(mgr, tc, rc, nil, nil),
 	}
 }
 

@@ -100,6 +100,41 @@ var defaultUserAgents = map[BrowserType]string{
 	BrowserWebKit:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
 }
 
+// BuiltinUserAgent returns the fixed default user agent for browserType, the
+// one a browser gets when its version cannot be parsed, or "" for an unknown
+// type.
+func BuiltinUserAgent(browserType BrowserType) string {
+	return defaultUserAgents[browserType]
+}
+
+// launchedUserAgenter is the part of the concrete pool that UserAgentFunc
+// reads. It is not on BrowserPool, so the interface and its fakes stay as
+// they are.
+type launchedUserAgenter interface {
+	LaunchedUserAgent(browserType BrowserType) string
+}
+
+// UserAgentFunc returns a function that reports the user agent a new
+// browserType context gets without a per-session override, without launching
+// the engine or waiting on a launch: configured when it is set, then the
+// default the pool built when it last launched the engine, then
+// BuiltinUserAgent. A pool other than the one NewBrowserPool returns skips
+// the second step.
+func UserAgentFunc(pool BrowserPool, browserType BrowserType, configured string) func() string {
+	launched, _ := pool.(launchedUserAgenter)
+	return func() string {
+		if configured != "" {
+			return configured
+		}
+		if launched != nil {
+			if ua := launched.LaunchedUserAgent(browserType); ua != "" {
+				return ua
+			}
+		}
+		return BuiltinUserAgent(browserType)
+	}
+}
+
 // buildUserAgent returns the default user agent for a browser of the given
 // type and version, as browser.Version() reports it. Chromium and Firefox get
 // their major version in the user agent, so it agrees with the browser's own
@@ -269,6 +304,11 @@ type browserPool struct {
 	launchOptions map[BrowserType]*BrowserLaunchOptions
 	// userAgents holds the default user agent built for each launched browser.
 	userAgents map[BrowserType]string
+	// launchedUserAgents holds, by BrowserType, the default user agent built
+	// at each engine's latest launch. Unlike userAgents it is kept after the
+	// engine stops or is lost, and it is read without mu, so
+	// LaunchedUserAgent never waits on a launch.
+	launchedUserAgents sync.Map
 	// health holds each launched engine's probe state. An engine with no
 	// entry has never been probed and counts as ok.
 	health          map[BrowserType]*engineHealth
@@ -296,6 +336,15 @@ type browserPool struct {
 	// background counts the goroutines the pool starts for disconnect events
 	// and probes, so tests can wait for them.
 	background sync.WaitGroup
+}
+
+// LaunchedUserAgent returns the default user agent the pool built for
+// browserType when it last launched that engine, or "" when it never has. It
+// does not take the pool's lock, so it never waits on a launch.
+func (p *browserPool) LaunchedUserAgent(browserType BrowserType) string {
+	ua, _ := p.launchedUserAgents.Load(browserType)
+	s, _ := ua.(string)
+	return s
 }
 
 // NewBrowserPool creates a new browser pool instance with default options.
@@ -666,6 +715,7 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 			slog.Warn("cannot parse browser version; using the fixed default user agent", "browserType", browserType, "version", version)
 		}
 		p.userAgents[browserType] = ua
+		p.launchedUserAgents.Store(browserType, ua)
 
 		// Initialize stats for this browser type
 		if p.stats[browserType] == nil {

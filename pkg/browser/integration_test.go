@@ -612,6 +612,51 @@ func TestDefaultUserAgentMatchesVersion(t *testing.T) {
 	})
 }
 
+// TestLaunchedUserAgentIntegration checks that launching Chromium records the
+// default user agent its contexts get, so a session-less fetch can send it,
+// and that the record outlives the engine.
+func TestLaunchedUserAgentIntegration(t *testing.T) {
+	ctx := context.Background()
+	pool := NewBrowserPool()
+	if got := pool.(*browserPool).LaunchedUserAgent(BrowserChromium); got != "" {
+		t.Fatalf("LaunchedUserAgent before launch = %q, want empty", got)
+	}
+	if err := pool.Start(ctx); err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("Start failed: %v", err)
+	}
+	browserCtx, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{})
+	if err != nil {
+		pool.Stop(ctx)
+		t.Fatalf("NewContext failed: %v", err)
+	}
+	page, err := browserCtx.NewPage()
+	if err != nil {
+		pool.Stop(ctx)
+		t.Fatalf("NewPage failed: %v", err)
+	}
+	v, err := page.Evaluate("navigator.userAgent")
+	if err != nil {
+		pool.Stop(ctx)
+		t.Fatalf("evaluate navigator.userAgent: %v", err)
+	}
+
+	launched := pool.(*browserPool).LaunchedUserAgent(BrowserChromium)
+	if launched == "" || launched != v.(string) {
+		t.Errorf("LaunchedUserAgent = %q, want the context's navigator.userAgent %q", launched, v)
+	}
+	if got := UserAgentFunc(pool, BrowserChromium, "")(); got != launched {
+		t.Errorf("UserAgentFunc = %q, want the launched user agent %q", got, launched)
+	}
+
+	if err := pool.Stop(ctx); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	if got := pool.(*browserPool).LaunchedUserAgent(BrowserChromium); got != launched {
+		t.Errorf("LaunchedUserAgent after Stop = %q, want it kept as %q", got, launched)
+	}
+}
+
 // TestEngineRelaunchIntegration checks that after the pool's Chromium browser
 // is closed underneath it, as a crash would, the pool drops the engine and
 // the next NewContext launches a new one that loads a page.
