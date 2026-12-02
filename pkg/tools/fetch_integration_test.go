@@ -84,7 +84,7 @@ func TestFetchIntegration(t *testing.T) {
 	ts := startFetchTestServer(t)
 	ctx := context.Background()
 
-	fetch := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil)
+	fetch := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, nil)
 	call := func(t *testing.T, args map[string]any) *mcp.CallToolResult {
 		t.Helper()
 		result, err := fetch(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fetch", Arguments: args}})

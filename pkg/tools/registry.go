@@ -52,11 +52,12 @@ var AllToolNames = []string{
 // is the server's browser.headless setting, which session_create's headless
 // argument must match. urlPolicy decides which URLs and addresses the tools
 // that load a URL may reach; nil applies the scheme rules only and allows
-// private network addresses.
+// private network addresses. fetchOptions configures fetch's session-less
+// requests; nil sets no limit on them.
 //
 // Every handler is wrapped so a timeout argument outside 1 to MaxTimeoutMs
 // is rejected before the handler runs.
-func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool, urlPolicy *URLPolicy) []server.ServerTool {
+func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool, urlPolicy *URLPolicy, fetchOptions *FetchOptions) []server.ServerTool {
 	tools := []server.ServerTool{
 		// Session management
 		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles, headless)},
@@ -75,7 +76,7 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: GetAccessibilityTreeTool(), Handler: GetAccessibilityTreeHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: NavigateAndExtractTextTool(), Handler: NavigateAndExtractTextHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},
 		{Tool: GetLinksTool(), Handler: GetLinksHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},
-		{Tool: FetchTool(), Handler: FetchHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},
+		{Tool: FetchTool(), Handler: FetchHandler(mgr, timeoutConfig, responseConfig, urlPolicy, fetchOptions)},
 
 		// Navigation
 		{Tool: NavigateTool(), Handler: NavigateHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},

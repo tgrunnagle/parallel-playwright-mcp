@@ -320,7 +320,11 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) 
 		server.WithToolCapabilities(true),
 	)
 
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy()) {
+	// At most session.maxTotal session-less fetches run at once, each of
+	// which may hold a body of up to 20 MB.
+	fetchOptions := &tools.FetchOptions{MaxConcurrent: cfg.Session.MaxTotal}
+
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), fetchOptions) {
 		// ToolEnabled also leaves out the auth-only tools, such as
 		// session_list, when auth is off.
 		if !cfg.ToolEnabled(st.Tool.Name) {

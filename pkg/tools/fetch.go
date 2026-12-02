@@ -78,13 +78,57 @@ func FetchTool() mcp.Tool {
 	)
 }
 
+// fetchSlotOperation names the wait for a fetch slot in a timeout error.
+const fetchSlotOperation = "waiting for a fetch slot"
+
+// FetchOptions configures the fetch tool. A nil *FetchOptions sets no
+// concurrency limit.
+type FetchOptions struct {
+	// MaxConcurrent is the most session-less fetches that run at once; a call
+	// over it waits for a place within its timeout. Zero or less is no limit.
+	// The server sets it to session.maxTotal.
+	MaxConcurrent int
+}
+
+// fetchSlots bounds the session-less fetches that run at once. A nil
+// fetchSlots is no limit.
+type fetchSlots chan struct{}
+
+// newFetchSlots returns room for n fetches at once, or nil for no limit when n
+// is zero or less.
+func newFetchSlots(n int) fetchSlots {
+	if n <= 0 {
+		return nil
+	}
+	return make(fetchSlots, n)
+}
+
+// acquire waits for a place and returns the function that releases it. When
+// ctx ends first it returns [-32003] naming the wait.
+func (s fetchSlots) acquire(ctx context.Context) (func(), error) {
+	if s == nil {
+		return func() {}, nil
+	}
+	select {
+	case s <- struct{}{}:
+		return func() { <-s }, nil
+	case <-ctx.Done():
+		slog.Warn("no fetch slot became free before the call's deadline", "tool", "fetch", "limit", cap(s))
+		return nil, errors.WrapTimeoutError(fetchSlotOperation, 0, ctx.Err())
+	}
+}
+
 // FetchHandler returns the handler function for fetch.
 // policy decides which URLs and addresses it may reach; nil applies the scheme
-// and port rules only.
-func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy) server.ToolHandlerFunc {
+// and port rules only. opts sets the session-less fetch limit; nil sets none.
+func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy, opts *FetchOptions) server.ToolHandlerFunc {
 	// The transport belongs to the handler and is shared by its calls, so
 	// connections are reused.
 	transport := policy.fetchTransport()
+	var slots fetchSlots
+	if opts != nil {
+		slots = newFetchSlots(opts.MaxConcurrent)
+	}
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "fetch")
 
@@ -110,7 +154,18 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			return errorResult(err), nil
 		}
 
-		sess, closeSession, errResult := fetchSession(ctx, mgr, req.GetString("sessionId", ""))
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			// Only session-less fetches are counted: one with a session is
+			// bounded by the session it runs in.
+			release, err := slots.acquire(ctx)
+			if err != nil {
+				return errorResult(err), nil
+			}
+			defer release()
+		}
+
+		sess, closeSession, errResult := fetchSession(ctx, mgr, sessionID)
 		if errResult != nil {
 			return errResult, nil
 		}
