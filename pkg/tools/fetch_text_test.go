@@ -45,6 +45,9 @@ func TestCleanRemoteText(t *testing.T) {
 		{"controls removed", "a\x00b\x1bc\u0080d\x7fe", 40, "abcde"},
 		{"line separators are whitespace", "a\u0085b c", 40, "a b c"},
 		{"quote escaped", `say "hi"`, 40, `say \"hi\"`},
+		{"trailing backslash escaped", `abc\`, 40, `abc\\`},
+		{"escaped quote stays inside", `x\", y`, 40, `x\\\", y`},
+		{"backslash escape not split", `abc\`, 4, "abc"},
 		{"cut at max", "abcdef", 4, "abcd"},
 		{"escape not split", `abc"`, 4, "abc"},
 		{"no trailing space at the cut", "abc def", 4, "abc"},

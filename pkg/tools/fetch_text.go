@@ -186,8 +186,9 @@ const fetchMaxHeaderChars = 40
 
 // cleanRemoteText returns s, text from a remote server, made safe to quote in
 // an error on one line: runs of whitespace collapsed to one space and trimmed
-// from the ends, other control characters removed, and double quotes written
-// as \". It is cut at maxChars characters, counting the escapes, without
+// from the ends, other control characters removed, and backslashes and double
+// quotes escaped as \\ and \", so the text cannot close the quotes it is put
+// in. It is cut at maxChars characters, counting the escapes, without
 // splitting one.
 func cleanRemoteText(s string, maxChars int) string {
 	var b strings.Builder
@@ -202,7 +203,7 @@ func cleanRemoteText(s string, maxChars int) string {
 			continue
 		}
 		width := 1
-		if r == '"' {
+		if r == '"' || r == '\\' {
 			width = 2
 		}
 		if space {
@@ -215,11 +216,10 @@ func cleanRemoteText(s string, maxChars int) string {
 			b.WriteByte(' ')
 			space = false
 		}
-		if r == '"' {
-			b.WriteString(`\"`)
-		} else {
-			b.WriteRune(r)
+		if r == '"' || r == '\\' {
+			b.WriteByte('\\')
 		}
+		b.WriteRune(r)
 		n += width
 	}
 	return b.String()
