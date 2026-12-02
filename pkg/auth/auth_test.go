@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -151,21 +152,32 @@ func TestVerifierWaitersBoundedByContext(t *testing.T) {
 }
 
 // TestVerifierRejectsInsecureJWKSURI checks that a discovered jwks_uri on
-// plain http to a remote host is not used.
+// plain http to a remote host is refused by the https rule before any fetch.
+// The host is under .invalid (RFC 6761), so a regression that fetched it
+// still could not reach a real server, and the error would name a failed
+// fetch rather than the rule.
 func TestVerifierRejectsInsecureJWKSURI(t *testing.T) {
+	const insecure = "http://jwks.invalid/jwks"
 	keys := authtest.NewIssuer(t)
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": srv.URL, "jwks_uri": "http://example.com/jwks"})
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": srv.URL, "jwks_uri": insecure})
 	})
 
 	v := NewVerifier(t.Context(), []IssuerConfig{{Issuer: srv.URL, Audiences: []string{"aud"}}}, Options{})
 	claims := keys.Claims("alice", "aud")
 	claims["iss"] = srv.URL
-	if _, err := v.Verify(t.Context(), keys.Sign(t, claims)); !errors.Is(err, ErrKeysUnavailable) {
+	_, err := v.Verify(t.Context(), keys.Sign(t, claims))
+	if !errors.Is(err, ErrKeysUnavailable) {
 		t.Fatalf("Verify() error = %v, want ErrKeysUnavailable", err)
+	}
+	if want := `jwks_uri "` + insecure + `" must use https`; !strings.Contains(err.Error(), want) {
+		t.Errorf("Verify() error = %v, want it to say %s", err, want)
+	}
+	if strings.Contains(err.Error(), "fetching keys") {
+		t.Errorf("Verify() fetched the insecure jwks_uri: %v", err)
 	}
 }
 
