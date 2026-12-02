@@ -19,11 +19,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/unicode"
 )
 
 // fetchMockPage is a page whose only use in fetch is reading the user agent.
@@ -175,6 +178,29 @@ func TestFetchHandler(t *testing.T) {
 	})
 	mux.HandleFunc("/empty", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
+	})
+	mux.HandleFunc("/shift-jis", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=shift_jis")
+		body, _ := japanese.ShiftJIS.NewEncoder().String("<p>日本語のテキスト</p>")
+		fmt.Fprint(w, body)
+	})
+	mux.HandleFunc("/utf-16", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		body, _ := unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewEncoder().String("Grüße, 世界")
+		fmt.Fprint(w, body)
+	})
+	mux.HandleFunc("/meta-1252", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		// 0x93 and 0x94 are curly quotes in windows-1252 and controls in Latin-1.
+		fmt.Fprint(w, "<head><meta charset=\"windows-1252\"></head><p>caf\xe9 \x93na\xefve\x94</p>")
+	})
+	mux.HandleFunc("/latin-1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "caf\xe9 cr\xe8me br\xfbl\xe9e")
+	})
+	mux.HandleFunc("/unknown-charset", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=no-such-charset")
+		fmt.Fprint(w, "na\xefve")
 	})
 	release := make(chan struct{})
 	defer close(release)
@@ -380,6 +406,34 @@ func TestFetchHandler(t *testing.T) {
 			var src sourceBlock
 			if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil || src.ContentType != tc.contentType {
 				t.Errorf("source block %q: want contentType %q (%v)", texts[len(texts)-1], tc.contentType, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"charset from header", "/shift-jis", "<p>日本語のテキスト</p>"},
+		{"utf-16 byte order mark", "/utf-16", "Grüße, 世界"},
+		{"charset from meta", "/meta-1252", "<head><meta charset=\"windows-1252\"></head><p>café “naïve”</p>"},
+		{"undeclared latin-1", "/latin-1", "café crème brûlée"},
+		{"unknown charset label ignored", "/unknown-charset", "naïve"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
+			if result.IsError {
+				t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+			}
+			texts := resultTexts(result)
+			if texts[0] != tc.want {
+				t.Errorf("content = %q, want %q", texts[0], tc.want)
+			}
+			var src sourceBlock
+			if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil {
+				t.Fatalf("source block is not JSON: %v", err)
+			}
+			if src.TotalChars != utf8.RuneCountInString(tc.want) || src.ContentHash != contentHash(tc.want) {
+				t.Errorf("source block totals = %d, %s; want them for the decoded text", src.TotalChars, src.ContentHash)
 			}
 		})
 	}

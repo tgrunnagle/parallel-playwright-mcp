@@ -1,0 +1,144 @@
+package tools
+
+import (
+	"bytes"
+	"mime"
+	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/charset"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/encoding/unicode/utf32"
+)
+
+// metaPrescanBytes is how much of an HTML body is searched for a <meta>
+// character set declaration, as browsers and golang.org/x/net/html/charset do.
+const metaPrescanBytes = 1024
+
+// byteOrderMarks are the byte order marks fetch recognises, longest first so a
+// UTF-32 little-endian mark is not read as a UTF-16 one.
+var byteOrderMarks = []struct {
+	bom []byte
+	enc encoding.Encoding
+}{
+	{[]byte{0x00, 0x00, 0xfe, 0xff}, utf32.UTF32(utf32.BigEndian, utf32.IgnoreBOM)},
+	{[]byte{0xff, 0xfe, 0x00, 0x00}, utf32.UTF32(utf32.LittleEndian, utf32.IgnoreBOM)},
+	{[]byte{0xef, 0xbb, 0xbf}, nil},
+	{[]byte{0xfe, 0xff}, unicode.UTF16(unicode.BigEndian, unicode.IgnoreBOM)},
+	{[]byte{0xff, 0xfe}, unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM)},
+}
+
+// decodeText returns body as valid UTF-8, without a byte order mark. The
+// character set is chosen as golang.org/x/net/html/charset chooses it: a byte
+// order mark; then charsetLabel, the Content-Type's charset parameter; then,
+// for a body served as text/html, a <meta> declaration in its first 1024
+// bytes; then UTF-8 when body is valid UTF-8; otherwise windows-1252. An
+// unknown label is ignored. A valid UTF-8 body is returned without a copy.
+func decodeText(body []byte, mediaType, charsetLabel string) []byte {
+	enc, rest := textEncoding(body, mediaType, charsetLabel)
+	if enc != nil {
+		if out, err := enc.NewDecoder().Bytes(rest); err == nil {
+			rest = out
+		}
+	}
+	if utf8.Valid(rest) {
+		return rest
+	}
+	return bytes.ToValidUTF8(rest, []byte("�"))
+}
+
+// textEncoding returns the encoding body is in and body without its byte
+// order mark. A nil encoding is UTF-8.
+func textEncoding(body []byte, mediaType, charsetLabel string) (encoding.Encoding, []byte) {
+	for _, m := range byteOrderMarks {
+		if bytes.HasPrefix(body, m.bom) {
+			return m.enc, body[len(m.bom):]
+		}
+	}
+	if enc, _, ok := lookupCharset(charsetLabel); ok {
+		return enc, body
+	}
+	if mediaType == "text/html" {
+		if enc, ok := metaCharset(body[:min(len(body), metaPrescanBytes)]); ok {
+			return enc, body
+		}
+	}
+	if utf8.Valid(body) {
+		return nil, body
+	}
+	return charmap.Windows1252, body
+}
+
+// lookupCharset returns the encoding a character set label names, by the
+// WHATWG labels golang.org/x/net/html/charset knows, and its canonical name;
+// nil for UTF-8. ok is false for an empty or unknown label.
+func lookupCharset(label string) (enc encoding.Encoding, name string, ok bool) {
+	if label == "" {
+		return nil, "", false
+	}
+	enc, name = charset.Lookup(label)
+	if enc == nil {
+		return nil, "", false
+	}
+	if name == "utf-8" {
+		return nil, name, true
+	}
+	return enc, name, true
+}
+
+// metaCharset returns the encoding a <meta charset> or <meta
+// http-equiv="Content-Type"> element in head declares; nil for UTF-8. ok is
+// false when head declares none that is known. As in the HTML prescan, a
+// declared UTF-16 is read as UTF-8, since a body that reaches this step has no
+// UTF-16 byte order mark.
+func metaCharset(head []byte) (enc encoding.Encoding, ok bool) {
+	z := html.NewTokenizer(bytes.NewReader(head))
+	for {
+		switch z.Next() {
+		case html.ErrorToken:
+			return nil, false
+		case html.StartTagToken, html.SelfClosingTagToken:
+			tag, hasAttr := z.TagName()
+			if string(tag) != "meta" {
+				continue
+			}
+			var label, httpEquiv, content string
+			for hasAttr {
+				var key, val []byte
+				key, val, hasAttr = z.TagAttr()
+				switch string(key) {
+				case "charset":
+					label = string(val)
+				case "http-equiv":
+					httpEquiv = string(val)
+				case "content":
+					content = string(val)
+				}
+			}
+			if label == "" && strings.EqualFold(httpEquiv, "content-type") {
+				label = contentTypeCharset(content)
+			}
+			enc, name, ok := lookupCharset(label)
+			if !ok {
+				continue
+			}
+			if strings.HasPrefix(name, "utf-16") {
+				return nil, true
+			}
+			return enc, true
+		}
+	}
+}
+
+// contentTypeCharset returns the charset parameter of a Content-Type value,
+// or "" when it has none or cannot be parsed.
+func contentTypeCharset(contentType string) string {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return ""
+	}
+	return params["charset"]
+}

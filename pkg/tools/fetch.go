@@ -381,7 +381,10 @@ type fetchResponse struct {
 	// mediaType is the Content-Type's media type, lowercased and without
 	// parameters; empty when the header is missing or cannot be parsed.
 	mediaType string
-	body      []byte
+	// charset is the Content-Type's charset parameter as served; empty when
+	// it has none.
+	charset string
+	body    []byte
 }
 
 // doFetch makes the GET request and reads the body through the size limit. Its
@@ -434,13 +437,7 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 		return nil, errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
 
-	mediaType := ""
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		// A malformed parameter still yields the media type.
-		if mt, _, err := mime.ParseMediaType(ct); err == nil || stderrors.Is(err, mime.ErrInvalidMediaParameter) {
-			mediaType = strings.ToLower(mt)
-		}
-	}
+	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
 
 	// A declared length over the limit is refused before reading. Otherwise the
 	// body is read through the limit, plus one byte to tell a body of exactly
@@ -466,8 +463,23 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 		finalURL:  finalURL,
 		status:    resp.StatusCode,
 		mediaType: mediaType,
+		charset:   charsetLabel,
 		body:      buf.Bytes(),
 	}, nil
+}
+
+// parseContentType returns a Content-Type's media type, lowercased, and its
+// charset parameter. A malformed parameter still yields the media type; a
+// header that cannot be parsed yields neither.
+func parseContentType(ct string) (mediaType, charsetLabel string) {
+	if ct == "" {
+		return "", ""
+	}
+	mt, params, err := mime.ParseMediaType(ct)
+	if err != nil && !stderrors.Is(err, mime.ErrInvalidMediaParameter) {
+		return "", ""
+	}
+	return strings.ToLower(mt), params["charset"]
 }
 
 // fetchRequestError turns a failed request or body read into an MCP error. A
@@ -487,16 +499,17 @@ func fetchRequestError(ctx context.Context, target string, err error) error {
 }
 
 // fetchedText returns the text of a fetched body of the given kind: PDF text
-// extracted in a page of bctx, JSON re-indented, and other text as served,
-// decoded as UTF-8. Any other kind is refused with [-32004].
+// extracted in a page of bctx, JSON re-indented, and other text as served.
+// JSON and text are first decoded to UTF-8 from their character set (see
+// decodeText). Any other kind is refused with [-32004].
 func fetchedText(ctx context.Context, bctx playwright.BrowserContext, kind bodyKind, resp *fetchResponse) (string, error) {
 	switch kind {
 	case kindPDF:
 		return extractPDFText(ctx, bctx, resp.body, fetchMaxTextBytes)
 	case kindJSON:
-		return indentedJSON(resp.body), nil
+		return indentedJSON(decodeText(resp.body, resp.mediaType, resp.charset)), nil
 	case kindText:
-		return strings.ToValidUTF8(string(resp.body), "�"), nil
+		return string(decodeText(resp.body, resp.mediaType, resp.charset)), nil
 	default:
 		contentType := resp.mediaType
 		if contentType == "" {
@@ -506,19 +519,18 @@ func fetchedText(ctx context.Context, bctx playwright.BrowserContext, kind bodyK
 	}
 }
 
-// indentedJSON returns body without a leading byte order mark, re-indented.
-// A body that is not valid JSON, or whose indented form could pass
+// indentedJSON returns body, already decoded to UTF-8, re-indented. A body
+// that is not valid JSON, or whose indented form could pass
 // fetchMaxIndentedBytes, is returned as served.
 func indentedJSON(body []byte) string {
-	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
 	if indentedSizeExceeds(body, fetchMaxIndentedBytes) {
 		slog.Debug("JSON body returned as served: its indented form is too large", "tool", "fetch", "bytes", len(body))
-		return strings.ToValidUTF8(string(body), "�")
+		return string(body)
 	}
 	var out bytes.Buffer
 	if err := json.Indent(&out, body, "", "  "); err != nil {
 		// Not valid JSON despite its type: return it as served.
-		return strings.ToValidUTF8(string(body), "�")
+		return string(body)
 	}
 	return out.String()
 }
