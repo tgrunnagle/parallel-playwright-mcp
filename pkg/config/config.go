@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/tools"
 	"gopkg.in/yaml.v3"
@@ -657,22 +658,10 @@ func validateAuthURL(field, raw string) error {
 	if u.Fragment != "" || strings.Contains(raw, "#") {
 		return fmt.Errorf("invalid %s %q: must not have a fragment", field, raw)
 	}
-	switch {
-	case u.Scheme == "https":
-	case u.Scheme == "http" && isLoopbackHost(u.Hostname()):
-	default:
+	if !auth.SecureTransport(u) {
 		return fmt.Errorf("invalid %s %q: must use https (http is allowed only on a loopback host)", field, raw)
 	}
 	return nil
-}
-
-// isLoopbackHost reports whether host is localhost or a loopback IP address.
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.IsLoopback()
 }
 
 // validateOrigin checks that origin is a browser origin, scheme://host[:port]

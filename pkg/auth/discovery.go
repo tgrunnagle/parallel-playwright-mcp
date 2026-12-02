@@ -34,7 +34,9 @@ func discoveryURLs(issuer string) []string {
 
 // discoverJWKSURI returns the issuer's jwks_uri from the first metadata
 // document that can be read and names exactly this issuer (OIDC Discovery
-// § 4.3, RFC 8414 § 3.3).
+// § 4.3, RFC 8414 § 3.3). A jwks_uri that SecureTransport rejects is not
+// used, so keys are never fetched in cleartext from a remote host. Each
+// document is fetched under the client's own timeout.
 func discoverJWKSURI(ctx context.Context, client *http.Client, issuer string) (string, error) {
 	var errs []error
 	for _, u := range discoveryURLs(issuer) {
@@ -47,6 +49,10 @@ func discoverJWKSURI(ctx context.Context, client *http.Client, issuer string) (s
 		case doc.JWKSURI == "":
 			errs = append(errs, fmt.Errorf("%s: document has no jwks_uri", u))
 		default:
+			if j, err := url.Parse(doc.JWKSURI); err != nil || !j.IsAbs() || !SecureTransport(j) {
+				errs = append(errs, fmt.Errorf("%s: jwks_uri %q must use https (http is allowed only on a loopback host)", u, doc.JWKSURI))
+				continue
+			}
 			return doc.JWKSURI, nil
 		}
 	}

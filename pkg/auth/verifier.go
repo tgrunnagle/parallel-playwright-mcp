@@ -73,8 +73,6 @@ type Options struct {
 	// Now is the clock the discovery retry reads. Token times use the real
 	// clock.
 	Now func() time.Time
-	// HTTPClient fetches discovery documents and key sets.
-	HTTPClient *http.Client
 	// Logger receives the warnings for failed discovery and key fetches.
 	Logger *slog.Logger
 }
@@ -96,10 +94,12 @@ func (e *TokenError) Unwrap() error { return e.Err }
 type Verifier struct {
 	ctx     context.Context
 	opts    Options
+	client  *http.Client
 	issuers map[string]*issuerState
 }
 
-// issuerState is one issuer's parser and, once obtained, its keys.
+// issuerState is one issuer's parser and, once obtained, its keys. mu guards
+// every field below it, and is never held across a network request.
 type issuerState struct {
 	cfg    IssuerConfig
 	parser *jwt.Parser
@@ -111,7 +111,9 @@ type issuerState struct {
 	// the verifier's lifetime and ends when the context given to NewVerifier
 	// is done.
 	stopRefresh func()
-	jwksURI     string // discovered jwks_uri, kept across failed key fetches
+	jwksURI     string        // discovered jwks_uri, kept across failed key fetches
+	loading     chan struct{} // non-nil while an attempt runs; closed when it ends
+	loadErr     error         // why the last attempt failed
 	attempted   bool
 	lastAttempt time.Time
 }
@@ -131,14 +133,19 @@ func NewVerifier(ctx context.Context, issuers []IssuerConfig, opts Options) *Ver
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: DefaultHTTPTimeout}
-	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
 
-	v := &Verifier{ctx: ctx, opts: opts, issuers: make(map[string]*issuerState, len(issuers))}
+	v := &Verifier{
+		ctx:  ctx,
+		opts: opts,
+		client: &http.Client{
+			Timeout:       DefaultHTTPTimeout,
+			CheckRedirect: checkRedirect,
+		},
+		issuers: make(map[string]*issuerState, len(issuers)),
+	}
 	for _, iss := range issuers {
 		v.issuers[iss.Issuer] = &issuerState{
 			cfg: iss,
@@ -173,9 +180,9 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Principal, error) {
 	}
 
 	// Keys are looked up only after the parser has accepted the algorithm, so
-	// a token the parser would reject never waits on the issuer.
+	// a token signed with none or an HMAC algorithm never waits on the issuer.
 	keyFunc := func(token *jwt.Token) (any, error) {
-		kf, err := v.keysFor(st)
+		kf, err := v.keysFor(ctx, st)
 		if err != nil {
 			return nil, err
 		}
@@ -192,59 +199,97 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Principal, error) {
 	return Principal{Issuer: claims.Issuer, Subject: claims.Subject}, nil
 }
 
-// keysFor returns the issuer's keys, discovering and fetching them when none
-// are cached and the retry interval since the last attempt has passed. The
-// lock is held through an attempt, so concurrent requests make at most one.
-func (v *Verifier) keysFor(st *issuerState) (keyfunc.Keyfunc, error) {
+// keysFor returns the issuer's keys. When none are cached and the retry
+// interval since the last attempt has passed, it starts one attempt to
+// discover and fetch them. Every caller, including the one that started it,
+// waits for the attempt in flight until it ends or the caller's ctx is done.
+// The attempt runs on the verifier's context, so a caller that gives up does
+// not cancel it for the others.
+func (v *Verifier) keysFor(ctx context.Context, st *issuerState) (keyfunc.Keyfunc, error) {
+	st.mu.Lock()
+	if st.keys != nil {
+		kf := st.keys
+		st.mu.Unlock()
+		return kf, nil
+	}
+	done := st.loading
+	if done == nil {
+		now := v.opts.Now()
+		if st.attempted && now.Sub(st.lastAttempt) < v.opts.DiscoveryRetryInterval {
+			err := st.loadErr
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: %v", ErrKeysUnavailable, err)
+		}
+		st.attempted = true
+		st.lastAttempt = now
+		done = make(chan struct{})
+		st.loading = done
+		go v.load(st, done)
+	}
+	st.mu.Unlock()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %v", ErrKeysUnavailable, ctx.Err())
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.keys != nil {
 		return st.keys, nil
 	}
-	now := v.opts.Now()
-	if st.attempted && now.Sub(st.lastAttempt) < v.opts.DiscoveryRetryInterval {
-		return nil, ErrKeysUnavailable
-	}
-	st.attempted = true
-	st.lastAttempt = now
-
-	kf, err := v.loadKeys(st)
-	if err != nil {
-		v.opts.Logger.Warn("auth: could not obtain issuer signing keys",
-			"issuer", st.cfg.Issuer, "error", err)
-		return nil, fmt.Errorf("%w: %v", ErrKeysUnavailable, err)
-	}
-	st.keys = kf
-	return kf, nil
+	return nil, fmt.Errorf("%w: %v", ErrKeysUnavailable, st.loadErr)
 }
 
-// loadKeys finds the issuer's jwks_uri and fetches its keys once, leaving a
-// background refresh running. Caller holds st.mu.
-func (v *Verifier) loadKeys(st *issuerState) (keyfunc.Keyfunc, error) {
+// load runs one attempt to obtain the issuer's keys, records its outcome, and
+// closes done.
+func (v *Verifier) load(st *issuerState, done chan struct{}) {
+	st.mu.Lock()
 	jwksURI := st.cfg.JWKSURI
 	if jwksURI == "" {
 		jwksURI = st.jwksURI
 	}
+	st.mu.Unlock()
+
 	if jwksURI == "" {
-		ctx, cancel := context.WithTimeout(v.ctx, v.opts.HTTPClient.Timeout+time.Second)
-		u, err := discoverJWKSURI(ctx, v.opts.HTTPClient, st.cfg.Issuer)
-		cancel()
+		u, err := discoverJWKSURI(v.ctx, v.client, st.cfg.Issuer)
 		if err != nil {
-			return nil, err
+			v.finishLoad(st, done, nil, nil, err)
+			return
 		}
+		st.mu.Lock()
 		st.jwksURI = u
+		st.mu.Unlock()
 		jwksURI = u
 	}
+	kf, cancel, err := v.loadKeys(st.cfg.Issuer, jwksURI)
+	v.finishLoad(st, done, kf, cancel, err)
+}
 
+func (v *Verifier) finishLoad(st *issuerState, done chan struct{}, kf keyfunc.Keyfunc, cancel func(), err error) {
+	if err != nil {
+		v.opts.Logger.Warn("auth: could not obtain issuer signing keys",
+			"issuer", st.cfg.Issuer, "error", err)
+	}
+	st.mu.Lock()
+	st.keys, st.stopRefresh, st.loadErr = kf, cancel, err
+	st.loading = nil
+	st.mu.Unlock()
+	close(done)
+}
+
+// loadKeys fetches the key set at jwksURI once, leaving a background refresh
+// running until the returned cancel func is called or the verifier's context
+// ends.
+func (v *Verifier) loadKeys(issuer, jwksURI string) (keyfunc.Keyfunc, func(), error) {
 	// The storage's refresh goroutine runs until ctx ends; a failed first
 	// fetch cancels it so retries do not pile up goroutines.
 	ctx, cancel := context.WithCancel(v.ctx)
-	issuer := st.cfg.Issuer
 	logger := v.opts.Logger
 	cached, err := jwkset.NewStorageFromHTTP(jwksURI, jwkset.HTTPClientStorageOptions{
-		Client:                    v.opts.HTTPClient,
+		Client:                    v.client,
 		Ctx:                       ctx,
-		HTTPTimeout:               v.opts.HTTPClient.Timeout,
+		HTTPTimeout:               DefaultHTTPTimeout,
 		NoErrorReturnFirstHTTPReq: false,
 		RefreshInterval:           v.opts.RefreshInterval,
 		RefreshErrorHandler: func(_ context.Context, err error) {
@@ -253,7 +298,7 @@ func (v *Verifier) loadKeys(st *issuerState) (keyfunc.Keyfunc, error) {
 	})
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("fetching keys from %s: %w", jwksURI, err)
+		return nil, nil, fmt.Errorf("fetching keys from %s: %w", jwksURI, err)
 	}
 
 	// jwkset refreshes on an unknown kid when its limiter allows, but it waits
@@ -266,7 +311,7 @@ func (v *Verifier) loadKeys(st *issuerState) (keyfunc.Keyfunc, error) {
 	})
 	if err != nil {
 		cancel()
-		return nil, err
+		return nil, nil, err
 	}
 	storage := gatedStorage{
 		Storage: client,
@@ -280,10 +325,22 @@ func (v *Verifier) loadKeys(st *issuerState) (keyfunc.Keyfunc, error) {
 	})
 	if err != nil {
 		cancel()
-		return nil, err
+		return nil, nil, err
 	}
-	st.stopRefresh = cancel
-	return kf, nil
+	return kf, cancel, nil
+}
+
+// checkRedirect follows a redirect only to a URL SecureTransport accepts, so
+// an https request for a discovery document or key set is never downgraded
+// to cleartext.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if !SecureTransport(req.URL) {
+		return fmt.Errorf("refusing redirect to %s: it must use https (http is allowed only on a loopback host)", req.URL.Redacted())
+	}
+	return nil
 }
 
 // gatedStorage reads keys from the cache, and lets a kid missing from the
