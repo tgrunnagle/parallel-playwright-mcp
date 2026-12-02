@@ -84,7 +84,7 @@ func TestFetchIntegration(t *testing.T) {
 	ts := startFetchTestServer(t)
 	ctx := context.Background()
 
-	fetch := FetchHandler(mgr, DefaultTimeoutConfig(), nil)
+	fetch := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 	call := func(t *testing.T, args map[string]any) *mcp.CallToolResult {
 		t.Helper()
 		result, err := fetch(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fetch", Arguments: args}})
@@ -134,7 +134,7 @@ func TestFetchIntegration(t *testing.T) {
 	})
 
 	t.Run("cookie values sent as the browser sends them", func(t *testing.T) {
-		navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
+		navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 		read := func(url string) string {
 			t.Helper()
 			nav, err := navigate(ctx, mcp.CallToolRequest{
@@ -163,7 +163,7 @@ func TestFetchIntegration(t *testing.T) {
 	})
 
 	t.Run("session cookies", func(t *testing.T) {
-		nav, err := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)(ctx, mcp.CallToolRequest{
+		nav, err := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)(ctx, mcp.CallToolRequest{
 			Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{"sessionId": sessionID, "url": ts.URL + "/set-cookie"}},
 		})
 		if err != nil || nav.IsError {

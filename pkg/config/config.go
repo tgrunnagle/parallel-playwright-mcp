@@ -165,8 +165,20 @@ func (c *Config) ToProfileConfig() *tools.ProfileConfig {
 //
 //	tools:
 //	  maxResponseChars: 40000  # Response budget for content tools, in characters
+//	  allowPrivateNetwork: false  # Let tools and pages reach private network addresses
 type ToolsConfig struct {
 	MaxResponseChars int `yaml:"maxResponseChars"`
+	// AllowPrivateNetwork lets the tools, and the pages of browser sessions,
+	// reach private network addresses: loopback, RFC 1918, link-local,
+	// carrier-grade NAT, and unique local addresses. Off by default; while
+	// off, every browser session routes its requests to refuse them, which
+	// turns off the browser's HTTP cache.
+	AllowPrivateNetwork bool `yaml:"allowPrivateNetwork"`
+}
+
+// ToURLPolicy builds the URL policy the tools and the session manager share.
+func (tc *ToolsConfig) ToURLPolicy() *tools.URLPolicy {
+	return tools.NewURLPolicy(tc.AllowPrivateNetwork)
 }
 
 // ToResponseConfig converts ToolsConfig to tools.ResponseConfig for use by content tools.
@@ -509,6 +521,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 			errs = append(errs, fmt.Errorf("invalid MCP_MAX_RESPONSE_CHARS %q: must be a positive integer", maxChars))
 		} else {
 			c.Tools.MaxResponseChars = val
+		}
+	}
+
+	if allow := os.Getenv("MCP_ALLOW_PRIVATE_NETWORK"); allow != "" {
+		val, ok := parseBool(allow)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_ALLOW_PRIVATE_NETWORK %q: must be true/false, 1/0, yes/no, or on/off", allow))
+		} else {
+			c.Tools.AllowPrivateNetwork = val
 		}
 	}
 

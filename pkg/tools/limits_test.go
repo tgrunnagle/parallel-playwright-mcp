@@ -19,7 +19,7 @@ func TestNavigateAndExtractTextTemporarySession(t *testing.T) {
 			return nil, &session.LimitError{Limit: session.LimitMaxTotal, Value: 3}
 		},
 	}
-	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 	result, err := handler(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "navigate_and_extract_text", Arguments: map[string]any{"url": "https://example.com"}},
 	})
@@ -41,7 +41,7 @@ func TestPerPrincipalLimitResult(t *testing.T) {
 			return SessionCreateHandler(m, DefaultTimeoutConfig(), nil, true)
 		},
 		"navigate_and_extract_text": func(m *mockSessionManager) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig())
+			return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -77,7 +77,7 @@ func TestEngineErrorThroughHandlers(t *testing.T) {
 			return SessionCreateHandler(m, DefaultTimeoutConfig(), nil, true)
 		},
 		"navigate_and_extract_text": func(m *mockSessionManager) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig())
+			return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 		},
 	}
 	errs := []struct {

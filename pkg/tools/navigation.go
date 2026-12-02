@@ -20,7 +20,7 @@ func NavigateTool() mcp.Tool {
 	return mcp.NewTool("navigate",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Load a URL in the session's active page and return a state summary of the page after it loads, including the HTTP status. "+
+		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, including the HTTP status; any other scheme, or a private network address the server refuses, returns [-32602]. "+
 			"Use go_back, go_forward, or reload to move through history instead, or navigate_and_extract_text for a one-off read with no session. "+
 			"Set includeSnapshot to get element refs for the next action without another call."+
 			" "+openedTabDescription),
@@ -30,7 +30,7 @@ func NavigateTool() mcp.Tool {
 		),
 		mcp.WithString("url",
 			mcp.Required(),
-			mcp.Description("URL to navigate to"),
+			mcp.Description("URL to navigate to: "+browserURLParamDescription),
 		),
 		mcp.WithString("waitUntil",
 			mcp.Description("Wait condition: load (default), domcontentloaded, or networkidle"),
@@ -42,8 +42,9 @@ func NavigateTool() mcp.Tool {
 	)
 }
 
-// NavigateHandler returns the handler function for navigate.
-func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) server.ToolHandlerFunc {
+// NavigateHandler returns the handler function for navigate. policy decides
+// which URLs it may load; nil applies the scheme rules only.
+func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "navigate")
 
@@ -64,6 +65,10 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		if url == "" {
 			slog.Error("missing required url", "tool", "navigate", "sessionID", session.LogID(sessionID))
 			return requiredParamResult("url"), nil
+		}
+		if _, err := policy.checkURL(ctx, url, useBrowser); err != nil {
+			slog.Debug("url refused", "tool", "navigate", "sessionID", session.LogID(sessionID), "error", err)
+			return errorResult(err), nil
 		}
 
 		slog.Debug("navigating", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)
@@ -96,8 +101,12 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		}
 
 		// Execute navigation
+		sess.TakeRefusedNavigation(page)
 		resp, err := page.Goto(url, opts)
 		if err != nil {
+			if result, ok := navigationRefusedResult(sess, page, url); ok {
+				return result, nil
+			}
 			if ctxErr := HandleContextError(ctx, fmt.Sprintf("navigation to %s", url)); ctxErr != nil {
 				slog.Error("navigation context error", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", ctxErr)
 				return errorResult(ctxErr), nil

@@ -258,11 +258,18 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_TIMEOUT_SCRIPT` | Script timeout (ms) | `30000` |
 | `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` is served only with auth on, and skipped with a warning otherwise; see [Session lifecycle](#session-lifecycle)) | all tools |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; positive integer) | `40000` |
+| `MCP_ALLOW_PRIVATE_NETWORK` | Let tools and pages reach private network addresses (`tools.allowPrivateNetwork`); see [URL policy](#url-policy) | `false` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); see [Profiles](#profiles) | empty (profiles disabled) |
 
 Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.script`, or its `MCP_TIMEOUT_*` variable) must be from 1 to 600000 ms, or the server refuses to start. The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins).
 
 See [config.yaml](config.yaml) for the full configuration reference.
+
+### URL policy
+
+`navigate`, `get_links` with `url`, and `navigate_and_extract_text` load `http` and `https` URLs, `data:` URLs, and `about:blank`; `fetch` downloads `http` and `https` URLs only. Any other scheme (`javascript:`, `file:`, `chrome:`, `view-source:`) returns `[-32602]` before the browser sees it.
+
+Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, and a few other reserved ranges (such as `192.0.0.0/24`); the full list is in the [design doc](docs/design/mvp_design.md). A tool asked for one returns `[-32602]` naming the setting; `fetch` checks every address at the moment it connects, redirects included, and through a proxy refuses a host the server itself cannot resolve; and every browser session aborts the requests its pages make to one, by script, meta refresh, or subresource. Server redirects within a browser session are not refused, because Playwright does not route redirect hops. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`. Refusing private addresses routes every browser request, which turns off the browser's HTTP cache, and costs one lookup per new host per session (cached for 60 seconds); allowing them removes both costs.
 
 ### Authentication
 

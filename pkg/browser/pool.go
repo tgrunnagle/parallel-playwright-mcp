@@ -171,6 +171,20 @@ type PoolStats struct {
 	Browsers map[BrowserType]BrowserStats
 }
 
+// HasProxyArg reports whether args send the browser's requests through a
+// proxy: Chromium's --proxy-server or --proxy-pac-url switch, with one dash or
+// two, with or without a value. A proxy set in the system settings is not
+// seen.
+func HasProxyArg(args []string) bool {
+	for _, arg := range args {
+		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if name == "proxy-server" || name == "proxy-pac-url" {
+			return true
+		}
+	}
+	return false
+}
+
 // BrowserLaunchOptions configures browser launch behavior per browser type.
 type BrowserLaunchOptions struct {
 	// Args are command-line arguments passed to the browser process.

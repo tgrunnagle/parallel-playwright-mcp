@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,7 +103,7 @@ func fetchMockManager(userAgent string, headers map[string]string) *mockSessionM
 
 func callFetch(t *testing.T, mgr session.BrowserSessionManager, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil)
+	handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 	result, err := handler(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
 	})
@@ -433,7 +436,7 @@ func TestFetchBodyLimit(t *testing.T) {
 	}
 
 	t.Run("body at the limit is read", func(t *testing.T) {
-		resp, err := doFetch(context.Background(), fetchRequest{url: mustParseURL(t, ts.URL+"/at-limit")})
+		resp, err := doFetch(context.Background(), fetchRequest{url: mustParseURL(t, ts.URL+"/at-limit"), transport: (*URLPolicy)(nil).fetchTransport()})
 		if err != nil {
 			t.Fatalf("doFetch: %v", err)
 		}
@@ -563,13 +566,15 @@ func TestCheckFetchURL(t *testing.T) {
 		{"ftp://example.com/", `scheme "ftp"`},
 		{"javascript:alert(1)", `scheme "javascript"`},
 		{"data:text/plain,hi", `scheme "data"`},
+		{"file:///etc/hosts", `scheme "file"`},
+		{"example.com/a.pdf", "URL has no scheme"},
 		{"http:///path", "no host"},
 		{"http://example.com:25/", "port 25"},
 		{"http://example.com:6667/", "port 6667"},
 		{"https://example.com:10080/", "port 10080"},
 	} {
 		t.Run(tc.url, func(t *testing.T) {
-			_, err := parseFetchURL(tc.url)
+			_, err := (*URLPolicy)(nil).checkURL(context.Background(), tc.url, useFetch)
 			if tc.want == "" {
 				if err != nil {
 					t.Errorf("unexpected error: %v", err)
@@ -708,9 +713,10 @@ func TestFetchSendsSessionCookies(t *testing.T) {
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			resp, err := doFetch(context.Background(), fetchRequest{
-				url:     mustParseURL(t, ts.URL+tc.path),
-				headers: map[string]string{"accept-encoding": "br"},
-				cookies: bctx,
+				url:       mustParseURL(t, ts.URL+tc.path),
+				transport: (*URLPolicy)(nil).fetchTransport(),
+				headers:   map[string]string{"accept-encoding": "br"},
+				cookies:   bctx,
 			})
 			if err != nil {
 				t.Fatalf("doFetch: %v", err)
@@ -720,4 +726,171 @@ func TestFetchSendsSessionCookies(t *testing.T) {
 			}
 		})
 	}
+}
+
+// callFetchWithPolicy calls fetch through a handler built with policy.
+func callFetchWithPolicy(t *testing.T, mgr session.BrowserSessionManager, policy *URLPolicy, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	result, err := FetchHandler(mgr, DefaultTimeoutConfig(), nil, policy)(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
+	})
+	if err != nil {
+		t.Fatalf("handler returned error: %v", err)
+	}
+	return result
+}
+
+// countingServer is an httptest server that counts the requests it gets.
+func countingServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		handler(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	return ts, &hits
+}
+
+// serverPort returns the port of an httptest server.
+func serverPort(t *testing.T, ts *httptest.Server) int {
+	t.Helper()
+	u, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+// TestFetchPrivateNetworkRefused checks that fetch, with private addresses
+// refused, makes no connection to one: asked for directly, reached by a
+// redirect, or sent through a proxy.
+func TestFetchPrivateNetworkRefused(t *testing.T) {
+	mgr := fetchMockManager("TestAgent/1.0", nil)
+	noProxy := func(*http.Request) (*url.URL, error) { return nil, nil }
+
+	for _, target := range []string{
+		"http://169.254.169.254/",
+		"http://10.0.0.1/",
+		"http://[::ffff:127.0.0.1]/",
+		"http://[64:ff9b::7f00:1]/",
+		"http://127.0.0.1:8080/",
+		"http://192.0.0.192/",
+	} {
+		t.Run(target, func(t *testing.T) {
+			policy := NewURLPolicy(false)
+			policy.proxy = noProxy
+			start := time.Now()
+			result := callFetchWithPolicy(t, mgr, policy, map[string]any{"url": target, "sessionId": "sess-fetch"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, privateNetworkReason) {
+				t.Fatalf("want [-32602] with the private network reason, got %q", text)
+			}
+			// A connection attempt to 10.0.0.1 or 169.254.169.254 would
+			// wait for the dial timeout; the refusal comes before it.
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Errorf("refusal took %v; a connection was attempted", elapsed)
+			}
+		})
+	}
+
+	t.Run("redirect to a private address", func(t *testing.T) {
+		private, privateHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprint(w, "private")
+		})
+		public, _ := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redirect" {
+				http.Redirect(w, r, private.URL+"/secret", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprint(w, "public")
+		})
+		privatePort := serverPort(t, private)
+		policy := NewURLPolicy(false)
+		policy.proxy = noProxy
+		policy.PrivateAddr = func(_ netip.Addr, port int) bool { return port == privatePort }
+
+		// The route the test declares public is reachable.
+		result := callFetchWithPolicy(t, mgr, policy, map[string]any{"url": public.URL + "/", "sessionId": "sess-fetch"})
+		if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, "public") {
+			t.Fatalf("fetch of the public route = %q, want its body", text)
+		}
+
+		result = callFetchWithPolicy(t, mgr, policy, map[string]any{"url": public.URL + "/redirect", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, privateNetworkReason) {
+			t.Fatalf("want [-32602] with the private network reason, got %q", text)
+		}
+		if n := privateHits.Load(); n != 0 {
+			t.Errorf("private route received %d requests, want 0", n)
+		}
+	})
+
+	t.Run("through a proxy", func(t *testing.T) {
+		proxy, proxyHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			// A forward proxy gets the absolute URL; answer for it.
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprintf(w, "proxied %s", r.URL.Host)
+		})
+		proxyURL, _ := url.Parse(proxy.URL)
+		policy := NewURLPolicy(false)
+		policy.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+		policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+			switch host {
+			case "internal.test":
+				return []netip.Addr{netip.MustParseAddr("10.0.0.7")}, nil
+			case "public.test":
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			case "broken.test":
+				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
+			}
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+
+		result := callFetchWithPolicy(t, mgr, policy, map[string]any{"url": "http://internal.test/", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, privateNetworkReason) {
+			t.Fatalf("want [-32602] with the private network reason, got %q", text)
+		}
+		if n := proxyHits.Load(); n != 0 {
+			t.Fatalf("proxy received %d requests for a private host, want 0", n)
+		}
+
+		// A public host goes through the proxy, though the proxy itself is
+		// on 127.0.0.1: the proxy's own address is not judged.
+		result = callFetchWithPolicy(t, mgr, policy, map[string]any{"url": "http://public.test/", "sessionId": "sess-fetch"})
+		if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, "proxied public.test") {
+			t.Fatalf("fetch of a public host through the proxy = %q, want the proxy's answer", text)
+		}
+		if n := proxyHits.Load(); n != 1 {
+			t.Errorf("proxy received %d requests, want 1", n)
+		}
+
+		// A host that cannot be judged is not sent to the proxy.
+		result = callFetchWithPolicy(t, mgr, policy, map[string]any{"url": "http://broken.test/", "sessionId": "sess-fetch"})
+		text = extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "cannot resolve the host") {
+			t.Fatalf("fetch of a host whose lookup fails = %q, want [-32004] naming the lookup", text)
+		}
+		if n := proxyHits.Load(); n != 1 {
+			t.Errorf("proxy received %d requests, want still 1", n)
+		}
+
+		// A name the server's resolver does not find is not sent to the
+		// proxy either: the proxy's resolver may find it at a private address.
+		result = callFetchWithPolicy(t, mgr, policy, map[string]any{"url": "http://unknown.test/", "sessionId": "sess-fetch"})
+		text = extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, unresolvedProxyHostReason) {
+			t.Fatalf("fetch of an unresolvable name through the proxy = %q, want [-32602] with the unresolved host reason", text)
+		}
+		if n := proxyHits.Load(); n != 1 {
+			t.Errorf("proxy received %d requests, want still 1", n)
+		}
+	})
 }

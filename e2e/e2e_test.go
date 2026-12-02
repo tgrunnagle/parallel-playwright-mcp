@@ -338,6 +338,30 @@ func TestDataURLNavigation(t *testing.T) {
 	if result.IsError {
 		t.Fatalf("navigation returned error: %v", result.Content)
 	}
+
+	// about:blank is the one about: URL the URL policy accepts.
+	result, err = client.CallTool(ctx, "navigate", map[string]any{
+		"sessionId": sessionID,
+		"url":       "about:blank",
+	})
+	if err != nil {
+		t.Fatalf("failed to navigate to about:blank: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("navigation to about:blank returned error: %v", result.Content)
+	}
+
+	// Other schemes are refused before the browser sees them.
+	result, err = client.CallTool(ctx, "navigate", map[string]any{
+		"sessionId": sessionID,
+		"url":       "javascript:document.title='x'",
+	})
+	if err != nil {
+		t.Fatalf("navigate call failed: %v", err)
+	}
+	if !result.IsError || len(result.Content) == 0 || !strings.HasPrefix(result.Content[0].Text, "[-32602]") {
+		t.Fatalf("navigation to a javascript: URL = %v, want a [-32602] error", result.Content)
+	}
 }
 
 // TestMultipleNavigations verifies that multiple navigations work
