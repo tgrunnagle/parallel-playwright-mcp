@@ -4,6 +4,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -13,7 +14,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
 // URLPolicy decides which URLs the tools, and the pages of browser sessions,
@@ -44,6 +48,21 @@ type URLPolicy struct {
 func NewURLPolicy(allowPrivateNetwork bool) *URLPolicy {
 	return &URLPolicy{AllowPrivateNetwork: allowPrivateNetwork}
 }
+
+// HostPolicy returns p as the session manager's host policy when p refuses
+// private network addresses, and nil, which adds no route to sessions and
+// keeps the browser's HTTP cache, when it allows them.
+func (p *URLPolicy) HostPolicy() session.HostPolicy {
+	if !p.refusesPrivateNetwork() {
+		return nil
+	}
+	return p
+}
+
+// refusedNavigationReason is the [-32004] reason when a session's route
+// aborted the navigation a browser tool started, as when a redirect or the
+// page itself sends it to a private network address.
+const refusedNavigationReason = "the page tried to load a private network address, which this server refuses"
 
 // privateNetworkReason is the refusal of a URL whose host is a private
 // network address. It names the setting that allows them.
@@ -335,6 +354,11 @@ const (
 	useFetch
 )
 
+// browserURLParamDescription describes the url parameter of navigate,
+// get_links, and navigate_and_extract_text: the URLs the policy accepts and
+// how the rest are refused.
+const browserURLParamDescription = "http or https URL, data: URL, or about:blank. Any other scheme, or a host that is a private network address (loopback, localhost, RFC 1918, link-local) while the server's tools.allowPrivateNetwork setting is off, returns [-32602] before the page is touched, and the requests the page makes to such an address, by script, meta refresh, or subresource, are refused"
+
 // aboutBlank is the one about: URL the browser tools accept.
 const aboutBlank = "about:blank"
 
@@ -342,9 +366,10 @@ const aboutBlank = "about:blank"
 const noSchemeReason = "URL has no scheme; start it with https://"
 
 // checkURL parses rawURL and checks it against the rules for use. Its errors
-// are [-32602], and it makes no request, so a tool calls it before it touches
-// a page or creates a session.
-func (p *URLPolicy) checkURL(_ context.Context, rawURL string, use urlUse) (*url.URL, error) {
+// are [-32602]. It makes no request to the URL, so a tool calls it before it
+// touches a page or creates a session; for a browser URL, while p refuses
+// private network addresses, it may look the host up.
+func (p *URLPolicy) checkURL(ctx context.Context, rawURL string, use urlUse) (*url.URL, error) {
 	if use == useBrowser && rawURL == aboutBlank {
 		return &url.URL{Scheme: "about", Opaque: "blank"}, nil
 	}
@@ -363,6 +388,15 @@ func (p *URLPolicy) checkURL(_ context.Context, rawURL string, use urlUse) (*url
 	default:
 		if err := checkBrowserURL(u); err != nil {
 			return nil, err
+		}
+		// The session's route refuses every request to a private address;
+		// testing the host here too gives the common case a clear [-32602].
+		// A host that cannot be judged is left to the route, which refuses
+		// the request.
+		if (u.Scheme == "http" || u.Scheme == "https") && p.refusesPrivateNetwork() {
+			if refused, err := p.RefusesHost(ctx, u.Hostname(), urlPort(u)); err == nil && refused {
+				return nil, privateNetworkError()
+			}
 		}
 	}
 	return u, nil
@@ -432,4 +466,16 @@ func checkFetchURL(u *url.URL) error {
 		}
 	}
 	return nil
+}
+
+// navigationRefusedResult returns the [-32004] error for a navigation of page
+// that failed because the session's host policy aborted it, and false when
+// the policy did not. Call sess.TakeRefusedNavigation(page) before the
+// navigation, so an earlier refusal is not read as this one's.
+func navigationRefusedResult(sess *session.BrowserSession, page playwright.Page, target string) (*mcp.CallToolResult, bool) {
+	if !sess.TakeRefusedNavigation(page) {
+		return nil, false
+	}
+	slog.Warn("navigation refused by the URL policy", "target", target, "sessionID", session.LogID(sess.ID))
+	return errorResult(errors.NewNavigationError(target, refusedNavigationReason)), true
 }

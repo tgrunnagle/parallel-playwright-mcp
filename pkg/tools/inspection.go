@@ -1660,13 +1660,13 @@ func GetLinksTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Return the page's hyperlinks as a JSON array of href, label, and id, optionally navigating to url first. "+
 			"Use it to choose where to go next; extract_text shows the same links in the context of the surrounding text. "+
-			"Passing url navigates the session's active page, as navigate does."),
+			"Passing url navigates the session's active page, as navigate does, under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
 		),
 		mcp.WithString("url",
-			mcp.Description("Optional URL to navigate to before extracting links"),
+			mcp.Description("Optional URL to navigate to before extracting links: "+browserURLParamDescription),
 		),
 		mcp.WithString("waitUntil",
 			mcp.Enum("load", "domcontentloaded", "networkidle"),
@@ -1733,7 +1733,11 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			if opts.Timeout == nil {
 				opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 			}
+			sess.TakeRefusedNavigation(page)
 			if _, err := page.Goto(url, opts); err != nil {
+				if result, ok := navigationRefusedResult(sess, page, url); ok {
+					return result, nil
+				}
 				if ctxErr := HandleContextError(ctx, fmt.Sprintf("navigation to %s", url)); ctxErr != nil {
 					slog.Error("get_links navigation context error", "tool", "get_links", "sessionID", session.LogID(sessionID), "url", url, "error", ctxErr)
 					return errorResult(ctxErr), nil
@@ -1778,11 +1782,11 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session. "+
 			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
-			"A page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text. "+
+			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created, and a page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text. "+
 			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
-			mcp.Description("URL to navigate to"),
+			mcp.Description("URL to navigate to: "+browserURLParamDescription),
 		),
 		mcp.WithString("waitUntil",
 			mcp.Description("Wait condition: load (default), domcontentloaded, networkidle"),
@@ -1872,6 +1876,9 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// Navigate to URL
 		resp, err := page.Goto(url, gotoOpts)
 		if err != nil {
+			if result, ok := navigationRefusedResult(sess, page, url); ok {
+				return result, nil
+			}
 			if result, ok := downloadStartedResult(err, url); ok {
 				return result, nil
 			}

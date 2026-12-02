@@ -77,6 +77,11 @@ type ManagerOptions struct {
 	// MaxPerPrincipal caps the sessions one principal holds at once,
 	// temporary sessions included. It applies only with EnforceOwnership.
 	MaxPerPrincipal int
+	// HostPolicy, when set, judges the host of every request a session's
+	// pages make, and the session aborts the ones it refuses. Each session
+	// then routes all its requests, which turns off the browser's HTTP cache.
+	// Nil judges no host and adds no route.
+	HostPolicy HostPolicy
 }
 
 // SessionOptions configures a new browser session.
@@ -327,11 +332,18 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 	// Initialize network log buffer before any route can mark a request in it
 	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
 
-	if len(opts.BlockResources) > 0 {
-		if err := BlockResources(browserContext, opts.BlockResources, networkLogs); err != nil {
-			slog.Error("failed to register resource-blocking route", "sessionID", LogID(sessionID), "error", err)
+	// One route serves both the host policy and resource blocking. It is
+	// registered only when one of them applies, since routing turns off the
+	// browser's HTTP cache.
+	var guard *hostGuard
+	if m.opts.HostPolicy != nil {
+		guard = newHostGuard(m.opts.HostPolicy, sessionID)
+	}
+	if len(opts.BlockResources) > 0 || guard != nil {
+		if err := routeRequests(browserContext, opts.BlockResources, guard, networkLogs); err != nil {
+			slog.Error("failed to register request route", "sessionID", LogID(sessionID), "error", err)
 			_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
-			return nil, fmt.Errorf("failed to block resources: %w", err)
+			return nil, fmt.Errorf("failed to route requests: %w", err)
 		}
 	}
 
@@ -371,6 +383,7 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		Metadata:        make(map[string]any),
 		ExtraHeaders:    opts.ExtraHeaders,
 		networkCleanups: map[string]func(){initialTabID: networkCleanup},
+		guard:           guard,
 	}
 	session.trackTabs(initialTabID, page)
 	return session, nil

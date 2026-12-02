@@ -18,6 +18,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
 // headerRecorder is an HTTP fixture that records the headers of each request
@@ -126,6 +127,41 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 		}
 		if n := openContexts(pool); n != 0 {
 			t.Errorf("%d sessions left open after a failed create", n)
+		}
+	})
+
+	t.Run("resource blocking with the URL policy", func(t *testing.T) {
+		// One route serves both rules: images are blocked on an allowed host,
+		// and the host the policy refuses gets no request at all.
+		private := newPrivateFixture(t)
+		policy := policyByPort(private.port(t))
+		pmgr := session.NewManagerWithOptions(pool, session.ManagerOptions{HostPolicy: policy.HostPolicy()})
+		defer pmgr.CloseAll(context.Background())
+		pcreate := SessionCreateHandler(pmgr, DefaultTimeoutConfig(), nil)
+		pnavigate := NavigateHandler(pmgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
+
+		public := newHitServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/pic.png" {
+				w.Header().Set("Content-Type", "image/png")
+				w.Write([]byte{0x89, 'P', 'N', 'G'})
+				return
+			}
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<html><body><img src="/pic.png"><p>Public page</p><script>fetch(%q).catch(() => {})</script></body></html>`, private.URL+"/data")
+		})
+
+		id := createSessionWith(t, pcreate, map[string]any{"blockResources": []any{"image"}})
+		if r := callTool(t, pnavigate, "navigate", map[string]any{"sessionId": id, "url": public.URL + "/page"}); r.IsError {
+			t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
+		}
+		wantError(t, callTool(t, pnavigate, "navigate", map[string]any{"sessionId": id, "url": private.URL + "/"}), "[-32602]", privateNetworkReason)
+		// Give the page's fetch time to be refused.
+		time.Sleep(500 * time.Millisecond)
+		if n := public.count("/pic.png"); n != 0 {
+			t.Errorf("the image was requested %d times, want 0: resource blocking is off", n)
+		}
+		if n := private.count(""); n != 0 {
+			t.Errorf("the private fixture received %d requests, want 0", n)
 		}
 	})
 }

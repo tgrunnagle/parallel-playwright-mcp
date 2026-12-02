@@ -155,8 +155,8 @@ func TestCreateSessionBlockResources(t *testing.T) {
 			return bc, nil
 		}}
 		_, err := NewManager(pool).CreateSession(context.Background(), SessionOptions{BlockResources: []string{"image"}})
-		if err == nil || !strings.Contains(err.Error(), "failed to block resources") {
-			t.Fatalf("err = %v, want a failed to block resources error", err)
+		if err == nil || !strings.Contains(err.Error(), "failed to route requests") {
+			t.Fatalf("err = %v, want a failed to route requests error", err)
 		}
 		if !bc.closed {
 			t.Error("context was not closed after the route failed")

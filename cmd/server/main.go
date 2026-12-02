@@ -179,6 +179,9 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		MaxTotal:         cfg.Session.MaxTotal,
 		EnforceOwnership: cfg.Auth.Enabled,
 		MaxPerPrincipal:  cfg.Session.MaxPerPrincipal,
+		// While private network addresses are refused, every session routes
+		// its requests to refuse them.
+		HostPolicy: cfg.Tools.ToURLPolicy().HostPolicy(),
 	})
 
 	// Create request tracker for connection draining
