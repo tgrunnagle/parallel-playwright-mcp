@@ -363,6 +363,15 @@ type BrowserPool interface {
 
     // Stats returns pool statistics per browser type
     Stats() PoolStats
+
+    // SetContextsLostHandler registers the handler told of the contexts a lost engine took with it
+    SetContextsLostHandler(handler ContextsLostHandler)
+
+    // CheckContext reports, once, a context whose engine was lost and that no session was dropped for
+    CheckContext(browserContext playwright.BrowserContext) error
+
+    // Engines reports each launched engine as "ok" or "unresponsive"
+    Engines() map[BrowserType]EngineStatus
 }
 
 type ContextOptions struct {
@@ -387,7 +396,13 @@ type BrowserStats struct {
 }
 ```
 
-**Deadlines.** Playwright's calls take no context, and a browser engine that stops answering blocks them indefinitely. `NewContext` therefore runs its steps (waiting for the pool lock, which a launch of any engine holds; `browser.NewContext`; `SetStorageState`) in a goroutine and returns `ctx`'s error as soon as `ctx` ends. The abandoned creation finishes in the background, and a context that arrives after its caller gave up is closed there and never tracked or counted. The session manager bounds `BlockResources` and the first `NewPage` the same way, closing the new context in the background, and releases the session's `maxTotal` (and `maxPerPrincipal`) slot on every such path. Each abandoned creation logs one `warn` with `browserType`. `session_create`, and the tools that open a temporary session (`navigate_and_extract_text`, and `fetch` without `sessionId`), report it as `[-32003]` with the operation `creating a browser session`. Until an engine that stopped answering is recovered (#161), each call that times out against it leaves one goroutine waiting on the browser.
+**Deadlines.** Playwright's calls take no context, and a browser engine that stops answering blocks them indefinitely. `NewContext` therefore runs its steps (waiting for the pool lock, which a launch of any engine holds; `browser.NewContext`; `SetStorageState`) in a goroutine and returns `ctx`'s error as soon as `ctx` ends. The abandoned creation finishes in the background, and a context that arrives after its caller gave up is closed there and never tracked or counted. The session manager bounds `BlockResources` and the first `NewPage` the same way, closing the new context in the background, and releases the session's `maxTotal` (and `maxPerPrincipal`) slot on every such path. Each abandoned creation logs one `warn` with `browserType`. `session_create`, and the tools that open a temporary session (`navigate_and_extract_text`, and `fetch` without `sessionId`), report it as `[-32003]` with the operation `creating a browser session`. Each call that times out against an engine that stopped answering leaves one goroutine waiting on the browser; once the engine is marked unresponsive (below), calls fail at once instead and leave none.
+
+An **engine** is one launched browser of a browser type, shared by every session of that type.
+
+**Lost engines.** A *lost engine* is one whose browser has disconnected, for example because its process crashed. Each launched browser gets a disconnect handler. Playwright delivers events and call replies on one dispatch goroutine, and `Stop` holds the pool lock while it waits on `browser.Close`, so the handler only hands the event to another goroutine and returns. That goroutine removes the engine only when the pool's current browser for the type is the instance that disconnected and the pool is running: a late event from a browser the pool has already replaced, or one fired by `Stop` closing the browser, changes nothing. Removing an engine drops its cached user agent and probe state, and removes its contexts from the pool's tracking and statistics (they count as closed) without calling `Close` on them. The pool then, without its lock, passes the lost contexts to the handler the session manager registers when it is constructed. The manager removes each session whose browser context is in that set, matched by context and never by browser type, and releases its slots without closing its page or context. The session's ID is then not found. The pool logs one `warn` per lost engine with `browserType` and the number of sessions dropped. The next `NewContext` for the type launches a new engine, as the first use does. A session creation in flight on the lost engine fails and keeps no slot: the pool reports `ErrEngineLost` when `browser.NewContext` or `SetStorageState` fails on a browser that is no longer connected or no longer the pool's, or when the context arrives after the engine was removed, and the manager checks `CheckContext` under its lock before adding the session, which closes the window between the pool handing over a context and the session joining the map: the pool records the lost contexts before calling the handler and keeps those the handler dropped no session for until `CheckContext` (or `CloseContext`) consumes them. `CheckContext` and `Engines` read state kept apart from the pool lock, which a launch holds, so neither the manager's lock nor `/health` waits on a launch. `session_create` and the temporary-session tools report it as `[-32603]` with the cause `the browser engine was lost`, not as a stopped pool. The sessions of a lost engine are not restored: their pages and cookies went with the process; a saved profile keeps a sign-in.
+
+**Unresponsive engines.** A hung engine stays connected, so no disconnect fires. When a context creation is abandoned at its deadline, the pool starts a probe of that engine unless one is already running: the probe creates and closes an empty context, waiting up to 5 seconds. A probe that gets no context in time (or fails) marks the engine *unresponsive*; one that succeeds, a context creation that succeeds on the engine, or a relaunch clears the mark. While an engine is unresponsive, `NewContext` for its type refuses at once with an `EngineUnresponsiveError` instead of waiting for the caller's deadline, and starts a new probe at most once every 30 seconds. `session_create` and the temporary-session tools report it as `[-32003]` with `the <type> engine is not responding` and advise a later retry, since a longer timeout cannot help. The pool logs one `error` when an engine becomes unresponsive and one `info` when it recovers, on the state change rather than per call. `/health` reports each launched engine under `engines` as `ok` or `unresponsive`, and answers 503 with `status` `unhealthy` while any engine is unresponsive. A hung engine is not replaced inside the running process: a hung browser can ignore a close, and playwright-go exposes no process handle to kill it, so each replacement could leak a browser process. Instead, with `browser.exitWhenUnresponsive` on, the server checks the engines every 5 seconds and, once an engine has been unresponsive for 60 seconds, runs its graceful shutdown, waiting at most the shutdown's total timeout (90 seconds) since a hung engine may not answer the pool's close, and exits with status 1 so its supervisor restarts it. A restart ends every session, those on healthy engines included. There is no periodic probe: the probe that follows an abandoned creation covers the observed failure without a timer.
 
 ---
 
@@ -749,6 +764,7 @@ browser:
   defaultType: "chromium"
   headless: true
   slowMo: 0
+  exitWhenUnresponsive: false  # Exit (status 1) once an engine has been unresponsive for 60s, so a supervisor restarts the server
   # Per-browser launch options
   chromium:
     args: ["--disable-gpu"]
@@ -793,7 +809,7 @@ Session limits and lifecycle:
 - With auth off there is no per-client limit: there is no client key to count by. `session.maxPerConnection` is removed; a config file that still sets it loads with one `warn` at startup saying `maxTotal` is the bound.
 - `session.timeout.default`, `.navigation`, `.element`, and `.script` (and `MCP_TIMEOUT_DEFAULT`, `MCP_TIMEOUT_NAVIGATION`, `MCP_TIMEOUT_ELEMENT`, `MCP_TIMEOUT_SCRIPT`) are the per-category defaults for a tool call's `timeout` (§ 5). Each must be from 1 to 600000 ms, the same range a call's `timeout` argument accepts; a value outside it fails validation at startup.
 - `idleTimeout` (default `15m`) is enforced by a sweep every `min(idleTimeout/2, 1m)`; a session with no tool call for that long is closed. The shutdown coordinator stops the sweep before it closes all sessions.
-- A session ends only on `session_close`, at `idleTimeout`, or at shutdown (FR-2.5). A legacy client's `DELETE /mcp` closes no browser sessions, and a modern client never sends one, so a session a client abandons holds its `maxTotal` slot until `idleTimeout`.
+- A session ends only on `session_close`, at `idleTimeout`, at shutdown (FR-2.5), or when its browser engine is lost (§ 4.4). A legacy client's `DELETE /mcp` closes no browser sessions, and a modern client never sends one, so a session a client abandons holds its `maxTotal` slot until `idleTimeout`.
 
 Private network addresses (`tools`):
 
@@ -822,6 +838,7 @@ Authentication (`auth`):
 | `MCP_HOST` | Server bind address | `127.0.0.1` |
 | `MCP_PORT` | Server port | `3000` |
 | `MCP_BROWSER_HEADLESS` | Run browsers headless | `true` |
+| `MCP_EXIT_WHEN_UNRESPONSIVE` | Shut down and exit with status 1 once a browser engine has been unresponsive for 60 seconds (`browser.exitWhenUnresponsive`) | `false` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); empty disables profiles | empty |
 | `MCP_TIMEOUT_DEFAULT` | Default `timeout` for tools in the default category, in ms (`session.timeout.default`; 1 to 600000) | `30000` |

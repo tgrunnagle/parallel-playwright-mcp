@@ -39,7 +39,7 @@ func SessionCreateTool() mcp.Tool {
 		sessionCreateHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Create an isolated browser session, with its own cookies and storage, and return 'Created session: <id>'. "+
-			"Pass the ID as sessionId to the other tools and close the session with session_close when done; a session unused for the server's idle timeout (15 minutes by default) is closed, and its ID then returns a session-not-found error. "+
+			"Pass the ID as sessionId to the other tools and close the session with session_close when done; a session unused for the server's idle timeout (15 minutes by default) is closed, a session ends if its browser engine crashes and is restarted, and either way its ID then returns a session-not-found error. "+
 			"The server holds a limited number of sessions across all clients, and, when it requires sign-in tokens, per caller; over a limit this returns an error naming the limit. "+
 			"For a one-off read of a single URL, navigate_and_extract_text needs no session."),
 		mcp.WithString("browserType",
@@ -158,6 +158,10 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		if err != nil {
 			if result, ok := sessionLimitResult(err); ok {
 				slog.Warn("session limit reached", "tool", "session_create", "error", err)
+				return result, nil
+			}
+			if result, ok := engineErrorResult(err); ok {
+				slog.Debug("browser engine refused session creation", "tool", "session_create", "error", err)
 				return result, nil
 			}
 			if result, ok := sessionCreateTimeoutResult(err); ok {
@@ -522,7 +526,8 @@ func viewportDimension(v any) (int, bool) {
 // that closes it. It counts toward maxTotal like any session. The close runs
 // without ctx's deadline, which may have passed by then. When the session
 // cannot be created it returns the error result instead: the session-limit
-// error, [-32003] when ctx ended first, or [-32603].
+// error, [-32003] when ctx ended first or the engine is not responding, or
+// [-32603].
 func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManager, tool string, browserType browser.BrowserType) (*session.BrowserSession, func(), *mcp.CallToolResult) {
 	slog.Debug("creating temporary session", "tool", tool, "browserType", browserType)
 	sess, err := mgr.CreateSession(ctx, session.SessionOptions{
@@ -533,6 +538,10 @@ func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManag
 	if err != nil {
 		if result, ok := sessionLimitResult(err); ok {
 			slog.Warn("session limit reached", "tool", tool, "error", err)
+			return nil, nil, result
+		}
+		if result, ok := engineErrorResult(err); ok {
+			slog.Debug("browser engine refused temporary session creation", "tool", tool, "error", err)
 			return nil, nil, result
 		}
 		if result, ok := sessionCreateTimeoutResult(err); ok {

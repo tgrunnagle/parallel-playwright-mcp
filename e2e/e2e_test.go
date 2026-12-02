@@ -1160,3 +1160,60 @@ func TestCORSOriginAllowlist(t *testing.T) {
 		}
 	})
 }
+
+// TestHealthEndpoint verifies that /health on the running server answers 200
+// with an engines object that reports the engine a session launched.
+func TestHealthEndpoint(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	sessionID, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
+	defer client.CloseSession(ctx, sessionID)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.HealthURL(), nil)
+	if err != nil {
+		t.Fatalf("failed to build request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /health failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET /health status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	var health struct {
+		Status  string            `json:"status"`
+		Engines map[string]string `json:"engines"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		t.Fatalf("failed to decode /health: %v", err)
+	}
+	if health.Status != "ok" {
+		t.Errorf("status = %q, want %q", health.Status, "ok")
+	}
+	if health.Engines == nil {
+		t.Fatal("response has no engines object")
+	}
+	if got := health.Engines["chromium"]; got != "ok" {
+		t.Errorf("engines.chromium = %q, want %q (engines: %v)", got, "ok", health.Engines)
+	}
+}

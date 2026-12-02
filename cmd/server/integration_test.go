@@ -93,7 +93,7 @@ func startTestServer(t *testing.T) (string, func()) {
 
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health", healthHandler(serverVersion))
+	mux.HandleFunc("/health", healthHandler(serverVersion, nil))
 	mux.Handle("/mcp", mcpHandler)
 
 	_, cancel := context.WithCancel(context.Background())
@@ -342,7 +342,7 @@ func startTestServerWithShutdown(t *testing.T) (addr string, triggerShutdown fun
 	requestTracker := shutdown.NewRequestTracker()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health", healthHandler(serverVersion))
+	mux.HandleFunc("/health", healthHandler(serverVersion, nil))
 	mux.Handle("/mcp", mcpHandler)
 
 	// Wrap with middleware
@@ -454,7 +454,7 @@ func TestGracefulShutdown_InFlightRequestCompletes(t *testing.T) {
 		w.Write([]byte("completed"))
 		close(requestCompleted)
 	})
-	mux.HandleFunc("/health", healthHandler(serverVersion))
+	mux.HandleFunc("/health", healthHandler(serverVersion, nil))
 
 	handler := requestTracker.Middleware(mux)
 

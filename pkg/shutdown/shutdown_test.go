@@ -72,6 +72,12 @@ func (m *mockBrowserPool) Stats() browser.PoolStats {
 	}
 }
 
+func (m *mockBrowserPool) SetContextsLostHandler(browser.ContextsLostHandler) {}
+
+func (m *mockBrowserPool) CheckContext(playwright.BrowserContext) error { return nil }
+
+func (m *mockBrowserPool) Engines() map[browser.BrowserType]browser.EngineStatus { return nil }
+
 func (m *mockBrowserPool) wasStopCalled() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -278,6 +284,12 @@ func (m *orderedMockPool) CloseContext(_ context.Context, _ playwright.BrowserCo
 func (m *orderedMockPool) Stats() browser.PoolStats {
 	return browser.PoolStats{Browsers: make(map[browser.BrowserType]browser.BrowserStats)}
 }
+
+func (m *orderedMockPool) SetContextsLostHandler(browser.ContextsLostHandler) {}
+
+func (m *orderedMockPool) CheckContext(playwright.BrowserContext) error { return nil }
+
+func (m *orderedMockPool) Engines() map[browser.BrowserType]browser.EngineStatus { return nil }
 
 // orderedMockSessionManager tracks the order of CloseAll calls
 type orderedMockSessionManager struct {

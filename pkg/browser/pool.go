@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/mxschmitt/playwright-go"
 )
@@ -23,7 +25,58 @@ var (
 	ErrInvalidBrowserType = errors.New("invalid browser type")
 	// ErrNilBrowserContext indicates a nil browser context was provided.
 	ErrNilBrowserContext = errors.New("browser context is nil")
+	// ErrEngineLost indicates the browser engine disconnected, for example
+	// because its process crashed, while a context was being created on it or
+	// after. The next NewContext for its type launches a new engine.
+	ErrEngineLost = errors.New("the browser engine was lost")
+	// ErrEngineUnresponsive matches an *EngineUnresponsiveError.
+	ErrEngineUnresponsive = errors.New("browser engine is not responding")
 )
+
+// EngineUnresponsiveError reports that NewContext refused a context because
+// the engine of its browser type failed a probe and has not answered since.
+// errors.Is matches it to ErrEngineUnresponsive.
+type EngineUnresponsiveError struct {
+	// BrowserType is the unresponsive engine's browser type.
+	BrowserType BrowserType
+}
+
+// Error implements error.
+func (e *EngineUnresponsiveError) Error() string {
+	return fmt.Sprintf("the %s engine is not responding", e.BrowserType)
+}
+
+// Is reports whether target is ErrEngineUnresponsive.
+func (e *EngineUnresponsiveError) Is(target error) bool {
+	return target == ErrEngineUnresponsive
+}
+
+// EngineStatus is the health of one launched engine, as /health reports it.
+type EngineStatus string
+
+const (
+	// EngineOK is an engine that has not failed a probe since it last answered.
+	EngineOK EngineStatus = "ok"
+	// EngineUnresponsive is a connected engine that failed a probe.
+	EngineUnresponsive EngineStatus = "unresponsive"
+)
+
+// Probe timing. A probe creates and closes an empty context on an engine
+// after a context creation on it was abandoned at its deadline.
+const (
+	// probeTimeout is how long a probe waits for the engine's new context.
+	probeTimeout = 5 * time.Second
+	// reprobeInterval is the least time between two probes of an
+	// unresponsive engine, which NewContext starts as it refuses contexts.
+	reprobeInterval = 30 * time.Second
+)
+
+// ContextsLostHandler is told of the contexts a lost engine took with it, by
+// the engine's browser type, and returns those it dropped a session for. The
+// pool has already stopped tracking the contexts and does not close them. It
+// is called without the pool lock held. A lost context it does not return
+// stays reported by CheckContext until checked or closed.
+type ContextsLostHandler func(browserType BrowserType, lost []playwright.BrowserContext) (dropped []playwright.BrowserContext)
 
 // BrowserType represents supported browser engines.
 type BrowserType string
@@ -189,6 +242,21 @@ type BrowserPool interface {
 
 	// Stats returns current pool statistics per browser type.
 	Stats() PoolStats
+
+	// SetContextsLostHandler registers the handler told of the contexts an
+	// engine takes with it when its browser disconnects. A later call
+	// replaces it.
+	SetContextsLostHandler(handler ContextsLostHandler)
+
+	// CheckContext returns ErrEngineLost, once, for a context NewContext
+	// returned whose engine was lost and that the lost handler did not
+	// drop, and nil otherwise. It never waits on a browser launch.
+	CheckContext(browserContext playwright.BrowserContext) error
+
+	// Engines reports the status of each launched engine. It is empty
+	// before the first context is created. It never waits on a browser
+	// launch.
+	Engines() map[BrowserType]EngineStatus
 }
 
 // browserPool is the concrete implementation of BrowserPool.
@@ -200,9 +268,34 @@ type browserPool struct {
 	contextTypes  map[playwright.BrowserContext]BrowserType
 	launchOptions map[BrowserType]*BrowserLaunchOptions
 	// userAgents holds the default user agent built for each launched browser.
-	userAgents      map[BrowserType]string
+	userAgents map[BrowserType]string
+	// health holds each launched engine's probe state. An engine with no
+	// entry has never been probed and counts as ok.
+	health          map[BrowserType]*engineHealth
 	defaultHeadless bool
 	running         bool
+	// lostHandler is told of the contexts a lost engine took with it.
+	lostHandler ContextsLostHandler
+
+	// lostMu guards lost, the contexts of lost engines that the lost handler
+	// did not drop: creations still in flight in the session manager, which
+	// CheckContext reports. It is never held across a Playwright call, so
+	// CheckContext does not wait on a launch, which holds mu.
+	lostMu sync.Mutex
+	lost   map[playwright.BrowserContext]struct{}
+	// engines is the snapshot Engines returns, published under mu whenever
+	// an engine is launched, lost, marked, or cleared, so Engines does not
+	// wait on a launch either.
+	engines atomic.Pointer[map[BrowserType]EngineStatus]
+
+	// now, probeTimeout, and reprobeInterval are time.Now and the probe
+	// timing constants; tests shorten them.
+	now             func() time.Time
+	probeTimeout    time.Duration
+	reprobeInterval time.Duration
+	// background counts the goroutines the pool starts for disconnect events
+	// and probes, so tests can wait for them.
+	background sync.WaitGroup
 }
 
 // NewBrowserPool creates a new browser pool instance with default options.
@@ -229,7 +322,12 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		contextTypes:    make(map[playwright.BrowserContext]BrowserType),
 		launchOptions:   launchOpts,
 		userAgents:      make(map[BrowserType]string),
+		health:          make(map[BrowserType]*engineHealth),
+		lost:            make(map[playwright.BrowserContext]struct{}),
 		defaultHeadless: opts.DefaultHeadless,
+		now:             time.Now,
+		probeTimeout:    probeTimeout,
+		reprobeInterval: reprobeInterval,
 	}
 }
 
@@ -312,6 +410,11 @@ func (p *browserPool) Stop(ctx context.Context) error {
 	}
 	p.browsers = make(map[BrowserType]playwright.Browser)
 	p.userAgents = make(map[BrowserType]string)
+	p.health = make(map[BrowserType]*engineHealth)
+	p.publishEnginesLocked()
+	p.lostMu.Lock()
+	p.lost = make(map[playwright.BrowserContext]struct{})
+	p.lostMu.Unlock()
 
 	// Stop Playwright runtime
 	if p.playwright != nil {
@@ -372,6 +475,13 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	}
 	slog.Warn("abandoned browser context creation: the call's deadline passed before the browser answered; it finishes in the background",
 		"browserType", browserType, "error", ctx.Err())
+	// Check whether the engine answers at all. The pool lock may be what the
+	// creation waited on, so take it in the background.
+	p.background.Add(1)
+	go func() {
+		defer p.background.Done()
+		p.probeAfterAbandon(browserType)
+	}()
 	return nil, ctx.Err()
 }
 
@@ -419,8 +529,8 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 	// Create the browser context without holding the pool lock
 	browserContext, err := browser.NewContext(contextOpts)
 	if err != nil {
-		if p.stoppedSince(browserType, browser) {
-			return nil, ErrPoolNotRunning
+		if lostErr := p.lostSince(browserType, browser); lostErr != nil {
+			return nil, lostErr
 		}
 		slog.Error("failed to create browser context", "browserType", browserType, "error", err)
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
@@ -435,10 +545,10 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 			if closeErr := browserContext.Close(); closeErr != nil {
 				slog.Error("failed to close browser context after storage state error", "browserType", browserType, "error", closeErr)
 			}
-			// Stop closing the browser mid-load fails SetStorageState too;
-			// report that as the pool stopping, not as a bad profile.
-			if p.stoppedSince(browserType, browser) {
-				return nil, ErrPoolNotRunning
+			// Stop closing the browser mid-load, or the engine crashing,
+			// fails SetStorageState too; report that, not a bad profile.
+			if lostErr := p.lostSince(browserType, browser); lostErr != nil {
+				return nil, lostErr
 			}
 			slog.Error("failed to load storage state", "browserType", browserType, "error", err)
 			return nil, fmt.Errorf("failed to load storage state: %w", err)
@@ -446,6 +556,13 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 	}
 
 	p.mu.Lock()
+	if p.running && p.browsers[browserType] != browser {
+		// The engine was lost while the context was being created. The
+		// context went with it, so it is not closed.
+		p.mu.Unlock()
+		slog.Warn("browser engine lost while creating browser context", "browserType", browserType)
+		return nil, ErrEngineLost
+	}
 	if !p.runningWith(browserType, browser) {
 		// Stop ran while the context was being created. Stop did not see this
 		// context, so close it here.
@@ -478,6 +595,7 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 	}
 	p.stats[browserType].TotalCreated++
 	p.stats[browserType].ActiveContexts++
+	p.markRespondingLocked(browserType)
 
 	slog.Debug("browser context created", "browserType", browserType, "activeContexts", p.stats[browserType].ActiveContexts)
 	return browserContext, nil
@@ -490,17 +608,25 @@ func (p *browserPool) runningWith(browserType BrowserType, browser playwright.Br
 	return p.running && p.browsers[browserType] == browser
 }
 
-// stoppedSince reports, under the pool lock, whether Stop has run since
-// browser was obtained for browserType. NewContext uses it to tell a failure
-// caused by Stop closing the browser from any other failure.
-func (p *browserPool) stoppedSince(browserType BrowserType, browser playwright.Browser) bool {
+// lostSince reports, under the pool lock, whether browser stopped serving
+// browserType since it was obtained: ErrPoolNotRunning when Stop has run,
+// ErrEngineLost when the engine was lost, and nil otherwise. NewContext uses
+// it to tell a failure caused by Stop closing the browser, or by the browser
+// disconnecting, from any other failure. A disconnect is reported to the pool
+// in the background, so a browser that is no longer connected counts as lost
+// before the pool has removed it.
+func (p *browserPool) lostSince(browserType BrowserType, browser playwright.Browser) error {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.runningWith(browserType, browser) {
-		return false
+	if !p.running {
+		slog.Warn("pool stopped while creating browser context", "browserType", browserType)
+		return ErrPoolNotRunning
 	}
-	slog.Warn("pool stopped while creating browser context", "browserType", browserType)
-	return true
+	if p.browsers[browserType] != browser || !browser.IsConnected() {
+		slog.Warn("browser engine lost while creating browser context", "browserType", browserType)
+		return ErrEngineLost
+	}
+	return nil
 }
 
 // prepareContext checks the pool is running, launches the browser if needed,
@@ -532,6 +658,7 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 			return nil, contextOpts, fmt.Errorf("failed to launch %s: %w", browserType, err)
 		}
 		p.browsers[browserType] = browser
+		p.watchDisconnect(browserType, browser)
 
 		version := browser.Version()
 		ua, ok := buildUserAgent(browserType, version)
@@ -545,7 +672,17 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 			p.stats[browserType] = &BrowserStats{}
 		}
 		p.stats[browserType].Running = true
+		p.publishEnginesLocked()
 		slog.Info("browser engine launched", "browserType", browserType)
+	}
+
+	// Refuse at once while the engine is unresponsive rather than let the
+	// caller wait out its deadline, probing again now and then.
+	if h := p.health[browserType]; h != nil && h.unresponsive {
+		if p.now().Sub(h.lastProbe) >= p.reprobeInterval {
+			p.startProbeLocked(browserType)
+		}
+		return nil, contextOpts, &EngineUnresponsiveError{BrowserType: browserType}
 	}
 
 	// Build context options
@@ -597,8 +734,10 @@ func (p *browserPool) CloseContext(ctx context.Context, browserContext playwrigh
 		slog.Error("cannot close nil browser context")
 		return ErrNilBrowserContext
 	}
-
-	// Get browser type before closing (while we can still identify it)
+	// Stop tracking the context before closing it, under the lock, so a
+	// disconnect handled from here on cannot record it as lost; then forget
+	// it in case one already did. A context that fails to close is untracked
+	// all the same: nothing would close it later.
 	p.mu.Lock()
 	if !p.running {
 		p.mu.Unlock()
@@ -606,24 +745,21 @@ func (p *browserPool) CloseContext(ctx context.Context, browserContext playwrigh
 		return ErrPoolNotRunning
 	}
 	browserType, tracked := p.contextTypes[browserContext]
-	p.mu.Unlock()
-
-	// Close the context
-	if err := browserContext.Close(); err != nil {
-		slog.Error("failed to close browser context", "browserType", browserType, "error", err)
-		return fmt.Errorf("failed to close browser context: %w", err)
-	}
-
-	// Update statistics if this context was tracked
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if tracked {
 		delete(p.contextTypes, browserContext)
 		if stats, ok := p.stats[browserType]; ok {
 			stats.ActiveContexts--
 			stats.TotalClosed++
 		}
+	}
+	p.mu.Unlock()
+	p.forgetLost(browserContext)
+
+	if err := browserContext.Close(); err != nil {
+		slog.Error("failed to close browser context", "browserType", browserType, "error", err)
+		return fmt.Errorf("failed to close browser context: %w", err)
+	}
+	if tracked {
 		slog.Debug("browser context closed", "browserType", browserType)
 	}
 

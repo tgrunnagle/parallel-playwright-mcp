@@ -25,12 +25,19 @@ import (
 
 // HealthResponse represents the health check response structure.
 type HealthResponse struct {
+	// Status is "ok", or "unhealthy" while any engine is unresponsive.
 	Status  string `json:"status"`
 	Version string `json:"version"`
+	// Engines holds one entry per launched browser engine, "ok" or
+	// "unresponsive". It is empty before the first session.
+	Engines map[browser.BrowserType]browser.EngineStatus `json:"engines"`
 }
 
 // healthHandler returns an HTTP handler function for the /health endpoint.
-func healthHandler(version string) http.HandlerFunc {
+// engines reports the launched browser engines; nil reports none. While any
+// engine is unresponsive the endpoint answers 503 with status "unhealthy", so
+// a container health check sees the server as unhealthy.
+func healthHandler(version string, engines enginesFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -40,10 +47,23 @@ func healthHandler(version string) http.HandlerFunc {
 		response := HealthResponse{
 			Status:  "ok",
 			Version: version,
+			Engines: map[browser.BrowserType]browser.EngineStatus{},
+		}
+		if engines != nil {
+			for browserType, status := range engines() {
+				response.Engines[browserType] = status
+			}
+		}
+		code := http.StatusOK
+		for _, status := range response.Engines {
+			if status == browser.EngineUnresponsive {
+				response.Status = "unhealthy"
+				code = http.StatusServiceUnavailable
+			}
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(code)
 		json.NewEncoder(w).Encode(response)
 	}
 }
@@ -85,13 +105,33 @@ func main() {
 	// trigger graceful shutdown. On Unix-like systems, both SIGTERM and SIGINT work.
 	setupSignalHandler(cancel)
 
-	if err := run(ctx, &emergencyCleanup); err != nil && !errors.Is(err, context.Canceled) {
+	err := run(ctx, &emergencyCleanup)
+	if err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("server error", "error", err)
-		exitCode = 1
 	}
+	exitCode = exitStatus(err)
 }
 
-func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) error {
+// exitStatus is the status the process exits with after run returns err: 0
+// when run ended cleanly or by cancellation, the code an exitStatusError
+// carries, and 1 for any other error.
+func exitStatus(err error) int {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return 0
+	}
+	var exitErr *exitStatusError
+	if errors.As(err, &exitErr) {
+		return exitErr.code
+	}
+	return 1
+}
+
+func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) error {
+	// The unresponsive-engine watch ends the server through this context's
+	// cause; a signal ends it through parent.
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+
 	// Load configuration from file and environment
 	cfg, err := config.Load("")
 	if err != nil {
@@ -194,7 +234,7 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 	// Create request tracker for connection draining
 	requestTracker := shutdown.NewRequestTracker()
 
-	handler := newHTTPHandler(ctx, cfg, newMCPServer(cfg, sessionMgr), requestTracker)
+	handler := newHTTPHandler(ctx, cfg, newMCPServer(cfg, sessionMgr), requestTracker, pool.Engines)
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 
@@ -222,6 +262,14 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 	// Set up emergency cleanup now that we have the coordinator
 	*emergencyCleanup = shutdown.NewEmergencyCleanup(shutdownCoord, pool)
 
+	// With browser.exitWhenUnresponsive, exit once an engine has been
+	// unresponsive for unresponsiveLimit, so a supervisor restarts the server
+	// and with it the engine.
+	unresponsive := newUnresponsiveExit(cfg.Browser.ExitWhenUnresponsive, pool.Engines, func(code int) {
+		cancel(&exitStatusError{code: code, reason: "a browser engine stayed unresponsive"})
+	})
+	go unresponsive.run(ctx, unresponsiveCheckInterval)
+
 	// Start HTTP server in goroutine
 	errChan := make(chan error, 1)
 	go func() {
@@ -235,6 +283,15 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 	// Wait for shutdown signal or error
 	select {
 	case <-ctx.Done():
+		var exitErr *exitStatusError
+		if errors.As(context.Cause(ctx), &exitErr) {
+			// A hung engine may never answer the pool's close, so bound
+			// the wait and exit regardless.
+			if err := shutdownWithin(shutdownCoord, shutdown.DefaultConfig().TotalTimeout); err != nil {
+				slog.Error("shutdown after an unresponsive engine did not complete cleanly", "error", err)
+			}
+			return exitErr
+		}
 		// Note: The actual signal type is logged by setupSignalHandler.
 		// Use context.Background() instead of the cancelled ctx to allow the shutdown
 		// sequence to complete without immediate cancellation. The coordinator has its
@@ -276,11 +333,11 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) 
 }
 
 // newHTTPHandler builds the server's HTTP handler: mcpServer at /mcp and the
-// health endpoint at /health, behind CORS, panic recovery, and request
-// tracking. With auth enabled, /mcp also requires a bearer token and the
-// protected resource metadata is served; the verifier's background key
-// refreshes stop when ctx is done.
-func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.MCPServer, requestTracker *shutdown.RequestTracker) http.Handler {
+// health endpoint at /health, which reports engines, behind CORS, panic
+// recovery, and request tracking. With auth enabled, /mcp also requires a
+// bearer token and the protected resource metadata is served; the verifier's
+// background key refreshes stop when ctx is done.
+func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.MCPServer, requestTracker *shutdown.RequestTracker, engines enginesFunc) http.Handler {
 	// Create the MCP transport. mcp-go decides each request's protocol era:
 	// a legacy client initializes and carries Mcp-Session-Id; a 2026-07-28
 	// client sends neither, and GET and DELETE answer it with 405. Both eras
@@ -291,7 +348,7 @@ func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.M
 
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health", healthHandler(serverVersion))
+	mux.HandleFunc("/health", healthHandler(serverVersion, engines))
 
 	if cfg.Auth.Enabled {
 		metadataPath, metadataURL := protectedResourceMetadataLocation(cfg.Auth.Resource)

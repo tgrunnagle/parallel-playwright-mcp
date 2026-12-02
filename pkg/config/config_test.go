@@ -48,6 +48,9 @@ func TestLoadWithDefaults(t *testing.T) {
 	if cfg.Browser.SlowMo != DefaultSlowMo {
 		t.Errorf("Browser.SlowMo = %d, want %d", cfg.Browser.SlowMo, DefaultSlowMo)
 	}
+	if cfg.Browser.ExitWhenUnresponsive {
+		t.Error("Browser.ExitWhenUnresponsive = true, want false by default")
+	}
 
 	// Session defaults
 	if cfg.Session.MaxTotal != DefaultMaxTotal {
@@ -310,6 +313,12 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			envVars:  map[string]string{"MCP_BROWSER_HEADLESS": "1"},
 			checkFn:  func(c *Config) bool { return c.Browser.Headless == true },
 			wantDesc: "Browser.Headless = true (from 1)",
+		},
+		{
+			name:     "MCP_EXIT_WHEN_UNRESPONSIVE=true",
+			envVars:  map[string]string{"MCP_EXIT_WHEN_UNRESPONSIVE": "true"},
+			checkFn:  func(c *Config) bool { return c.Browser.ExitWhenUnresponsive },
+			wantDesc: "Browser.ExitWhenUnresponsive = true",
 		},
 		{
 			name:     "MCP_LOG_LEVEL override",

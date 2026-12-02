@@ -2,10 +2,12 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -62,5 +64,51 @@ func TestPerPrincipalLimitResult(t *testing.T) {
 				t.Error("navigate_and_extract_text's session is not marked Temporary")
 			}
 		})
+	}
+}
+
+// TestEngineErrorThroughHandlers checks that session_create and a
+// temporary-session tool map a creation the engine refused through
+// engineErrorResult: [-32003] naming the engine when it is not responding,
+// and [-32603] when it was lost.
+func TestEngineErrorThroughHandlers(t *testing.T) {
+	handlers := map[string]func(*mockSessionManager) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){
+		"session_create": func(m *mockSessionManager) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return SessionCreateHandler(m, DefaultTimeoutConfig(), nil, true)
+		},
+		"navigate_and_extract_text": func(m *mockSessionManager) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		},
+	}
+	errs := []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"unresponsive", fmt.Errorf("failed to create browser context: %w", &browser.EngineUnresponsiveError{BrowserType: browser.BrowserChromium}),
+			[]string{"[-32003]", "the chromium engine is not responding"}},
+		{"lost", fmt.Errorf("failed to create browser context: %w", browser.ErrEngineLost),
+			[]string{"[-32603]", "the browser engine was lost"}},
+	}
+	for name, handler := range handlers {
+		for _, e := range errs {
+			t.Run(name+"/"+e.name, func(t *testing.T) {
+				mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+					return nil, e.err
+				}}
+				result, err := handler(mgr)(context.Background(), mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Name: name, Arguments: map[string]any{"url": "https://example.com"}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				text := extractTextContent(result.Content)
+				for _, want := range e.want {
+					if !result.IsError || !strings.HasPrefix(text, e.want[0]) || !strings.Contains(text, want) {
+						t.Errorf("result = %q, want an error starting %s and containing %q", text, e.want[0], want)
+					}
+				}
+			})
+		}
 	}
 }
