@@ -64,6 +64,8 @@ go build -o bin/playwright-mcp-server ./cmd/server
 
 `session_create` also takes `userAgent`, `extraHeaders`, `locale`, and `timezoneId`. Some research sites need them: SEC EDGAR, for one, refuses requests whose User-Agent does not name the requester with contact details (`"userAgent": "ResearchBot admin@example.com"`). `extraHeaders` go to every origin a page loads from, third-party hosts included, so never put credentials in them. `blockResources` (any of `image`, `media`, `font`, `stylesheet`) aborts those requests to load ad-heavy pages faster; blocked requests show in `get_network_logs` with `blocked: true` and are not reported as failed.
 
+`viewport` sets the page size as `{"width": 390, "height": 844}`: each dimension is a whole number of pixels from 100 to 4096 inclusive, and without it a session is 1280x720. A size outside that range, a non-number, or only one dimension returns a `[-32602]` error naming `viewport` and the range. Headless mode is the server's `browser.headless` setting (`MCP_BROWSER_HEADLESS`) for every session, so leave `headless` out: a value that differs from the setting returns `[-32602]`.
+
 #### Session lifecycle
 
 A session's ID (`sess-` and a random UUID) is its handle: every tool that takes `sessionId` acts on the session it names. No MCP session owns a browser session, so the handle works across requests, connections, and protocol versions.
@@ -74,7 +76,7 @@ A session's ID (`sess-` and a random UUID) is its handle: every tool that takes 
 
 A browser session lives until one of these closes it:
 
-- **`session_close`** — the agent closes it explicitly.
+- **`session_close`** — the agent closes it explicitly. The session is gone as soon as the call returns; if the browser takes longer than 10 seconds to clean up, the result says `browser cleanup is still finishing in the background` rather than reporting an error.
 - **Idle timeout** — a session with no tool call for `session.idleTimeout` (default `15m`) is closed by a background sweep, which runs every `min(idleTimeout/2, 1m)`. A later call with its ID returns a `[-32001]` session-not-found error.
 - **Server shutdown** — all sessions are closed after in-flight requests drain.
 
@@ -197,7 +199,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 | `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session); a page answering HTTP 400 or above returns a `[-32004]` error naming the status and final URL |
 | `fetch` | Download a URL with an HTTP GET and return its text: PDFs as extracted text with a `--- page <n> of <total> ---` line before each page (stopping at 20 MB of text with a truncation notice), JSON re-indented (as served when not valid or too deeply nested), and XML, CSV, HTML, and other text as served. With `sessionId` the request carries the session's cookies, user agent, and extra headers (response cookies are not saved to the session); without it a temporary session is used. Only `http` and `https` URLs on ports Chromium allows are fetched, following up to 10 redirects; a status of 400 or above, a body over 20 MB, or an unsupported type returns `[-32004]` |
 
-Tools can be restricted at startup with the `enabled_tools` config option or `MCP_ENABLED_TOOLS` environment variable. Every tool takes an optional `timeout` in milliseconds and sets the MCP annotation hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`); the tools that can submit forms or run scripts are marked destructive.
+Tools can be restricted at startup with the `enabled_tools` config option or `MCP_ENABLED_TOOLS` environment variable. Every tool takes an optional `timeout` in milliseconds, from 1 to 600000; zero, a negative value, or anything larger returns `[-32602]` naming `timeout`. A `waitUntil` other than `load`, `domcontentloaded`, or `networkidle` returns `[-32602]` too. Every tool sets the MCP annotation hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`); the tools that can submit forms or run scripts are marked destructive.
 
 #### Response budget and pagination
 
@@ -207,7 +209,7 @@ Content tools return at most `tools.maxResponseChars` characters (default 40000)
 - **Source block.** `extract_text`, `navigate_and_extract_text`, and `fetch` end every successful result with a source block, a last content block holding one JSON object: `url` (final page URL), `title` (omitted when it cannot be read; never set by `fetch`), `httpStatus` (`navigate_and_extract_text` and `fetch` only, omitted for `data:` URLs), `contentType` (`fetch` only: the response's media type), `fetchedAt` (RFC 3339 UTC), `totalChars` (length of the full text before slicing), and `contentHash` (`sha256:` plus 16 hex characters). A `contentHash` that changes between paging calls means the page changed. `suspectedBlock` holds a short reason, such as `title "Just a moment..."`, when the page looks like a bot challenge or block page.
 - **List tools** (`query_selector` with `all: true`, `get_links`, `get_console_logs`, `get_network_logs`) take `limit` (default 50) and `offset`, both in items. The first block is the bare JSON array; a second block holds `{"total", "offset", "returned", "hasMore"}`. Continue with `offset + returned` while `hasMore` is true: fewer than `limit` items come back when the budget is reached. The log tools select the newest entries first (`offset` k skips the k newest) and return them oldest first.
 
-`maxChars` above the budget is clamped to it. A non-positive `maxChars` or `limit`, or a negative `offset`, returns a `[-32602]` error naming the parameter.
+`maxChars` above the budget, however large, is clamped to it. A non-positive `maxChars` or `limit`, or a negative `offset`, returns a `[-32602]` error naming the parameter.
 
 ## Task Targets
 
@@ -239,11 +241,12 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
+| `MCP_TIMEOUT_SCRIPT` | Script timeout (ms) | `30000` |
 | `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` is served only with auth on, and skipped with a warning otherwise; see [Session lifecycle](#session-lifecycle)) | all tools |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; positive integer) | `40000` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); see [Profiles](#profiles) | empty (profiles disabled) |
 
-The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins).
+Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.script`, or its `MCP_TIMEOUT_*` variable) must be from 1 to 600000 ms, or the server refuses to start. The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins).
 
 See [config.yaml](config.yaml) for the full configuration reference.
 

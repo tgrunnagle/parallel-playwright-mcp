@@ -48,11 +48,16 @@ var AllToolNames = []string{
 // Registry returns every MCP tool the server offers, each paired with its
 // handler. The server registers tools from this list, so it is the one place a
 // new tool is added. session_list is in it, but the server serves it only with
-// auth enabled. profiles locates saved sign-ins; nil disables them.
-func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig) []server.ServerTool {
-	return []server.ServerTool{
+// auth enabled. profiles locates saved sign-ins; nil disables them. headless
+// is the server's browser.headless setting, which session_create's headless
+// argument must match.
+//
+// Every handler is wrapped so a timeout argument outside 1 to MaxTimeoutMs
+// is rejected before the handler runs.
+func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool) []server.ServerTool {
+	tools := []server.ServerTool{
 		// Session management
-		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles)},
+		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles, headless)},
 		{Tool: SessionCloseTool(), Handler: SessionCloseHandler(mgr, timeoutConfig)},
 		{Tool: SessionSaveProfileTool(), Handler: SessionSaveProfileHandler(mgr, timeoutConfig, profiles)},
 		{Tool: SessionListTool(), Handler: SessionListHandler(mgr, timeoutConfig)},
@@ -86,4 +91,8 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: WaitForTool(), Handler: WaitForHandler(mgr, timeoutConfig)},
 		{Tool: ScrollTool(), Handler: ScrollHandler(mgr, timeoutConfig)},
 	}
+	for i := range tools {
+		tools[i].Handler = withTimeoutCheck(tools[i].Handler)
+	}
+	return tools
 }

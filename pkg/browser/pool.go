@@ -319,6 +319,12 @@ func (p *browserPool) Stop(ctx context.Context) error {
 // context creation does not block the pool. Launch stays serialized under the
 // lock. If Stop runs while the context is being created, the new context is
 // closed and ErrPoolNotRunning is returned.
+//
+// Playwright's calls take no context, so the creation runs in its own
+// goroutine and NewContext returns ctx's error as soon as ctx ends, whichever
+// step is waiting: the pool lock, browser.NewContext, or SetStorageState. The
+// abandoned creation finishes in the background, and a context it produces
+// after the caller gave up is closed there and never tracked.
 func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, opts ContextOptions) (playwright.BrowserContext, error) {
 	slog.Debug("creating new browser context", "browserType", browserType)
 
@@ -328,6 +334,69 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	default:
 	}
 
+	type result struct {
+		browserContext playwright.BrowserContext
+		err            error
+	}
+	a := &creation{}
+	done := make(chan result, 1)
+	go func() {
+		c, err := p.createContext(browserType, opts, a)
+		done <- result{c, err}
+	}()
+
+	select {
+	case r := <-done:
+		return r.browserContext, r.err
+	case <-ctx.Done():
+	}
+
+	if !a.abandon() {
+		// The context was tracked just as ctx ended: the caller owns it.
+		r := <-done
+		return r.browserContext, r.err
+	}
+	slog.Warn("abandoned browser context creation: the call's deadline passed before the browser answered; it finishes in the background",
+		"browserType", browserType, "error", ctx.Err())
+	return nil, ctx.Err()
+}
+
+// creation coordinates one NewContext call with the goroutine doing its work,
+// so a context is either handed to the caller or closed, never both or neither.
+type creation struct {
+	mu        sync.Mutex
+	abandoned bool
+	tracked   bool
+}
+
+// abandon marks the creation abandoned by its caller. It returns false when the
+// context was already tracked, in which case the caller takes it after all.
+func (c *creation) abandon() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tracked {
+		return false
+	}
+	c.abandoned = true
+	return true
+}
+
+// track marks the creation's context as tracked, unless the caller has
+// abandoned it, and reports whether it did.
+func (c *creation) track() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.abandoned {
+		return false
+	}
+	c.tracked = true
+	return true
+}
+
+// createContext does NewContext's work, waiting on each step: the pool lock and
+// any launch, browser.NewContext, and SetStorageState. It tracks the context
+// only if a has not been abandoned, and closes it otherwise.
+func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions, a *creation) (playwright.BrowserContext, error) {
 	browser, contextOpts, err := p.prepareContext(browserType, opts)
 	if err != nil {
 		return nil, err
@@ -372,6 +441,17 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 			slog.Error("failed to close browser context created during stop", "browserType", browserType, "error", err)
 		}
 		return nil, ErrPoolNotRunning
+	}
+	if !a.track() {
+		// The caller gave up before the context arrived. Nobody holds it, so
+		// close it rather than track it.
+		p.mu.Unlock()
+		slog.Debug("closing browser context that arrived after its caller gave up", "browserType", browserType)
+		if err := browserContext.Close(); err != nil {
+			slog.Error("failed to close abandoned browser context", "browserType", browserType, "error", err)
+		}
+		// NewContext has stopped reading the result, so this error goes unread.
+		return nil, errors.New("browser context creation abandoned by its caller")
 	}
 	defer p.mu.Unlock()
 

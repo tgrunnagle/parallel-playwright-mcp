@@ -56,7 +56,7 @@ func startContentTestServer(t *testing.T) *httptest.Server {
 func openSessionAt(t *testing.T, mgr session.BrowserSessionManager, url string) string {
 	t.Helper()
 	ctx := context.Background()
-	createResult := callIntegrationTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil), "session_create", map[string]any{})
+	createResult := callIntegrationTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true), "session_create", map[string]any{})
 	if createResult.IsError {
 		skipIfPlaywrightNotInstalled(t, extractErrorFromResult(createResult))
 		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))

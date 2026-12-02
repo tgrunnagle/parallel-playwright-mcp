@@ -68,6 +68,13 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		slog.Debug("navigating", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)
 
+		// Build Playwright options from optional parameters. A bad waitUntil
+		// is rejected before the session is looked up.
+		opts, err := buildGotoOptions(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
+
 		// Retrieve browser session
 		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
@@ -84,8 +91,6 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		rec := startAction(ctx, sess, page, "navigate", "", args, timeoutConfig, responseConfig)
 
-		// Build Playwright options from optional parameters
-		opts := buildGotoOptions(args)
 		if opts.Timeout == nil {
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 		}
@@ -148,6 +153,13 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return requiredParamResult("sessionId"), nil
 		}
 
+		// Build Playwright options from optional parameters. A bad waitUntil
+		// is rejected before the session is looked up.
+		opts, err := buildGoBackOptions(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
+
 		// Retrieve browser session
 		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
@@ -164,8 +176,6 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "go_back", "", args, timeoutConfig, responseConfig)
 
-		// Build Playwright options from optional parameters
-		opts := buildGoBackOptions(args)
 		if opts.Timeout == nil {
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 		}
@@ -234,6 +244,13 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 			return requiredParamResult("sessionId"), nil
 		}
 
+		// Build Playwright options from optional parameters. A bad waitUntil
+		// is rejected before the session is looked up.
+		opts, err := buildGoForwardOptions(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
+
 		// Retrieve browser session
 		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
@@ -250,8 +267,6 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 
 		rec := startAction(ctx, sess, page, "go_forward", "", args, timeoutConfig, responseConfig)
 
-		// Build Playwright options from optional parameters
-		opts := buildGoForwardOptions(args)
 		if opts.Timeout == nil {
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 		}
@@ -320,6 +335,13 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return requiredParamResult("sessionId"), nil
 		}
 
+		// Build Playwright options from optional parameters. A bad waitUntil
+		// is rejected before the session is looked up.
+		opts, err := buildReloadOptions(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
+
 		// Retrieve browser session
 		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
@@ -336,8 +358,6 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "reload", "", args, timeoutConfig, responseConfig)
 
-		// Build Playwright reload options from optional parameters
-		opts := buildReloadOptions(args)
 		if opts.Timeout == nil {
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 		}
@@ -360,78 +380,108 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 }
 
 // buildGotoOptions constructs Playwright PageGotoOptions from tool arguments.
-func buildGotoOptions(args map[string]any) playwright.PageGotoOptions {
+func buildGotoOptions(args map[string]any) (playwright.PageGotoOptions, error) {
 	opts := playwright.PageGotoOptions{}
 
-	if waitUntil, ok := args["waitUntil"].(string); ok && waitUntil != "" {
-		opts.WaitUntil = mapWaitUntil(waitUntil)
+	waitUntil, err := waitUntilArg(args)
+	if err != nil {
+		return opts, err
 	}
+	opts.WaitUntil = waitUntil
 
 	if timeout, ok := args["timeout"].(float64); ok && timeout > 0 {
 		opts.Timeout = playwright.Float(timeout)
 	}
 
-	return opts
+	return opts, nil
 }
 
 // buildGoBackOptions constructs Playwright PageGoBackOptions from tool arguments.
-func buildGoBackOptions(args map[string]any) playwright.PageGoBackOptions {
+func buildGoBackOptions(args map[string]any) (playwright.PageGoBackOptions, error) {
 	opts := playwright.PageGoBackOptions{}
 
-	if waitUntil, ok := args["waitUntil"].(string); ok && waitUntil != "" {
-		opts.WaitUntil = mapWaitUntil(waitUntil)
+	waitUntil, err := waitUntilArg(args)
+	if err != nil {
+		return opts, err
 	}
+	opts.WaitUntil = waitUntil
 
 	if timeout, ok := args["timeout"].(float64); ok && timeout > 0 {
 		opts.Timeout = playwright.Float(timeout)
 	}
 
-	return opts
+	return opts, nil
 }
 
 // buildGoForwardOptions constructs Playwright PageGoForwardOptions from tool arguments.
-func buildGoForwardOptions(args map[string]any) playwright.PageGoForwardOptions {
+func buildGoForwardOptions(args map[string]any) (playwright.PageGoForwardOptions, error) {
 	opts := playwright.PageGoForwardOptions{}
 
-	if waitUntil, ok := args["waitUntil"].(string); ok && waitUntil != "" {
-		opts.WaitUntil = mapWaitUntil(waitUntil)
+	waitUntil, err := waitUntilArg(args)
+	if err != nil {
+		return opts, err
 	}
+	opts.WaitUntil = waitUntil
 
 	if timeout, ok := args["timeout"].(float64); ok && timeout > 0 {
 		opts.Timeout = playwright.Float(timeout)
 	}
 
-	return opts
+	return opts, nil
 }
 
 // buildReloadOptions constructs Playwright PageReloadOptions from tool arguments.
-func buildReloadOptions(args map[string]any) playwright.PageReloadOptions {
+func buildReloadOptions(args map[string]any) (playwright.PageReloadOptions, error) {
 	opts := playwright.PageReloadOptions{}
 
-	if waitUntil, ok := args["waitUntil"].(string); ok && waitUntil != "" {
-		opts.WaitUntil = mapWaitUntil(waitUntil)
+	waitUntil, err := waitUntilArg(args)
+	if err != nil {
+		return opts, err
 	}
+	opts.WaitUntil = waitUntil
 
 	if timeout, ok := args["timeout"].(float64); ok && timeout > 0 {
 		opts.Timeout = playwright.Float(timeout)
 	}
 
-	return opts
+	return opts, nil
 }
 
-// mapWaitUntil converts string wait condition to Playwright WaitUntilState.
-// Returns load state as default for unrecognized values.
-func mapWaitUntil(waitUntil string) *playwright.WaitUntilState {
+// waitUntilValues are the wait conditions the navigation tools accept.
+const waitUntilValues = "load, domcontentloaded, networkidle"
+
+// mapWaitUntil converts a wait condition to its Playwright WaitUntilState.
+// An empty value is load; any other unknown value is an InvalidParamsError
+// listing the accepted values.
+func mapWaitUntil(waitUntil string) (*playwright.WaitUntilState, error) {
 	switch waitUntil {
+	case "", "load":
+		return playwright.WaitUntilStateLoad, nil
 	case "domcontentloaded":
-		return playwright.WaitUntilStateDomcontentloaded
+		return playwright.WaitUntilStateDomcontentloaded, nil
 	case "networkidle":
-		return playwright.WaitUntilStateNetworkidle
-	case "load":
-		fallthrough
+		return playwright.WaitUntilStateNetworkidle, nil
 	default:
-		return playwright.WaitUntilStateLoad
+		return nil, errors.NewInvalidParamsError("waitUntil", fmt.Sprintf("invalid waitUntil %q: must be one of %s", waitUntil, waitUntilValues))
 	}
+}
+
+// waitUntilArg reads the optional waitUntil argument. It returns nil when the
+// argument is absent, null, or empty, and an InvalidParamsError for a value
+// that is not one of the accepted wait conditions.
+func waitUntilArg(args map[string]any) (*playwright.WaitUntilState, error) {
+	raw, ok := args["waitUntil"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	waitUntil, ok := raw.(string)
+	if !ok {
+		return nil, errors.NewInvalidParamsError("waitUntil", "waitUntil must be one of "+waitUntilValues)
+	}
+	if waitUntil == "" {
+		return nil, nil
+	}
+	return mapWaitUntil(waitUntil)
 }
 
 // newNavigationSessionNotFoundError creates an error result for invalid session ID.

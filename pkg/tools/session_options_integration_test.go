@@ -63,7 +63,7 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ts, rec := startHeaderEchoServer(t)
@@ -128,6 +128,34 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 			t.Errorf("%d sessions left open after a failed create", n)
 		}
 	})
+
+	t.Run("viewport bounds", func(t *testing.T) {
+		for _, size := range [][2]int{{390, 844}, {4096, 4096}} {
+			id := createSessionWith(t, create, map[string]any{
+				"viewport": map[string]any{"width": float64(size[0]), "height": float64(size[1])},
+			})
+			result := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": id, "expression": "`${window.innerWidth}x${window.innerHeight}`"})
+			_ = mgr.CloseSession(context.Background(), id)
+			if result.IsError {
+				t.Fatalf("evaluate failed: %s", extractTextContent(result.Content))
+			}
+			want := fmt.Sprintf(`"%dx%d"`, size[0], size[1])
+			if got := extractTextContent(result.Content); got != want {
+				t.Errorf("inner size = %s, want %s", got, want)
+			}
+		}
+
+		result := callTool(t, create, "session_create", map[string]any{
+			"viewport": map[string]any{"width": float64(100000), "height": float64(100000)},
+		})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "viewport") {
+			t.Fatalf("result = %q (error %v), want a [-32602] error naming viewport", text, result.IsError)
+		}
+		if n := openContexts(pool); n != 0 {
+			t.Errorf("%d sessions open after a rejected viewport, want 0", n)
+		}
+	})
 }
 
 func TestProfilesIntegration(t *testing.T) {
@@ -135,7 +163,7 @@ func TestProfilesIntegration(t *testing.T) {
 	defer pool.Stop(context.Background())
 
 	profiles := &ProfileConfig{Dir: filepath.Join(t.TempDir(), "profiles")}
-	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles)
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles, true)
 	save := SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), profiles)
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
 	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
@@ -279,7 +307,7 @@ func TestBlockResourcesIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	networkLogs := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())

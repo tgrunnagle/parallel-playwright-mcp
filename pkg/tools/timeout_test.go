@@ -2,9 +2,12 @@ package tools
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/mark3labs/mcp-go/server"
 	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 )
 
@@ -369,4 +372,103 @@ func TestApplyTimeout(t *testing.T) {
 			t.Errorf("Expected ~5s element timeout, got %v", remaining)
 		}
 	})
+}
+
+// TestTimeoutParamValidation checks that a timeout argument outside 1 to
+// MaxTimeoutMs is rejected with [-32602] naming timeout before the handler
+// runs, for a registered tool in each timeout category, and that a valid or
+// absent timeout reaches the handler.
+func TestTimeoutParamValidation(t *testing.T) {
+	handlers := make(map[string]server.ToolHandlerFunc)
+	for _, st := range Registry(&mockSessionManager{}, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, true) {
+		handlers[st.Tool.Name] = st.Handler
+	}
+	// One tool per timeout category, with the arguments it needs past timeout.
+	tools := []struct {
+		name     string
+		category TimeoutCategory
+		args     map[string]any
+	}{
+		{"session_list", TimeoutDefault, map[string]any{}},
+		{"navigate", TimeoutNavigation, map[string]any{"sessionId": "sess-x", "url": "https://example.com"}},
+		{"extract_text", TimeoutElement, map[string]any{"sessionId": "sess-x"}},
+		{"evaluate", TimeoutScript, map[string]any{"sessionId": "sess-x", "expression": "1"}},
+	}
+	values := []struct {
+		name    string
+		timeout any
+		reject  bool
+	}{
+		{"huge", float64(99999999999), true},
+		{"just above the maximum", float64(MaxTimeoutMs + 1), true},
+		{"zero", float64(0), true},
+		{"negative", float64(-1), true},
+		{"below one", 0.5, true},
+		{"string", "5000", true},
+		{"maximum", float64(MaxTimeoutMs), false},
+		{"one", float64(1), false},
+		{"typical", float64(5000), false},
+		{"null", nil, false},
+	}
+	for _, tool := range tools {
+		handler, ok := handlers[tool.name]
+		if !ok {
+			t.Fatalf("tool %s is not registered", tool.name)
+		}
+		if got := toolTimeoutCategory(t, tool.name); got != tool.category {
+			t.Fatalf("tool %s declares the %s timeout, want %s", tool.name, got, tool.category)
+		}
+		for _, v := range values {
+			t.Run(tool.name+"/"+v.name, func(t *testing.T) {
+				args := map[string]any{"timeout": v.timeout}
+				for k, val := range tool.args {
+					args[k] = val
+				}
+				text := extractTextContent(callTool(t, handler, tool.name, args).Content)
+				rejected := strings.HasPrefix(text, "[-32602]") && strings.Contains(text, "(parameter: timeout)")
+				if rejected != v.reject {
+					t.Fatalf("timeout %v: result %q, want rejected = %v", v.timeout, text, v.reject)
+				}
+				if v.reject && !strings.Contains(text, "from 1 to 600000") {
+					t.Errorf("error %q does not state the range", text)
+				}
+			})
+		}
+	}
+
+	t.Run("schema declares the range", func(t *testing.T) {
+		for _, st := range Registry(nil, nil, nil, nil, true) {
+			prop, _ := st.Tool.InputSchema.Properties["timeout"].(map[string]any)
+			if fmt.Sprint(prop["minimum"]) != "1" || fmt.Sprint(prop["maximum"]) != fmt.Sprint(MaxTimeoutMs) {
+				t.Errorf("%s timeout schema: minimum %v, maximum %v, want 1 and %d", st.Tool.Name, prop["minimum"], prop["maximum"], MaxTimeoutMs)
+			}
+		}
+	})
+
+	t.Run("absent timeout reaches the handler", func(t *testing.T) {
+		text := extractTextContent(callTool(t, handlers["extract_text"], "extract_text", map[string]any{"sessionId": "sess-x"}).Content)
+		if !strings.HasPrefix(text, "[-32001]") {
+			t.Errorf("result %q, want the handler's session-not-found error", text)
+		}
+	})
+}
+
+// toolTimeoutCategory returns the timeout category the named tool's timeout
+// description names.
+func toolTimeoutCategory(t *testing.T, name string) TimeoutCategory {
+	t.Helper()
+	for _, st := range Registry(nil, nil, nil, nil, true) {
+		if st.Tool.Name != name {
+			continue
+		}
+		prop, _ := st.Tool.InputSchema.Properties["timeout"].(map[string]any)
+		desc, _ := prop["description"].(string)
+		for _, c := range []TimeoutCategory{TimeoutNavigation, TimeoutElement, TimeoutScript, TimeoutDefault} {
+			if strings.Contains(desc, "configured "+string(c)+" timeout") {
+				return c
+			}
+		}
+	}
+	t.Fatalf("no timeout category found for %s", name)
+	return ""
 }

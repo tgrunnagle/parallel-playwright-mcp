@@ -25,7 +25,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 	tc := DefaultTimeoutConfig()
 	rc := DefaultResponseConfig()
 	return map[string]server.ToolHandlerFunc{
-		"session_create":            SessionCreateHandler(mgr, tc, nil),
+		"session_create":            SessionCreateHandler(mgr, tc, nil, true),
 		"session_close":             SessionCloseHandler(mgr, tc),
 		"session_save_profile":      SessionSaveProfileHandler(mgr, tc, nil),
 		"session_list":              SessionListHandler(mgr, tc),

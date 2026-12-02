@@ -100,8 +100,16 @@ func TestSessionCreateTool(t *testing.T) {
 	if _, ok := props["headless"]; !ok {
 		t.Error("Expected 'headless' property in input schema")
 	}
-	if _, ok := props["viewport"]; !ok {
-		t.Error("Expected 'viewport' property in input schema")
+	viewport, ok := props["viewport"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected 'viewport' property in input schema")
+	}
+	dims, _ := viewport["properties"].(map[string]any)
+	for _, name := range []string{"width", "height"} {
+		dim, _ := dims[name].(map[string]any)
+		if dim["type"] != "integer" || dim["minimum"] != minViewportSize || dim["maximum"] != maxViewportSize {
+			t.Errorf("viewport %s schema = %v, want an integer from %d to %d", name, dim, minViewportSize, maxViewportSize)
+		}
 	}
 }
 
@@ -144,6 +152,9 @@ func TestSessionCreateHandler(t *testing.T) {
 		// missingDirCfg enables profiles in a directory that does not exist,
 		// under the test's own temporary directory.
 		missingDirCfg bool
+		// headedServer runs the handler as a server configured with
+		// browser.headless false.
+		headedServer bool
 	}{
 		{
 			name:      "default values",
@@ -190,9 +201,88 @@ func TestSessionCreateHandler(t *testing.T) {
 			arguments: map[string]any{
 				"headless": false,
 			},
+			expectedResult: "[-32602] Invalid parameters (parameter: headless) (reason: headless is set by the server's browser.headless setting",
+			expectError:    true,
+		},
+		{
+			name: "headless true matches the server",
+			arguments: map[string]any{
+				"headless": true,
+			},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if !opts.Headless {
+					t.Error("Expected headless true")
+				}
+			},
+		},
+		{
+			name:         "headed server, headless omitted",
+			arguments:    map[string]any{},
+			headedServer: true,
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.Headless {
+					t.Error("Expected headless false, the server's setting")
+				}
+			},
+		},
+		{
+			name:         "headed server, headless false matches the server",
+			arguments:    map[string]any{"headless": false},
+			headedServer: true,
 			checkOpts: func(t *testing.T, opts session.SessionOptions) {
 				if opts.Headless {
 					t.Error("Expected headless false")
+				}
+			},
+		},
+		{
+			name:           "headed server, headless true",
+			arguments:      map[string]any{"headless": true},
+			headedServer:   true,
+			expectedResult: "[-32602] Invalid parameters (parameter: headless) (reason: headless is set by the server's browser.headless setting (false)",
+			expectError:    true,
+		},
+		{
+			name:           "headless not a boolean",
+			arguments:      map[string]any{"headless": "false"},
+			expectedResult: "[-32602] Invalid parameters (parameter: headless)",
+			expectError:    true,
+		},
+		{
+			name: "viewport out of range",
+			arguments: map[string]any{
+				"viewport": map[string]any{"width": float64(100000), "height": float64(100000)},
+			},
+			createFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+				t.Error("CreateSession called for an out-of-range viewport")
+				return nil, errors.New("unexpected create")
+			},
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport) (reason: viewport must be an object whose width and height are whole numbers from 100 to 4096)",
+			expectError:    true,
+		},
+		{
+			name:           "viewport not an object",
+			arguments:      map[string]any{"viewport": "1280x720"},
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+			expectError:    true,
+		},
+		{
+			name: "viewport at the bounds",
+			arguments: map[string]any{
+				"viewport": map[string]any{"width": float64(100), "height": float64(4096)},
+			},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.Viewport == nil || opts.Viewport.Width != 100 || opts.Viewport.Height != 4096 {
+					t.Errorf("Viewport = %+v, want 100x4096", opts.Viewport)
+				}
+			},
+		},
+		{
+			name:      "null viewport keeps the default",
+			arguments: map[string]any{"viewport": nil},
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.Viewport == nil || opts.Viewport.Width != 1280 || opts.Viewport.Height != 720 {
+					t.Errorf("Viewport = %+v, want the 1280x720 default", opts.Viewport)
 				}
 			},
 		},
@@ -362,6 +452,15 @@ func TestSessionCreateHandler(t *testing.T) {
 			},
 		},
 		{
+			name:      "session creation times out",
+			arguments: map[string]any{},
+			createFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return nil, fmt.Errorf("failed to create browser context: %w", context.DeadlineExceeded)
+			},
+			expectedResult: "[-32003] Operation timed out (operation: creating a browser session)",
+			expectError:    true,
+		},
+		{
 			name:      "manager error",
 			arguments: map[string]any{},
 			createFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
@@ -381,7 +480,7 @@ func TestSessionCreateHandler(t *testing.T) {
 			if tt.missingDirCfg {
 				profiles = &ProfileConfig{Dir: filepath.Join(t.TempDir(), "missing")}
 			}
-			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles)
+			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles, !tt.headedServer)
 
 			req := mcp.CallToolRequest{
 				Params: mcp.CallToolParams{
@@ -447,7 +546,7 @@ func TestSessionCreateHandler(t *testing.T) {
 					return nil, tc.err
 				},
 			}
-			result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)(context.Background(), mcp.CallToolRequest{
+			result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)(context.Background(), mcp.CallToolRequest{
 				Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
 			})
 			if err != nil {
@@ -509,6 +608,31 @@ func TestSessionCloseHandler(t *testing.T) {
 			},
 			expectError:    true,
 			expectedResult: "[-32001] Session not found",
+		},
+		{
+			name:      "wrapped session not found",
+			arguments: map[string]any{"sessionId": "sess-invalid"},
+			closeFunc: func(ctx context.Context, browserSessionID string) error {
+				return fmt.Errorf("lookup: %w", session.ErrSessionNotFound)
+			},
+			expectError:    true,
+			expectedResult: "[-32001] Session not found",
+		},
+		{
+			name:      "close times out",
+			arguments: map[string]any{"sessionId": "sess-123"},
+			closeFunc: func(ctx context.Context, browserSessionID string) error {
+				return fmt.Errorf("closing session sess-123: %w: still running after 10s", session.ErrCloseTimeout)
+			},
+			expectedResult: "Session sess-123 closed; browser cleanup is still finishing in the background",
+		},
+		{
+			name:      "cleanup error",
+			arguments: map[string]any{"sessionId": "sess-123"},
+			closeFunc: func(ctx context.Context, browserSessionID string) error {
+				return errors.New("failed to close browser context: target crashed")
+			},
+			expectedResult: "Session sess-123 closed; browser cleanup reported an error: failed to close browser context: target crashed",
 		},
 	}
 
@@ -608,7 +732,7 @@ func TestParseViewport(t *testing.T) {
 		input          map[string]any
 		expectedWidth  int
 		expectedHeight int
-		expectNil      bool
+		expectErr      bool
 	}{
 		{
 			name: "valid float64 values",
@@ -629,64 +753,80 @@ func TestParseViewport(t *testing.T) {
 			expectedHeight: 600,
 		},
 		{
-			name: "missing width",
-			input: map[string]any{
-				"height": float64(1080),
-			},
-			expectNil: true,
+			name:           "lower bound",
+			input:          map[string]any{"width": float64(100), "height": float64(100)},
+			expectedWidth:  100,
+			expectedHeight: 100,
 		},
 		{
-			name: "missing height",
-			input: map[string]any{
-				"width": float64(1920),
-			},
-			expectNil: true,
+			name:           "upper bound",
+			input:          map[string]any{"width": float64(4096), "height": float64(4096)},
+			expectedWidth:  4096,
+			expectedHeight: 4096,
 		},
 		{
-			name: "zero width",
-			input: map[string]any{
-				"width":  float64(0),
-				"height": float64(1080),
-			},
-			expectNil: true,
+			name:      "missing width",
+			input:     map[string]any{"height": float64(1080)},
+			expectErr: true,
 		},
 		{
-			name: "negative height",
-			input: map[string]any{
-				"width":  float64(1920),
-				"height": float64(-100),
-			},
-			expectNil: true,
+			name:      "missing height",
+			input:     map[string]any{"width": float64(800)},
+			expectErr: true,
 		},
 		{
-			name: "invalid width type",
-			input: map[string]any{
-				"width":  "invalid",
-				"height": float64(1080),
-			},
-			expectNil: true,
+			name:      "zero width and height",
+			input:     map[string]any{"width": float64(0), "height": float64(0)},
+			expectErr: true,
+		},
+		{
+			name:      "negative height",
+			input:     map[string]any{"width": float64(1920), "height": float64(-100)},
+			expectErr: true,
+		},
+		{
+			name:      "invalid width type",
+			input:     map[string]any{"width": "invalid", "height": float64(1080)},
+			expectErr: true,
+		},
+		{
+			name:      "below the lower bound",
+			input:     map[string]any{"width": float64(99), "height": float64(600)},
+			expectErr: true,
+		},
+		{
+			name:      "above the upper bound",
+			input:     map[string]any{"width": float64(100000), "height": float64(100000)},
+			expectErr: true,
+		},
+		{
+			name:      "fractional size",
+			input:     map[string]any{"width": 390.5, "height": float64(844)},
+			expectErr: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := parseViewport(tt.input)
+			result, err := parseViewport(tt.input)
 
-			if tt.expectNil {
-				if result != nil {
-					t.Errorf("Expected nil, got viewport %dx%d", result.Width, result.Height)
+			if tt.expectErr {
+				if err == nil {
+					t.Fatalf("Expected an error, got viewport %+v", result)
+				}
+				text := extractTextContent(errorResult(err).Content)
+				if !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: viewport)") || !strings.Contains(text, "100 to 4096") {
+					t.Errorf("error = %q, want [-32602] naming viewport and the range", text)
 				}
 				return
 			}
 
-			if result == nil {
-				t.Fatal("Expected viewport, got nil")
+			if err != nil {
+				t.Fatalf("parseViewport error = %v", err)
 			}
-
 			if result.Width != tt.expectedWidth {
 				t.Errorf("Expected width %d, got %d", tt.expectedWidth, result.Width)
 			}
-
 			if result.Height != tt.expectedHeight {
 				t.Errorf("Expected height %d, got %d", tt.expectedHeight, result.Height)
 			}
@@ -713,7 +853,7 @@ func TestSessionCreateHandlerLoadsSavedProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr := &mockSessionManager{}
-	result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}), "session_create", map[string]any{"profile": "edgar"})
+	result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true), "session_create", map[string]any{"profile": "edgar"})
 	if result.IsError {
 		t.Fatalf("session_create failed: %s", extractTextContent(result.Content))
 	}

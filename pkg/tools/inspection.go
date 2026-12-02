@@ -1702,6 +1702,10 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		if err != nil {
 			return errorResult(err), nil
 		}
+		opts, err := buildGotoOptions(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
 
 		// Get session by its handle
 		sess, ok := mgr.GetSession(ctx, sessionID)
@@ -1720,7 +1724,6 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		// If url param provided, navigate first
 		url := req.GetString("url", "")
 		if url != "" {
-			opts := buildGotoOptions(args)
 			if opts.Timeout == nil {
 				opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 			}
@@ -1816,6 +1819,10 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		if err != nil {
 			return errorResult(err), nil
 		}
+		waitUntil, err := waitUntilArg(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
 
 		// Parse browserType with default
 		browserType := browser.BrowserChromium
@@ -1847,11 +1854,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 
 		// Build navigation options. The navigation gets what is left of the call's
 		// timeout after the temporary session was created.
-		gotoOpts := playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(ctx)}
-
-		if waitUntil, ok := args["waitUntil"].(string); ok && waitUntil != "" {
-			gotoOpts.WaitUntil = mapWaitUntil(waitUntil)
-		}
+		gotoOpts := playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(ctx), WaitUntil: waitUntil}
 
 		// Navigate to URL
 		resp, err := page.Goto(url, gotoOpts)

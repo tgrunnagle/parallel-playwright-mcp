@@ -594,18 +594,22 @@ func (c *Config) Validate() []error {
 		errs = append(errs, fmt.Errorf("invalid retry jitter %v: must be between 0.0 and 1.0", c.Retry.Jitter))
 	}
 
-	// Validate timeout settings
-	if c.Session.Timeout.DefaultMs <= 0 {
-		errs = append(errs, fmt.Errorf("invalid timeout default %dms: must be positive", c.Session.Timeout.DefaultMs))
-	}
-	if c.Session.Timeout.NavigationMs <= 0 {
-		errs = append(errs, fmt.Errorf("invalid timeout navigation %dms: must be positive", c.Session.Timeout.NavigationMs))
-	}
-	if c.Session.Timeout.ElementMs <= 0 {
-		errs = append(errs, fmt.Errorf("invalid timeout element %dms: must be positive", c.Session.Timeout.ElementMs))
-	}
-	if c.Session.Timeout.ScriptMs <= 0 {
-		errs = append(errs, fmt.Errorf("invalid timeout script %dms: must be positive", c.Session.Timeout.ScriptMs))
+	// Validate timeout settings: positive, and no more than a tool call's
+	// timeout argument may set
+	for _, t := range []struct {
+		name string
+		ms   int
+	}{
+		{"default", c.Session.Timeout.DefaultMs},
+		{"navigation", c.Session.Timeout.NavigationMs},
+		{"element", c.Session.Timeout.ElementMs},
+		{"script", c.Session.Timeout.ScriptMs},
+	} {
+		if t.ms <= 0 {
+			errs = append(errs, fmt.Errorf("invalid timeout %s %dms: must be positive", t.name, t.ms))
+		} else if t.ms > tools.MaxTimeoutMs {
+			errs = append(errs, fmt.Errorf("invalid timeout %s %dms: must be at most %d", t.name, t.ms, tools.MaxTimeoutMs))
+		}
 	}
 
 	// Validate tools settings

@@ -84,7 +84,7 @@ func TestInspectionSelectorMissingIntegration(t *testing.T) {
 	timeouts.Element = 10 * time.Second
 	timeouts.Default = 10 * time.Second
 
-	created, err := SessionCreateHandler(mgr, timeouts, nil)(ctx, mcp.CallToolRequest{
+	created, err := SessionCreateHandler(mgr, timeouts, nil, true)(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
 	})
 	if err != nil {
