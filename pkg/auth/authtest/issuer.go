@@ -3,6 +3,10 @@
 package authtest
 
 import (
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -29,8 +33,8 @@ type Issuer struct {
 	server *httptest.Server
 
 	mu              sync.Mutex
-	keys            map[string]*rsa.PrivateKey // published keys by kid
-	order           []string                   // kids in publication order
+	keys            map[string]signingKey // keys by kid
+	order           []string              // published kids, in publication order
 	signingKID      string
 	discoveryIssuer *string // overrides the document's issuer when set
 
@@ -39,10 +43,17 @@ type Issuer struct {
 	jwksHits      atomic.Int64
 }
 
-// NewIssuer starts an issuer with one signing key. It is closed when tb ends.
+// signingKey is a private key and the algorithm it signs with.
+type signingKey struct {
+	key crypto.Signer
+	alg jwt.SigningMethod
+}
+
+// NewIssuer starts an issuer with one RS256 signing key. It is closed when tb
+// ends.
 func NewIssuer(tb testing.TB) *Issuer {
 	tb.Helper()
-	i := &Issuer{keys: make(map[string]*rsa.PrivateKey)}
+	i := &Issuer{keys: make(map[string]signingKey)}
 	i.signingKID = i.AddKey(tb)
 
 	mux := http.NewServeMux()
@@ -76,18 +87,39 @@ func (i *Issuer) SetDiscoveryIssuer(issuer string) {
 	i.discoveryIssuer = &issuer
 }
 
-// AddKey generates and publishes a new key and returns its kid. It does not
-// change the signing key.
+// AddKey generates and publishes a new RS256 key and returns its kid. It does
+// not change the signing key.
 func (i *Issuer) AddKey(tb testing.TB) string {
 	tb.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	return i.AddKeyAlg(tb, "RS256")
+}
+
+// AddKeyAlg generates and publishes a new key for alg, one of RS256, PS256,
+// ES256 or EdDSA, and returns its kid. It does not change the signing key;
+// sign with it through SignWithKID.
+func (i *Issuer) AddKeyAlg(tb testing.TB, alg string) string {
+	tb.Helper()
+	var (
+		key crypto.Signer
+		err error
+	)
+	switch alg {
+	case "RS256", "PS256":
+		key, err = rsa.GenerateKey(rand.Reader, 2048)
+	case "ES256":
+		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	case "EdDSA":
+		_, key, err = ed25519.GenerateKey(rand.Reader)
+	default:
+		tb.Fatalf("unsupported algorithm %q", alg)
+	}
 	if err != nil {
-		tb.Fatalf("generating key: %v", err)
+		tb.Fatalf("generating %s key: %v", alg, err)
 	}
 	kid := fmt.Sprintf("key-%d", kidCounter.Add(1))
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.keys[kid] = key
+	i.keys[kid] = signingKey{key: key, alg: jwt.GetSigningMethod(alg)}
 	i.order = append(i.order, kid)
 	return kid
 }
@@ -117,7 +149,7 @@ func (i *Issuer) PublicKeyPEM(tb testing.TB) []byte {
 	i.mu.Lock()
 	key := i.keys[i.signingKID]
 	i.mu.Unlock()
-	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	der, err := x509.MarshalPKIXPublicKey(key.key.Public())
 	if err != nil {
 		tb.Fatalf("marshaling public key: %v", err)
 	}
@@ -149,19 +181,19 @@ func (i *Issuer) Sign(tb testing.TB, claims jwt.MapClaims) string {
 	return i.SignWithKID(tb, i.SigningKID(), i.SigningKID(), claims)
 }
 
-// SignWithKID signs claims with the key keyKID, writing headerKID in the
-// header.
+// SignWithKID signs claims with the key keyKID, in that key's algorithm,
+// writing headerKID in the header.
 func (i *Issuer) SignWithKID(tb testing.TB, keyKID, headerKID string, claims jwt.MapClaims) string {
 	tb.Helper()
 	i.mu.Lock()
-	key := i.keys[keyKID]
+	key, ok := i.keys[keyKID]
 	i.mu.Unlock()
-	if key == nil {
+	if !ok {
 		tb.Fatalf("no key %q", keyKID)
 	}
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tok := jwt.NewWithClaims(key.alg, claims)
 	tok.Header["kid"] = headerKID
-	s, err := tok.SignedString(key)
+	s, err := tok.SignedString(key.key)
 	if err != nil {
 		tb.Fatalf("signing token: %v", err)
 	}
@@ -193,17 +225,38 @@ func (i *Issuer) serveJWKS(w http.ResponseWriter, r *http.Request) {
 	i.mu.Lock()
 	keys := make([]map[string]string, 0, len(i.order))
 	for _, kid := range i.order {
-		pub := i.keys[kid].PublicKey
-		keys = append(keys, map[string]string{
-			"kty": "RSA",
-			"use": "sig",
-			"alg": "RS256",
-			"kid": kid,
-			"n":   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
-			"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
-		})
+		keys = append(keys, publicJWK(kid, i.keys[kid]))
 	}
 	i.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+}
+
+// publicJWK is the public half of k as a JWK (RFC 7517, RFC 7518 § 6,
+// RFC 8037 § 2).
+func publicJWK(kid string, k signingKey) map[string]string {
+	b64 := base64.RawURLEncoding.EncodeToString
+	jwk := map[string]string{"use": "sig", "alg": k.alg.Alg(), "kid": kid}
+	switch pub := k.key.Public().(type) {
+	case *rsa.PublicKey:
+		jwk["kty"] = "RSA"
+		jwk["n"] = b64(pub.N.Bytes())
+		jwk["e"] = b64(big.NewInt(int64(pub.E)).Bytes())
+	case *ecdsa.PublicKey:
+		ecdhPub, err := pub.ECDH()
+		if err != nil {
+			panic(err)
+		}
+		point := ecdhPub.Bytes() // 0x04 || X || Y
+		size := (len(point) - 1) / 2
+		jwk["kty"] = "EC"
+		jwk["crv"] = pub.Curve.Params().Name
+		jwk["x"] = b64(point[1 : 1+size])
+		jwk["y"] = b64(point[1+size:])
+	case ed25519.PublicKey:
+		jwk["kty"] = "OKP"
+		jwk["crv"] = "Ed25519"
+		jwk["x"] = b64(pub)
+	}
+	return jwk
 }

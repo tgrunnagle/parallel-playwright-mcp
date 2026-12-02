@@ -436,3 +436,54 @@ func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 		t.Errorf("key fetch warnings = %d, want 1 for the issuer that is down", warnings)
 	}
 }
+
+// TestAuthMiddlewareAlgorithms checks that tokens signed with each family of
+// accepted algorithm verify against keys published in the issuer's JWK set.
+func TestAuthMiddlewareAlgorithms(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	kids := map[string]string{}
+	for _, alg := range []string{"PS256", "ES256", "EdDSA"} {
+		kids[alg] = iss.AddKeyAlg(t, alg)
+	}
+	h := newAuthHarness(t, auth.Options{}, iss)
+
+	for alg, kid := range kids {
+		t.Run(alg, func(t *testing.T) {
+			token := iss.SignWithKID(t, kid, kid, iss.Claims("alice", testAudience))
+			if rec := h.bearer(token); rec.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200; WWW-Authenticate: %s", rec.Code, rec.Header().Get("WWW-Authenticate"))
+			}
+		})
+	}
+}
+
+// TestAuthCachedKeysSurviveIssuerOutage checks that once an issuer's keys are
+// cached, its tokens keep verifying while the issuer is down, including after
+// background refreshes have failed.
+func TestAuthCachedKeysSurviveIssuerOutage(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	h := newAuthHarness(t, auth.Options{RefreshInterval: 50 * time.Millisecond}, iss)
+
+	token := iss.Token(t, "alice", testAudience)
+	if rec := h.bearer(token); rec.Code != http.StatusOK {
+		t.Fatalf("before the outage: status = %d, want 200", rec.Code)
+	}
+
+	iss.SetDown(true)
+	if rec := h.bearer(token); rec.Code != http.StatusOK {
+		t.Errorf("issuer down: status = %d, want 200", rec.Code)
+	}
+
+	// Wait for two refreshes to fail against the downed issuer.
+	hits := iss.JWKSHits()
+	deadline := time.Now().Add(2 * time.Second)
+	for iss.JWKSHits() < hits+2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no failed refreshes within 2s (key set requests: %d)", iss.JWKSHits())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if rec := h.bearer(token); rec.Code != http.StatusOK {
+		t.Errorf("after failed refreshes: status = %d, want 200", rec.Code)
+	}
+}

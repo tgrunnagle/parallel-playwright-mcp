@@ -215,3 +215,24 @@ func TestAuthChallengeIgnoresHost(t *testing.T) {
 		}
 	}
 }
+
+// TestAuthCoversEveryMethod checks that auth wraps /mcp for every method, not
+// only POST.
+func TestAuthCoversEveryMethod(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	cfg := authConfig(handlerTestResource, iss)
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+
+	want := `Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/mcp", nil)
+		req.Header.Set("Mcp-Session-Id", "mcp-session-without-a-token")
+		rec := serve(handler, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s /mcp without a token: status = %d, want 401", method, rec.Code)
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != want {
+			t.Errorf("%s /mcp without a token: WWW-Authenticate = %q, want %q", method, got, want)
+		}
+	}
+}
