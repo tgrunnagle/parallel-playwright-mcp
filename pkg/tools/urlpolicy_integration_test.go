@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,6 +147,7 @@ func (h *policyHandlers) newSession(t *testing.T, browserType browser.BrowserTyp
 // asynchronously, so a refused request's entry can lag the tool call.
 func (h *policyHandlers) waitForLogEntry(t *testing.T, id, suffix string) map[string]any {
 	t.Helper()
+	var seen []string
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		r := h.networkLogs(map[string]any{"sessionId": id})
 		if r.IsError {
@@ -155,13 +157,16 @@ func (h *policyHandlers) waitForLogEntry(t *testing.T, id, suffix string) map[st
 		if err := json.Unmarshal([]byte(r.Content[0].(mcp.TextContent).Text), &entries); err != nil {
 			t.Fatalf("network log is not a JSON array: %v", err)
 		}
+		seen = seen[:0]
 		for _, e := range entries {
-			if u, _ := e["url"].(string); strings.HasSuffix(u, suffix) {
+			u, _ := e["url"].(string)
+			if strings.HasSuffix(u, suffix) {
 				return e
 			}
+			seen = append(seen, u)
 		}
 	}
-	t.Fatalf("network log has no entry ending %s", suffix)
+	t.Fatalf("network log has no entry ending %s; last poll saw %q", suffix, seen)
 	return nil
 }
 
@@ -320,6 +325,29 @@ func TestURLPolicyIntegration(t *testing.T) {
 		// get_links with url and navigate_and_extract_text report it the same way.
 		wantError(t, h.getLinks(map[string]any{"sessionId": id, "url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
 		wantError(t, h.navExtract(map[string]any{"url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
+	})
+
+	t.Run("navigation the route finds private", func(t *testing.T) {
+		// The check before page.Goto cannot judge the host, so the route's
+		// later lookup, which finds a private address, refuses it.
+		var lookups atomic.Int32
+		policy := NewURLPolicy(false)
+		policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+			if lookups.Add(1) == 1 {
+				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
+			}
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		h := newPolicyHandlers(t, pool, policy)
+		id := h.newSession(t, browser.BrowserChromium)
+		before := private.count("")
+		wantError(t, h.navigate(map[string]any{"sessionId": id, "url": fmt.Sprintf("http://flip.test:%d/", privatePort)}), "[-32004]", refusedNavigationReason)
+		if n := private.count("") - before; n != 0 {
+			t.Errorf("fixture received %d requests, want 0", n)
+		}
+		if n := lookups.Load(); n < 2 {
+			t.Errorf("lookups = %d, want the check and the route to look the host up", n)
+		}
 	})
 
 	t.Run("subresource refused", func(t *testing.T) {

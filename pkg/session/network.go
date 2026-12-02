@@ -30,8 +30,8 @@ type NetworkLogEntry struct {
 	ResponseSize int64 `json:"responseSize"`
 	// ResourceType is the type of resource (document, script, image, etc.).
 	ResourceType string `json:"resourceType,omitempty"`
-	// Blocked is true when the session's resource-blocking route aborted the
-	// request (see BlockResources).
+	// Blocked is true when the session's route (routeRequests) aborted the
+	// request, for a blocked resource type or a host the host policy refused.
 	Blocked bool `json:"blocked,omitempty"`
 }
 
