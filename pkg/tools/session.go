@@ -244,7 +244,7 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 			return bad, nil
 		}
 
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
 		}

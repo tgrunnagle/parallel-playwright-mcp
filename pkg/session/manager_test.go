@@ -433,7 +433,7 @@ func TestGetSession(t *testing.T) {
 		ctx := context.Background()
 
 		created, _ := mgr.CreateSession(ctx, SessionOptions{})
-		retrieved, ok := mgr.GetSession(created.ID)
+		retrieved, ok := mgr.GetSession(context.Background(), created.ID)
 
 		if !ok {
 			t.Fatal("GetSession should return true")
@@ -450,7 +450,7 @@ func TestGetSession(t *testing.T) {
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
 
-		session, ok := mgr.GetSession("nonexistent")
+		session, ok := mgr.GetSession(context.Background(), "nonexistent")
 		if ok {
 			t.Error("GetSession should return false for nonexistent session")
 		}
@@ -468,7 +468,7 @@ func TestGetSession(t *testing.T) {
 
 		created, _ := mgr.CreateSession(ctx, SessionOptions{})
 		for i := 0; i < 2; i++ {
-			if got, ok := mgr.GetSession(created.ID); !ok || got != created {
+			if got, ok := mgr.GetSession(context.Background(), created.ID); !ok || got != created {
 				t.Fatalf("GetSession #%d = %v, %v; want the created session", i+1, got, ok)
 			}
 		}
@@ -484,7 +484,7 @@ func TestGetSession(t *testing.T) {
 
 		time.Sleep(10 * time.Millisecond)
 
-		retrieved, ok := mgr.GetSession(created.ID)
+		retrieved, ok := mgr.GetSession(context.Background(), created.ID)
 		if !ok || retrieved == nil {
 			t.Fatal("GetSession failed")
 		}
@@ -548,7 +548,7 @@ func TestCloseSession(t *testing.T) {
 		if err := mgr.CloseSession(ctx, created.ID); err != nil {
 			t.Fatalf("CloseSession failed: %v", err)
 		}
-		if got, ok := mgr.GetSession(created.ID); ok || got != nil {
+		if got, ok := mgr.GetSession(context.Background(), created.ID); ok || got != nil {
 			t.Errorf("GetSession after close = %v, %v; want nil, false", got, ok)
 		}
 		if err := mgr.CloseSession(ctx, created.ID); !errors.Is(err, ErrSessionNotFound) {
@@ -694,7 +694,7 @@ func TestConcurrentAccess(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				retrieved, ok := mgr.GetSession(session.ID)
+				retrieved, ok := mgr.GetSession(context.Background(), session.ID)
 				if !ok || retrieved == nil {
 					t.Error("GetSession should succeed")
 				}
@@ -876,15 +876,15 @@ func TestCloseAll(t *testing.T) {
 		}
 
 		// Verify sessions are not accessible
-		_, ok := mgr.GetSession(s1.ID)
+		_, ok := mgr.GetSession(context.Background(), s1.ID)
 		if ok {
 			t.Error("session s1 should not be accessible after CloseAll")
 		}
-		_, ok = mgr.GetSession(s2.ID)
+		_, ok = mgr.GetSession(context.Background(), s2.ID)
 		if ok {
 			t.Error("session s2 should not be accessible after CloseAll")
 		}
-		_, ok = mgr.GetSession(s3.ID)
+		_, ok = mgr.GetSession(context.Background(), s3.ID)
 		if ok {
 			t.Error("session s3 should not be accessible after CloseAll")
 		}
@@ -1124,7 +1124,7 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					mgr.GetSession(s.ID)
+					mgr.GetSession(context.Background(), s.ID)
 				}
 			}
 		}()
@@ -1137,7 +1137,7 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 		close(stop)
 		wg.Wait()
 
-		if _, ok := mgr.GetSession(s.ID); !ok {
+		if _, ok := mgr.GetSession(context.Background(), s.ID); !ok {
 			t.Error("session in use should not have been cleaned up")
 		}
 	})
@@ -1160,7 +1160,7 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 
 		// Both sessions are expired at the scan; one is used before the close.
 		mgr.afterCleanupScan = func() {
-			if _, ok := mgr.GetSession(touched.ID); !ok {
+			if _, ok := mgr.GetSession(context.Background(), touched.ID); !ok {
 				t.Error("GetSession failed between scan and close")
 			}
 		}
@@ -1233,7 +1233,7 @@ func TestCloseSessionDoesNotBlockOthers(t *testing.T) {
 	t.Run("other session is not blocked", func(t *testing.T) {
 		got := make(chan bool, 1)
 		go func() {
-			_, ok := mgr.GetSession(other.ID)
+			_, ok := mgr.GetSession(context.Background(), other.ID)
 			got <- ok
 		}()
 		select {
@@ -1258,7 +1258,7 @@ func TestCloseSessionDoesNotBlockOthers(t *testing.T) {
 	})
 
 	t.Run("closing session is gone", func(t *testing.T) {
-		if _, ok := mgr.GetSession(slow.ID); ok {
+		if _, ok := mgr.GetSession(context.Background(), slow.ID); ok {
 			t.Error("GetSession found a session whose close has started")
 		}
 	})
@@ -1329,7 +1329,7 @@ func TestCloseSessionTimeout(t *testing.T) {
 	if err == nil {
 		t.Error("CloseSession returned nil for a close that did not finish")
 	}
-	if _, ok := mgr.GetSession(s.ID); ok {
+	if _, ok := mgr.GetSession(context.Background(), s.ID); ok {
 		t.Error("session still listed after its close timed out")
 	}
 

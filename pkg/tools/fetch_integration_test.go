@@ -143,7 +143,7 @@ func TestFetchIntegration(t *testing.T) {
 			if err != nil || nav.IsError {
 				t.Fatalf("navigate to %s failed: %v %s", url, err, extractTextContent(nav.Content))
 			}
-			sess, _ := mgr.GetSession(sessionID)
+			sess, _ := mgr.GetSession(ctx, sessionID)
 			text, err := sess.ActivePage().InnerText("body")
 			if err != nil {
 				t.Fatal(err)
@@ -179,7 +179,7 @@ func TestFetchIntegration(t *testing.T) {
 		}
 
 		// The response's Set-Cookie was not written back to the session.
-		sess, _ := mgr.GetSession(sessionID)
+		sess, _ := mgr.GetSession(ctx, sessionID)
 		cookies, err := sess.Context.Cookies(ts.URL)
 		if err != nil {
 			t.Fatal(err)
@@ -227,7 +227,7 @@ func TestFetchIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			t.Fatal("session is gone")
 		}
@@ -293,7 +293,7 @@ func TestFetchIntegration(t *testing.T) {
 	})
 
 	t.Run("pdf non-ASCII text truncated at the limit", func(t *testing.T) {
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			t.Fatal("session is gone")
 		}
@@ -444,7 +444,7 @@ func TestFetchIntegration(t *testing.T) {
 // session's own page, so no PDF extraction page was left open.
 func assertExtractionPageClosed(t *testing.T, mgr session.BrowserSessionManager, sessionID string) {
 	t.Helper()
-	sess, ok := mgr.GetSession(sessionID)
+	sess, ok := mgr.GetSession(context.Background(), sessionID)
 	if !ok {
 		t.Fatal("session is gone")
 	}

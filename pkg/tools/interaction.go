@@ -636,7 +636,7 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		}
 
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "wait_for", "sessionID", session.LogID(sessionID))
 			return newInteractionSessionNotFoundError(sessionID), nil
@@ -833,7 +833,7 @@ func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			label = "to=" + to
 		}
 
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "scroll", "sessionID", session.LogID(sessionID))
 			return newInteractionSessionNotFoundError(sessionID), nil

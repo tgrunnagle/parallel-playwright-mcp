@@ -346,7 +346,7 @@ func TestFetchHandler(t *testing.T) {
 		block := make(chan struct{})
 		defer close(block)
 		busy := fetchMockManager("", nil)
-		sess, _ := busy.GetSession("sess-fetch")
+		sess, _ := busy.GetSession(context.Background(), "sess-fetch")
 		sess.Pages["tab-1"] = &fetchMockPage{block: block}
 		result := callFetch(t, busy, map[string]any{"url": ts.URL + "/data.json", "sessionId": "sess-fetch", "timeout": float64(5000)})
 		if result.IsError {

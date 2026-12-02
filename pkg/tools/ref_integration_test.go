@@ -111,7 +111,7 @@ func (h *refHarness) snapshot() string {
 // page returns the session's active page for direct assertions.
 func (h *refHarness) page() playwright.Page {
 	h.t.Helper()
-	sess, ok := h.mgr.GetSession(h.sessionID)
+	sess, ok := h.mgr.GetSession(context.Background(), h.sessionID)
 	if !ok || sess.ActivePage() == nil {
 		h.t.Fatal("Expected an active page")
 	}
@@ -123,7 +123,7 @@ func (h *refHarness) page() playwright.Page {
 // spill into the next action's summary on a slow runner.
 func (h *refHarness) waitForQuietLogs(quiet, timeout time.Duration) {
 	h.t.Helper()
-	sess, ok := h.mgr.GetSession(h.sessionID)
+	sess, ok := h.mgr.GetSession(context.Background(), h.sessionID)
 	if !ok {
 		h.t.Fatal("Expected the session")
 	}

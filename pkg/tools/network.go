@@ -92,7 +92,7 @@ func GetNetworkLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 		}
 
 		// Get session by its handle
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_network_logs", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil

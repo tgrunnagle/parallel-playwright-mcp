@@ -44,7 +44,7 @@ func tabTestPages(t *testing.T) *httptest.Server {
 // session returns the harness's browser session.
 func (h *refHarness) session() *session.BrowserSession {
 	h.t.Helper()
-	sess, ok := h.mgr.GetSession(h.sessionID)
+	sess, ok := h.mgr.GetSession(context.Background(), h.sessionID)
 	if !ok {
 		h.t.Fatal("Expected the session")
 	}
@@ -81,7 +81,7 @@ func actionSummary(t *testing.T, result *mcp.CallToolResult) (summary stateSumma
 // tabCountOf returns how many tabs the harness's session tracks.
 func tabCountOf(t *testing.T, h *refHarness) int {
 	t.Helper()
-	sess, ok := h.mgr.GetSession(h.sessionID)
+	sess, ok := h.mgr.GetSession(context.Background(), h.sessionID)
 	if !ok {
 		t.Fatalf("session %s not found", h.sessionID)
 	}
@@ -231,7 +231,7 @@ func TestNewTabIntegration(t *testing.T) {
 					default:
 						_ = sess.ActivePage()
 						_ = sess.PageCount()
-						h.mgr.GetSession(h.sessionID)
+						h.mgr.GetSession(context.Background(), h.sessionID)
 					}
 				}
 			}()

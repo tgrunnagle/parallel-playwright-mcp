@@ -106,7 +106,7 @@ type BrowserSessionManager interface {
 
 	// GetSession retrieves a browser session by its handle.
 	// Returns the session and true if found, or nil and false otherwise.
-	GetSession(browserSessionID string) (*BrowserSession, bool)
+	GetSession(ctx context.Context, browserSessionID string) (*BrowserSession, bool)
 
 	// CloseSession terminates a browser session by its handle.
 	// Returns ErrSessionNotFound if no session has that ID.
@@ -299,7 +299,7 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 // No ownership check: until principal ownership (#154) lands, presenting the
 // handle is the only authority needed, whether or not auth is on. #154
 // enforces ownership by the principal (iss, sub).
-func (m *manager) GetSession(browserSessionID string) (*BrowserSession, bool) {
+func (m *manager) GetSession(ctx context.Context, browserSessionID string) (*BrowserSession, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 

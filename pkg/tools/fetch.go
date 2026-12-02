@@ -173,7 +173,7 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 // without one it is a temporary session the release function closes.
 func fetchSession(ctx context.Context, mgr session.BrowserSessionManager, sessionID string) (*session.BrowserSession, func(), *mcp.CallToolResult) {
 	if sessionID != "" {
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "fetch", "sessionID", session.LogID(sessionID))
 			return nil, nil, errorResult(errors.NewSessionNotFoundError(sessionID))

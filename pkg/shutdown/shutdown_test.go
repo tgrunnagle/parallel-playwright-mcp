@@ -101,7 +101,7 @@ func (m *mockSessionManager) CreateSession(_ context.Context, _ session.SessionO
 	return nil, nil
 }
 
-func (m *mockSessionManager) GetSession(browserSessionID string) (*session.BrowserSession, bool) {
+func (m *mockSessionManager) GetSession(_ context.Context, browserSessionID string) (*session.BrowserSession, bool) {
 	s, ok := m.sessions[browserSessionID]
 	return s, ok
 }
@@ -286,7 +286,7 @@ type orderedMockSessionManager struct {
 func (m *orderedMockSessionManager) CreateSession(_ context.Context, _ session.SessionOptions) (*session.BrowserSession, error) {
 	return nil, nil
 }
-func (m *orderedMockSessionManager) GetSession(_ string) (*session.BrowserSession, bool) {
+func (m *orderedMockSessionManager) GetSession(_ context.Context, _ string) (*session.BrowserSession, bool) {
 	return nil, false
 }
 func (m *orderedMockSessionManager) CloseSession(_ context.Context, _ string) error { return nil }

@@ -34,7 +34,7 @@ func (m *mockSessionManager) CreateSession(ctx context.Context, opts session.Ses
 	return &session.BrowserSession{ID: "sess-test-123"}, nil
 }
 
-func (m *mockSessionManager) GetSession(browserSessionID string) (*session.BrowserSession, bool) {
+func (m *mockSessionManager) GetSession(_ context.Context, browserSessionID string) (*session.BrowserSession, bool) {
 	if m.getSessionFunc != nil {
 		return m.getSessionFunc(browserSessionID)
 	}

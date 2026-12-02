@@ -155,7 +155,7 @@ type elementAction struct {
 // returns a logged error result instead.
 func beginElementAction(ctx context.Context, mgr session.BrowserSessionManager, sessionID, tool string, target elementTarget,
 	args map[string]any, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) (*elementAction, *mcp.CallToolResult) {
-	sess, ok := mgr.GetSession(sessionID)
+	sess, ok := mgr.GetSession(ctx, sessionID)
 	if !ok {
 		slog.Error("session not found", "tool", tool, "sessionID", session.LogID(sessionID))
 		return nil, newInteractionSessionNotFoundError(sessionID)

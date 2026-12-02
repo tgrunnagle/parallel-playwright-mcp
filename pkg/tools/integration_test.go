@@ -645,7 +645,7 @@ func TestSessionCreateToolIntegration(t *testing.T) {
 
 		// Extract session ID and verify it exists
 		sessionID := strings.TrimPrefix(text, "Created session: ")
-		if _, found := mgr.GetSession(sessionID); !found {
+		if _, found := mgr.GetSession(ctx, sessionID); !found {
 			t.Errorf("Session %s not found in manager", sessionID)
 		}
 
@@ -677,7 +677,7 @@ func TestSessionCreateToolIntegration(t *testing.T) {
 		sessionID := strings.TrimPrefix(text, "Created session: ")
 
 		// Verify browser type
-		if s, ok := mgr.GetSession(sessionID); !ok {
+		if s, ok := mgr.GetSession(ctx, sessionID); !ok {
 			t.Errorf("Session %s not found in manager", sessionID)
 		} else if s.BrowserType != browser.BrowserChromium {
 			t.Errorf("Expected chromium, got %s", s.BrowserType)
@@ -771,7 +771,7 @@ func TestSessionCloseToolIntegration(t *testing.T) {
 		}
 
 		// The closed handle no longer names a session
-		if _, ok := mgr.GetSession(sessionID); ok {
+		if _, ok := mgr.GetSession(ctx, sessionID); ok {
 			t.Errorf("Session %s should have been removed", sessionID)
 		}
 		again, err := closeHandler(ctx, closeReq)
@@ -3839,7 +3839,7 @@ func TestAccessibilityTreeSemanticRolesIntegration(t *testing.T) {
 
 	activePage := func(t *testing.T) playwright.Page {
 		t.Helper()
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok || sess.ActivePage() == nil {
 			t.Fatal("Expected an active page")
 		}
