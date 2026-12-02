@@ -28,6 +28,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"session_create":            SessionCreateHandler(mgr, tc, nil),
 		"session_close":             SessionCloseHandler(mgr, tc),
 		"session_save_profile":      SessionSaveProfileHandler(mgr, tc, nil),
+		"session_list":              SessionListHandler(mgr, tc),
 		"navigate":                  NavigateHandler(mgr, tc, rc),
 		"go_back":                   GoBackHandler(mgr, tc, rc),
 		"go_forward":                GoForwardHandler(mgr, tc, rc),
@@ -177,11 +178,13 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 	for _, tc := range cases {
 		covered[tc.tool] = true
 	}
+	// session_list takes no arguments, so no call returns a caller error.
+	noErrorCase := map[string]bool{"session_list": true}
 	for _, name := range AllToolNames {
 		if _, ok := handlers[name]; !ok {
 			t.Errorf("tool %s has no handler in allToolHandlers", name)
 		}
-		if !covered[name] {
+		if !covered[name] && !noErrorCase[name] {
 			t.Errorf("tool %s has no error case", name)
 		}
 	}

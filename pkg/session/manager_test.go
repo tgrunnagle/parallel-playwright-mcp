@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
@@ -85,6 +86,11 @@ type mockPage struct {
 	opener playwright.Page
 	// closeCalls receives a value each time Close is called, when non-nil.
 	closeCalls chan struct{}
+	// titleBlock, when non-nil, makes Title wait until it is closed, as a
+	// page busy running script does.
+	titleBlock chan struct{}
+	// titleCalls counts Title calls.
+	titleCalls atomic.Int32
 }
 
 func (m *mockPage) OnClose(fn func(playwright.Page)) {
@@ -107,6 +113,10 @@ func (m *mockPage) URL() string {
 }
 
 func (m *mockPage) Title() (string, error) {
+	m.titleCalls.Add(1)
+	if m.titleBlock != nil {
+		<-m.titleBlock
+	}
 	return m.title, m.titleErr
 }
 
@@ -433,7 +443,7 @@ func TestGetSession(t *testing.T) {
 		ctx := context.Background()
 
 		created, _ := mgr.CreateSession(ctx, SessionOptions{})
-		retrieved, ok := mgr.GetSession(created.ID)
+		retrieved, ok := mgr.GetSession(context.Background(), created.ID)
 
 		if !ok {
 			t.Fatal("GetSession should return true")
@@ -450,7 +460,7 @@ func TestGetSession(t *testing.T) {
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
 
-		session, ok := mgr.GetSession("nonexistent")
+		session, ok := mgr.GetSession(context.Background(), "nonexistent")
 		if ok {
 			t.Error("GetSession should return false for nonexistent session")
 		}
@@ -460,15 +470,15 @@ func TestGetSession(t *testing.T) {
 	})
 
 	t.Run("any caller holding the handle gets the session", func(t *testing.T) {
-		// Ownership is deliberately absent until #154: the handle alone
-		// is enough, so a second lookup with no other context succeeds too.
+		// Without EnforceOwnership (auth off) the handle alone is enough, so
+		// a second lookup with no other context succeeds too.
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
 		ctx := context.Background()
 
 		created, _ := mgr.CreateSession(ctx, SessionOptions{})
 		for i := 0; i < 2; i++ {
-			if got, ok := mgr.GetSession(created.ID); !ok || got != created {
+			if got, ok := mgr.GetSession(context.Background(), created.ID); !ok || got != created {
 				t.Fatalf("GetSession #%d = %v, %v; want the created session", i+1, got, ok)
 			}
 		}
@@ -484,7 +494,7 @@ func TestGetSession(t *testing.T) {
 
 		time.Sleep(10 * time.Millisecond)
 
-		retrieved, ok := mgr.GetSession(created.ID)
+		retrieved, ok := mgr.GetSession(context.Background(), created.ID)
 		if !ok || retrieved == nil {
 			t.Fatal("GetSession failed")
 		}
@@ -548,7 +558,7 @@ func TestCloseSession(t *testing.T) {
 		if err := mgr.CloseSession(ctx, created.ID); err != nil {
 			t.Fatalf("CloseSession failed: %v", err)
 		}
-		if got, ok := mgr.GetSession(created.ID); ok || got != nil {
+		if got, ok := mgr.GetSession(context.Background(), created.ID); ok || got != nil {
 			t.Errorf("GetSession after close = %v, %v; want nil, false", got, ok)
 		}
 		if err := mgr.CloseSession(ctx, created.ID); !errors.Is(err, ErrSessionNotFound) {
@@ -645,6 +655,8 @@ func TestCleanup(t *testing.T) {
 }
 
 func TestConcurrentAccess(t *testing.T) {
+	t.Run("two principals never get each other's sessions", concurrentTwoPrincipals)
+
 	t.Run("concurrent CreateSession calls are thread-safe", func(t *testing.T) {
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)
@@ -694,7 +706,7 @@ func TestConcurrentAccess(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				retrieved, ok := mgr.GetSession(session.ID)
+				retrieved, ok := mgr.GetSession(context.Background(), session.ID)
 				if !ok || retrieved == nil {
 					t.Error("GetSession should succeed")
 				}
@@ -876,15 +888,15 @@ func TestCloseAll(t *testing.T) {
 		}
 
 		// Verify sessions are not accessible
-		_, ok := mgr.GetSession(s1.ID)
+		_, ok := mgr.GetSession(context.Background(), s1.ID)
 		if ok {
 			t.Error("session s1 should not be accessible after CloseAll")
 		}
-		_, ok = mgr.GetSession(s2.ID)
+		_, ok = mgr.GetSession(context.Background(), s2.ID)
 		if ok {
 			t.Error("session s2 should not be accessible after CloseAll")
 		}
-		_, ok = mgr.GetSession(s3.ID)
+		_, ok = mgr.GetSession(context.Background(), s3.ID)
 		if ok {
 			t.Error("session s3 should not be accessible after CloseAll")
 		}
@@ -940,6 +952,8 @@ func TestCloseAll(t *testing.T) {
 // with no MCP session to count per, there is no per-connection limit.
 func TestCreateSessionLimits(t *testing.T) {
 	ctx := context.Background()
+
+	t.Run("per principal", perPrincipalLimits)
 
 	t.Run("session past maxTotal is refused", func(t *testing.T) {
 		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxTotal: 2})
@@ -1055,6 +1069,141 @@ func TestCreateSessionLimits(t *testing.T) {
 	})
 }
 
+// perPrincipalLimits checks maxPerPrincipal; TestCreateSessionLimits runs it
+// as its per principal subtests.
+func perPrincipalLimits(t *testing.T) {
+	newMgr := func(pool *mockBrowserPool) *manager {
+		return NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 50, EnforceOwnership: true, MaxPerPrincipal: 2}).(*manager)
+	}
+	fill := func(t *testing.T, mgr *manager, p auth.Principal) []*BrowserSession {
+		t.Helper()
+		var out []*BrowserSession
+		for i := 0; i < 2; i++ {
+			s, err := mgr.CreateSession(as(p), SessionOptions{})
+			if err != nil {
+				t.Fatalf("CreateSession %d for %s: %v", i+1, p.Subject, err)
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+	wantPerPrincipalLimit := func(t *testing.T, err error) {
+		t.Helper()
+		var limitErr *LimitError
+		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxPerPrincipal || limitErr.Value != 2 {
+			t.Fatalf("error = %v, want LimitError{maxPerPrincipal, 2}", err)
+		}
+		if !errors.Is(err, ErrSessionLimit) || !strings.Contains(err.Error(), "maxPerPrincipal") {
+			t.Errorf("error %q does not match ErrSessionLimit naming maxPerPrincipal", err)
+		}
+	}
+
+	t.Run("third create is refused, another principal still succeeds", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		fill(t, mgr, alice)
+		_, err := mgr.CreateSession(as(alice), SessionOptions{})
+		wantPerPrincipalLimit(t, err)
+		_, err = mgr.CreateSession(as(alice), SessionOptions{Temporary: true})
+		wantPerPrincipalLimit(t, err)
+		if _, err := mgr.CreateSession(as(bob), SessionOptions{}); err != nil {
+			t.Errorf("bob's CreateSession: %v", err)
+		}
+		if _, err := mgr.CreateSession(as(aliceOther), SessionOptions{}); err != nil {
+			t.Errorf("alice from another issuer: CreateSession: %v", err)
+		}
+	})
+
+	t.Run("temporary sessions count", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		for i := 0; i < 2; i++ {
+			if _, err := mgr.CreateSession(as(alice), SessionOptions{Temporary: true}); err != nil {
+				t.Fatalf("temporary CreateSession %d: %v", i+1, err)
+			}
+		}
+		_, err := mgr.CreateSession(as(alice), SessionOptions{})
+		wantPerPrincipalLimit(t, err)
+	})
+
+	t.Run("closing a session frees its slot", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		held := fill(t, mgr, alice)
+		if err := mgr.CloseSession(as(alice), held[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateSession(as(alice), SessionOptions{}); err != nil {
+			t.Errorf("CreateSession after close: %v", err)
+		}
+	})
+
+	t.Run("the idle sweep frees a slot", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		held := fill(t, mgr, alice)
+		held[0].mu.Lock()
+		held[0].LastAccess = time.Now().Add(-time.Hour)
+		held[0].mu.Unlock()
+		if n, err := mgr.Cleanup(context.Background(), time.Minute); err != nil || n != 1 {
+			t.Fatalf("Cleanup = %d, %v; want 1, nil", n, err)
+		}
+		if _, err := mgr.CreateSession(as(alice), SessionOptions{}); err != nil {
+			t.Errorf("CreateSession after idle sweep: %v", err)
+		}
+	})
+
+	t.Run("a create that failed in the pool frees its slot", func(t *testing.T) {
+		fail := false
+		mgr := newMgr(&mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				if fail {
+					return nil, errors.New("launch failed")
+				}
+				return &mockBrowserContext{}, nil
+			},
+		})
+		mgr.CreateSession(as(alice), SessionOptions{})
+		fail = true
+		if _, err := mgr.CreateSession(as(alice), SessionOptions{}); err == nil || errors.Is(err, ErrSessionLimit) {
+			t.Fatalf("CreateSession error = %v, want the pool's error", err)
+		}
+		fail = false
+		if _, err := mgr.CreateSession(as(alice), SessionOptions{}); err != nil {
+			t.Errorf("CreateSession after a failed create: %v", err)
+		}
+	})
+
+	t.Run("CloseAll frees every slot", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		fill(t, mgr, alice)
+		if err := mgr.CloseAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(mgr.perPrincipal) != 0 || mgr.total != 0 {
+			t.Errorf("after CloseAll: perPrincipal = %v, total = %d; want empty, 0", mgr.perPrincipal, mgr.total)
+		}
+		fill(t, mgr, alice)
+	})
+
+	t.Run("maxTotal still bounds the server", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxTotal: 3, EnforceOwnership: true, MaxPerPrincipal: 2})
+		mgr.CreateSession(as(alice), SessionOptions{})
+		mgr.CreateSession(as(alice), SessionOptions{})
+		mgr.CreateSession(as(bob), SessionOptions{})
+		_, err := mgr.CreateSession(as(bob), SessionOptions{})
+		var limitErr *LimitError
+		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxTotal {
+			t.Errorf("error = %v, want LimitError{maxTotal}", err)
+		}
+	})
+
+	t.Run("not applied without ownership", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{MaxPerPrincipal: 2})
+		for i := 0; i < 3; i++ {
+			if _, err := mgr.CreateSession(as(alice), SessionOptions{}); err != nil {
+				t.Fatalf("CreateSession %d: %v", i+1, err)
+			}
+		}
+	})
+}
+
 // TestCreateSessionLimitsConcurrent checks that concurrent creates never
 // exceed maxTotal and that the pool is not asked for more contexts than fit.
 // Run it under -race where cgo is available.
@@ -1099,6 +1248,40 @@ func TestCreateSessionLimitsConcurrent(t *testing.T) {
 	if n := newContextCalls.Load(); n > 3 {
 		t.Errorf("pool.NewContext called %d times, want at most 3", n)
 	}
+
+	t.Run("per principal", func(t *testing.T) {
+		mgr := NewManagerWithOptions(&mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				time.Sleep(5 * time.Millisecond)
+				return &mockBrowserContext{}, nil
+			},
+		}, ManagerOptions{MaxTotal: 50, EnforceOwnership: true, MaxPerPrincipal: 3})
+
+		var wg sync.WaitGroup
+		var created, limited atomic.Int32
+		for i := 0; i < 10; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := mgr.CreateSession(as(alice), SessionOptions{})
+				switch {
+				case err == nil:
+					created.Add(1)
+				case errors.Is(err, ErrSessionLimit):
+					limited.Add(1)
+				default:
+					t.Errorf("CreateSession error = %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+		if created.Load() != 3 || limited.Load() != 7 {
+			t.Errorf("created %d, limited %d; want 3 and 7", created.Load(), limited.Load())
+		}
+		if n := sessionCount(mgr); n != 3 {
+			t.Errorf("%d sessions held, want 3", n)
+		}
+	})
 }
 
 // TestCleanupConcurrentAccess checks that Cleanup and GetSession on the same
@@ -1124,7 +1307,7 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					mgr.GetSession(s.ID)
+					mgr.GetSession(context.Background(), s.ID)
 				}
 			}
 		}()
@@ -1137,7 +1320,7 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 		close(stop)
 		wg.Wait()
 
-		if _, ok := mgr.GetSession(s.ID); !ok {
+		if _, ok := mgr.GetSession(context.Background(), s.ID); !ok {
 			t.Error("session in use should not have been cleaned up")
 		}
 	})
@@ -1160,7 +1343,7 @@ func TestCleanupConcurrentAccess(t *testing.T) {
 
 		// Both sessions are expired at the scan; one is used before the close.
 		mgr.afterCleanupScan = func() {
-			if _, ok := mgr.GetSession(touched.ID); !ok {
+			if _, ok := mgr.GetSession(context.Background(), touched.ID); !ok {
 				t.Error("GetSession failed between scan and close")
 			}
 		}
@@ -1233,7 +1416,7 @@ func TestCloseSessionDoesNotBlockOthers(t *testing.T) {
 	t.Run("other session is not blocked", func(t *testing.T) {
 		got := make(chan bool, 1)
 		go func() {
-			_, ok := mgr.GetSession(other.ID)
+			_, ok := mgr.GetSession(context.Background(), other.ID)
 			got <- ok
 		}()
 		select {
@@ -1258,7 +1441,7 @@ func TestCloseSessionDoesNotBlockOthers(t *testing.T) {
 	})
 
 	t.Run("closing session is gone", func(t *testing.T) {
-		if _, ok := mgr.GetSession(slow.ID); ok {
+		if _, ok := mgr.GetSession(context.Background(), slow.ID); ok {
 			t.Error("GetSession found a session whose close has started")
 		}
 	})
@@ -1329,7 +1512,7 @@ func TestCloseSessionTimeout(t *testing.T) {
 	if err == nil {
 		t.Error("CloseSession returned nil for a close that did not finish")
 	}
-	if _, ok := mgr.GetSession(s.ID); ok {
+	if _, ok := mgr.GetSession(context.Background(), s.ID); ok {
 		t.Error("session still listed after its close timed out")
 	}
 
@@ -1544,4 +1727,311 @@ func sessionCount(mgr BrowserSessionManager) int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.sessions)
+}
+
+// Principals used by the ownership tests: alice and bob from one issuer, and
+// alice again from a second issuer, which is a different owner.
+var (
+	alice      = auth.Principal{Issuer: "https://idp-a.example", Subject: "alice"}
+	bob        = auth.Principal{Issuer: "https://idp-a.example", Subject: "bob"}
+	aliceOther = auth.Principal{Issuer: "https://idp-b.example", Subject: "alice"}
+)
+
+// as returns a context carrying p.
+func as(p auth.Principal) context.Context {
+	return auth.WithPrincipal(context.Background(), p)
+}
+
+// TestOwnershipEnforced checks that with EnforceOwnership a session handle
+// works only for the principal that created it.
+func TestOwnershipEnforced(t *testing.T) {
+	newMgr := func(pool *mockBrowserPool) *manager {
+		return NewManagerWithOptions(pool, ManagerOptions{EnforceOwnership: true}).(*manager)
+	}
+
+	t.Run("owner is recorded and can get and close", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		s, err := mgr.CreateSession(as(alice), SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if s.Owner != alice {
+			t.Errorf("Owner = %+v, want %+v", s.Owner, alice)
+		}
+		if got, ok := mgr.GetSession(as(alice), s.ID); !ok || got != s {
+			t.Errorf("owner GetSession = %v, %v; want the session", got, ok)
+		}
+		if err := mgr.CloseSession(as(alice), s.ID); err != nil {
+			t.Errorf("owner CloseSession: %v", err)
+		}
+	})
+
+	t.Run("foreign handle is not found", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		s, _ := mgr.CreateSession(as(alice), SessionOptions{})
+		if got, ok := mgr.GetSession(as(bob), s.ID); ok || got != nil {
+			t.Errorf("foreign GetSession = %v, %v; want nil, false", got, ok)
+		}
+		if err := mgr.CloseSession(as(bob), s.ID); !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("foreign CloseSession = %v, want ErrSessionNotFound", err)
+		}
+		// The foreign close left the session open for its owner.
+		if _, ok := mgr.GetSession(as(alice), s.ID); !ok {
+			t.Error("owner lost the session after a foreign close")
+		}
+	})
+
+	t.Run("same subject from two issuers is two owners", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		s, _ := mgr.CreateSession(as(alice), SessionOptions{})
+		if _, ok := mgr.GetSession(as(aliceOther), s.ID); ok {
+			t.Error("alice from another issuer got the session")
+		}
+		if err := mgr.CloseSession(as(aliceOther), s.ID); !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("CloseSession from another issuer = %v, want ErrSessionNotFound", err)
+		}
+	})
+
+	t.Run("no principal fails closed", func(t *testing.T) {
+		var calls atomic.Int32
+		pool := &mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				calls.Add(1)
+				return &mockBrowserContext{}, nil
+			},
+		}
+		mgr := newMgr(pool)
+		if _, err := mgr.CreateSession(context.Background(), SessionOptions{}); !errors.Is(err, ErrNoPrincipal) {
+			t.Errorf("CreateSession with no principal = %v, want ErrNoPrincipal", err)
+		}
+		if n := calls.Load(); n != 0 {
+			t.Errorf("pool.NewContext called %d times, want 0", n)
+		}
+		if mgr.total != 0 {
+			t.Errorf("total = %d after a refused create, want 0", mgr.total)
+		}
+
+		s, err := mgr.CreateSession(as(alice), SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if _, ok := mgr.GetSession(context.Background(), s.ID); ok {
+			t.Error("GetSession with no principal found the session")
+		}
+		if err := mgr.CloseSession(context.Background(), s.ID); !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("CloseSession with no principal = %v, want ErrSessionNotFound", err)
+		}
+	})
+
+	t.Run("foreign lookup does not touch", func(t *testing.T) {
+		mgr := newMgr(&mockBrowserPool{})
+		s, _ := mgr.CreateSession(as(alice), SessionOptions{})
+		past := time.Now().Add(-time.Hour)
+		s.mu.Lock()
+		s.LastAccess = past
+		s.mu.Unlock()
+
+		mgr.GetSession(as(bob), s.ID)
+		mgr.GetSession(context.Background(), s.ID)
+		if got := s.LastAccessTime(); !got.Equal(past) {
+			t.Errorf("LastAccess = %v after foreign lookups, want %v", got, past)
+		}
+		// So the idle sweep still closes it.
+		if n, err := mgr.Cleanup(context.Background(), time.Minute); err != nil || n != 1 {
+			t.Errorf("Cleanup = %d, %v; want 1, nil", n, err)
+		}
+	})
+
+	t.Run("without enforcement no owner is recorded", func(t *testing.T) {
+		mgr := NewManager(&mockBrowserPool{})
+		s, err := mgr.CreateSession(as(alice), SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if s.Owner != (auth.Principal{}) {
+			t.Errorf("Owner = %+v, want zero with ownership off", s.Owner)
+		}
+		if _, ok := mgr.GetSession(as(bob), s.ID); !ok {
+			t.Error("with ownership off, another caller should get the session")
+		}
+	})
+}
+
+// concurrentTwoPrincipals runs creates, gets, and closes by two principals at
+// once (run it under -race) and checks that neither ever gets the other's
+// session. It is TestConcurrentAccess's two-principal variant.
+func concurrentTwoPrincipals(t *testing.T) {
+	mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{EnforceOwnership: true})
+
+	var (
+		mu    sync.Mutex
+		owned = map[auth.Principal][]string{}
+	)
+	var wg sync.WaitGroup
+	for _, p := range []auth.Principal{alice, bob} {
+		for i := 0; i < 20; i++ {
+			wg.Add(1)
+			go func(p auth.Principal) {
+				defer wg.Done()
+				s, err := mgr.CreateSession(as(p), SessionOptions{})
+				if err != nil {
+					t.Errorf("CreateSession(%s): %v", p.Subject, err)
+					return
+				}
+				mu.Lock()
+				owned[p] = append(owned[p], s.ID)
+				mu.Unlock()
+			}(p)
+		}
+	}
+	wg.Wait()
+
+	other := map[auth.Principal]auth.Principal{alice: bob, bob: alice}
+	for _, p := range []auth.Principal{alice, bob} {
+		for i, id := range owned[p] {
+			wg.Add(1)
+			go func(p auth.Principal, id string, closeIt bool) {
+				defer wg.Done()
+				if s, ok := mgr.GetSession(as(other[p]), id); ok {
+					t.Errorf("%s got %s's session %s", other[p].Subject, s.Owner.Subject, LogID(id))
+				}
+				if err := mgr.CloseSession(as(other[p]), id); !errors.Is(err, ErrSessionNotFound) {
+					t.Errorf("%s closing %s's session = %v, want ErrSessionNotFound", other[p].Subject, p.Subject, err)
+				}
+				s, ok := mgr.GetSession(as(p), id)
+				if !ok || s.Owner != p {
+					t.Errorf("%s GetSession(own %s) = %v, %v", p.Subject, LogID(id), s, ok)
+				}
+				if closeIt {
+					if err := mgr.CloseSession(as(p), id); err != nil {
+						t.Errorf("%s CloseSession(own): %v", p.Subject, err)
+					}
+				}
+			}(p, id, i%2 == 0)
+		}
+	}
+	wg.Wait()
+
+	if n := sessionCount(mgr); n != 20 {
+		t.Errorf("%d sessions left, want 20", n)
+	}
+}
+
+// TestListSessions checks that ListSessions returns only the caller's own
+// sessions, oldest first, never temporary ones, without touching LastAccess,
+// and nothing when ownership is not enforced.
+func TestListSessions(t *testing.T) {
+	mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{EnforceOwnership: true})
+
+	a1, _ := mgr.CreateSession(as(alice), SessionOptions{})
+	time.Sleep(time.Millisecond)
+	a2, _ := mgr.CreateSession(as(alice), SessionOptions{BrowserType: browser.BrowserFirefox})
+	_, _ = mgr.CreateSession(as(alice), SessionOptions{Temporary: true})
+	b1, _ := mgr.CreateSession(as(bob), SessionOptions{})
+	_, _ = mgr.CreateSession(as(aliceOther), SessionOptions{})
+
+	past := time.Now().Add(-time.Hour)
+	a1.mu.Lock()
+	a1.LastAccess = past
+	a1.mu.Unlock()
+
+	got := mgr.ListSessions(as(alice))
+	if len(got) != 2 || got[0].ID != a1.ID || got[1].ID != a2.ID {
+		t.Fatalf("alice's list = %v, want [%s %s]", infoIDs(got), LogID(a1.ID), LogID(a2.ID))
+	}
+	if got[1].BrowserType != browser.BrowserFirefox || !got[0].CreatedAt.Equal(a1.CreatedAt) || !got[0].LastAccess.Equal(past) {
+		t.Errorf("alice's list entries = %+v, %+v", *got[0], *got[1])
+	}
+	if !a1.LastAccessTime().Equal(past) {
+		t.Error("ListSessions touched LastAccess")
+	}
+
+	if got := mgr.ListSessions(as(bob)); len(got) != 1 || got[0].ID != b1.ID {
+		t.Errorf("bob's list = %v, want [%s]", infoIDs(got), LogID(b1.ID))
+	}
+	if got := mgr.ListSessions(context.Background()); len(got) != 0 {
+		t.Errorf("list with no principal = %v, want empty", infoIDs(got))
+	}
+
+	off := NewManager(&mockBrowserPool{})
+	_, _ = off.CreateSession(as(alice), SessionOptions{})
+	if got := off.ListSessions(as(alice)); len(got) != 0 {
+		t.Errorf("list with ownership off = %v, want empty", infoIDs(got))
+	}
+}
+
+func infoIDs(infos []*SessionInfo) []string {
+	ids := make([]string, 0, len(infos))
+	for _, i := range infos {
+		ids = append(ids, LogID(i.ID))
+	}
+	return ids
+}
+
+// TestListSessionsBusyPage checks that a page whose title cannot be read, as
+// when it is busy running script, does not hold session_list past its
+// deadline: the session is still listed, with its URL and no title.
+func TestListSessionsBusyPage(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	pages := []*mockPage{
+		{url: "https://busy.example/", title: "Busy", titleBlock: block},
+		{url: "https://idle.example/", title: "Idle"},
+	}
+	var next atomic.Int32
+	pool := &mockBrowserPool{
+		newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+			page := pages[next.Add(1)-1]
+			return &mockBrowserContext{newPageFunc: func() (playwright.Page, error) { return page, nil }}, nil
+		},
+	}
+	mgr := NewManagerWithOptions(pool, ManagerOptions{EnforceOwnership: true})
+	busy, _ := mgr.CreateSession(as(alice), SessionOptions{})
+	time.Sleep(time.Millisecond)
+	idle, _ := mgr.CreateSession(as(alice), SessionOptions{})
+
+	ctx, cancel := context.WithTimeout(as(alice), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	got := mgr.ListSessions(ctx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("ListSessions took %v with a busy page, want it bounded by the 200ms deadline", elapsed)
+	}
+	if len(got) != 2 || got[0].ID != busy.ID || got[1].ID != idle.ID {
+		t.Fatalf("list = %v, want [%s %s]", infoIDs(got), LogID(busy.ID), LogID(idle.ID))
+	}
+	if got[0].URL != "https://busy.example/" || got[0].Title != "" {
+		t.Errorf("busy session = %q, %q; want its URL and no title", got[0].URL, got[0].Title)
+	}
+	if got[1].URL != "https://idle.example/" || got[1].Title != "Idle" {
+		t.Errorf("idle session = %q, %q; want its URL and title", got[1].URL, got[1].Title)
+	}
+
+	t.Run("title wait caps the list without a deadline", func(t *testing.T) {
+		mgr.(*manager).titleWait = 50 * time.Millisecond
+		start := time.Now()
+		got := mgr.ListSessions(as(alice))
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("ListSessions took %v with a busy page, want it bounded by the 50ms title wait", elapsed)
+		}
+		if len(got) != 2 || got[0].ID != busy.ID || got[0].Title != "" {
+			t.Fatalf("list = %v, want the busy session first with no title", infoIDs(got))
+		}
+		if got[1].Title != "Idle" {
+			t.Errorf("idle session title = %q, want Idle", got[1].Title)
+		}
+	})
+
+	t.Run("one title read in flight per session", func(t *testing.T) {
+		mgr.(*manager).titleWait = time.Millisecond
+		for range 5 {
+			mgr.ListSessions(as(alice))
+		}
+		if n := pages[0].titleCalls.Load(); n != 1 {
+			t.Errorf("busy page Title called %d times, want 1 while the first read is pending", n)
+		}
+		if n := pages[1].titleCalls.Load(); n < 2 {
+			t.Errorf("idle page Title called %d times, want a fresh read per list", n)
+		}
+	})
 }

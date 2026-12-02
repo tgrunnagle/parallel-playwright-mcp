@@ -27,6 +27,7 @@ const (
 	DefaultHeadless         = true
 	DefaultSlowMo           = 0
 	DefaultMaxTotal         = 50
+	DefaultMaxPerPrincipal  = 10
 	DefaultTimeout          = 30 * time.Second
 	DefaultIdleTimeout      = 15 * time.Minute
 	DefaultLogLevel         = "info"
@@ -131,19 +132,23 @@ type BrowserLaunchConfig struct {
 type SessionConfig struct {
 	// MaxTotal caps the browser sessions the server holds at once, across all
 	// clients. It is the hard bound on browser resources.
-	MaxTotal       int             `yaml:"maxTotal"`
-	DefaultTimeout time.Duration   `yaml:"defaultTimeout"`
-	IdleTimeout    time.Duration   `yaml:"idleTimeout"`
-	Timeout        TimeoutSettings `yaml:"timeout"`
+	MaxTotal int `yaml:"maxTotal"`
+	// MaxPerPrincipal caps the browser sessions one principal (iss, sub)
+	// holds at once, temporary sessions included. It applies, and is
+	// validated, only with auth enabled.
+	MaxPerPrincipal int             `yaml:"maxPerPrincipal"`
+	DefaultTimeout  time.Duration   `yaml:"defaultTimeout"`
+	IdleTimeout     time.Duration   `yaml:"idleTimeout"`
+	Timeout         TimeoutSettings `yaml:"timeout"`
 	// ProfileDir is the directory saved sign-ins (profiles) are kept in.
 	// Empty, the default, disables profiles.
 	ProfileDir string `yaml:"profileDir"`
 }
 
 // ToProfileConfig converts the session settings to tools.ProfileConfig for the
-// profile tools.
-func (sc *SessionConfig) ToProfileConfig() *tools.ProfileConfig {
-	return &tools.ProfileConfig{Dir: sc.ProfileDir}
+// profile tools. With auth enabled, each principal's profiles are kept apart.
+func (c *Config) ToProfileConfig() *tools.ProfileConfig {
+	return &tools.ProfileConfig{Dir: c.Session.ProfileDir, PerPrincipal: c.Auth.Enabled}
 }
 
 // ToolsConfig contains settings shared by MCP tools.
@@ -269,9 +274,10 @@ func LoadWithDefaults() *Config {
 			WebKit:      BrowserLaunchConfig{Args: []string{}},
 		},
 		Session: SessionConfig{
-			MaxTotal:       DefaultMaxTotal,
-			DefaultTimeout: DefaultTimeout,
-			IdleTimeout:    DefaultIdleTimeout,
+			MaxTotal:        DefaultMaxTotal,
+			MaxPerPrincipal: DefaultMaxPerPrincipal,
+			DefaultTimeout:  DefaultTimeout,
+			IdleTimeout:     DefaultIdleTimeout,
 			Timeout: TimeoutSettings{
 				DefaultMs:    30000, // 30 seconds
 				NavigationMs: 30000, // 30 seconds
@@ -332,7 +338,9 @@ func Load(path string) (*Config, error) {
 		return nil, errors.Join(errs...)
 	}
 
-	cfg.skipDisabledTools()
+	if !cfg.Auth.Enabled {
+		cfg.skipAuthOnlyTools()
+	}
 
 	// Validate configuration
 	if errs := cfg.Validate(); len(errs) > 0 {
@@ -348,11 +356,10 @@ var removedSessionKeys = map[string]string{
 	"maxPerConnection": "session.maxPerConnection is removed and ignored: with no MCP session to count per, maxTotal is the bound on browser sessions",
 }
 
-// disabledTools are tool names that are valid in enabled_tools but not served
-// until principal ownership (#154) lands, whether or not auth is on. Each is
-// skipped with a warning saying why.
-var disabledTools = map[string]string{
-	"session_list": "session_list is disabled until principal ownership (#154) lands: with no owner to scope it to, it would hand out every session handle; skipping it",
+// authOnlyTools are tool names that are valid in enabled_tools but served only
+// with auth enabled. With auth off each is skipped with a warning saying why.
+var authOnlyTools = map[string]string{
+	"session_list": "session_list needs auth (auth.enabled): with no owner to scope it to, it would hand out every session handle; skipping it",
 }
 
 // warnRemovedKeys logs one warning for each removed setting the config file
@@ -371,10 +378,11 @@ func warnRemovedKeys(data []byte) {
 	}
 }
 
-// skipDisabledTools removes disabledTools from EnabledTools, logging one
-// warning for each. A list left empty by the removal enables no tools, rather
-// than every tool as an empty list otherwise would.
-func (c *Config) skipDisabledTools() {
+// skipAuthOnlyTools removes authOnlyTools from EnabledTools, logging one
+// warning for each. Load calls it only with auth off. A list left empty by the
+// removal enables no tools, rather than every tool as an empty list otherwise
+// would.
+func (c *Config) skipAuthOnlyTools() {
 	if len(c.EnabledTools) == 0 {
 		c.EnabledTools = nil
 		return
@@ -382,7 +390,7 @@ func (c *Config) skipDisabledTools() {
 	kept := make([]string, 0, len(c.EnabledTools))
 	warned := make(map[string]bool)
 	for _, name := range c.EnabledTools {
-		if msg, disabled := disabledTools[name]; disabled {
+		if msg, authOnly := authOnlyTools[name]; authOnly {
 			if !warned[name] {
 				slog.Warn(msg, "tool", name)
 				warned[name] = true
@@ -396,7 +404,11 @@ func (c *Config) skipDisabledTools() {
 
 // ToolEnabled reports whether the configuration serves the named tool. A nil
 // EnabledTools serves every tool; otherwise only the tools it lists are served.
+// An authOnlyTools tool is never served with auth off.
 func (c *Config) ToolEnabled(name string) bool {
+	if _, authOnly := authOnlyTools[name]; authOnly && !c.Auth.Enabled {
+		return false
+	}
 	return c.EnabledTools == nil || slices.Contains(c.EnabledTools, name)
 }
 
@@ -540,6 +552,11 @@ func (c *Config) Validate() []error {
 	// Validate the session limit
 	if c.Session.MaxTotal < 1 {
 		errs = append(errs, fmt.Errorf("invalid maxTotal %d: must be at least 1", c.Session.MaxTotal))
+	}
+	// maxPerPrincipal applies only with auth, so configs without auth that
+	// lower maxTotal below its default still load.
+	if c.Auth.Enabled && (c.Session.MaxPerPrincipal < 1 || c.Session.MaxPerPrincipal > c.Session.MaxTotal) {
+		errs = append(errs, fmt.Errorf("invalid maxPerPrincipal %d: must be at least 1 and at most maxTotal (%d)", c.Session.MaxPerPrincipal, c.Session.MaxTotal))
 	}
 
 	// Validate timeout values

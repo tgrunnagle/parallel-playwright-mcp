@@ -101,7 +101,7 @@ func (m *mockSessionManager) CreateSession(_ context.Context, _ session.SessionO
 	return nil, nil
 }
 
-func (m *mockSessionManager) GetSession(browserSessionID string) (*session.BrowserSession, bool) {
+func (m *mockSessionManager) GetSession(_ context.Context, browserSessionID string) (*session.BrowserSession, bool) {
 	s, ok := m.sessions[browserSessionID]
 	return s, ok
 }
@@ -109,6 +109,8 @@ func (m *mockSessionManager) GetSession(browserSessionID string) (*session.Brows
 func (m *mockSessionManager) CloseSession(_ context.Context, _ string) error {
 	return m.closeSessionErr
 }
+
+func (m *mockSessionManager) ListSessions(_ context.Context) []*session.SessionInfo { return nil }
 
 func (m *mockSessionManager) CloseAll(_ context.Context) error {
 	m.mu.Lock()
@@ -286,10 +288,14 @@ type orderedMockSessionManager struct {
 func (m *orderedMockSessionManager) CreateSession(_ context.Context, _ session.SessionOptions) (*session.BrowserSession, error) {
 	return nil, nil
 }
-func (m *orderedMockSessionManager) GetSession(_ string) (*session.BrowserSession, bool) {
+func (m *orderedMockSessionManager) GetSession(_ context.Context, _ string) (*session.BrowserSession, bool) {
 	return nil, false
 }
 func (m *orderedMockSessionManager) CloseSession(_ context.Context, _ string) error { return nil }
+func (m *orderedMockSessionManager) ListSessions(_ context.Context) []*session.SessionInfo {
+	return nil
+}
+
 func (m *orderedMockSessionManager) CloseAll(_ context.Context) error {
 	m.mu.Lock()
 	*m.order = append(*m.order, "sessions")

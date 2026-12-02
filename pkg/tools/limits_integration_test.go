@@ -138,7 +138,7 @@ func TestNavigateAndExtractTextTimeoutClosesSession(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if _, ok := mgr.GetSession(warm.ID); ok {
+	if _, ok := mgr.GetSession(context.Background(), warm.ID); ok {
 		t.Error("the closed warm-up session is still held")
 	}
 }

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"log/slog"
 	"slices"
 	"sync"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
@@ -18,10 +20,13 @@ const MaxTabs = 20
 // BrowserSession represents an isolated browser session, reached by its ID.
 // Each session contains a Playwright browser context with one or more pages (tabs).
 type BrowserSession struct {
-	// ID is the session handle: "sess-" and a random UUID. Until principal
-	// ownership (#154) lands, holding it is the only authority needed to use
-	// or close the session, whether or not auth is on.
+	// ID is the session handle: "sess-" and a random UUID. With auth off,
+	// holding it is the only authority needed to use or close the session;
+	// with ownership enforced, it works only for Owner.
 	ID string
+	// Owner is the principal whose request created the session. It is the
+	// zero Principal when auth is off.
+	Owner auth.Principal
 	// BrowserType is the browser engine (chromium, firefox, or webkit).
 	BrowserType browser.BrowserType
 	// Context is the Playwright browser context for this session.
@@ -44,6 +49,9 @@ type BrowserSession struct {
 	// request. Tools that make requests outside the browser, such as fetch,
 	// send them too.
 	ExtraHeaders map[string]string
+	// temporary marks a session a single tool call opens and closes; it is
+	// never listed.
+	temporary bool
 	// networkCleanups holds cleanup functions for each page's network logging.
 	networkCleanups map[string]func()
 	// tabOrder lists the open tab IDs, oldest first.
@@ -55,8 +63,11 @@ type BrowserSession struct {
 	tabWatches map[*TabWatch]struct{}
 	// tabCapWarned records that the MaxTabs warning has been logged.
 	tabCapWarned bool
-	// mu protects concurrent access to Pages, ActiveTabID, LastAccess, and the
-	// tab tracking fields.
+	// titleRead is the activePageInfo title read in flight, or nil when none
+	// is. Later reads wait on it rather than starting another.
+	titleRead *titleRead
+	// mu protects concurrent access to Pages, ActiveTabID, LastAccess,
+	// titleRead, and the tab tracking fields.
 	mu sync.RWMutex
 }
 
@@ -288,6 +299,61 @@ func (s *BrowserSession) ActivePageInfo() (url, title string) {
 	url = page.URL()
 	title, _ = page.Title()
 	return url, title
+}
+
+// titleRead is one page.Title call running in the background. title is set
+// before done is closed.
+type titleRead struct {
+	page  playwright.Page
+	done  chan struct{}
+	title string
+}
+
+// activePageInfo is ActivePageInfo bounded in time. The URL is read locally
+// and never blocks; the title is evaluated in the page, which waits for the
+// page's main thread, so it is left empty when ctx ends or wait passes first.
+// The title read finishes in the background, and a session has at most one
+// in flight: a later call waits on that read, or, when the active tab has
+// changed since it started, leaves the title empty.
+func (s *BrowserSession) activePageInfo(ctx context.Context, wait time.Duration) (url, title string) {
+	s.mu.Lock()
+	page := s.Pages[s.ActiveTabID]
+	if page == nil {
+		s.mu.Unlock()
+		return "", ""
+	}
+	read := s.titleRead
+	if read == nil {
+		read = &titleRead{page: page, done: make(chan struct{})}
+		s.titleRead = read
+		go s.readTitle(read)
+	}
+	s.mu.Unlock()
+
+	url = page.URL()
+	if read.page != page {
+		return url, ""
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-read.done:
+		title = read.title
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	return url, title
+}
+
+// readTitle runs read's page.Title call and clears it from the session.
+func (s *BrowserSession) readTitle(read *titleRead) {
+	read.title, _ = read.page.Title()
+	s.mu.Lock()
+	if s.titleRead == read {
+		s.titleRead = nil
+	}
+	s.mu.Unlock()
+	close(read.done)
 }
 
 // UpdateLastAccess updates the LastAccess timestamp to the current time.

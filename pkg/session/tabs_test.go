@@ -51,7 +51,7 @@ func TestPageOpenedOutsideActionIsTrackedNotActivated(t *testing.T) {
 	if sess.ActivePage() != first {
 		t.Error("a tab opened outside an action became the active tab")
 	}
-	if got, ok := mgr.GetSession(sess.ID); !ok || got.PageCount() != 2 {
+	if got, ok := mgr.GetSession(context.Background(), sess.ID); !ok || got.PageCount() != 2 {
 		t.Errorf("GetSession = %v, %v; want the session with 2 tabs", got, ok)
 	}
 

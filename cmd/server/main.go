@@ -173,9 +173,12 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		return fmt.Errorf("failed to start browser pool: %w", err)
 	}
 
-	// Create session manager with the configured session limit
+	// Create the session manager with the configured session limit. With auth
+	// on, each session belongs to the principal that created it.
 	sessionMgr := session.NewManagerWithOptions(pool, session.ManagerOptions{
-		MaxTotal: cfg.Session.MaxTotal,
+		MaxTotal:         cfg.Session.MaxTotal,
+		EnforceOwnership: cfg.Auth.Enabled,
+		MaxPerPrincipal:  cfg.Session.MaxPerPrincipal,
 	})
 
 	// Create request tracker for connection draining
@@ -250,7 +253,9 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) 
 		server.WithToolCapabilities(true),
 	)
 
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.Session.ToProfileConfig()) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig()) {
+		// ToolEnabled also leaves out the auth-only tools, such as
+		// session_list, when auth is off.
 		if !cfg.ToolEnabled(st.Tool.Name) {
 			slog.Debug("tool disabled by configuration", "tool", st.Tool.Name)
 			continue

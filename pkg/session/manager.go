@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
@@ -32,14 +34,21 @@ var (
 	// ErrSessionLimit indicates a session limit is reached. The error returned by
 	// CreateSession is a *LimitError naming the limit; errors.Is matches it.
 	ErrSessionLimit = errors.New("session limit reached")
+	// ErrNoPrincipal indicates ownership is enforced but the request carries
+	// no principal. CreateSession refuses it rather than create an unowned
+	// session.
+	ErrNoPrincipal = errors.New("no authenticated principal in the request")
 )
 
-// LimitMaxTotal names the session limit, as the configuration spells it.
-const LimitMaxTotal = "maxTotal"
+// Names of the session limits, as the configuration spells them.
+const (
+	LimitMaxTotal        = "maxTotal"
+	LimitMaxPerPrincipal = "maxPerPrincipal"
+)
 
 // LimitError reports which session limit CreateSession hit and its value.
 type LimitError struct {
-	// Limit is LimitMaxTotal.
+	// Limit is LimitMaxTotal or LimitMaxPerPrincipal.
 	Limit string
 	// Value is the configured value of the limit.
 	Value int
@@ -55,11 +64,19 @@ func (e *LimitError) Is(target error) bool {
 	return target == ErrSessionLimit
 }
 
-// ManagerOptions configures the session limit. Zero means unlimited.
+// ManagerOptions configures session ownership and the session limits. A zero
+// limit means unlimited.
 type ManagerOptions struct {
 	// MaxTotal caps the sessions the server holds at once, the temporary
 	// sessions tools open for a single call included.
 	MaxTotal int
+	// EnforceOwnership makes a session usable only by the principal that
+	// created it. It is set when auth is enabled. A caller whose context
+	// carries no principal can then neither create nor find a session.
+	EnforceOwnership bool
+	// MaxPerPrincipal caps the sessions one principal holds at once,
+	// temporary sessions included. It applies only with EnforceOwnership.
+	MaxPerPrincipal int
 }
 
 // SessionOptions configures a new browser session.
@@ -89,28 +106,59 @@ type SessionOptions struct {
 	BlockResources []string
 	// Timeout sets the default timeout for operations in this session.
 	Timeout time.Duration
+	// Temporary marks a session a single tool call opens and closes, such as
+	// navigate_and_extract_text's. It counts toward the limits like any
+	// session but is never listed.
+	Temporary bool
+}
+
+// SessionInfo describes a browser session for session_list.
+type SessionInfo struct {
+	// ID is the session handle.
+	ID string
+	// BrowserType is the browser engine.
+	BrowserType browser.BrowserType
+	// URL is the active page's URL.
+	URL string
+	// Title is the active page's title.
+	Title string
+	// CreatedAt is when the session was created.
+	CreatedAt time.Time
+	// LastAccess is when a tool last used the session.
+	LastAccess time.Time
 }
 
 // BrowserSessionManager manages isolated browser sessions. A session's ID is
-// its handle: any request that presents it can use or close the session.
+// its handle. MCP 2026-07-28 has no protocol-level session to key on, so no MCP
+// session owns a browser session.
 //
-// Ownership is deliberately absent, whether or not auth is on, until principal
-// ownership (#154) lands. MCP 2026-07-28 has no protocol-level session to key
-// on, so the handle, an unguessable random UUID, is the only authority. With
-// #154, ownership is enforced by the caller's principal (iss, sub).
+// With auth off, the handle, an unguessable random UUID, is the only
+// authority: any request that presents it can use or close the session. With
+// ManagerOptions.EnforceOwnership (auth on), a session belongs to the principal
+// (iss, sub) whose request created it, and a handle presented by any other
+// caller reads exactly as an unknown handle does.
 type BrowserSessionManager interface {
 	// CreateSession creates a new browser session and returns it; its ID is
-	// the session handle. Over the session limit it returns a *LimitError
-	// matching ErrSessionLimit.
+	// the session handle and its owner is ctx's principal. Over a session
+	// limit it returns a *LimitError matching ErrSessionLimit. With ownership
+	// enforced and no principal in ctx it returns ErrNoPrincipal.
 	CreateSession(ctx context.Context, opts SessionOptions) (*BrowserSession, error)
 
 	// GetSession retrieves a browser session by its handle.
-	// Returns the session and true if found, or nil and false otherwise.
-	GetSession(browserSessionID string) (*BrowserSession, bool)
+	// Returns the session and true if found and visible to ctx's principal,
+	// or nil and false otherwise.
+	GetSession(ctx context.Context, browserSessionID string) (*BrowserSession, bool)
 
 	// CloseSession terminates a browser session by its handle.
-	// Returns ErrSessionNotFound if no session has that ID.
+	// Returns ErrSessionNotFound if no session with that ID is visible to
+	// ctx's principal.
 	CloseSession(ctx context.Context, browserSessionID string) error
+
+	// ListSessions returns the sessions ctx's principal owns, oldest first,
+	// temporary sessions left out, without touching their LastAccess. With
+	// ownership not enforced it returns nothing: with no owner to scope the
+	// list to, it would hand out every handle.
+	ListSessions(ctx context.Context) []*SessionInfo
 
 	// CloseAll closes all browser sessions.
 	// This should be called during server shutdown to ensure all sessions are closed.
@@ -131,12 +179,17 @@ type manager struct {
 	sessions map[string]*BrowserSession
 	// total counts the sessions held plus the slots reserved by creates in flight.
 	total int
+	// perPrincipal counts the same per owner, with ownership enforced. An
+	// owner with no sessions has no entry.
+	perPrincipal map[auth.Principal]int
 	// closeWait bounds how long a close path waits for one session to close.
 	closeWait time.Duration
+	// titleWait bounds how long ListSessions waits for one page's title.
+	titleWait time.Duration
 	// afterCleanupScan, when set, runs between Cleanup's scan and its closes.
 	// Tests use it to touch a session in that window.
 	afterCleanupScan func()
-	// mu protects sessions and total.
+	// mu protects sessions, total, and perPrincipal.
 	mu sync.RWMutex
 }
 
@@ -150,37 +203,55 @@ func NewManager(pool browser.BrowserPool) BrowserSessionManager {
 // the given session limits.
 func NewManagerWithOptions(pool browser.BrowserPool, opts ManagerOptions) BrowserSessionManager {
 	return &manager{
-		pool:      pool,
-		opts:      opts,
-		closeWait: closeTimeout,
-		sessions:  make(map[string]*BrowserSession),
+		pool:         pool,
+		opts:         opts,
+		closeWait:    closeTimeout,
+		titleWait:    listTitleWait,
+		sessions:     make(map[string]*BrowserSession),
+		perPrincipal: make(map[auth.Principal]int),
 	}
 }
 
-// reserve takes a slot for a session about to be created, or returns a
-// *LimitError when the limit is reached.
-func (m *manager) reserve() error {
+// reserve takes a slot for a session owner is about to create, or returns a
+// *LimitError when a limit is reached. With ownership enforced it takes the
+// owner's per-principal slot along with the total slot, under one lock.
+func (m *manager) reserve(owner auth.Principal) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.opts.EnforceOwnership && m.opts.MaxPerPrincipal > 0 && m.perPrincipal[owner] >= m.opts.MaxPerPrincipal {
+		return &LimitError{Limit: LimitMaxPerPrincipal, Value: m.opts.MaxPerPrincipal}
+	}
 	if m.opts.MaxTotal > 0 && m.total >= m.opts.MaxTotal {
 		return &LimitError{Limit: LimitMaxTotal, Value: m.opts.MaxTotal}
 	}
 	m.total++
+	if m.opts.EnforceOwnership {
+		m.perPrincipal[owner]++
+	}
 	return nil
 }
 
-// releaseLocked gives back a slot taken by reserve, or held by a session that has
-// been removed from the map. Caller must hold the write lock.
-func (m *manager) releaseLocked() {
+// releaseLocked gives back the slots taken by reserve for owner, or held by
+// owner's session that has been removed from the map. Caller must hold the
+// write lock.
+func (m *manager) releaseLocked(owner auth.Principal) {
 	m.total--
+	if !m.opts.EnforceOwnership {
+		return
+	}
+	if m.perPrincipal[owner] <= 1 {
+		delete(m.perPrincipal, owner)
+		return
+	}
+	m.perPrincipal[owner]--
 }
 
 // release is releaseLocked for callers that do not hold the lock.
-func (m *manager) release() {
+func (m *manager) release(owner auth.Principal) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.releaseLocked()
+	m.releaseLocked(owner)
 }
 
 // CreateSession creates a new browser session. It reserves a slot under the
@@ -189,22 +260,34 @@ func (m *manager) release() {
 func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*BrowserSession, error) {
 	slog.Debug("creating browser session", "browserType", opts.BrowserType)
 
-	if err := m.reserve(); err != nil {
+	owner, ok := m.caller(ctx)
+	if !ok {
+		slog.Warn("refusing to create a session: ownership is enforced and the request carries no principal")
+		return nil, ErrNoPrincipal
+	}
+
+	if err := m.reserve(owner); err != nil {
 		slog.Warn("session limit reached", "error", err)
 		return nil, err
 	}
 
 	session, err := m.newSession(ctx, opts)
 	if err != nil {
-		m.release()
+		m.release(owner)
 		return nil, err
 	}
+	session.Owner = owner
+	session.temporary = opts.Temporary
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sessions[session.ID] = session
 
-	slog.Info("browser session created", "sessionID", LogID(session.ID), "browserType", session.BrowserType)
+	attrs := []any{"sessionID", LogID(session.ID), "browserType", session.BrowserType}
+	if owner != (auth.Principal{}) {
+		attrs = append(attrs, "ownerIssuer", owner.Issuer, "ownerSubject", owner.Subject)
+	}
+	slog.Info("browser session created", attrs...)
 	return session, nil
 }
 
@@ -217,9 +300,9 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		browserType = browser.BrowserChromium
 	}
 
-	// Generate the session handle: the "sess-" prefix and a random UUID. Until
-	// principal ownership (#154) lands it is the only authority over the
-	// session, whether or not auth is on, so it must not be guessable.
+	// Generate the session handle: the "sess-" prefix and a random UUID. With
+	// auth off it is the only authority over the session, so it must not be
+	// guessable.
 	sessionID := sessionIDPrefix + uuid.New().String()
 
 	// Translate SessionOptions to ContextOptions
@@ -296,15 +379,16 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 // GetSession retrieves a browser session by its handle.
 // Returns the session and true if found, or nil and false otherwise.
 //
-// No ownership check: until principal ownership (#154) lands, presenting the
-// handle is the only authority needed, whether or not auth is on. #154
-// enforces ownership by the principal (iss, sub).
-func (m *manager) GetSession(browserSessionID string) (*BrowserSession, bool) {
+// With ownership enforced, a session owned by another principal, or any
+// session when ctx carries no principal, is not found: the lookup logs what an
+// unknown handle logs and leaves LastAccess alone, so a foreign caller can
+// neither tell the session exists nor keep it alive.
+func (m *manager) GetSession(ctx context.Context, browserSessionID string) (*BrowserSession, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	session, exists := m.sessions[browserSessionID]
-	if !exists {
+	if !exists || !m.visible(ctx, session) {
 		slog.Debug("session not found", "sessionID", LogID(browserSessionID))
 		return nil, false
 	}
@@ -321,14 +405,14 @@ func (m *manager) GetSession(browserSessionID string) (*BrowserSession, bool) {
 // context through the pool after releasing the lock, so other sessions' tools
 // are not blocked.
 //
-// As with GetSession, any caller holding the handle may close the session
-// until principal ownership (#154) lands.
+// As with GetSession, a session another principal owns is not found when
+// ownership is enforced.
 func (m *manager) CloseSession(ctx context.Context, browserSessionID string) error {
 	slog.Debug("closing session", "sessionID", LogID(browserSessionID))
 
 	m.mu.Lock()
 	session, exists := m.sessions[browserSessionID]
-	if !exists {
+	if !exists || !m.visible(ctx, session) {
 		m.mu.Unlock()
 		slog.Error("cannot close session: not found", "sessionID", LogID(browserSessionID))
 		return ErrSessionNotFound
@@ -343,6 +427,52 @@ func (m *manager) CloseSession(ctx context.Context, browserSessionID string) err
 	slog.Info("session closed", "sessionID", LogID(browserSessionID))
 	return nil
 }
+
+// ListSessions returns the sessions ctx's principal owns. Page URLs and titles
+// are read after the lock is released, so a slow page cannot hold up other
+// sessions.
+func (m *manager) ListSessions(ctx context.Context) []*SessionInfo {
+	if !m.opts.EnforceOwnership {
+		return nil
+	}
+	p, ok := auth.PrincipalFromContext(ctx)
+	if !ok {
+		return nil
+	}
+
+	m.mu.RLock()
+	var owned []*BrowserSession
+	for _, session := range m.sessions {
+		if session.Owner == p && !session.temporary {
+			owned = append(owned, session)
+		}
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(owned, func(i, j int) bool { return owned[i].CreatedAt.Before(owned[j].CreatedAt) })
+	result := make([]*SessionInfo, len(owned))
+	var wg sync.WaitGroup
+	for i, session := range owned {
+		result[i] = &SessionInfo{
+			ID:          session.ID,
+			BrowserType: session.BrowserType,
+			CreatedAt:   session.CreatedAt,
+			LastAccess:  session.LastAccessTime(),
+		}
+		wg.Add(1)
+		go func(info *SessionInfo, session *BrowserSession) {
+			defer wg.Done()
+			info.URL, info.Title = session.activePageInfo(ctx, m.titleWait)
+		}(result[i], session)
+	}
+	wg.Wait()
+	return result
+}
+
+// listTitleWait caps how long ListSessions waits for one page's title. A
+// page busy running script answers late, and its title is then left empty
+// rather than holding up the list.
+const listTitleWait = 2 * time.Second
 
 // CloseAll closes all browser sessions.
 // The sessions leave the map under the lock and are closed after it is
@@ -467,11 +597,32 @@ func (m *manager) Cleanup(ctx context.Context, idleTimeout time.Duration) (int, 
 	return cleanedCount, nil
 }
 
+// caller returns the owner to record for a session ctx creates: ctx's
+// principal, or the zero Principal when ownership is not enforced. It reports
+// false when ownership is enforced and ctx carries no principal.
+func (m *manager) caller(ctx context.Context) (auth.Principal, bool) {
+	if !m.opts.EnforceOwnership {
+		return auth.Principal{}, true
+	}
+	return auth.PrincipalFromContext(ctx)
+}
+
+// visible reports whether ctx's caller may reach session: always when
+// ownership is not enforced, otherwise only when ctx carries the session's
+// owner. It fails closed for a ctx with no principal.
+func (m *manager) visible(ctx context.Context, session *BrowserSession) bool {
+	if !m.opts.EnforceOwnership {
+		return true
+	}
+	p, ok := auth.PrincipalFromContext(ctx)
+	return ok && p == session.Owner
+}
+
 // removeLocked removes a session from the map and releases its slot.
 // Caller must hold the write lock.
 func (m *manager) removeLocked(session *BrowserSession) {
 	delete(m.sessions, session.ID)
-	m.releaseLocked()
+	m.releaseLocked(session.Owner)
 }
 
 // closeSessionResources closes a session's pages and browser context through

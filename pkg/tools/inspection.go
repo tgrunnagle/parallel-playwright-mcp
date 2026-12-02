@@ -67,7 +67,7 @@ func GetConsoleLogsHandler(mgr session.BrowserSessionManager, timeoutConfig *Tim
 		}
 
 		// Get session by its handle
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_console_logs", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -163,7 +163,7 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 		}
 
 		// Get session by its handle
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "screenshot", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -340,7 +340,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		}
 
 		// Get session by its handle
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "extract_text", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1176,7 +1176,7 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 		}
 
 		// Get session by its handle
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_html", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1289,7 +1289,7 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		slog.Debug("evaluating expression", "tool", "evaluate", "sessionID", session.LogID(sessionID))
 
 		// Get session by its handle
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "evaluate", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1427,7 +1427,7 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		slog.Debug("querying selector", "tool", "query_selector", "sessionID", session.LogID(sessionID), "selector", selector)
 
 		// Get session by its handle
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "query_selector", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1616,7 +1616,7 @@ func GetAccessibilityTreeHandler(mgr session.BrowserSessionManager, timeoutConfi
 		}
 
 		// Get session by its handle
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_accessibility_tree", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -1704,7 +1704,7 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		}
 
 		// Get session by its handle
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "get_links", "sessionID", session.LogID(sessionID))
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil

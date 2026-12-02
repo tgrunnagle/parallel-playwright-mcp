@@ -1,6 +1,9 @@
 package tools
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 )
 
 // profileNamePattern is the set of valid profile names. It admits no path
@@ -19,11 +23,17 @@ import (
 var profileNamePattern = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
 
 // ProfileConfig locates saved sign-ins (profiles): Playwright storage state
-// files named <Dir>/<profile>.json. Profiles are server-wide; any connection
-// can load or overwrite any profile by name.
+// files named <Dir>/<profile>.json. Without PerPrincipal, profiles are
+// server-wide; any connection can load or overwrite any profile by name.
+// With PerPrincipal, each principal's profiles are kept in its own directory,
+// <Dir>/<hex sha256(iss NUL sub)>/<profile>.json, and no principal can reach
+// another's, or the flat profiles saved with auth off.
 type ProfileConfig struct {
 	// Dir is the directory profiles are kept in. Empty disables profiles.
 	Dir string
+	// PerPrincipal keeps each principal's profiles apart. It is set when auth
+	// is enabled.
+	PerPrincipal bool
 }
 
 // enabled reports whether profiles are configured.
@@ -31,17 +41,50 @@ func (c *ProfileConfig) enabled() bool {
 	return c != nil && c.Dir != ""
 }
 
-// profilePath validates the profile argument and returns the file it names.
-// With profiles disabled, or for a name outside profileNamePattern, it returns
-// a -32602 error instead.
-func (c *ProfileConfig) profilePath(name string) (string, *mcp.CallToolResult) {
+// profilePath validates the profile argument and returns the file it names
+// for ctx's caller. With profiles disabled, or for a name outside
+// profileNamePattern, it returns a -32602 error instead; with PerPrincipal and
+// no principal in ctx, an internal error.
+func (c *ProfileConfig) profilePath(ctx context.Context, name string) (string, *mcp.CallToolResult) {
 	if !c.enabled() {
 		return "", paramErrorResult("profile", "profiles are not configured; the server operator must set session.profileDir (MCP_PROFILE_DIR)")
 	}
 	if !profileNamePattern.MatchString(name) {
 		return "", paramErrorResult("profile", fmt.Sprintf("invalid profile name %q: use 1 to 64 characters from a-z, 0-9, _ and -", name))
 	}
-	return filepath.Join(c.Dir, name+".json"), nil
+	dir, err := c.callerDir(ctx)
+	if err != nil {
+		slog.Error("refusing profile", "profile", name, "error", err)
+		return "", internalErrorResult("Failed to resolve profile %s: %v", name, err)
+	}
+	return filepath.Join(dir, name+".json"), nil
+}
+
+// callerDir returns the directory ctx's caller's profiles are kept in: Dir, or
+// with PerPrincipal the principal's own directory under it. It fails closed
+// when PerPrincipal is set and ctx carries no principal.
+func (c *ProfileConfig) callerDir(ctx context.Context) (string, error) {
+	if !c.PerPrincipal {
+		return c.Dir, nil
+	}
+	p, ok := auth.PrincipalFromContext(ctx)
+	if !ok {
+		return "", errors.New("no authenticated principal in the request")
+	}
+	sum := sha256.Sum256([]byte(p.Issuer + "\x00" + p.Subject))
+	return filepath.Join(c.Dir, hex.EncodeToString(sum[:])), nil
+}
+
+// checkDirs applies checkProfileDir to Dir and, with PerPrincipal, to the
+// principal's directory under it.
+func (c *ProfileConfig) checkDirs(path string) error {
+	if err := checkProfileDir(c.Dir); err != nil {
+		return err
+	}
+	if dir := filepath.Dir(path); dir != filepath.Clean(c.Dir) {
+		return checkProfileDir(dir)
+	}
+	return nil
 }
 
 // checkProfileDir refuses a profile directory other local users could tamper
@@ -71,12 +114,12 @@ func checkProfileDir(dir string) error {
 // state file to load: "" when the profile has not been saved yet, so the
 // first sign-in can create it. An invalid name or disabled profiles is a
 // -32602 error; an unsafe directory or unreadable file is an internal error.
-func (c *ProfileConfig) loadPath(name string) (string, *mcp.CallToolResult) {
-	path, bad := c.profilePath(name)
+func (c *ProfileConfig) loadPath(ctx context.Context, name string) (string, *mcp.CallToolResult) {
+	path, bad := c.profilePath(ctx, name)
 	if bad != nil {
 		return "", bad
 	}
-	if err := checkProfileDir(c.Dir); err != nil {
+	if err := c.checkDirs(path); err != nil {
 		slog.Error("refusing profile directory", "profile", name, "error", err)
 		return "", internalErrorResult("Failed to load profile %s: %v", name, err)
 	}
@@ -100,6 +143,16 @@ func existingProfile(path string) (string, error) {
 	default:
 		return "", err
 	}
+}
+
+// save writes the browser context's storage state to path, a file profilePath
+// returned, after checking Dir and the principal's directory. Directories that
+// do not exist yet are created with mode 0700.
+func (c *ProfileConfig) save(browserContext playwright.BrowserContext, path string) error {
+	if err := checkProfileDir(c.Dir); err != nil {
+		return err
+	}
+	return saveProfile(browserContext, path)
 }
 
 // saveProfile writes the browser context's storage state, IndexedDB included,

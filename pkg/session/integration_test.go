@@ -190,7 +190,7 @@ func TestGetSessionIntegration(t *testing.T) {
 		}
 		defer mgr.CloseSession(ctx, created.ID)
 
-		retrieved, ok := mgr.GetSession(created.ID)
+		retrieved, ok := mgr.GetSession(context.Background(), created.ID)
 		if !ok || retrieved == nil {
 			t.Fatal("GetSession should return session")
 		}

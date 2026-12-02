@@ -21,9 +21,8 @@ var loopbackHosts = []string{"localhost", "127.0.0.1", "::1"}
 // the allowlist is the loopback origins http://localhost, http://127.0.0.1,
 // and http://[::1], on any port.
 //
-// Until principal ownership (#154) lands, a browser session ID is the only
-// authority over a session beyond any bearer token auth requires, so a page
-// from any other origin must not reach the server:
+// With auth off, a browser session ID is the only authority over a session,
+// so a page from any other origin must not reach the server:
 //   - a request whose Origin is outside the allowlist gets no
 //     Access-Control-Allow-* headers, and a request to /mcp with that Origin
 //     gets 403;

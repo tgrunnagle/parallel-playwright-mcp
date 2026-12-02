@@ -45,6 +45,9 @@ func TestLoadWithDefaults(t *testing.T) {
 	if cfg.Session.MaxTotal != DefaultMaxTotal {
 		t.Errorf("Session.MaxTotal = %d, want %d", cfg.Session.MaxTotal, DefaultMaxTotal)
 	}
+	if cfg.Session.MaxPerPrincipal != DefaultMaxPerPrincipal {
+		t.Errorf("Session.MaxPerPrincipal = %d, want %d", cfg.Session.MaxPerPrincipal, DefaultMaxPerPrincipal)
+	}
 	if cfg.Session.DefaultTimeout != DefaultTimeout {
 		t.Errorf("Session.DefaultTimeout = %v, want %v", cfg.Session.DefaultTimeout, DefaultTimeout)
 	}
@@ -106,8 +109,8 @@ logging:
 	if err == nil && cfg.Session.ProfileDir != "/srv/profiles" {
 		t.Errorf("Session.ProfileDir = %q, want /srv/profiles", cfg.Session.ProfileDir)
 	}
-	if err == nil && cfg.Session.ToProfileConfig().Dir != "/srv/profiles" {
-		t.Errorf("ToProfileConfig().Dir = %q, want /srv/profiles", cfg.Session.ToProfileConfig().Dir)
+	if err == nil && cfg.ToProfileConfig().Dir != "/srv/profiles" {
+		t.Errorf("ToProfileConfig().Dir = %q, want /srv/profiles", cfg.ToProfileConfig().Dir)
 	}
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -1304,6 +1307,78 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("maxPerPrincipal", func(t *testing.T) {
+		const authYAML = "auth:\n  enabled: true\n  resource: \"https://mcp.example.com/mcp\"\n  issuers:\n    - issuer: \"https://idp.example.com\"\n"
+		tests := []struct {
+			name    string
+			yaml    string
+			want    int
+			wantErr bool
+		}{
+			{name: "default with auth", yaml: authYAML, want: DefaultMaxPerPrincipal},
+			{name: "set with auth", yaml: authYAML + "session:\n  maxPerPrincipal: 3\n", want: 3},
+			{name: "equal to maxTotal with auth", yaml: authYAML + "session:\n  maxTotal: 4\n  maxPerPrincipal: 4\n", want: 4},
+			{name: "zero with auth", yaml: authYAML + "session:\n  maxPerPrincipal: 0\n", wantErr: true},
+			{name: "negative with auth", yaml: authYAML + "session:\n  maxPerPrincipal: -1\n", wantErr: true},
+			{name: "above maxTotal with auth", yaml: authYAML + "session:\n  maxTotal: 5\n  maxPerPrincipal: 6\n", wantErr: true},
+			{name: "maxTotal 1 and default without auth", yaml: "session:\n  maxTotal: 1\n", want: DefaultMaxPerPrincipal},
+			{name: "zero without auth is not checked", yaml: "session:\n  maxPerPrincipal: 0\n", want: 0},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				if err := os.WriteFile(path, []byte(tt.yaml), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := Load(path)
+				if tt.wantErr {
+					if err == nil || !strings.Contains(err.Error(), "maxPerPrincipal") {
+						t.Errorf("Load() error = %v, want one naming maxPerPrincipal", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Load() error = %v", err)
+				}
+				if cfg.Session.MaxPerPrincipal != tt.want {
+					t.Errorf("MaxPerPrincipal = %d, want %d", cfg.Session.MaxPerPrincipal, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("ToProfileConfig is per principal only with auth", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Session.ProfileDir = "/srv/profiles"
+		if pc := cfg.ToProfileConfig(); pc.Dir != "/srv/profiles" || pc.PerPrincipal {
+			t.Errorf("auth off: ToProfileConfig = %+v", pc)
+		}
+		cfg.Auth.Enabled = true
+		if pc := cfg.ToProfileConfig(); !pc.PerPrincipal {
+			t.Errorf("auth on: ToProfileConfig = %+v, want PerPrincipal", pc)
+		}
+	})
+
+	t.Run("session_list kept with auth enabled", func(t *testing.T) {
+		logs := captureWarnings(t)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		content := "auth:\n  enabled: true\n  resource: \"https://mcp.example.com/mcp\"\n  issuers:\n    - issuer: \"https://idp.example.com\"\n" +
+			"enabled_tools: [session_list, navigate]\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if want := []string{"session_list", "navigate"}; !reflect.DeepEqual(cfg.EnabledTools, want) {
+			t.Errorf("EnabledTools = %v, want %v", cfg.EnabledTools, want)
+		}
+		if warnings := logs.lines(); len(warnings) != 0 {
+			t.Errorf("got warnings %v, want none", warnings)
+		}
+	})
+
 	t.Run("unknown tool in enabled_tools still fails", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		if err := os.WriteFile(path, []byte("enabled_tools: [no_such_tool]\n"), 0o600); err != nil {
@@ -1407,8 +1482,8 @@ func assertOnlyNavigate(t *testing.T, cfg *Config, logs *filteredWarnings) {
 		t.Error("ToolEnabled: want navigate only")
 	}
 	warnings := logs.lines()
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "session_list") {
-		t.Errorf("warnings = %v, want one naming session_list", warnings)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "session_list") || !strings.Contains(warnings[0], "auth") {
+		t.Errorf("warnings = %v, want one naming session_list and saying it needs auth", warnings)
 	}
 }
 
@@ -1498,5 +1573,21 @@ auth:
 	}
 	if LoadWithDefaults().Auth.Enabled {
 		t.Error("auth is enabled by default")
+	}
+}
+
+// TestToolEnabledAuthOnly checks that ToolEnabled leaves out an auth-only tool
+// with auth off, even with every tool enabled, and serves it with auth on.
+func TestToolEnabledAuthOnly(t *testing.T) {
+	cfg := LoadWithDefaults()
+	if cfg.ToolEnabled("session_list") {
+		t.Error("ToolEnabled(session_list) with auth off = true, want false")
+	}
+	if !cfg.ToolEnabled("navigate") {
+		t.Error("ToolEnabled(navigate) with auth off = false, want true")
+	}
+	cfg.Auth.Enabled = true
+	if !cfg.ToolEnabled("session_list") {
+		t.Error("ToolEnabled(session_list) with auth on = false, want true")
 	}
 }

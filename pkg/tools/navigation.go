@@ -69,7 +69,7 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		slog.Debug("navigating", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)
 
 		// Retrieve browser session
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "navigate", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
@@ -149,7 +149,7 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		}
 
 		// Retrieve browser session
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "go_back", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
@@ -235,7 +235,7 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 		}
 
 		// Retrieve browser session
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "go_forward", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil
@@ -321,7 +321,7 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		}
 
 		// Retrieve browser session
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			slog.Error("session not found", "tool", "reload", "sessionID", session.LogID(sessionID))
 			return newNavigationSessionNotFoundError(sessionID), nil

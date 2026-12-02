@@ -3,10 +3,12 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -28,7 +30,7 @@ func SessionCreateTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Create an isolated browser session, with its own cookies and storage, and return 'Created session: <id>'. "+
 			"Pass the ID as sessionId to the other tools and close the session with session_close when done; a session unused for the server's idle timeout (15 minutes by default) is closed, and its ID then returns a session-not-found error. "+
-			"The server holds a limited number of sessions across all clients, and over the limit this returns an error naming the limit. "+
+			"The server holds a limited number of sessions across all clients, and, when it requires sign-in tokens, per caller; over a limit this returns an error naming the limit. "+
 			"For a one-off read of a single URL, navigate_and_extract_text needs no session."),
 		mcp.WithString("browserType",
 			mcp.Description("Browser engine to use (chromium, firefox, or webkit)"),
@@ -67,7 +69,7 @@ func SessionCreateTool() mcp.Tool {
 		mcp.WithString("profile",
 			mcp.Description("Saved sign-in to start from: loads the cookies and storage session_save_profile saved under this name. "+
 				"A name with no saved profile yet starts a clean session, so the first sign-in can create it. "+
-				"Names use 1 to 64 characters from a-z, 0-9, _ and -. Profiles are shared by every connection to this server, and work only when the server sets session.profileDir"),
+				"Names use 1 to 64 characters from a-z, 0-9, _ and -. When the server requires sign-in tokens, each caller has its own profiles; otherwise profiles are shared by every connection to this server. Profiles work only when the server sets session.profileDir"),
 		),
 		mcp.WithArray("blockResources",
 			mcp.Description("Resource types whose requests the session aborts, to load ad-heavy pages faster: any of image, media, font, stylesheet. "+
@@ -128,7 +130,7 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			}
 		}
 
-		if bad := parseContextOptions(args, &opts, profiles); bad != nil {
+		if bad := parseContextOptions(ctx, args, &opts, profiles); bad != nil {
 			return bad, nil
 		}
 
@@ -187,8 +189,8 @@ func SessionCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 
 		slog.Debug("closing session via tool", "tool", "session_close", "sessionID", session.LogID(sessionID))
 
-		// Any caller holding the handle may close the session until principal
-		// ownership (#154) lands
+		// With auth on, another principal's session is not found, and gets
+		// the same error as an unknown handle
 		if err := mgr.CloseSession(ctx, sessionID); err != nil {
 			slog.Error("failed to close session", "tool", "session_close", "sessionID", session.LogID(sessionID), "error", err)
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
@@ -199,13 +201,81 @@ func SessionCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 	}
 }
 
+// SessionListTool returns the session_list MCP tool definition. The server
+// registers it only with auth enabled, since only then has a session an owner
+// to scope the list to.
+func SessionListTool() mcp.Tool {
+	return mcp.NewTool("session_list",
+		readOnlyLocalHints.option(),
+		timeoutParam(TimeoutDefault),
+		mcp.WithDescription("List the browser sessions your credentials own, oldest first, as JSON: each session's sessionId, browserType, the active tab's url and title, createdAt, and lastAccess. "+
+			"Use it to recover a session ID or to find a session to close with session_close. "+
+			"Sessions other callers own, and the temporary sessions navigate_and_extract_text and fetch open, are never listed. Listing does not keep a session from idling out."),
+	)
+}
+
+// SessionListHandler returns the handler function for session_list.
+func SessionListHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "session_list")
+
+		ctx, cancel := ApplyTimeout(ctx, req.GetArguments(), TimeoutDefault, timeoutConfig)
+		defer cancel()
+
+		sessions := mgr.ListSessions(ctx)
+		slog.Debug("sessions listed", "tool", "session_list", "count", len(sessions))
+
+		text, err := formatSessionList(sessions)
+		if err != nil {
+			slog.Error("failed to format session list", "tool", "session_list", "error", err)
+			return internalErrorResult("Failed to format session list: %v", err), nil
+		}
+		return mcp.NewToolResultText(text), nil
+	}
+}
+
+// sessionListResponse is session_list's JSON result.
+type sessionListResponse struct {
+	Sessions []sessionListItem `json:"sessions"`
+}
+
+// sessionListItem is one session in session_list's result.
+type sessionListItem struct {
+	SessionID   string `json:"sessionId"`
+	BrowserType string `json:"browserType"`
+	URL         string `json:"url"`
+	Title       string `json:"title"`
+	CreatedAt   string `json:"createdAt"`
+	LastAccess  string `json:"lastAccess"`
+}
+
+// formatSessionList renders sessions as session_list's JSON result.
+func formatSessionList(sessions []*session.SessionInfo) (string, error) {
+	items := make([]sessionListItem, 0, len(sessions))
+	for _, s := range sessions {
+		items = append(items, sessionListItem{
+			SessionID:   s.ID,
+			BrowserType: string(s.BrowserType),
+			URL:         s.URL,
+			Title:       s.Title,
+			CreatedAt:   s.CreatedAt.UTC().Format(time.RFC3339),
+			LastAccess:  s.LastAccess.UTC().Format(time.RFC3339),
+		})
+	}
+	b, err := json.MarshalIndent(sessionListResponse{Sessions: items}, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 // SessionSaveProfileTool returns the session_save_profile MCP tool definition.
 func SessionSaveProfileTool() mcp.Tool {
 	return mcp.NewTool("session_save_profile",
 		sessionSaveProfileHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Save a session's sign-in (cookies, local storage, and IndexedDB) as a named profile, replacing any profile saved earlier under that name, and return 'Saved profile: <name>'. "+
-			"Pass the name as profile to session_create to start a later session already signed in, from this or any other connection. "+
+			"Pass the name as profile to session_create to start a later session already signed in, from this or any other connection; when the server requires sign-in tokens, only your own credentials can load it. "+
 			"The file holds live session cookies but not sessionStorage, and saving works only when the server sets session.profileDir."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -239,17 +309,17 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 		if profile == "" {
 			return requiredParamResult("profile"), nil
 		}
-		path, bad := profiles.profilePath(profile)
+		path, bad := profiles.profilePath(ctx, profile)
 		if bad != nil {
 			return bad, nil
 		}
 
-		sess, ok := mgr.GetSession(sessionID)
+		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
 		}
 
-		if err := saveProfile(sess.Context, path); err != nil {
+		if err := profiles.save(sess.Context, path); err != nil {
 			slog.Error("failed to save profile", "tool", "session_save_profile", "sessionID", session.LogID(sessionID), "profile", profile, "error", err)
 			return internalErrorResult("Failed to save profile %s: %v", profile, err), nil
 		}
@@ -262,7 +332,7 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 // parseContextOptions reads session_create's browser context options into
 // opts: userAgent, locale, timezoneId, extraHeaders, blockResources, and the
 // profile to load. It returns a tool error result for the first bad argument.
-func parseContextOptions(args map[string]any, opts *session.SessionOptions, profiles *ProfileConfig) *mcp.CallToolResult {
+func parseContextOptions(ctx context.Context, args map[string]any, opts *session.SessionOptions, profiles *ProfileConfig) *mcp.CallToolResult {
 	var bad *mcp.CallToolResult
 	if opts.UserAgent, bad = optionalString(args, "userAgent"); bad != nil {
 		return bad
@@ -283,7 +353,7 @@ func parseContextOptions(args map[string]any, opts *session.SessionOptions, prof
 	if bad != nil || profile == "" {
 		return bad
 	}
-	opts.StorageStatePath, bad = profiles.loadPath(profile)
+	opts.StorageStatePath, bad = profiles.loadPath(ctx, profile)
 	return bad
 }
 
@@ -402,6 +472,7 @@ func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManag
 	sess, err := mgr.CreateSession(ctx, session.SessionOptions{
 		BrowserType: browserType,
 		Headless:    true,
+		Temporary:   true,
 	})
 	if err != nil {
 		if result, ok := sessionLimitResult(err); ok {
