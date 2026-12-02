@@ -27,6 +27,7 @@ const (
 	DefaultHeadless         = true
 	DefaultSlowMo           = 0
 	DefaultMaxTotal         = 50
+	DefaultMaxPerPrincipal  = 10
 	DefaultTimeout          = 30 * time.Second
 	DefaultIdleTimeout      = 15 * time.Minute
 	DefaultLogLevel         = "info"
@@ -131,19 +132,23 @@ type BrowserLaunchConfig struct {
 type SessionConfig struct {
 	// MaxTotal caps the browser sessions the server holds at once, across all
 	// clients. It is the hard bound on browser resources.
-	MaxTotal       int             `yaml:"maxTotal"`
-	DefaultTimeout time.Duration   `yaml:"defaultTimeout"`
-	IdleTimeout    time.Duration   `yaml:"idleTimeout"`
-	Timeout        TimeoutSettings `yaml:"timeout"`
+	MaxTotal int `yaml:"maxTotal"`
+	// MaxPerPrincipal caps the browser sessions one principal (iss, sub)
+	// holds at once, temporary sessions included. It applies, and is
+	// validated, only with auth enabled.
+	MaxPerPrincipal int             `yaml:"maxPerPrincipal"`
+	DefaultTimeout  time.Duration   `yaml:"defaultTimeout"`
+	IdleTimeout     time.Duration   `yaml:"idleTimeout"`
+	Timeout         TimeoutSettings `yaml:"timeout"`
 	// ProfileDir is the directory saved sign-ins (profiles) are kept in.
 	// Empty, the default, disables profiles.
 	ProfileDir string `yaml:"profileDir"`
 }
 
 // ToProfileConfig converts the session settings to tools.ProfileConfig for the
-// profile tools.
-func (sc *SessionConfig) ToProfileConfig() *tools.ProfileConfig {
-	return &tools.ProfileConfig{Dir: sc.ProfileDir}
+// profile tools. With auth enabled, each principal's profiles are kept apart.
+func (c *Config) ToProfileConfig() *tools.ProfileConfig {
+	return &tools.ProfileConfig{Dir: c.Session.ProfileDir, PerPrincipal: c.Auth.Enabled}
 }
 
 // ToolsConfig contains settings shared by MCP tools.
@@ -269,9 +274,10 @@ func LoadWithDefaults() *Config {
 			WebKit:      BrowserLaunchConfig{Args: []string{}},
 		},
 		Session: SessionConfig{
-			MaxTotal:       DefaultMaxTotal,
-			DefaultTimeout: DefaultTimeout,
-			IdleTimeout:    DefaultIdleTimeout,
+			MaxTotal:        DefaultMaxTotal,
+			MaxPerPrincipal: DefaultMaxPerPrincipal,
+			DefaultTimeout:  DefaultTimeout,
+			IdleTimeout:     DefaultIdleTimeout,
 			Timeout: TimeoutSettings{
 				DefaultMs:    30000, // 30 seconds
 				NavigationMs: 30000, // 30 seconds
@@ -542,6 +548,11 @@ func (c *Config) Validate() []error {
 	// Validate the session limit
 	if c.Session.MaxTotal < 1 {
 		errs = append(errs, fmt.Errorf("invalid maxTotal %d: must be at least 1", c.Session.MaxTotal))
+	}
+	// maxPerPrincipal applies only with auth, so configs without auth that
+	// lower maxTotal below its default still load.
+	if c.Auth.Enabled && (c.Session.MaxPerPrincipal < 1 || c.Session.MaxPerPrincipal > c.Session.MaxTotal) {
+		errs = append(errs, fmt.Errorf("invalid maxPerPrincipal %d: must be at least 1 and at most maxTotal (%d)", c.Session.MaxPerPrincipal, c.Session.MaxTotal))
 	}
 
 	// Validate timeout values

@@ -40,12 +40,15 @@ var (
 	ErrNoPrincipal = errors.New("no authenticated principal in the request")
 )
 
-// LimitMaxTotal names the session limit, as the configuration spells it.
-const LimitMaxTotal = "maxTotal"
+// Names of the session limits, as the configuration spells them.
+const (
+	LimitMaxTotal        = "maxTotal"
+	LimitMaxPerPrincipal = "maxPerPrincipal"
+)
 
 // LimitError reports which session limit CreateSession hit and its value.
 type LimitError struct {
-	// Limit is LimitMaxTotal.
+	// Limit is LimitMaxTotal or LimitMaxPerPrincipal.
 	Limit string
 	// Value is the configured value of the limit.
 	Value int
@@ -71,6 +74,9 @@ type ManagerOptions struct {
 	// created it. It is set when auth is enabled. A caller whose context
 	// carries no principal can then neither create nor find a session.
 	EnforceOwnership bool
+	// MaxPerPrincipal caps the sessions one principal holds at once,
+	// temporary sessions included. It applies only with EnforceOwnership.
+	MaxPerPrincipal int
 }
 
 // SessionOptions configures a new browser session.
@@ -173,12 +179,15 @@ type manager struct {
 	sessions map[string]*BrowserSession
 	// total counts the sessions held plus the slots reserved by creates in flight.
 	total int
+	// perPrincipal counts the same per owner, with ownership enforced. An
+	// owner with no sessions has no entry.
+	perPrincipal map[auth.Principal]int
 	// closeWait bounds how long a close path waits for one session to close.
 	closeWait time.Duration
 	// afterCleanupScan, when set, runs between Cleanup's scan and its closes.
 	// Tests use it to touch a session in that window.
 	afterCleanupScan func()
-	// mu protects sessions and total.
+	// mu protects sessions, total, and perPrincipal.
 	mu sync.RWMutex
 }
 
@@ -192,37 +201,54 @@ func NewManager(pool browser.BrowserPool) BrowserSessionManager {
 // the given session limits.
 func NewManagerWithOptions(pool browser.BrowserPool, opts ManagerOptions) BrowserSessionManager {
 	return &manager{
-		pool:      pool,
-		opts:      opts,
-		closeWait: closeTimeout,
-		sessions:  make(map[string]*BrowserSession),
+		pool:         pool,
+		opts:         opts,
+		closeWait:    closeTimeout,
+		sessions:     make(map[string]*BrowserSession),
+		perPrincipal: make(map[auth.Principal]int),
 	}
 }
 
-// reserve takes a slot for a session about to be created, or returns a
-// *LimitError when the limit is reached.
-func (m *manager) reserve() error {
+// reserve takes a slot for a session owner is about to create, or returns a
+// *LimitError when a limit is reached. With ownership enforced it takes the
+// owner's per-principal slot along with the total slot, under one lock.
+func (m *manager) reserve(owner auth.Principal) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.opts.EnforceOwnership && m.opts.MaxPerPrincipal > 0 && m.perPrincipal[owner] >= m.opts.MaxPerPrincipal {
+		return &LimitError{Limit: LimitMaxPerPrincipal, Value: m.opts.MaxPerPrincipal}
+	}
 	if m.opts.MaxTotal > 0 && m.total >= m.opts.MaxTotal {
 		return &LimitError{Limit: LimitMaxTotal, Value: m.opts.MaxTotal}
 	}
 	m.total++
+	if m.opts.EnforceOwnership {
+		m.perPrincipal[owner]++
+	}
 	return nil
 }
 
-// releaseLocked gives back a slot taken by reserve, or held by a session that has
-// been removed from the map. Caller must hold the write lock.
-func (m *manager) releaseLocked() {
+// releaseLocked gives back the slots taken by reserve for owner, or held by
+// owner's session that has been removed from the map. Caller must hold the
+// write lock.
+func (m *manager) releaseLocked(owner auth.Principal) {
 	m.total--
+	if !m.opts.EnforceOwnership {
+		return
+	}
+	if m.perPrincipal[owner] <= 1 {
+		delete(m.perPrincipal, owner)
+		return
+	}
+	m.perPrincipal[owner]--
 }
 
 // release is releaseLocked for callers that do not hold the lock.
-func (m *manager) release() {
+func (m *manager) release(owner auth.Principal) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.releaseLocked()
+	m.releaseLocked(owner)
 }
 
 // CreateSession creates a new browser session. It reserves a slot under the
@@ -237,14 +263,14 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 		return nil, ErrNoPrincipal
 	}
 
-	if err := m.reserve(); err != nil {
+	if err := m.reserve(owner); err != nil {
 		slog.Warn("session limit reached", "error", err)
 		return nil, err
 	}
 
 	session, err := m.newSession(ctx, opts)
 	if err != nil {
-		m.release()
+		m.release(owner)
 		return nil, err
 	}
 	session.Owner = owner
@@ -584,7 +610,7 @@ func (m *manager) visible(ctx context.Context, session *BrowserSession) bool {
 // Caller must hold the write lock.
 func (m *manager) removeLocked(session *BrowserSession) {
 	delete(m.sessions, session.ID)
-	m.releaseLocked()
+	m.releaseLocked(session.Owner)
 }
 
 // closeSessionResources closes a session's pages and browser context through

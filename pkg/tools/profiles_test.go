@@ -2,15 +2,21 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
 
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -238,4 +244,159 @@ func TestSessionCreateProfileLoadErrors(t *testing.T) {
 			t.Error("a session was created without the unreadable profile")
 		}
 	})
+}
+
+// callToolAs calls handler with a context carrying p.
+func callToolAs(t *testing.T, p auth.Principal, handler server.ToolHandlerFunc, name string, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	result, err := handler(auth.WithPrincipal(context.Background(), p), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: name, Arguments: args},
+	})
+	if err != nil {
+		t.Fatalf("%s returned error: %v", name, err)
+	}
+	return result
+}
+
+// TestProfileDirPerPrincipal checks that with PerPrincipal each principal's
+// profiles live in its own directory, and that checkProfileDir's rules apply
+// to that directory on load and on save.
+func TestProfileDirPerPrincipal(t *testing.T) {
+	alice := auth.Principal{Issuer: "https://idp-a.example", Subject: "alice"}
+	bob := auth.Principal{Issuer: "https://idp-a.example", Subject: "bob"}
+	aliceOther := auth.Principal{Issuer: "https://idp-b.example", Subject: "alice"}
+	principalDir := func(base string, p auth.Principal) string {
+		sum := sha256.Sum256([]byte(p.Issuer + "\x00" + p.Subject))
+		return filepath.Join(base, hex.EncodeToString(sum[:]))
+	}
+	ctxAs := func(p auth.Principal) context.Context { return auth.WithPrincipal(context.Background(), p) }
+
+	t.Run("each principal resolves to its own directory", func(t *testing.T) {
+		base := t.TempDir()
+		cfg := &ProfileConfig{Dir: base, PerPrincipal: true}
+		seen := map[string]bool{}
+		for _, p := range []auth.Principal{alice, bob, aliceOther} {
+			path, bad := cfg.profilePath(ctxAs(p), "shop")
+			if bad != nil {
+				t.Fatalf("profilePath(%v): %v", p, extractTextContent(bad.Content))
+			}
+			if want := filepath.Join(principalDir(base, p), "shop.json"); path != want {
+				t.Errorf("profilePath(%v) = %s, want %s", p, path, want)
+			}
+			seen[path] = true
+		}
+		if len(seen) != 3 {
+			t.Errorf("three principals share profile paths: %v", seen)
+		}
+	})
+
+	t.Run("flat profiles are not visible", func(t *testing.T) {
+		base := t.TempDir()
+		if err := os.WriteFile(filepath.Join(base, "shop.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := &ProfileConfig{Dir: base, PerPrincipal: true}
+		if path, bad := cfg.loadPath(ctxAs(alice), "shop"); bad != nil || path != "" {
+			t.Errorf("loadPath = %q, %v; want a clean session", path, bad)
+		}
+	})
+
+	t.Run("no principal fails closed", func(t *testing.T) {
+		cfg := &ProfileConfig{Dir: t.TempDir(), PerPrincipal: true}
+		if _, bad := cfg.profilePath(context.Background(), "shop"); bad == nil {
+			t.Error("profilePath with no principal succeeded")
+		}
+	})
+
+	t.Run("save creates the principal directory with mode 0700", func(t *testing.T) {
+		base := filepath.Join(t.TempDir(), "profiles")
+		cfg := &ProfileConfig{Dir: base, PerPrincipal: true}
+		mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) {
+			return &session.BrowserSession{ID: "sess-1", Context: &storageStateContext{content: `{"cookies":[]}`}}, true
+		}}
+		result := callToolAs(t, alice, SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), cfg), "session_save_profile",
+			map[string]any{"sessionId": "sess-1", "profile": "shop"})
+		if result.IsError {
+			t.Fatalf("session_save_profile: %s", extractTextContent(result.Content))
+		}
+		dir := principalDir(base, alice)
+		if _, err := os.Stat(filepath.Join(dir, "shop.json")); err != nil {
+			t.Errorf("profile not written in alice's directory: %v", err)
+		}
+		if runtime.GOOS != "windows" {
+			for _, d := range []string{base, dir} {
+				if info, err := os.Stat(d); err != nil || info.Mode().Perm() != 0o700 {
+					t.Errorf("%s: mode = %v, %v; want 0700", d, info.Mode().Perm(), err)
+				}
+			}
+		}
+		if _, err := os.Stat(filepath.Join(base, "shop.json")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("a flat profile was written: %v", err)
+		}
+	})
+
+	// A tampered principal directory fails both tools with the error
+	// checkProfileDir gives for session.profileDir.
+	tampered := []struct {
+		name    string
+		tamper  func(t *testing.T, dir string)
+		wantErr string
+	}{
+		{"symlink", func(t *testing.T, dir string) {
+			target := t.TempDir()
+			if err := os.Symlink(target, dir); err != nil {
+				t.Skipf("cannot create symlink: %v", err)
+			}
+		}, "is a symlink"},
+	}
+	if runtime.GOOS != "windows" {
+		tampered = append(tampered, struct {
+			name    string
+			tamper  func(t *testing.T, dir string)
+			wantErr string
+		}{"group-writable", func(t *testing.T, dir string) {
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0o770); err != nil {
+				t.Fatal(err)
+			}
+		}, "writable by other users"})
+	}
+	for _, tt := range tampered {
+		t.Run(tt.name+" principal directory is refused", func(t *testing.T) {
+			base := t.TempDir()
+			dir := principalDir(base, alice)
+			tt.tamper(t, dir)
+			cfg := &ProfileConfig{Dir: base, PerPrincipal: true}
+			want := checkProfileDir(dir)
+			if want == nil || !strings.Contains(want.Error(), tt.wantErr) {
+				t.Fatalf("checkProfileDir = %v, want %q", want, tt.wantErr)
+			}
+
+			created := false
+			mgr := &mockSessionManager{
+				createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+					created = true
+					return &session.BrowserSession{ID: "sess-1"}, nil
+				},
+				getSessionFunc: func(string) (*session.BrowserSession, bool) {
+					return &session.BrowserSession{ID: "sess-1", Context: &storageStateContext{content: "{}"}}, true
+				},
+			}
+			result := callToolAs(t, alice, SessionCreateHandler(mgr, DefaultTimeoutConfig(), cfg), "session_create", map[string]any{"profile": "shop"})
+			if text := extractTextContent(result.Content); !result.IsError || !strings.Contains(text, want.Error()) {
+				t.Errorf("session_create = %q, want an error containing %q", text, want)
+			}
+			if created {
+				t.Error("session_create created a session despite the tampered directory")
+			}
+
+			result = callToolAs(t, alice, SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), cfg), "session_save_profile",
+				map[string]any{"sessionId": "sess-1", "profile": "shop"})
+			if text := extractTextContent(result.Content); !result.IsError || !strings.Contains(text, want.Error()) {
+				t.Errorf("session_save_profile = %q, want an error containing %q", text, want)
+			}
+		})
+	}
 }

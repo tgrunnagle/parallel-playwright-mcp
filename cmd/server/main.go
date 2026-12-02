@@ -181,6 +181,7 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 	sessionMgr := session.NewManagerWithOptions(pool, session.ManagerOptions{
 		MaxTotal:         cfg.Session.MaxTotal,
 		EnforceOwnership: cfg.Auth.Enabled,
+		MaxPerPrincipal:  cfg.Session.MaxPerPrincipal,
 	})
 
 	// Create request tracker for connection draining
@@ -255,7 +256,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) 
 		server.WithToolCapabilities(true),
 	)
 
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.Session.ToProfileConfig()) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig()) {
 		// session_list needs an owner to scope the list to, so it is served
 		// only with auth enabled.
 		if st.Tool.Name == sessionListTool && !cfg.Auth.Enabled {

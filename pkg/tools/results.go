@@ -48,5 +48,10 @@ func sessionLimitResult(err error) (*mcp.CallToolResult, bool) {
 	text := fmt.Sprintf("[%d] Session limit reached: the server-wide limit of %s (%d) browser sessions is in use. "+
 		"Close a session you no longer need with session_close, or retry later; the sessions may belong to other clients.",
 		errors.CodeInternalError, limitErr.Limit, limitErr.Value)
+	if limitErr.Limit == session.LimitMaxPerPrincipal {
+		text = fmt.Sprintf("[%d] Session limit reached: you hold your limit of %s (%d) browser sessions, temporary ones included. "+
+			"Close one of your sessions with session_close; session_list lists them.",
+			errors.CodeInternalError, limitErr.Limit, limitErr.Value)
+	}
 	return mcp.NewToolResultError(text), true
 }

@@ -69,7 +69,7 @@ func SessionCreateTool() mcp.Tool {
 		mcp.WithString("profile",
 			mcp.Description("Saved sign-in to start from: loads the cookies and storage session_save_profile saved under this name. "+
 				"A name with no saved profile yet starts a clean session, so the first sign-in can create it. "+
-				"Names use 1 to 64 characters from a-z, 0-9, _ and -. Profiles are shared by every connection to this server, and work only when the server sets session.profileDir"),
+				"Names use 1 to 64 characters from a-z, 0-9, _ and -. When the server requires sign-in tokens, each caller has its own profiles; otherwise profiles are shared by every connection to this server. Profiles work only when the server sets session.profileDir"),
 		),
 		mcp.WithArray("blockResources",
 			mcp.Description("Resource types whose requests the session aborts, to load ad-heavy pages faster: any of image, media, font, stylesheet. "+
@@ -130,7 +130,7 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			}
 		}
 
-		if bad := parseContextOptions(args, &opts, profiles); bad != nil {
+		if bad := parseContextOptions(ctx, args, &opts, profiles); bad != nil {
 			return bad, nil
 		}
 
@@ -275,7 +275,7 @@ func SessionSaveProfileTool() mcp.Tool {
 		sessionSaveProfileHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Save a session's sign-in (cookies, local storage, and IndexedDB) as a named profile, replacing any profile saved earlier under that name, and return 'Saved profile: <name>'. "+
-			"Pass the name as profile to session_create to start a later session already signed in, from this or any other connection. "+
+			"Pass the name as profile to session_create to start a later session already signed in, from this or any other connection; when the server requires sign-in tokens, only your own credentials can load it. "+
 			"The file holds live session cookies but not sessionStorage, and saving works only when the server sets session.profileDir."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -309,7 +309,7 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 		if profile == "" {
 			return requiredParamResult("profile"), nil
 		}
-		path, bad := profiles.profilePath(profile)
+		path, bad := profiles.profilePath(ctx, profile)
 		if bad != nil {
 			return bad, nil
 		}
@@ -319,7 +319,7 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
 		}
 
-		if err := saveProfile(sess.Context, path); err != nil {
+		if err := profiles.save(sess.Context, path); err != nil {
 			slog.Error("failed to save profile", "tool", "session_save_profile", "sessionID", session.LogID(sessionID), "profile", profile, "error", err)
 			return internalErrorResult("Failed to save profile %s: %v", profile, err), nil
 		}
@@ -332,7 +332,7 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 // parseContextOptions reads session_create's browser context options into
 // opts: userAgent, locale, timezoneId, extraHeaders, blockResources, and the
 // profile to load. It returns a tool error result for the first bad argument.
-func parseContextOptions(args map[string]any, opts *session.SessionOptions, profiles *ProfileConfig) *mcp.CallToolResult {
+func parseContextOptions(ctx context.Context, args map[string]any, opts *session.SessionOptions, profiles *ProfileConfig) *mcp.CallToolResult {
 	var bad *mcp.CallToolResult
 	if opts.UserAgent, bad = optionalString(args, "userAgent"); bad != nil {
 		return bad
@@ -353,7 +353,7 @@ func parseContextOptions(args map[string]any, opts *session.SessionOptions, prof
 	if bad != nil || profile == "" {
 		return bad
 	}
-	opts.StorageStatePath, bad = profiles.loadPath(profile)
+	opts.StorageStatePath, bad = profiles.loadPath(ctx, profile)
 	return bad
 }
 
