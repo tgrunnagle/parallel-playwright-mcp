@@ -450,7 +450,8 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 		if err := browserContext.Close(); err != nil {
 			slog.Error("failed to close abandoned browser context", "browserType", browserType, "error", err)
 		}
-		return nil, errContextAbandoned
+		// NewContext has stopped reading the result, so this error goes unread.
+		return nil, errors.New("browser context creation abandoned by its caller")
 	}
 	defer p.mu.Unlock()
 
@@ -467,10 +468,6 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 	slog.Debug("browser context created", "browserType", browserType, "activeContexts", p.stats[browserType].ActiveContexts)
 	return browserContext, nil
 }
-
-// errContextAbandoned is createContext's result for a context closed because
-// its caller had already given up. No caller reads it.
-var errContextAbandoned = errors.New("browser context creation abandoned by its caller")
 
 // runningWith reports whether the pool is running with browser still serving
 // browserType, that is, whether Stop has not run since browser was obtained.

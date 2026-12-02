@@ -377,11 +377,11 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 }
 
 // openInitialPage registers the resource-blocking route, when blockResources
-// is set, and opens the session's first page in browserContext. Playwright's
-// calls take no context, so they run in their own goroutine and
-// openInitialPage returns ctx's error as soon as ctx ends. On any failure the
-// context is closed through the pool, in the background when ctx ended, since
-// the browser may not be answering.
+// is set, and opens the session's first page in browserContext. As in the
+// pool's NewContext, the calls run in their own goroutine and openInitialPage
+// returns ctx's error as soon as ctx ends. On any failure the context is
+// closed through the pool, in the background when ctx ended, since the browser
+// may not be answering.
 func (m *manager) openInitialPage(ctx context.Context, browserType browser.BrowserType, browserContext playwright.BrowserContext, blockResources []string, networkLogs *NetworkLogBuffer) (playwright.Page, error) {
 	type result struct {
 		page playwright.Page
