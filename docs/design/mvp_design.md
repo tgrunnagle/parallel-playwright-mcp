@@ -35,7 +35,7 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 | **FR-2.3** | Browser sessions identified by unique `sessionId` parameter in tool calls |
 | **FR-2.4** | Support different browser types per session (chromium/firefox/webkit) |
 | **FR-2.5** | Graceful session cleanup on explicit close, idle timeout, or shutdown |
-| **FR-2.6** | *Suspended until auth.* List the caller's sessions with metadata. With no owner to scope it to, a list would hand out every handle, so `session_list` is not served while auth is off |
+| **FR-2.6** | *Suspended until principal ownership (#154).* List the caller's sessions with metadata. With no owner to scope it to, a list would hand out every handle, so `session_list` is not served, whether or not auth is on |
 | **FR-2.7** | Session state persists across tool calls that present the session's handle |
 
 ### 1.3 Multi-Tab Support
@@ -147,7 +147,7 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
 ┌─────────────────────────────────────────────────────────────────┐
 │               Browser Session Manager                           │
 │  ┌───────────────────────────────────────────────────────────┐  │
-│  │  Sessions by handle (no owner while auth is off)          │  │
+│  │  Sessions by handle (no owner until #154)                 │  │
 │  │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐          │  │
 │  │  │ sess-001    │ │ sess-002    │ │ sess-003    │          │  │
 │  │  │ Chromium    │ │ Firefox     │ │ WebKit      │          │  │
@@ -255,7 +255,7 @@ func Navigate(mgr *session.Manager) mcp.Tool {
 
 ### 4.3 Browser Session Manager
 
-Manages browser sessions by their handles (§3.1). No method takes an MCP session ID: ownership is absent while auth is off.
+Manages browser sessions by their handles (§3.1). No method takes an MCP session ID: ownership is absent, whether or not auth is on, until principal ownership (#154).
 
 ```go
 // session/manager.go
@@ -400,7 +400,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 *Required parameter
 
-`session_list` is not served while auth is off (FR-2.6): with no owner to scope it to, it could only list every session and hand out every handle. The auth plan brings it back, scoped to the principal. Listed in `enabled_tools` (or `MCP_ENABLED_TOOLS`), it is skipped with one `warn` at startup.
+`session_list` is not served, whether or not auth is on (FR-2.6): with no owner to scope it to, it could only list every session and hand out every handle. Principal ownership (#154) brings it back, scoped to the principal. Listed in `enabled_tools` (or `MCP_ENABLED_TOOLS`), it is skipped with one `warn` at startup.
 
 `session_create` context options:
 
@@ -887,7 +887,7 @@ playwright-mcp/
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | Browser support | Chromium, Firefox, WebKit | Maximum compatibility |
-| Session model | Session handles; no MCP-session ownership (enforced by (`iss`, `sub`) once auth lands) | Works for sessionless MCP 2026-07-28 and legacy clients alike; parallel workflows |
+| Session model | Session handles; no MCP-session ownership (enforced by (`iss`, `sub`) once principal ownership, #154, lands) | Works for sessionless MCP 2026-07-28 and legacy clients alike; parallel workflows |
 | Browser mode | Launch only (no CDP connect) | Simpler, more isolated |
 | Screenshot format | PNG only | Universal, lossless |
 | Network logging | Basic request/response capture | Useful for debugging without complexity |

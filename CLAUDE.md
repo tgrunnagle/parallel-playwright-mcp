@@ -74,7 +74,7 @@ task run           # Build and run the server
 
 ## Architecture Notes
 
-- **Session handles**: A browser session's ID (`sess-` + random UUID) is its only handle; no MCP session owns it, so it works for sessionless MCP 2026-07-28 and legacy clients alike. With auth off, any request that presents the ID can use or close the session. Log a session ID only through `session.LogID`
+- **Session handles**: A browser session's ID (`sess-` + random UUID) is its only handle; no MCP session owns it, so it works for sessionless MCP 2026-07-28 and legacy clients alike. Until principal ownership (#154) lands, any request that presents the ID can use or close the session, whether or not auth is on. Log a session ID only through `session.LogID`
 - **Browser Pool**: Lazy-initializes browser engines (Chromium, Firefox, WebKit)
 - **Session Isolation**: Each browser session has its own context with separate cookies/storage
 - **Graceful Shutdown**: Coordinated cleanup with request draining and emergency cleanup on panic
