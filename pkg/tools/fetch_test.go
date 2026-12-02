@@ -835,6 +835,8 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 				return []netip.Addr{netip.MustParseAddr("10.0.0.7")}, nil
 			case "public.test":
 				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			case "broken.test":
+				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
 			}
 			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 		}
@@ -856,6 +858,26 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		}
 		if n := proxyHits.Load(); n != 1 {
 			t.Errorf("proxy received %d requests, want 1", n)
+		}
+
+		// A host that cannot be judged is not sent to the proxy.
+		result = callFetchWithPolicy(t, mgr, policy, map[string]any{"url": "http://broken.test/", "sessionId": "sess-fetch"})
+		text = extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "cannot resolve the host") {
+			t.Fatalf("fetch of a host whose lookup fails = %q, want [-32004] naming the lookup", text)
+		}
+		if n := proxyHits.Load(); n != 1 {
+			t.Errorf("proxy received %d requests, want still 1", n)
+		}
+
+		// A name that does not exist locally goes to the proxy, which may
+		// resolve it: proxy-only networks often cannot resolve names.
+		result = callFetchWithPolicy(t, mgr, policy, map[string]any{"url": "http://unknown.test/", "sessionId": "sess-fetch"})
+		if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, "proxied unknown.test") {
+			t.Fatalf("fetch of an unresolvable name through the proxy = %q, want the proxy's answer", text)
+		}
+		if n := proxyHits.Load(); n != 2 {
+			t.Errorf("proxy received %d requests, want 2", n)
 		}
 	})
 }
