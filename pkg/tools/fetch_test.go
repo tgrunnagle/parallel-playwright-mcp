@@ -519,8 +519,11 @@ func TestFetchHandler(t *testing.T) {
 	t.Run("http error", func(t *testing.T) {
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/missing", "sessionId": "sess-fetch"})
 		text := extractTextContent(result.Content)
-		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "404") || !strings.Contains(text, ts.URL+"/missing") {
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "HTTP 404") || !strings.Contains(text, ts.URL+"/missing") {
 			t.Fatalf("want [-32004] naming 404 and the URL, got %q", text)
+		}
+		if !strings.Contains(text, "Check the URL") || strings.Contains(text, "correctly formatted") {
+			t.Errorf("want the not-found hint in place of the default suggestion, got %q", text)
 		}
 
 		// Without a session, no session is created for it.

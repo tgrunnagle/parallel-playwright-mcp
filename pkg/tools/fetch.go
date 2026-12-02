@@ -437,7 +437,9 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	finalURL := resp.Request.URL.String()
 	if resp.StatusCode >= 400 {
 		slog.Error("fetch returned HTTP error", "tool", "fetch", "url", finalURL, "status", resp.StatusCode)
-		return nil, errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		navErr := errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		navErr.Hint = errors.HTTPStatusHint(resp.StatusCode)
+		return nil, navErr
 	}
 
 	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
