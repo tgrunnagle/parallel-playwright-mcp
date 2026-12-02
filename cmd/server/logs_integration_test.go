@@ -114,6 +114,8 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 
 	cfg := config.LoadWithDefaults()
 	cfg.Logging.Level = "debug"
+	// The fixture is served from 127.0.0.1, which the default policy refuses.
+	cfg.Tools.AllowPrivateNetwork = true
 	mgr := session.NewManagerWithOptions(pool, session.ManagerOptions{MaxTotal: cfg.Session.MaxTotal})
 	t.Cleanup(func() { mgr.CloseAll(context.Background()) })
 

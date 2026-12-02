@@ -9,11 +9,22 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 )
 
-// URLPolicy decides which URLs the tools may request. One policy is built
-// from the configuration and shared by navigate, get_links,
-// navigate_and_extract_text, and fetch. A nil *URLPolicy applies the scheme
-// rules only.
-type URLPolicy struct{}
+// URLPolicy decides which URLs the tools, and the pages of browser sessions,
+// may request. One policy is built from the configuration and shared by
+// navigate, get_links, navigate_and_extract_text, fetch, and the session
+// manager. A nil *URLPolicy applies the scheme rules only and allows private
+// network addresses, which is what tests that serve fixtures from 127.0.0.1
+// rely on.
+type URLPolicy struct {
+	// AllowPrivateNetwork lets tools and pages reach private network
+	// addresses. It is the tools.allowPrivateNetwork setting.
+	AllowPrivateNetwork bool
+}
+
+// NewURLPolicy returns the policy for the tools.allowPrivateNetwork setting.
+func NewURLPolicy(allowPrivateNetwork bool) *URLPolicy {
+	return &URLPolicy{AllowPrivateNetwork: allowPrivateNetwork}
+}
 
 // urlUse is what a URL is requested for, which decides the schemes accepted.
 type urlUse int

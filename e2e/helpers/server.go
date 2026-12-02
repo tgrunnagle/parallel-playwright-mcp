@@ -116,6 +116,9 @@ func (s *TestServer) Start(ctx context.Context) error {
 		fmt.Sprintf("MCP_PORT=%d", s.port),
 		"MCP_BROWSER_HEADLESS=true",
 		"MCP_LOG_LEVEL=info", // Use info level for cleaner test output
+		// The fixtures are served from 127.0.0.1, a private network address
+		// the server refuses by default.
+		"MCP_ALLOW_PRIVATE_NETWORK=true",
 	)
 	s.cmd.Env = append(s.cmd.Env, s.env...)
 
