@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -23,6 +24,14 @@ const (
 	defaultViewportHeight = 720
 )
 
+// Bounds, inclusive, on each viewport dimension session_create accepts. The
+// size goes straight to the browser, and an oversized one can stall the engine
+// for every session.
+const (
+	minViewportSize = 100
+	maxViewportSize = 4096
+)
+
 // SessionCreateTool returns the session_create MCP tool definition.
 func SessionCreateTool() mcp.Tool {
 	return mcp.NewTool("session_create",
@@ -37,18 +46,22 @@ func SessionCreateTool() mcp.Tool {
 			mcp.Enum("chromium", "firefox", "webkit"),
 		),
 		mcp.WithBoolean("headless",
-			mcp.Description("Run browser in headless mode (default: true)"),
+			mcp.Description("Leave unset: the server's browser.headless setting decides headless mode for every session, and a value that differs from it is rejected"),
 		),
 		mcp.WithObject("viewport",
-			mcp.Description("Viewport size (default: 1280x720)"),
+			mcp.Description(fmt.Sprintf("Viewport size in pixels, width and height each a whole number from %d to %d (default: %dx%d)", minViewportSize, maxViewportSize, defaultViewportWidth, defaultViewportHeight)),
 			mcp.Properties(map[string]any{
 				"width": map[string]any{
 					"type":        "number",
-					"description": "Viewport width in pixels",
+					"description": fmt.Sprintf("Viewport width in pixels, %d to %d", minViewportSize, maxViewportSize),
+					"minimum":     minViewportSize,
+					"maximum":     maxViewportSize,
 				},
 				"height": map[string]any{
 					"type":        "number",
-					"description": "Viewport height in pixels",
+					"description": fmt.Sprintf("Viewport height in pixels, %d to %d", minViewportSize, maxViewportSize),
+					"minimum":     minViewportSize,
+					"maximum":     maxViewportSize,
 				},
 			}),
 		),
@@ -81,8 +94,10 @@ func SessionCreateTool() mcp.Tool {
 }
 
 // SessionCreateHandler returns the handler function for session_create.
-// profiles locates saved sign-ins; nil disables them.
-func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, profiles *ProfileConfig) server.ToolHandlerFunc {
+// profiles locates saved sign-ins; nil disables them. headless is the server's
+// browser.headless setting: a headless argument that differs from it is
+// rejected, since the browser is launched once for every session.
+func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, profiles *ProfileConfig, headless bool) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "session_create")
 
@@ -94,7 +109,7 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		// Parse arguments with defaults
 		opts := session.SessionOptions{
 			BrowserType: browser.BrowserChromium,
-			Headless:    true,
+			Headless:    headless,
 			Viewport:    &browser.Viewport{Width: defaultViewportWidth, Height: defaultViewportHeight},
 		}
 
@@ -114,20 +129,21 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			}
 		}
 
-		// Parse headless if provided
-		// GetArguments returns a map[string]any that we can check for key existence
-		if _, ok := args["headless"]; ok {
-			opts.Headless = req.GetBool("headless", true)
+		if bad := checkHeadless(args, headless); bad != nil {
+			return bad, nil
 		}
 
 		// Parse viewport if provided
 		if vpArg, ok := args["viewport"]; ok && vpArg != nil {
-			if vpMap, ok := vpArg.(map[string]any); ok {
-				viewport := parseViewport(vpMap)
-				if viewport != nil {
-					opts.Viewport = viewport
-				}
+			vpMap, ok := vpArg.(map[string]any)
+			if !ok {
+				return errorResult(viewportError()), nil
 			}
+			viewport, err := parseViewport(vpMap)
+			if err != nil {
+				return errorResult(err), nil
+			}
+			opts.Viewport = viewport
 		}
 
 		if bad := parseContextOptions(ctx, args, &opts, profiles); bad != nil {
@@ -428,37 +444,61 @@ func isInvalidTimezoneError(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "invalid timezone")
 }
 
+// checkHeadless returns a -32602 error result when args carries a headless
+// value that is not a boolean or differs from the server's setting, and nil
+// otherwise. An absent or null headless is fine.
+func checkHeadless(args map[string]any, serverHeadless bool) *mcp.CallToolResult {
+	raw, ok := args["headless"]
+	if !ok || raw == nil {
+		return nil
+	}
+	v, ok := raw.(bool)
+	if !ok {
+		return paramErrorResult("headless", "headless must be a boolean")
+	}
+	if v != serverHeadless {
+		return paramErrorResult("headless", fmt.Sprintf("headless is set by the server's browser.headless setting (%t); omit headless", serverHeadless))
+	}
+	return nil
+}
+
+// viewportError is the -32602 error for a viewport argument session_create
+// rejects. It names the accepted range.
+func viewportError() error {
+	return errors.NewInvalidParamsError("viewport", fmt.Sprintf("viewport must be an object whose width and height are whole numbers from %d to %d", minViewportSize, maxViewportSize))
+}
+
 // parseViewport extracts width and height from a viewport parameter object.
-// Returns nil if the viewport cannot be parsed or is invalid.
-func parseViewport(vp map[string]any) *browser.Viewport {
-	var width, height int
+// Both must be whole numbers from minViewportSize to maxViewportSize; anything
+// else, a missing dimension included, is viewportError.
+func parseViewport(vp map[string]any) (*browser.Viewport, error) {
+	width, ok := viewportDimension(vp["width"])
+	if !ok {
+		return nil, viewportError()
+	}
+	height, ok := viewportDimension(vp["height"])
+	if !ok {
+		return nil, viewportError()
+	}
+	return &browser.Viewport{Width: width, Height: height}, nil
+}
 
-	// Parse width (may come as float64 from JSON)
-	switch w := vp["width"].(type) {
+// viewportDimension returns v as a viewport dimension, and false when it is
+// not a whole number in the accepted range. JSON numbers arrive as float64.
+func viewportDimension(v any) (int, bool) {
+	var f float64
+	switch n := v.(type) {
 	case float64:
-		width = int(w)
+		f = n
 	case int:
-		width = w
+		f = float64(n)
 	default:
-		return nil
+		return 0, false
 	}
-
-	// Parse height (may come as float64 from JSON)
-	switch h := vp["height"].(type) {
-	case float64:
-		height = int(h)
-	case int:
-		height = h
-	default:
-		return nil
+	if f != math.Trunc(f) || f < minViewportSize || f > maxViewportSize {
+		return 0, false
 	}
-
-	// Validate dimensions are positive
-	if width <= 0 || height <= 0 {
-		return nil
-	}
-
-	return &browser.Viewport{Width: width, Height: height}
+	return int(f), true
 }
 
 // createTemporarySession creates the headless temporary session a tool runs

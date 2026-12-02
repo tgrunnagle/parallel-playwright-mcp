@@ -458,6 +458,13 @@ func TestPageParams(t *testing.T) {
 		}
 	})
 
+	t.Run("huge maxChars is clamped", func(t *testing.T) {
+		maxChars, _, err := textPageParams(map[string]any{"maxChars": float64(99999999999)}, 1000)
+		if err != nil || maxChars != 1000 {
+			t.Errorf("got %d, %v; want the budget 1000", maxChars, err)
+		}
+	})
+
 	t.Run("list defaults to 50 and offset 0", func(t *testing.T) {
 		limit, offset, err := listPageParams(map[string]any{})
 		if err != nil || limit != 50 || offset != 0 {

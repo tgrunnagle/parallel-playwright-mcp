@@ -94,7 +94,7 @@ func TestFetchIntegration(t *testing.T) {
 		return result
 	}
 
-	createResult, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)(ctx, mcp.CallToolRequest{
+	createResult, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
 	})
 	if err != nil {
@@ -364,7 +364,7 @@ func TestFetchIntegration(t *testing.T) {
 	t.Run("pdf in other engines", func(t *testing.T) {
 		for _, browserType := range []string{"firefox", "webkit"} {
 			t.Run(browserType, func(t *testing.T) {
-				created, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)(ctx, mcp.CallToolRequest{
+				created, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)(ctx, mcp.CallToolRequest{
 					Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{"browserType": browserType}},
 				})
 				if err != nil {
