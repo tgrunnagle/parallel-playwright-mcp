@@ -6,7 +6,7 @@ vars:
   DOCKER_IMAGE: playwright-mcp
   MCP_PORT: '3000'
   MCP_CONFIG_PATH: ''
-  MCP_ENABLED_TOOLS: 'navigate_and_extract_text,session_create,session_close,navigate,extract_text'
+  MCP_ENABLED_TOOLS: 'session_create,session_close,navigate,wait_for,scroll,extract_text,get_links,navigate_and_extract_text,fetch'
 
 tasks:
   default:
