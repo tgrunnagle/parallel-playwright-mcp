@@ -82,6 +82,16 @@ type ManagerOptions struct {
 	// MaxPerPrincipal caps the sessions one principal holds at once,
 	// temporary sessions included. It applies only with EnforceOwnership.
 	MaxPerPrincipal int
+	// HostPolicy, when set, judges the host of every request a session's
+	// pages make, and the session aborts the ones it refuses. Each session
+	// then routes all its requests, which turns off the browser's HTTP cache.
+	// Nil judges no host and adds no route.
+	HostPolicy HostPolicy
+	// ProxiedBrowsers are the browser types launched with a proxy
+	// (browser.HasProxyArg). Their sessions' host policy refuses a name the
+	// server's resolver does not find, since the proxy's resolver may find it
+	// at a private address.
+	ProxiedBrowsers map[browser.BrowserType]bool
 }
 
 // SessionOptions configures a new browser session.
@@ -336,7 +346,12 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 	// Initialize network log buffer before any route can mark a request in it
 	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
 
-	page, err := m.openInitialPage(ctx, browserType, browserContext, opts.BlockResources, networkLogs)
+	// One route serves both the host policy and resource blocking.
+	var guard *hostGuard
+	if m.opts.HostPolicy != nil {
+		guard = newHostGuard(m.opts.HostPolicy, sessionID, m.opts.ProxiedBrowsers[browserType])
+	}
+	page, err := m.openInitialPage(ctx, browserType, browserContext, opts.BlockResources, guard, networkLogs)
 	if err != nil {
 		// openInitialPage logs the abandoned creation when ctx ended.
 		if ctx.Err() == nil {
@@ -371,27 +386,30 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		Metadata:        make(map[string]any),
 		ExtraHeaders:    opts.ExtraHeaders,
 		networkCleanups: map[string]func(){initialTabID: networkCleanup},
+		guard:           guard,
 	}
 	session.trackTabs(initialTabID, page)
 	return session, nil
 }
 
-// openInitialPage registers the resource-blocking route, when blockResources
+// openInitialPage registers the session's route, when blockResources or guard
 // is set, and opens the session's first page in browserContext. As in the
 // pool's NewContext, the calls run in their own goroutine and openInitialPage
 // returns ctx's error as soon as ctx ends. On any failure the context is
 // closed through the pool, in the background when ctx ended, since the browser
 // may not be answering.
-func (m *manager) openInitialPage(ctx context.Context, browserType browser.BrowserType, browserContext playwright.BrowserContext, blockResources []string, networkLogs *NetworkLogBuffer) (playwright.Page, error) {
+func (m *manager) openInitialPage(ctx context.Context, browserType browser.BrowserType, browserContext playwright.BrowserContext, blockResources []string, guard *hostGuard, networkLogs *NetworkLogBuffer) (playwright.Page, error) {
 	type result struct {
 		page playwright.Page
 		err  error
 	}
 	done := make(chan result, 1)
 	go func() {
-		if len(blockResources) > 0 {
-			if err := BlockResources(browserContext, blockResources, networkLogs); err != nil {
-				done <- result{err: fmt.Errorf("failed to block resources: %w", err)}
+		// The route is registered only when it has something to refuse,
+		// since routing turns off the browser's HTTP cache.
+		if len(blockResources) > 0 || guard != nil {
+			if err := routeRequests(browserContext, blockResources, guard, networkLogs); err != nil {
+				done <- result{err: fmt.Errorf("failed to route requests: %w", err)}
 				return
 			}
 		}

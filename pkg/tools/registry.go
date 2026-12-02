@@ -50,11 +50,13 @@ var AllToolNames = []string{
 // new tool is added. session_list is in it, but the server serves it only with
 // auth enabled. profiles locates saved sign-ins; nil disables them. headless
 // is the server's browser.headless setting, which session_create's headless
-// argument must match.
+// argument must match. urlPolicy decides which URLs and addresses the tools
+// that load a URL may reach; nil applies the scheme rules only and allows
+// private network addresses.
 //
 // Every handler is wrapped so a timeout argument outside 1 to MaxTimeoutMs
 // is rejected before the handler runs.
-func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool) []server.ServerTool {
+func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool, urlPolicy *URLPolicy) []server.ServerTool {
 	tools := []server.ServerTool{
 		// Session management
 		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles, headless)},
@@ -71,12 +73,12 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: EvaluateTool(), Handler: EvaluateHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: QuerySelectorTool(), Handler: QuerySelectorHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: GetAccessibilityTreeTool(), Handler: GetAccessibilityTreeHandler(mgr, timeoutConfig, responseConfig)},
-		{Tool: NavigateAndExtractTextTool(), Handler: NavigateAndExtractTextHandler(mgr, timeoutConfig, responseConfig)},
-		{Tool: GetLinksTool(), Handler: GetLinksHandler(mgr, timeoutConfig, responseConfig)},
-		{Tool: FetchTool(), Handler: FetchHandler(mgr, timeoutConfig, responseConfig)},
+		{Tool: NavigateAndExtractTextTool(), Handler: NavigateAndExtractTextHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},
+		{Tool: GetLinksTool(), Handler: GetLinksHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},
+		{Tool: FetchTool(), Handler: FetchHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},
 
 		// Navigation
-		{Tool: NavigateTool(), Handler: NavigateHandler(mgr, timeoutConfig, responseConfig)},
+		{Tool: NavigateTool(), Handler: NavigateHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},
 		{Tool: GoBackTool(), Handler: GoBackHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: GoForwardTool(), Handler: GoForwardHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: ReloadTool(), Handler: ReloadHandler(mgr, timeoutConfig, responseConfig)},

@@ -25,6 +25,14 @@ func TestLoadWithDefaults(t *testing.T) {
 		t.Errorf("Server.Port = %d, want %d", cfg.Server.Port, DefaultPort)
 	}
 
+	// Private network addresses are refused unless configured
+	if cfg.Tools.AllowPrivateNetwork {
+		t.Error("Tools.AllowPrivateNetwork = true, want false")
+	}
+	if p := cfg.Tools.ToURLPolicy(); p == nil || p.AllowPrivateNetwork {
+		t.Errorf("ToURLPolicy() = %+v, want a policy refusing private addresses", p)
+	}
+
 	// Profiles are off unless configured
 	if cfg.Session.ProfileDir != "" {
 		t.Errorf("Session.ProfileDir = %q, want empty", cfg.Session.ProfileDir)
@@ -315,6 +323,18 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			checkFn:  func(c *Config) bool { return c.Session.ProfileDir == "/var/lib/mcp/profiles" },
 			wantDesc: "Session.ProfileDir = /var/lib/mcp/profiles",
 		},
+		{
+			name:     "MCP_ALLOW_PRIVATE_NETWORK=true",
+			envVars:  map[string]string{"MCP_ALLOW_PRIVATE_NETWORK": "true"},
+			checkFn:  func(c *Config) bool { return c.Tools.AllowPrivateNetwork },
+			wantDesc: "Tools.AllowPrivateNetwork = true",
+		},
+		{
+			name:     "MCP_ALLOW_PRIVATE_NETWORK=0",
+			envVars:  map[string]string{"MCP_ALLOW_PRIVATE_NETWORK": "0"},
+			checkFn:  func(c *Config) bool { return !c.Tools.AllowPrivateNetwork },
+			wantDesc: "Tools.AllowPrivateNetwork = false (from 0)",
+		},
 	}
 
 	for _, tt := range tests {
@@ -392,6 +412,15 @@ func TestInvalidEnvVarHeadlessReturnsError(t *testing.T) {
 	_, err := Load("/nonexistent/path/config.yaml")
 	if err == nil {
 		t.Error("Load() expected error for invalid MCP_BROWSER_HEADLESS, got nil")
+	}
+}
+
+func TestInvalidEnvVarAllowPrivateNetworkReturnsError(t *testing.T) {
+	t.Setenv("MCP_ALLOW_PRIVATE_NETWORK", "sometimes")
+
+	_, err := Load("/nonexistent/path/config.yaml")
+	if err == nil || !strings.Contains(err.Error(), "MCP_ALLOW_PRIVATE_NETWORK") {
+		t.Errorf("Load() error = %v, want one naming MCP_ALLOW_PRIVATE_NETWORK", err)
 	}
 }
 
@@ -1131,6 +1160,20 @@ func TestLoadConfig(t *testing.T) {
 		}
 		if cfg.Tools.MaxResponseChars != 1234 {
 			t.Errorf("Tools.MaxResponseChars = %d, want 1234", cfg.Tools.MaxResponseChars)
+		}
+	})
+
+	t.Run("yaml allows private network", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("tools:\n  allowPrivateNetwork: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !cfg.Tools.AllowPrivateNetwork || !cfg.Tools.ToURLPolicy().AllowPrivateNetwork {
+			t.Errorf("Tools.AllowPrivateNetwork = %v, want true", cfg.Tools.AllowPrivateNetwork)
 		}
 	})
 

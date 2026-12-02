@@ -54,6 +54,9 @@ type BrowserSession struct {
 	temporary bool
 	// networkCleanups holds cleanup functions for each page's network logging.
 	networkCleanups map[string]func()
+	// guard applies the manager's HostPolicy to the session's requests; nil
+	// when there is none.
+	guard *hostGuard
 	// tabOrder lists the open tab IDs, oldest first.
 	tabOrder []string
 	// tabOpeners maps a tab ID to the ID of the tab that opened it.
@@ -354,6 +357,18 @@ func (s *BrowserSession) readTitle(read *titleRead) {
 	}
 	s.mu.Unlock()
 	close(read.done)
+}
+
+// TakeRefusedNavigation reports why the session's host policy aborted a
+// main-frame navigation of page since the last call, NotRefused when it did
+// not, and forgets it. A tool calls it before a navigation, to clear an old
+// refusal, and after the navigation fails, to tell a refusal from any other
+// failure. It is always NotRefused for a session without a host policy.
+func (s *BrowserSession) TakeRefusedNavigation(page playwright.Page) Refusal {
+	if s.guard == nil {
+		return NotRefused
+	}
+	return s.guard.takeRefusedNavigation(page)
 }
 
 // UpdateLastAccess updates the LastAccess timestamp to the current time.

@@ -179,6 +179,16 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 		MaxTotal:         cfg.Session.MaxTotal,
 		EnforceOwnership: cfg.Auth.Enabled,
 		MaxPerPrincipal:  cfg.Session.MaxPerPrincipal,
+		// While private network addresses are refused, every session routes
+		// its requests to refuse them.
+		HostPolicy: cfg.Tools.ToURLPolicy().HostPolicy(),
+		// A proxied browser may reach names the server cannot resolve, so
+		// its sessions refuse them.
+		ProxiedBrowsers: map[browser.BrowserType]bool{
+			browser.BrowserChromium: browser.HasProxyArg(cfg.Browser.Chromium.Args),
+			browser.BrowserFirefox:  browser.HasProxyArg(cfg.Browser.Firefox.Args),
+			browser.BrowserWebKit:   browser.HasProxyArg(cfg.Browser.WebKit.Args),
+		},
 	})
 
 	// Create request tracker for connection draining
@@ -253,7 +263,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) 
 		server.WithToolCapabilities(true),
 	)
 
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy()) {
 		// ToolEnabled also leaves out the auth-only tools, such as
 		// session_list, when auth is off.
 		if !cfg.ToolEnabled(st.Tool.Name) {
