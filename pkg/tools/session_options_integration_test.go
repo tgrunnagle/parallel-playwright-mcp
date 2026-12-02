@@ -64,7 +64,7 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 	defer pool.Stop(context.Background())
 
 	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
-	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
+	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ts, rec := startHeaderEchoServer(t)
 
@@ -137,7 +137,7 @@ func TestProfilesIntegration(t *testing.T) {
 	profiles := &ProfileConfig{Dir: filepath.Join(t.TempDir(), "profiles")}
 	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles)
 	save := SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), profiles)
-	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
+	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 
 	// The fixture's /login sets a sign-in cookie and a localStorage entry; every
@@ -280,7 +280,7 @@ func TestBlockResourcesIntegration(t *testing.T) {
 	defer pool.Stop(context.Background())
 
 	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil)
-	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 	extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	networkLogs := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 

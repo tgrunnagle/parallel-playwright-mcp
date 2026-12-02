@@ -1682,7 +1682,8 @@ func GetLinksTool() mcp.Tool {
 }
 
 // GetLinksHandler returns the handler function for get_links.
-func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) server.ToolHandlerFunc {
+// policy decides which URLs it may load; nil applies the scheme rules only.
+func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "get_links")
 
@@ -1703,6 +1704,15 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return errorResult(err), nil
 		}
 
+		// The URL, when given, is checked before the session is touched.
+		url := req.GetString("url", "")
+		if url != "" {
+			if _, err := policy.checkURL(ctx, url, useBrowser); err != nil {
+				slog.Debug("url refused", "tool", "get_links", "sessionID", session.LogID(sessionID), "error", err)
+				return errorResult(err), nil
+			}
+		}
+
 		// Get session by its handle
 		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
@@ -1718,7 +1728,6 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		}
 
 		// If url param provided, navigate first
-		url := req.GetString("url", "")
 		if url != "" {
 			opts := buildGotoOptions(args)
 			if opts.Timeout == nil {
@@ -1796,7 +1805,8 @@ func NavigateAndExtractTextTool() mcp.Tool {
 }
 
 // NavigateAndExtractTextHandler returns the handler function for navigate_and_extract_text.
-func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) server.ToolHandlerFunc {
+// policy decides which URLs it may load; nil applies the scheme rules only.
+func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "navigate_and_extract_text")
 
@@ -1810,6 +1820,12 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		if url == "" {
 			slog.Error("missing required url", "tool", "navigate_and_extract_text")
 			return requiredParamResult("url"), nil
+		}
+		// The URL is checked before the temporary session is created, so a
+		// refused URL opens no browser context.
+		if _, err := policy.checkURL(ctx, url, useBrowser); err != nil {
+			slog.Debug("url refused", "tool", "navigate_and_extract_text", "error", err)
+			return errorResult(err), nil
 		}
 
 		maxChars, offset, err := textPageParams(args, responseConfig.budget())

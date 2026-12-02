@@ -1421,7 +1421,7 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 			mgr := &mockSessionManager{
 				createSessionFunc: tt.createSessionFunc,
 			}
-			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 
 			req := mcp.CallToolRequest{
 				Params: mcp.CallToolParams{
@@ -1459,6 +1459,29 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 	}
 
 	t.Run("pagination", testNavigateAndExtractTextPagination)
+
+	t.Run("refused scheme creates no session", func(t *testing.T) {
+		created := false
+		mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			created = true
+			return nil, context.Canceled
+		}}
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		result, err := handler(context.Background(), mcp.CallToolRequest{Params: mcp.CallToolParams{
+			Name:      "navigate_and_extract_text",
+			Arguments: map[string]any{"url": "file:///etc/passwd"},
+		}})
+		if err != nil {
+			t.Fatalf("handler returned error: %v", err)
+		}
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, `"file"`) {
+			t.Errorf("want [-32602] naming the scheme file, got %q", text)
+		}
+		if created {
+			t.Error("a temporary session was created for a refused URL")
+		}
+	})
 }
 
 // TestElementInfoStructure tests the ElementInfo type serialization.
@@ -1639,7 +1662,7 @@ func TestGetLinksHandler(t *testing.T) {
 			mgr := &mockSessionManager{
 				getSessionFunc: tt.getSessionFunc,
 			}
-			handler := GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+			handler := GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 
 			req := mcp.CallToolRequest{
 				Params: mcp.CallToolParams{

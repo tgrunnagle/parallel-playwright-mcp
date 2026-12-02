@@ -30,7 +30,9 @@ var allActionTools = []actionTool{
 	{"select_option", SelectOptionHandler, map[string]any{"selector": "#sel", "value": "a"}, false},
 	{"hover", HoverHandler, map[string]any{"selector": "#go"}, false},
 	{"press_key", PressKeyHandler, map[string]any{"selector": "#in", "key": "Enter"}, false},
-	{"navigate", NavigateHandler, map[string]any{"url": "https://example.com/next"}, true},
+	{"navigate", func(mgr session.BrowserSessionManager, tc *TimeoutConfig, rc *ResponseConfig) server.ToolHandlerFunc {
+		return NavigateHandler(mgr, tc, rc, nil)
+	}, map[string]any{"url": "https://example.com/next"}, true},
 	{"go_back", GoBackHandler, map[string]any{}, true},
 	{"go_forward", GoForwardHandler, map[string]any{}, true},
 	{"reload", ReloadHandler, map[string]any{}, true},

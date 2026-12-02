@@ -100,7 +100,7 @@ func fetchMockManager(userAgent string, headers map[string]string) *mockSessionM
 
 func callFetch(t *testing.T, mgr session.BrowserSessionManager, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil)
+	handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 	result, err := handler(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
 	})
@@ -552,6 +552,8 @@ func TestCheckFetchURL(t *testing.T) {
 		{"ftp://example.com/", `scheme "ftp"`},
 		{"javascript:alert(1)", `scheme "javascript"`},
 		{"data:text/plain,hi", `scheme "data"`},
+		{"file:///etc/hosts", `scheme "file"`},
+		{"example.com/a.pdf", "URL has no scheme"},
 		{"http:///path", "no host"},
 		{"http://example.com:25/", "port 25"},
 		{"http://example.com:6667/", "port 6667"},

@@ -453,7 +453,7 @@ func TestNavigateHandler(t *testing.T) {
 			mgr := &mockSessionManager{
 				getSessionFunc: tt.getSessionFunc,
 			}
-			handler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil)
+			handler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 
 			req := mcp.CallToolRequest{
 				Params: mcp.CallToolParams{

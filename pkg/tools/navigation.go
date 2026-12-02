@@ -42,8 +42,9 @@ func NavigateTool() mcp.Tool {
 	)
 }
 
-// NavigateHandler returns the handler function for navigate.
-func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) server.ToolHandlerFunc {
+// NavigateHandler returns the handler function for navigate. policy decides
+// which URLs it may load; nil applies the scheme rules only.
+func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "navigate")
 
@@ -64,6 +65,10 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		if url == "" {
 			slog.Error("missing required url", "tool", "navigate", "sessionID", session.LogID(sessionID))
 			return requiredParamResult("url"), nil
+		}
+		if _, err := policy.checkURL(ctx, url, useBrowser); err != nil {
+			slog.Debug("url refused", "tool", "navigate", "sessionID", session.LogID(sessionID), "error", err)
+			return errorResult(err), nil
 		}
 
 		slog.Debug("navigating", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)

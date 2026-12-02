@@ -913,7 +913,7 @@ func TestNavigateAndExtractTextHTTPStatus(t *testing.T) {
 				return nil
 			},
 		}
-		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 		return callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/start"}), closed
 	}
 
@@ -1012,7 +1012,7 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 			for k, v := range tc.args {
 				args[k] = v
 			}
-			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: tc.budget})
+			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: tc.budget}, nil)
 			blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", args))
 			if blocks[0] != tc.wantSlice {
 				t.Errorf("slice = %q, want %q", blocks[0], tc.wantSlice)
@@ -1041,7 +1041,7 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 			for k, v := range tc.args {
 				args[k] = v
 			}
-			assertInvalidParams(t, callTool(t, NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "navigate_and_extract_text", args), tc.param)
+			assertInvalidParams(t, callTool(t, NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil), "navigate_and_extract_text", args), tc.param)
 		})
 	}
 }
@@ -1269,7 +1269,7 @@ func testGetLinksPagination(t *testing.T) {
 		links[i] = map[string]any{"href": fmt.Sprintf("http://host/%d", i), "label": fmt.Sprintf("Link %d", i)}
 	}
 	page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return links, nil }}
-	handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+	handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 
 	result := callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test"})
 	blocks := textBlocks(t, result)
@@ -1369,7 +1369,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			},
 			closeSessionFunc: func(ctx context.Context, browserSessionID string) error { return nil },
 		}
-		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 		blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/"}))
 		if len(blocks) != 2 || blocks[0] != "Checking your browser" {
 			t.Fatalf("blocks = %q, want the text and the source block", blocks)

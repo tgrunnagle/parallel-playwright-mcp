@@ -29,7 +29,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"session_close":             SessionCloseHandler(mgr, tc),
 		"session_save_profile":      SessionSaveProfileHandler(mgr, tc, nil),
 		"session_list":              SessionListHandler(mgr, tc),
-		"navigate":                  NavigateHandler(mgr, tc, rc),
+		"navigate":                  NavigateHandler(mgr, tc, rc, nil),
 		"go_back":                   GoBackHandler(mgr, tc, rc),
 		"go_forward":                GoForwardHandler(mgr, tc, rc),
 		"reload":                    ReloadHandler(mgr, tc, rc),
@@ -49,9 +49,9 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"evaluate":                  EvaluateHandler(mgr, tc, rc),
 		"query_selector":            QuerySelectorHandler(mgr, tc, rc),
 		"get_accessibility_tree":    GetAccessibilityTreeHandler(mgr, tc, rc),
-		"get_links":                 GetLinksHandler(mgr, tc, rc),
-		"navigate_and_extract_text": NavigateAndExtractTextHandler(mgr, tc, rc),
-		"fetch":                     FetchHandler(mgr, tc, rc),
+		"get_links":                 GetLinksHandler(mgr, tc, rc, nil),
+		"navigate_and_extract_text": NavigateAndExtractTextHandler(mgr, tc, rc, nil),
+		"fetch":                     FetchHandler(mgr, tc, rc, nil),
 	}
 }
 
