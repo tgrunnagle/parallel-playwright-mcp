@@ -152,6 +152,9 @@ func TestSessionCreateHandler(t *testing.T) {
 		// missingDirCfg enables profiles in a directory that does not exist,
 		// under the test's own temporary directory.
 		missingDirCfg bool
+		// headedServer runs the handler as a server configured with
+		// browser.headless false.
+		headedServer bool
 	}{
 		{
 			name:      "default values",
@@ -211,6 +214,33 @@ func TestSessionCreateHandler(t *testing.T) {
 					t.Error("Expected headless true")
 				}
 			},
+		},
+		{
+			name:         "headed server, headless omitted",
+			arguments:    map[string]any{},
+			headedServer: true,
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.Headless {
+					t.Error("Expected headless false, the server's setting")
+				}
+			},
+		},
+		{
+			name:         "headed server, headless false matches the server",
+			arguments:    map[string]any{"headless": false},
+			headedServer: true,
+			checkOpts: func(t *testing.T, opts session.SessionOptions) {
+				if opts.Headless {
+					t.Error("Expected headless false")
+				}
+			},
+		},
+		{
+			name:           "headed server, headless true",
+			arguments:      map[string]any{"headless": true},
+			headedServer:   true,
+			expectedResult: "[-32602] Invalid parameters (parameter: headless) (reason: headless is set by the server's browser.headless setting (false)",
+			expectError:    true,
 		},
 		{
 			name:           "headless not a boolean",
@@ -450,7 +480,7 @@ func TestSessionCreateHandler(t *testing.T) {
 			if tt.missingDirCfg {
 				profiles = &ProfileConfig{Dir: filepath.Join(t.TempDir(), "missing")}
 			}
-			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles, true)
+			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles, !tt.headedServer)
 
 			req := mcp.CallToolRequest{
 				Params: mcp.CallToolParams{

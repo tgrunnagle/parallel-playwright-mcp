@@ -856,4 +856,53 @@ func TestNewContextAbandoned(t *testing.T) {
 		waitClosed(t, fb.ctx)
 		assertUntracked(t, p)
 	})
+
+	t.Run("storage state blocks", func(t *testing.T) {
+		release := make(chan struct{})
+		bc := &storageBrowserContext{onLoad: func() error {
+			<-release
+			return nil
+		}}
+		p := newPool(&readyBrowser{ctx: bc})
+		ctx, cancel := context.WithTimeout(context.Background(), deadline)
+		defer cancel()
+		start := time.Now()
+		c, err := p.NewContext(ctx, BrowserChromium, ContextOptions{StorageStatePath: "profile.json"})
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("NewContext returned after %v, want within one second", elapsed)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || c != nil {
+			t.Errorf("NewContext = %v, %v; want nil, %v", c, err, context.DeadlineExceeded)
+		}
+
+		// Once the profile loads, the abandoned creation closes the context.
+		close(release)
+		waitClosed(t, &bc.fakeBrowserContext)
+		assertUntracked(t, p)
+	})
+}
+
+// TestCreationHandshake checks that a creation's context goes to exactly one
+// owner: once tracked, the caller can no longer abandon it, and once
+// abandoned, the worker can no longer track it.
+func TestCreationHandshake(t *testing.T) {
+	t.Run("tracked first", func(t *testing.T) {
+		c := &creation{}
+		if !c.track() {
+			t.Fatal("track() = false on a fresh creation, want true")
+		}
+		if c.abandon() {
+			t.Error("abandon() = true after track(), want false: the caller must take the tracked context")
+		}
+	})
+
+	t.Run("abandoned first", func(t *testing.T) {
+		c := &creation{}
+		if !c.abandon() {
+			t.Fatal("abandon() = false on a fresh creation, want true")
+		}
+		if c.track() {
+			t.Error("track() = true after abandon(), want false: the worker must close the context")
+		}
+	})
 }
