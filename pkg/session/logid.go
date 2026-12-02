@@ -10,8 +10,9 @@ const sessionIDPrefix = "sess-"
 const logIDChars = 8
 
 // LogID returns the form of a browser session ID that may appear in a log
-// line: the "sess-" prefix and the next 8 characters. With auth off the full
-// ID is the only authority needed to drive a session, so logs at every level
+// line: the "sess-" prefix and the next 8 characters. Until principal
+// ownership (#154) lands, the full ID is the only authority needed to drive a
+// session, whether or not auth is on, so logs at every level
 // carry this short form instead. Errors returned to the caller keep the full
 // ID, since only the caller sees them.
 //

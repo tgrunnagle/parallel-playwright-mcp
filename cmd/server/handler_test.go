@@ -1,11 +1,18 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth/authtest"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/shutdown"
@@ -18,7 +25,7 @@ func TestHTTPHandlerUsesConfiguredAllowedOrigins(t *testing.T) {
 	cfg := config.LoadWithDefaults()
 	cfg.Server.AllowedOrigins = []string{"https://app.example"}
 	// The requests never create a browser session, so no pool is needed.
-	handler := newHTTPHandler(cfg, session.NewManager(nil), shutdown.NewRequestTracker())
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
 
 	post := func(origin string) *httptest.ResponseRecorder {
 		body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",` +
@@ -42,5 +49,190 @@ func TestHTTPHandlerUsesConfiguredAllowedOrigins(t *testing.T) {
 	}
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
 		t.Errorf("Access-Control-Allow-Origin = %q, want https://app.example", got)
+	}
+}
+
+const handlerTestResource = "https://mcp.example.com/mcp"
+
+// authConfig returns a default configuration with auth enabled for resource,
+// trusting each issuer with the default audience.
+func authConfig(resource string, issuers ...*authtest.Issuer) *config.Config {
+	cfg := config.LoadWithDefaults()
+	cfg.Auth.Enabled = true
+	cfg.Auth.Resource = resource
+	for _, iss := range issuers {
+		cfg.Auth.Issuers = append(cfg.Auth.Issuers, config.AuthIssuerConfig{Issuer: iss.URL()})
+	}
+	return cfg
+}
+
+// modernToolCall is a sessionless 2026-07-28 tools/call request for name.
+func modernToolCall(name, token string) *http.Request {
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":{},` +
+		`"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",` +
+		`"io.modelcontextprotocol/clientInfo":{"name":"handler-test","version":"1.0.0"},` +
+		`"io.modelcontextprotocol/clientCapabilities":{}}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	req.Header.Set("Mcp-Method", "tools/call")
+	req.Header.Set("Mcp-Name", name)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return req
+}
+
+func serve(h http.Handler, req *http.Request) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestAuthDisabledPassesThrough checks that with auth off, a request with no
+// Authorization header is served as before and no metadata is published.
+func TestAuthDisabledPassesThrough(t *testing.T) {
+	cfg := config.LoadWithDefaults()
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+
+	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",` +
+		`"capabilities":{},"clientInfo":{"name":"handler-test","version":"1.0.0"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if rec := serve(handler, req); rec.Code != http.StatusOK {
+		t.Errorf("initialize without a token: status = %d, want 200; body: %s", rec.Code, rec.Body)
+	}
+
+	for _, path := range []string{"/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource"} {
+		if rec := serve(handler, httptest.NewRequest(http.MethodGet, path, nil)); rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s: status = %d, want 404", path, rec.Code)
+		}
+	}
+}
+
+// TestPrincipalReachesToolHandler checks that a tool behind newHTTPHandler
+// sees the calling token's principal, for a sessionless modern request.
+func TestPrincipalReachesToolHandler(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	cfg := authConfig(handlerTestResource, iss)
+
+	var (
+		mu   sync.Mutex
+		seen *auth.Principal
+	)
+	mcpServer := server.NewMCPServer("handler-test", "1.0.0", server.WithToolCapabilities(true))
+	mcpServer.AddTool(mcp.NewTool("whoami"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			mu.Lock()
+			seen = &p
+			mu.Unlock()
+		}
+		return mcp.NewToolResultText("ok"), nil
+	})
+	handler := newHTTPHandler(t.Context(), cfg, mcpServer, shutdown.NewRequestTracker())
+
+	req := modernToolCall("whoami", iss.Token(t, "alice", handlerTestResource))
+	rec := serve(handler, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body)
+	}
+	if rec.Header().Get("Mcp-Session-Id") != "" {
+		t.Errorf("modern request got Mcp-Session-Id %q", rec.Header().Get("Mcp-Session-Id"))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seen == nil || *seen != (auth.Principal{Issuer: iss.URL(), Subject: "alice"}) {
+		t.Errorf("tool saw principal %+v, want {%s alice}; body: %s", seen, iss.URL(), rec.Body)
+	}
+}
+
+// TestProtectedResourceMetadataMount checks where the metadata is served and
+// that the challenge names the same URL, for a path-qualified and a bare
+// resource.
+func TestProtectedResourceMetadataMount(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	tests := []struct {
+		resource, path, other string
+	}{
+		{"https://h/prefix/mcp", "/.well-known/oauth-protected-resource/prefix/mcp", "/.well-known/oauth-protected-resource"},
+		{"https://h", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.resource, func(t *testing.T) {
+			cfg := authConfig(tt.resource, iss)
+			handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+
+			rec := serve(handler, httptest.NewRequest(http.MethodGet, tt.path, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s: status = %d, want 200", tt.path, rec.Code)
+			}
+			var doc struct {
+				Resource             string   `json:"resource"`
+				AuthorizationServers []string `json:"authorization_servers"`
+				BearerMethods        []string `json:"bearer_methods_supported"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+				t.Fatalf("decoding metadata: %v", err)
+			}
+			if doc.Resource != tt.resource || len(doc.AuthorizationServers) != 1 || doc.AuthorizationServers[0] != iss.URL() ||
+				len(doc.BearerMethods) != 1 || doc.BearerMethods[0] != "header" {
+				t.Errorf("metadata = %+v", doc)
+			}
+			if rec := serve(handler, httptest.NewRequest(http.MethodGet, tt.other, nil)); rec.Code != http.StatusNotFound {
+				t.Errorf("GET %s: status = %d, want 404", tt.other, rec.Code)
+			}
+
+			rec = serve(handler, modernToolCall("session_create", ""))
+			want := `Bearer resource_metadata="https://h` + tt.path + `"`
+			if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != want {
+				t.Errorf("no token: status = %d, WWW-Authenticate = %q; want 401 %q",
+					rec.Code, rec.Header().Get("WWW-Authenticate"), want)
+			}
+		})
+	}
+}
+
+// TestAuthChallengeIgnoresHost checks that the challenge names the metadata
+// under auth.resource's host, whatever Host the request carries.
+func TestAuthChallengeIgnoresHost(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	cfg := authConfig(handlerTestResource, iss)
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+
+	for _, token := range []string{"", "not-a-jwt"} {
+		req := modernToolCall("session_create", token)
+		req.Host = "evil.example"
+		rec := serve(handler, req)
+		got := rec.Header().Get("WWW-Authenticate")
+		if rec.Code != http.StatusUnauthorized ||
+			!strings.HasPrefix(got, `Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`) {
+			t.Errorf("token %q: status = %d, WWW-Authenticate = %q", token, rec.Code, got)
+		}
+		if strings.Contains(got, "evil.example") {
+			t.Errorf("challenge names the request Host: %q", got)
+		}
+	}
+}
+
+// TestAuthCoversEveryMethod checks that auth wraps /mcp for every method, not
+// only POST.
+func TestAuthCoversEveryMethod(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	cfg := authConfig(handlerTestResource, iss)
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil)), shutdown.NewRequestTracker())
+
+	want := `Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/mcp", nil)
+		req.Header.Set("Mcp-Session-Id", "mcp-session-without-a-token")
+		rec := serve(handler, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s /mcp without a token: status = %d, want 401", method, rec.Code)
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != want {
+			t.Errorf("%s /mcp without a token: WWW-Authenticate = %q, want %q", method, got, want)
+		}
 	}
 }

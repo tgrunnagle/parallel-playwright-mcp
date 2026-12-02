@@ -71,8 +71,8 @@ func TestCORS(t *testing.T) {
 				t.Errorf("Access-Control-Allow-Headers = %q, missing %s", rec.Header().Get("Access-Control-Allow-Headers"), want)
 			}
 		}
-		if got := rec.Header().Get("Access-Control-Expose-Headers"); got != "Mcp-Session-Id" {
-			t.Errorf("Access-Control-Expose-Headers = %q, want Mcp-Session-Id", got)
+		if got := rec.Header().Get("Access-Control-Expose-Headers"); got != "Mcp-Session-Id, WWW-Authenticate" {
+			t.Errorf("Access-Control-Expose-Headers = %q, want Mcp-Session-Id, WWW-Authenticate", got)
 		}
 	})
 

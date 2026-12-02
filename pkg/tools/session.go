@@ -187,7 +187,8 @@ func SessionCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 
 		slog.Debug("closing session via tool", "tool", "session_close", "sessionID", session.LogID(sessionID))
 
-		// Any caller holding the handle may close the session while auth is off
+		// Any caller holding the handle may close the session until principal
+		// ownership (#154) lands
 		if err := mgr.CloseSession(ctx, sessionID); err != nil {
 			slog.Error("failed to close session", "tool", "session_close", "sessionID", session.LogID(sessionID), "error", err)
 			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil

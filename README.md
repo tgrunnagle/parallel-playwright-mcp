@@ -67,7 +67,7 @@ go build -o bin/playwright-mcp-server ./cmd/server
 
 A session's ID (`sess-` and a random UUID) is its handle: every tool that takes `sessionId` acts on the session it names. No MCP session owns a browser session, so the handle works across requests, connections, and protocol versions.
 
-> **With auth off, a session ID is a bearer handle.** Any client that presents it can use or close the session, whichever client created it. IDs are random and not guessable, no tool lists them, and logs carry only their first 8 characters after `sess-`, so keep the IDs your agent holds to yourself. A planned auth mode will tie each session to the principal that created it.
+> **A session ID is a bearer handle, whether or not auth is on.** Until principal ownership (#154) lands, any client that presents it can use or close the session, whichever client created it. IDs are random and not guessable, no tool lists them, and logs carry only their first 8 characters after `sess-`, so keep the IDs your agent holds to yourself.
 
 A browser session lives until one of these closes it:
 
@@ -85,7 +85,7 @@ One limit caps how many sessions are open at once:
 
 `maxTotal` is the hard bound on browser resources. There is no per-client limit: `session.maxPerConnection` is removed, and a config file that still sets it logs a warning at startup and is otherwise ignored.
 
-`session_list` is disabled until auth: with no owner to scope it to, it could only list every session and hand out every ID. `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped. If `session_list` was the only tool listed, the server enables no tools. An empty list would enable every tool, which is more than was asked for.
+`session_list` is disabled until principal ownership (#154) lands, whether or not auth is on: with no owner to scope it to, it could only list every session and hand out every ID. `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped. If `session_list` was the only tool listed, the server enables no tools. An empty list would enable every tool, which is more than was asked for.
 
 #### Profiles
 
@@ -235,6 +235,28 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 The session limit and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins).
 
 See [config.yaml](config.yaml) for the full configuration reference.
+
+### Authentication
+
+Auth is off by default. Turn it on to require a bearer JWT from one of your OAuth or OIDC issuers on every request to `/mcp`:
+
+```yaml
+auth:
+  enabled: true
+  resource: "https://mcp.example.com/mcp"     # this server's MCP endpoint, as clients reach it
+  issuers:
+    - issuer: "https://idp.example.com/realms/agents"
+      audiences: ["https://mcp.example.com/mcp"]  # optional; defaults to [resource]
+      jwksURI: ""                                 # optional; skips discovery
+```
+
+- **What is checked.** Each request must send `Authorization: Bearer <jwt>`. The token's `iss` must equal a configured `issuer` exactly, its signature must verify against that issuer's published keys (RS/PS/ES 256/384/512 or EdDSA; `none` and HMAC are refused), its `aud` must include one of that issuer's `audiences`, it must have an `exp` and a `sub`, and `exp` and `nbf` are checked with 60 seconds of leeway. Any token that passes is admitted; there are no scope or subject checks. `Mcp-Session-Id` never stands in for a token. `/health` and CORS preflight need no token.
+- **Discovery.** The issuer's keys come from `jwksURI`, or from `<issuer>/.well-known/openid-configuration`, falling back to RFC 8414 metadata. Issuers are contacted only when a token first names them, so an unreachable issuer never stops the server starting; a token for it gets 503 until its keys can be fetched (retried at most every 30 seconds).
+- **Metadata.** The server publishes OAuth 2.0 Protected Resource Metadata (RFC 9728) at `resource`'s scheme and host plus `/.well-known/oauth-protected-resource` and `resource`'s path, for example `https://mcp.example.com/.well-known/oauth-protected-resource/mcp`. A request without a valid token gets `401` with `WWW-Authenticate: Bearer resource_metadata="<that URL>"` (plus `error="invalid_token"` when a token was sent), so MCP clients can find the issuers.
+- **Getting a token.** Clients bring their own; the server runs no login flow and registers no clients. An access token works when your issuer sets `aud` to `resource`. To accept an OIDC client's ID tokens, whose `aud` is the client ID, add that client ID to the issuer's `audiences`.
+- `http` URLs are accepted only on a loopback host. The `auth` section has no environment variable overrides; mount a config file with `MCP_CONFIG_PATH`.
+
+> **Auth does not yet isolate callers from each other.** Any authenticated caller holding a browser session's handle can drive that session, and any caller can load any saved profile by name, which hands over its live cookies. Do not enable auth for mutually untrusted subjects until ownership by principal (#154) lands.
 
 ## Protocol and security
 

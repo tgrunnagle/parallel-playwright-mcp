@@ -1411,3 +1411,92 @@ func assertOnlyNavigate(t *testing.T, cfg *Config, logs *filteredWarnings) {
 		t.Errorf("warnings = %v, want one naming session_list", warnings)
 	}
 }
+
+func TestValidateAuth(t *testing.T) {
+	valid := func() AuthConfig {
+		return AuthConfig{
+			Enabled:  true,
+			Resource: "https://mcp.example.com/mcp",
+			Issuers:  []AuthIssuerConfig{{Issuer: "https://idp.example.com/realms/agents"}},
+		}
+	}
+	tests := []struct {
+		name    string
+		mutate  func(*AuthConfig)
+		wantErr string
+	}{
+		{name: "valid", mutate: func(*AuthConfig) {}},
+		{name: "disabled skips checks", mutate: func(a *AuthConfig) { *a = AuthConfig{Resource: "not a url"} }},
+		{name: "missing resource", mutate: func(a *AuthConfig) { a.Resource = "" }, wantErr: "required"},
+		{name: "relative resource", mutate: func(a *AuthConfig) { a.Resource = "/mcp" }, wantErr: "absolute URL"},
+		{name: "resource with fragment", mutate: func(a *AuthConfig) { a.Resource = "https://mcp.example.com/mcp#x" }, wantErr: "fragment"},
+		{name: "resource with query", mutate: func(a *AuthConfig) { a.Resource = "https://mcp.example.com/mcp?a=b" }, wantErr: "query"},
+		{name: "http resource", mutate: func(a *AuthConfig) { a.Resource = "http://mcp.example.com/mcp" }, wantErr: "https"},
+		{name: "http issuer", mutate: func(a *AuthConfig) { a.Issuers[0].Issuer = "http://idp.example.com" }, wantErr: "https"},
+		{name: "http jwksURI", mutate: func(a *AuthConfig) { a.Issuers[0].JWKSURI = "http://idp.example.com/jwks" }, wantErr: "https"},
+		{name: "no issuers", mutate: func(a *AuthConfig) { a.Issuers = nil }, wantErr: "at least one"},
+		{name: "duplicate issuer", mutate: func(a *AuthConfig) { a.Issuers = append(a.Issuers, a.Issuers[0]) }, wantErr: "more than once"},
+		{name: "loopback http issuer", mutate: func(a *AuthConfig) {
+			a.Resource = "http://127.0.0.1:3000/mcp"
+			a.Issuers[0].Issuer = "http://127.0.0.1:8080"
+			a.Issuers[0].JWKSURI = "http://localhost:8080/jwks"
+		}},
+		{name: "loopback ipv6 resource", mutate: func(a *AuthConfig) { a.Resource = "http://[::1]:3000/mcp" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Auth = valid()
+			tt.mutate(&cfg.Auth)
+			errs := cfg.Validate()
+			if tt.wantErr == "" {
+				if len(errs) > 0 {
+					t.Fatalf("Validate() = %v, want no errors", errs)
+				}
+				return
+			}
+			if len(errs) != 1 {
+				t.Fatalf("Validate() = %v, want exactly one error containing %q", errs, tt.wantErr)
+			}
+			if !strings.Contains(errs[0].Error(), tt.wantErr) {
+				t.Errorf("Validate() error = %q, want it to contain %q", errs[0], tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadAuthFromYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	yamlContent := `
+auth:
+  enabled: true
+  resource: "https://mcp.example.com/mcp"
+  issuers:
+    - issuer: "https://a.example.com"
+      audiences: ["client-a"]
+    - issuer: "https://b.example.com"
+      jwksURI: "https://b.example.com/keys"
+`
+	if err := os.WriteFile(path, []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Auth.Enabled || cfg.Auth.Resource != "https://mcp.example.com/mcp" || len(cfg.Auth.Issuers) != 2 {
+		t.Fatalf("Auth = %+v", cfg.Auth)
+	}
+	if got := cfg.Auth.EffectiveAudiences(cfg.Auth.Issuers[0]); len(got) != 1 || got[0] != "client-a" {
+		t.Errorf("EffectiveAudiences(a) = %v, want [client-a]", got)
+	}
+	if got := cfg.Auth.EffectiveAudiences(cfg.Auth.Issuers[1]); len(got) != 1 || got[0] != "https://mcp.example.com/mcp" {
+		t.Errorf("EffectiveAudiences(b) = %v, want [resource]", got)
+	}
+	if cfg.Auth.Issuers[1].JWKSURI != "https://b.example.com/keys" {
+		t.Errorf("JWKSURI = %q", cfg.Auth.Issuers[1].JWKSURI)
+	}
+	if LoadWithDefaults().Auth.Enabled {
+		t.Error("auth is enabled by default")
+	}
+}

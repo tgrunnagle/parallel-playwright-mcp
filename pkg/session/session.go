@@ -18,8 +18,9 @@ const MaxTabs = 20
 // BrowserSession represents an isolated browser session, reached by its ID.
 // Each session contains a Playwright browser context with one or more pages (tabs).
 type BrowserSession struct {
-	// ID is the session handle: "sess-" and a random UUID. With auth off,
-	// holding it is the only authority needed to use or close the session.
+	// ID is the session handle: "sess-" and a random UUID. Until principal
+	// ownership (#154) lands, holding it is the only authority needed to use
+	// or close the session, whether or not auth is on.
 	ID string
 	// BrowserType is the browser engine (chromium, firefox, or webkit).
 	BrowserType browser.BrowserType

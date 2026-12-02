@@ -94,10 +94,10 @@ type SessionOptions struct {
 // BrowserSessionManager manages isolated browser sessions. A session's ID is
 // its handle: any request that presents it can use or close the session.
 //
-// Ownership is deliberately absent while auth is off. MCP 2026-07-28 has no
-// protocol-level session to key on, so the handle, an unguessable random
-// UUID, is the only authority. When auth lands, ownership is enforced by the
-// caller's principal (iss, sub).
+// Ownership is deliberately absent, whether or not auth is on, until principal
+// ownership (#154) lands. MCP 2026-07-28 has no protocol-level session to key
+// on, so the handle, an unguessable random UUID, is the only authority. With
+// #154, ownership is enforced by the caller's principal (iss, sub).
 type BrowserSessionManager interface {
 	// CreateSession creates a new browser session and returns it; its ID is
 	// the session handle. Over the session limit it returns a *LimitError
@@ -217,9 +217,9 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		browserType = browser.BrowserChromium
 	}
 
-	// Generate the session handle: the "sess-" prefix and a random UUID. With
-	// auth off it is the only authority over the session, so it must not be
-	// guessable.
+	// Generate the session handle: the "sess-" prefix and a random UUID. Until
+	// principal ownership (#154) lands it is the only authority over the
+	// session, whether or not auth is on, so it must not be guessable.
 	sessionID := sessionIDPrefix + uuid.New().String()
 
 	// Translate SessionOptions to ContextOptions
@@ -296,8 +296,9 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 // GetSession retrieves a browser session by its handle.
 // Returns the session and true if found, or nil and false otherwise.
 //
-// No ownership check: while auth is off, presenting the handle is the only
-// authority needed. Auth will enforce ownership by the principal (iss, sub).
+// No ownership check: until principal ownership (#154) lands, presenting the
+// handle is the only authority needed, whether or not auth is on. #154
+// enforces ownership by the principal (iss, sub).
 func (m *manager) GetSession(browserSessionID string) (*BrowserSession, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -321,7 +322,7 @@ func (m *manager) GetSession(browserSessionID string) (*BrowserSession, bool) {
 // are not blocked.
 //
 // As with GetSession, any caller holding the handle may close the session
-// while auth is off.
+// until principal ownership (#154) lands.
 func (m *manager) CloseSession(ctx context.Context, browserSessionID string) error {
 	slog.Debug("closing session", "sessionID", LogID(browserSessionID))
 

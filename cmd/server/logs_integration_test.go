@@ -117,7 +117,7 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 	mgr := session.NewManagerWithOptions(pool, session.ManagerOptions{MaxTotal: cfg.Session.MaxTotal})
 	t.Cleanup(func() { mgr.CloseAll(context.Background()) })
 
-	srv := httptest.NewServer(newHTTPHandler(cfg, mgr, shutdown.NewRequestTracker()))
+	srv := httptest.NewServer(newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, mgr), shutdown.NewRequestTracker()))
 	t.Cleanup(srv.Close)
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")

@@ -25,6 +25,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | [pkg/browser/](pkg/browser/) | Browser pool management (`pool.go`) |
 | [pkg/session/](pkg/session/) | Session lifecycle management (`manager.go`, `session.go`) |
 | [pkg/tools/](pkg/tools/) | MCP tool implementations |
+| [pkg/auth/](pkg/auth/) | Bearer JWT verification with lazy issuer discovery (`verifier.go`, `discovery.go`), the request `Principal` (`principal.go`), and `authtest`, an in-process OIDC issuer for tests |
 
 ### MCP Tools (in `pkg/tools/`)
 
@@ -44,7 +45,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | Package | Purpose |
 |---------|---------|
 | [pkg/shutdown/](pkg/shutdown/) | Graceful shutdown coordination, request draining, idle session sweeper (`sweeper.go`) |
-| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist (`cors.go`) |
+| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist (`cors.go`), bearer-token auth on `/mcp` when `auth.enabled` (`auth.go`) |
 | [pkg/errors/](pkg/errors/) | Standardized MCP error formatting |
 
 ## Validation Commands
@@ -73,7 +74,7 @@ task run           # Build and run the server
 
 ## Architecture Notes
 
-- **Session handles**: A browser session's ID (`sess-` + random UUID) is its only handle; no MCP session owns it, so it works for sessionless MCP 2026-07-28 and legacy clients alike. With auth off, any request that presents the ID can use or close the session. Log a session ID only through `session.LogID`
+- **Session handles**: A browser session's ID (`sess-` + random UUID) is its only handle; no MCP session owns it, so it works for sessionless MCP 2026-07-28 and legacy clients alike. Until principal ownership (#154) lands, any request that presents the ID can use or close the session, whether or not auth is on. Log a session ID only through `session.LogID`
 - **Browser Pool**: Lazy-initializes browser engines (Chromium, Firefox, WebKit)
 - **Session Isolation**: Each browser session has its own context with separate cookies/storage
 - **Graceful Shutdown**: Coordinated cleanup with request draining and emergency cleanup on panic

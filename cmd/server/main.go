@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/middleware"
@@ -179,7 +181,7 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 	// Create request tracker for connection draining
 	requestTracker := shutdown.NewRequestTracker()
 
-	handler := newHTTPHandler(cfg, sessionMgr, requestTracker)
+	handler := newHTTPHandler(ctx, cfg, newMCPServer(cfg, sessionMgr), requestTracker)
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 
@@ -233,10 +235,8 @@ func run(ctx context.Context, emergencyCleanup **shutdown.EmergencyCleanup) erro
 	}
 }
 
-// newHTTPHandler builds the server's HTTP handler: the MCP server with the
-// enabled tools at /mcp and the health endpoint at /health, behind CORS, panic
-// recovery, and request tracking.
-func newHTTPHandler(cfg *config.Config, sessionMgr session.BrowserSessionManager, requestTracker *shutdown.RequestTracker) http.Handler {
+// newMCPServer builds the MCP server with the tools the configuration enables.
+func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) *server.MCPServer {
 	// Create timeout config from loaded configuration
 	timeoutConfig := cfg.Session.Timeout.ToTimeoutConfig()
 
@@ -257,22 +257,68 @@ func newHTTPHandler(cfg *config.Config, sessionMgr session.BrowserSessionManager
 		}
 		mcpServer.AddTool(st.Tool, st.Handler)
 	}
+	return mcpServer
+}
 
+// newHTTPHandler builds the server's HTTP handler: mcpServer at /mcp and the
+// health endpoint at /health, behind CORS, panic recovery, and request
+// tracking. With auth enabled, /mcp also requires a bearer token and the
+// protected resource metadata is served; the verifier's background key
+// refreshes stop when ctx is done.
+func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.MCPServer, requestTracker *shutdown.RequestTracker) http.Handler {
 	// Create the MCP transport. mcp-go decides each request's protocol era:
 	// a legacy client initializes and carries Mcp-Session-Id; a 2026-07-28
 	// client sends neither, and GET and DELETE answer it with 405. Both eras
 	// are served together, since no tool depends on an MCP session: a browser
-	// session's ID is its only handle.
-	mcpHandler := server.NewStreamableHTTPServer(mcpServer)
+	// session's ID is its only handle. mcp-go builds each tool handler's
+	// context from the request's, so the auth principal reaches the tools.
+	var mcpHandler http.Handler = server.NewStreamableHTTPServer(mcpServer)
 
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler(serverVersion))
+
+	if cfg.Auth.Enabled {
+		metadataPath, metadataURL := protectedResourceMetadataLocation(cfg.Auth.Resource)
+		issuers := make([]auth.IssuerConfig, 0, len(cfg.Auth.Issuers))
+		servers := make([]string, 0, len(cfg.Auth.Issuers))
+		for _, iss := range cfg.Auth.Issuers {
+			issuers = append(issuers, auth.IssuerConfig{
+				Issuer:    iss.Issuer,
+				Audiences: cfg.Auth.EffectiveAudiences(iss),
+				JWKSURI:   iss.JWKSURI,
+			})
+			servers = append(servers, iss.Issuer)
+		}
+		verifier := auth.NewVerifier(ctx, issuers, auth.Options{})
+		mcpHandler = middleware.Auth(verifier, metadataURL, mcpHandler)
+
+		mux.Handle(metadataPath, server.NewProtectedResourceMetadataHandler(server.ProtectedResourceMetadataConfig{
+			Resource:               cfg.Auth.Resource,
+			AuthorizationServers:   servers,
+			BearerMethodsSupported: []string{"header"},
+		}))
+	}
 	mux.Handle("/mcp", mcpHandler)
 
 	// Wrap with middleware: CORS -> panic recovery -> request tracking -> mux.
-	// CORS refuses browser requests to /mcp from origins outside the allowlist.
+	// CORS refuses browser requests to /mcp from origins outside the allowlist
+	// and answers preflight before the mux, so preflight needs no token.
 	return middleware.CORS(cfg.Server.AllowedOrigins, middleware.PanicRecovery(requestTracker.Middleware(mux)))
+}
+
+// protectedResourceMetadataLocation returns the mux path that serves the
+// protected resource metadata for resource (RFC 9728 § 3.1), and its full URL,
+// which the auth challenge names. The URL is built from resource's scheme and
+// host, never from a request's Host header. Validate has already checked that
+// resource is an absolute URL.
+func protectedResourceMetadataLocation(resource string) (path, metadataURL string) {
+	path = server.ProtectedResourceMetadataPath(resource)
+	u, err := url.Parse(resource)
+	if err != nil {
+		return path, path
+	}
+	return path, u.Scheme + "://" + u.Host + path
 }
 
 // setupSignalHandler configures OS signal handling for graceful shutdown.

@@ -460,7 +460,7 @@ func TestGetSession(t *testing.T) {
 	})
 
 	t.Run("any caller holding the handle gets the session", func(t *testing.T) {
-		// Ownership is deliberately absent while auth is off: the handle alone
+		// Ownership is deliberately absent until #154: the handle alone
 		// is enough, so a second lookup with no other context succeeds too.
 		pool := &mockBrowserPool{}
 		mgr := NewManager(pool)

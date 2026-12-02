@@ -21,8 +21,9 @@ var loopbackHosts = []string{"localhost", "127.0.0.1", "::1"}
 // the allowlist is the loopback origins http://localhost, http://127.0.0.1,
 // and http://[::1], on any port.
 //
-// With auth off, a browser session ID is the only authority needed to drive a
-// session, so a page from any other origin must not reach the server:
+// Until principal ownership (#154) lands, a browser session ID is the only
+// authority over a session beyond any bearer token auth requires, so a page
+// from any other origin must not reach the server:
 //   - a request whose Origin is outside the allowlist gets no
 //     Access-Control-Allow-* headers, and a request to /mcp with that Origin
 //     gets 403;
@@ -59,8 +60,9 @@ func CORS(allowedOrigins []string, next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Headers",
 			"Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name")
 
-		// Expose the MCP session header so legacy clients can read it
-		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+		// Expose the MCP session header so legacy clients can read it, and the
+		// auth challenge so browser clients can find the resource metadata.
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
 
 		// Cache preflight requests for 1 hour
 		w.Header().Set("Access-Control-Max-Age", "3600")
