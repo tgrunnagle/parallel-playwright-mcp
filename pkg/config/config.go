@@ -349,9 +349,10 @@ var removedSessionKeys = map[string]string{
 }
 
 // disabledTools are tool names that are valid in enabled_tools but not served
-// while auth is off. Each is skipped with a warning saying why.
+// until principal ownership (#154) lands, whether or not auth is on. Each is
+// skipped with a warning saying why.
 var disabledTools = map[string]string{
-	"session_list": "session_list is disabled until auth: with no owner to scope it to, it would hand out every session handle; skipping it",
+	"session_list": "session_list is disabled until principal ownership (#154) lands: with no owner to scope it to, it would hand out every session handle; skipping it",
 }
 
 // warnRemovedKeys logs one warning for each removed setting the config file

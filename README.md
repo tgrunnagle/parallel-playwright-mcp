@@ -85,7 +85,7 @@ One limit caps how many sessions are open at once:
 
 `maxTotal` is the hard bound on browser resources. There is no per-client limit: `session.maxPerConnection` is removed, and a config file that still sets it logs a warning at startup and is otherwise ignored.
 
-`session_list` is disabled until auth: with no owner to scope it to, it could only list every session and hand out every ID. `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped. If `session_list` was the only tool listed, the server enables no tools. An empty list would enable every tool, which is more than was asked for.
+`session_list` is disabled until principal ownership (#154) lands, whether or not auth is on: with no owner to scope it to, it could only list every session and hand out every ID. `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped. If `session_list` was the only tool listed, the server enables no tools. An empty list would enable every tool, which is more than was asked for.
 
 #### Profiles
 
