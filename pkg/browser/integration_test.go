@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mxschmitt/playwright-go"
 )
@@ -608,4 +609,66 @@ func TestDefaultUserAgentMatchesVersion(t *testing.T) {
 			t.Errorf("navigator.userAgent = %q, want %q", ua, configured)
 		}
 	})
+}
+
+// TestEngineRelaunchIntegration checks that after the pool's Chromium browser
+// is closed underneath it, as a crash would, the pool drops the engine and
+// the next NewContext launches a new one that loads a page.
+func TestEngineRelaunchIntegration(t *testing.T) {
+	pool := NewBrowserPool()
+	ctx := context.Background()
+	if err := pool.Start(ctx); err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer pool.Stop(ctx)
+	p := pool.(*browserPool)
+
+	first, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{})
+	if err != nil {
+		t.Fatalf("NewContext failed: %v", err)
+	}
+
+	p.mu.RLock()
+	lost := p.browsers[BrowserChromium]
+	p.mu.RUnlock()
+	if err := lost.Close(); err != nil {
+		t.Fatalf("closing the pool's browser: %v", err)
+	}
+
+	// The disconnect is handled in the background.
+	for start := time.Now(); pool.CheckContext(first) == nil; time.Sleep(20 * time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("the pool did not drop the closed engine")
+		}
+	}
+	if stats := pool.Stats().Browsers[BrowserChromium]; stats.Running || stats.ActiveContexts != 0 {
+		t.Errorf("stats after the loss = %+v, want not running with no active contexts", stats)
+	}
+
+	second, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{})
+	if err != nil {
+		t.Fatalf("NewContext after the loss failed: %v", err)
+	}
+	defer pool.CloseContext(ctx, second)
+	p.mu.RLock()
+	relaunched := p.browsers[BrowserChromium]
+	p.mu.RUnlock()
+	if relaunched == lost {
+		t.Fatal("the pool kept the closed browser")
+	}
+
+	page, err := second.NewPage()
+	if err != nil {
+		t.Fatalf("NewPage on the relaunched engine failed: %v", err)
+	}
+	if err := page.SetContent("<title>relaunched</title><p>ok</p>"); err != nil {
+		t.Fatalf("SetContent failed: %v", err)
+	}
+	if title, err := page.Title(); err != nil || title != "relaunched" {
+		t.Errorf("Title() = %q, %v; want %q", title, err, "relaunched")
+	}
+	if got := pool.Engines()[BrowserChromium]; got != EngineOK {
+		t.Errorf("engine status = %q, want %q", got, EngineOK)
+	}
 }

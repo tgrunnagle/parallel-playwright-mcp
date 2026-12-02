@@ -172,6 +172,10 @@ func (m *mockConsoleMessage) Location() *playwright.ConsoleMessageLocation {
 type mockBrowserPool struct {
 	newContextFunc func(ctx context.Context, browserType browser.BrowserType, opts browser.ContextOptions) (playwright.BrowserContext, error)
 	newContextErr  error
+	// checkContextFunc, when set, answers CheckContext; nil answers nil.
+	checkContextFunc func(playwright.BrowserContext) error
+	// lostHandler is the handler the manager registered.
+	lostHandler browser.ContextsLostHandler
 }
 
 func (m *mockBrowserPool) Start(ctx context.Context) error {
@@ -198,6 +202,21 @@ func (m *mockBrowserPool) CloseContext(ctx context.Context, browserContext playw
 
 func (m *mockBrowserPool) Stats() browser.PoolStats {
 	return browser.PoolStats{}
+}
+
+func (m *mockBrowserPool) SetContextsLostHandler(handler browser.ContextsLostHandler) {
+	m.lostHandler = handler
+}
+
+func (m *mockBrowserPool) CheckContext(browserContext playwright.BrowserContext) error {
+	if m.checkContextFunc != nil {
+		return m.checkContextFunc(browserContext)
+	}
+	return nil
+}
+
+func (m *mockBrowserPool) Engines() map[browser.BrowserType]browser.EngineStatus {
+	return nil
 }
 
 func TestNewManager(t *testing.T) {
@@ -2129,5 +2148,60 @@ func TestCreateSessionDeadline(t *testing.T) {
 				t.Errorf("CreateSession after the timed-out one failed: %v; its slot was not released", err)
 			}
 		})
+	}
+}
+
+// TestDropLostContexts checks that the sessions whose context a lost engine
+// took with it are removed and release their slots, matched by context, with
+// nothing closed, and that other sessions stay.
+func TestDropLostContexts(t *testing.T) {
+	ctx := context.Background()
+	pool := &mockBrowserPool{}
+	mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 2}).(*manager)
+	if pool.lostHandler == nil {
+		t.Fatal("the manager registered no lost-contexts handler with the pool")
+	}
+
+	lost, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserChromium})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// Same browser type, different context: it must stay.
+	kept, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserChromium})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	if got := pool.lostHandler(browser.BrowserChromium, []playwright.BrowserContext{lost.Context}); got != 1 {
+		t.Errorf("handler returned %d dropped sessions, want 1", got)
+	}
+	if _, ok := mgr.GetSession(ctx, lost.ID); ok {
+		t.Error("session on the lost context is still found")
+	}
+	if _, ok := mgr.GetSession(ctx, kept.ID); !ok {
+		t.Error("session on a live context was dropped")
+	}
+	if lost.Context.(*mockBrowserContext).closed {
+		t.Error("lost context was closed; it went with its engine")
+	}
+	if _, err := mgr.CreateSession(ctx, SessionOptions{}); err != nil {
+		t.Errorf("CreateSession after the drop = %v, want the freed slot used", err)
+	}
+}
+
+// TestCreateSessionEngineLost checks that a session whose context the pool no
+// longer tracks by the time it would join the map is refused with
+// ErrEngineLost and keeps no slot.
+func TestCreateSessionEngineLost(t *testing.T) {
+	ctx := context.Background()
+	pool := &mockBrowserPool{checkContextFunc: func(playwright.BrowserContext) error { return browser.ErrEngineLost }}
+	mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1}).(*manager)
+
+	s, err := mgr.CreateSession(ctx, SessionOptions{})
+	if !errors.Is(err, browser.ErrEngineLost) || s != nil {
+		t.Fatalf("CreateSession = %v, %v; want nil, %v", s, err, browser.ErrEngineLost)
+	}
+	if mgr.total != 0 || len(mgr.sessions) != 0 {
+		t.Errorf("total = %d, sessions = %d after a lost creation, want 0, 0", mgr.total, len(mgr.sessions))
 	}
 }

@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -756,6 +757,87 @@ func TestPoolStatsAfterSessionClose(t *testing.T) {
 		}
 		if got := pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts; got != before {
 			t.Errorf("ActiveContexts = %d after the timed-out call, want %d", got, before)
+		}
+	})
+}
+
+// TestSessionsDroppedWithEngineIntegration checks that closing a session's
+// browser, as a crash would, drops the session and frees its slot, and that
+// sessions on other engines keep working.
+func TestSessionsDroppedWithEngineIntegration(t *testing.T) {
+	// waitGone waits for the manager to drop the session after the pool
+	// handles the disconnect in the background.
+	waitGone := func(t *testing.T, mgr BrowserSessionManager, id string) {
+		t.Helper()
+		for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+			if _, ok := mgr.GetSession(context.Background(), id); !ok {
+				return
+			}
+			if time.Since(start) > 10*time.Second {
+				t.Fatal("session on the lost engine is still found")
+			}
+		}
+	}
+
+	t.Run("session is dropped and its slot freed", func(t *testing.T) {
+		pool := setupPool(t)
+		defer pool.Stop(context.Background())
+		mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1})
+		ctx := context.Background()
+
+		s, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserChromium})
+		if err != nil {
+			t.Fatalf("CreateSession failed: %v", err)
+		}
+		if err := s.Context.Browser().Close(); err != nil {
+			t.Fatalf("closing the session's browser: %v", err)
+		}
+		waitGone(t, mgr, s.ID)
+
+		if err := mgr.CloseSession(ctx, s.ID); !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("CloseSession(lost) = %v, want %v", err, ErrSessionNotFound)
+		}
+		next, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserChromium})
+		if err != nil {
+			t.Fatalf("CreateSession at maxTotal 1 after the loss failed: %v", err)
+		}
+		if _, err := next.ActivePage().Goto("about:blank"); err != nil {
+			t.Errorf("new session cannot load a page: %v", err)
+		}
+		_ = mgr.CloseSession(ctx, next.ID)
+	})
+
+	t.Run("other engines keep their sessions", func(t *testing.T) {
+		pool := setupPool(t)
+		defer pool.Stop(context.Background())
+		mgr := NewManager(pool)
+		ctx := context.Background()
+
+		chromium, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserChromium})
+		if err != nil {
+			t.Fatalf("CreateSession(chromium) failed: %v", err)
+		}
+		firefox, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserFirefox})
+		if err != nil {
+			t.Fatalf("CreateSession(firefox) failed: %v", err)
+		}
+		defer mgr.CloseSession(ctx, firefox.ID)
+
+		if err := chromium.Context.Browser().Close(); err != nil {
+			t.Fatalf("closing the Chromium browser: %v", err)
+		}
+		waitGone(t, mgr, chromium.ID)
+
+		got, ok := mgr.GetSession(ctx, firefox.ID)
+		if !ok {
+			t.Fatal("Firefox session was dropped with the Chromium engine")
+		}
+		page := got.ActivePage()
+		if err := page.SetContent("<title>still here</title>"); err != nil {
+			t.Fatalf("Firefox session cannot use its page: %v", err)
+		}
+		if title, err := page.Title(); err != nil || title != "still here" {
+			t.Errorf("Title() = %q, %v; want %q", title, err, "still here")
 		}
 	})
 }

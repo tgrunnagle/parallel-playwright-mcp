@@ -205,9 +205,10 @@ func NewManager(pool browser.BrowserPool) BrowserSessionManager {
 }
 
 // NewManagerWithOptions creates a new browser session manager that enforces
-// the given session limits.
+// the given session limits. It registers with pool to drop the sessions an
+// engine takes with it when its browser disconnects.
 func NewManagerWithOptions(pool browser.BrowserPool, opts ManagerOptions) BrowserSessionManager {
-	return &manager{
+	m := &manager{
 		pool:         pool,
 		opts:         opts,
 		closeWait:    closeTimeout,
@@ -215,6 +216,38 @@ func NewManagerWithOptions(pool browser.BrowserPool, opts ManagerOptions) Browse
 		sessions:     make(map[string]*BrowserSession),
 		perPrincipal: make(map[auth.Principal]int),
 	}
+	if pool != nil {
+		pool.SetContextsLostHandler(m.dropLostContexts)
+	}
+	return m
+}
+
+// dropLostContexts removes the sessions whose browser context is in lost,
+// which a lost engine took with it, and releases their slots. Their pages and
+// contexts went with the engine, so nothing is closed. It returns the number
+// of sessions dropped. Sessions are matched by context, never by browser type.
+func (m *manager) dropLostContexts(browserType browser.BrowserType, lost []playwright.BrowserContext) int {
+	gone := make(map[playwright.BrowserContext]struct{}, len(lost))
+	for _, c := range lost {
+		gone[c] = struct{}{}
+	}
+
+	m.mu.Lock()
+	var dropped []*BrowserSession
+	for _, session := range m.sessions {
+		if _, ok := gone[session.Context]; ok {
+			dropped = append(dropped, session)
+		}
+	}
+	for _, session := range dropped {
+		m.removeLocked(session)
+	}
+	m.mu.Unlock()
+
+	for _, session := range dropped {
+		slog.Info("session dropped: its browser engine was lost", "sessionID", LogID(session.ID), "browserType", browserType)
+	}
+	return len(dropped)
 }
 
 // reserve takes a slot for a session owner is about to create, or returns a
@@ -286,6 +319,16 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// The engine may have been lost after the pool handed over the context
+	// and before the session joined the map, where dropLostContexts would
+	// have found it. The pool stops tracking a lost context before it calls
+	// dropLostContexts, which waits for this lock, so checking here closes
+	// that gap.
+	if err := m.pool.CheckContext(session.Context); err != nil {
+		m.releaseLocked(owner)
+		slog.Warn("browser session lost before it was ready", "sessionID", LogID(session.ID), "browserType", session.BrowserType, "error", err)
+		return nil, fmt.Errorf("failed to create browser context: %w", err)
+	}
 	m.sessions[session.ID] = session
 
 	attrs := []any{"sessionID", LogID(session.ID), "browserType", session.BrowserType}
@@ -327,7 +370,12 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 	// first.
 	browserContext, err := m.pool.NewContext(ctx, browserType, contextOpts)
 	if err != nil {
-		if ctx.Err() == nil {
+		switch {
+		case ctx.Err() != nil:
+		case errors.Is(err, browser.ErrEngineUnresponsive):
+			// The pool logs the engine's state when it changes, not per call.
+			slog.Debug("browser engine is not responding; session not created", "browserType", browserType)
+		default:
 			slog.Error("failed to create browser context for session", "browserType", browserType, "error", err)
 		}
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
@@ -407,6 +455,11 @@ func (m *manager) openInitialPage(ctx context.Context, browserType browser.Brows
 	select {
 	case r := <-done:
 		if r.err != nil {
+			// A lost engine fails the page too; say so, as the pool does
+			// for a context. The pool has then already stopped tracking it.
+			if errors.Is(m.pool.CheckContext(browserContext), browser.ErrEngineLost) {
+				return nil, fmt.Errorf("%w: %w", r.err, browser.ErrEngineLost)
+			}
 			_ = m.pool.CloseContext(detached, browserContext)
 		}
 		return r.page, r.err
