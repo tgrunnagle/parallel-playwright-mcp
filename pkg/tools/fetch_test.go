@@ -162,6 +162,10 @@ func TestFetchHandler(t *testing.T) {
 		w.Header().Set("Content-Type", "image/png")
 		w.Write([]byte("\x89PNG\r\n\x1a\n"))
 	})
+	mux.HandleFunc("/doc.pdf", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		fmt.Fprint(w, "%PDF-1.4\n")
+	})
 	mux.HandleFunc("/empty", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 	})
@@ -187,14 +191,51 @@ func TestFetchHandler(t *testing.T) {
 
 	mgr := fetchMockManager("TestAgent/1.0", map[string]string{"X-Test": "extra"})
 
-	t.Run("session creation times out", func(t *testing.T) {
-		m := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+	// noCreate is a manager whose CreateSession fails the test.
+	noCreate := func(t *testing.T) *mockSessionManager {
+		return &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			t.Error("CreateSession called")
+			return nil, fmt.Errorf("must not be called")
+		}}
+	}
+
+	t.Run("session-less fetch does not create a session", func(t *testing.T) {
+		result := callFetch(t, noCreate(t), map[string]any{"url": ts.URL + "/data.json"})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if got := resultTexts(result)[0]; got != "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null\n  ]\n}" {
+			t.Errorf("content = %q, want the re-indented body", got)
+		}
+	})
+
+	t.Run("pdf session creation times out", func(t *testing.T) {
+		created := 0
+		m := &mockSessionManager{createSessionFunc: func(_ context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+			created++
+			if !opts.Temporary || opts.BrowserType != browser.BrowserChromium {
+				t.Errorf("session options = %+v, want a temporary Chromium session", opts)
+			}
 			return nil, fmt.Errorf("failed to create browser context: %w", context.DeadlineExceeded)
 		}}
-		result := callFetch(t, m, map[string]any{"url": ts.URL + "/data.json"})
+		result := callFetch(t, m, map[string]any{"url": ts.URL + "/doc.pdf"})
 		text := extractTextContent(result.Content)
 		if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, "creating a browser session") {
 			t.Fatalf("result = %q (error %v), want a [-32003] error naming creating a browser session", text, result.IsError)
+		}
+		if created != 1 {
+			t.Errorf("CreateSession called %d times, want once, after the download", created)
+		}
+	})
+
+	t.Run("pdf at the session limit", func(t *testing.T) {
+		m := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			return nil, &session.LimitError{Limit: session.LimitMaxTotal, Value: 3}
+		}}
+		result := callFetch(t, m, map[string]any{"url": ts.URL + "/doc.pdf"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "maxTotal (3)") {
+			t.Fatalf("result = %q (error %v), want the session-limit error naming maxTotal (3)", text, result.IsError)
 		}
 	})
 
@@ -366,6 +407,12 @@ func TestFetchHandler(t *testing.T) {
 		text := extractTextContent(result.Content)
 		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "404") || !strings.Contains(text, ts.URL+"/missing") {
 			t.Fatalf("want [-32004] naming 404 and the URL, got %q", text)
+		}
+
+		// Without a session, no session is created for it.
+		result = callFetch(t, noCreate(t), map[string]any{"url": ts.URL + "/missing"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "404") {
+			t.Fatalf("session-less: want [-32004] naming 404, got %q", text)
 		}
 	})
 

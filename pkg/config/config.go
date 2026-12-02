@@ -139,7 +139,8 @@ type BrowserLaunchConfig struct {
 // SessionConfig contains session management settings.
 type SessionConfig struct {
 	// MaxTotal caps the browser sessions the server holds at once, across all
-	// clients. It is the hard bound on browser resources.
+	// clients. It is the hard bound on browser resources. It also caps the
+	// fetch calls without a sessionId that run at once.
 	MaxTotal int `yaml:"maxTotal"`
 	// MaxPerPrincipal caps the browser sessions one principal (iss, sub)
 	// holds at once, temporary sessions included. It applies, and is

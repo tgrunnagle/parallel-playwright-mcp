@@ -39,7 +39,7 @@ browser:
 
 # Session Management Configuration
 session:
-  maxTotal: 50          # Maximum browser sessions the server holds at once, across all clients (temporary sessions included)
+  maxTotal: 50          # Maximum browser sessions the server holds at once, across all clients (temporary sessions included); also the most fetch calls without sessionId that run at once
   maxPerPrincipal: 10   # With auth on only: maximum sessions one principal (iss, sub) holds, temporary sessions included; 1..maxTotal
                         # (with auth on and maxTotal below 10, set this explicitly or startup fails)
   defaultTimeout: 30s   # Default timeout for session operations
