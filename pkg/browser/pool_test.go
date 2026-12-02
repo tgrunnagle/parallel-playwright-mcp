@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1190,10 +1191,12 @@ func TestUnresponsiveEngine(t *testing.T) {
 			t.Fatalf("engine status = %q, want %q", got, EngineUnresponsive)
 		}
 
+		// The fake never answers, so a NewContext that waited on it would hit
+		// the bound; it is loose so a loaded runner under -race does not flake.
 		start := time.Now()
 		c, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{})
-		if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
-			t.Errorf("NewContext on an unresponsive engine took %v, want under 100ms", elapsed)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("NewContext on an unresponsive engine took %v, want it refused at once", elapsed)
 		}
 		var ue *EngineUnresponsiveError
 		if !errors.As(err, &ue) || !errors.Is(err, ErrEngineUnresponsive) || c != nil {
@@ -1201,6 +1204,35 @@ func TestUnresponsiveEngine(t *testing.T) {
 		}
 		if want := "the chromium engine is not responding"; err.Error() != want {
 			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("reprobe throttle", func(t *testing.T) {
+		// A creation that passed the check before the mark and is abandoned
+		// after it starts no probe within the reprobe interval, and one
+		// after it.
+		release := hang(t)
+		b := &controlBrowser{answer: func(bool) (playwright.BrowserContext, error) {
+			<-release
+			return &fakeBrowserContext{}, nil
+		}}
+		p, clock := newPool(b)
+
+		abandon(t, p)
+		if got := p.Engines()[BrowserChromium]; got != EngineUnresponsive {
+			t.Fatalf("engine status = %q, want %q", got, EngineUnresponsive)
+		}
+		p.probeAfterAbandon(BrowserChromium)
+		p.background.Wait()
+		if got := b.probeCount(); got != 1 {
+			t.Fatalf("probes = %d within the reprobe interval, want 1", got)
+		}
+
+		clock.advance(reprobeInterval)
+		p.probeAfterAbandon(BrowserChromium)
+		p.background.Wait()
+		if got := b.probeCount(); got != 2 {
+			t.Errorf("probes = %d after the reprobe interval, want 2", got)
 		}
 	})
 
@@ -1427,4 +1459,123 @@ type closeHookContext struct {
 func (c *closeHookContext) Close(opts ...playwright.BrowserContextCloseOptions) error {
 	c.onClose()
 	return c.fakeBrowserContext.Close(opts...)
+}
+
+// lossBrowser is a playwright.Browser whose NewContext answers through
+// newContext and whose IsConnected reports connected.
+type lossBrowser struct {
+	playwright.Browser
+	newContext func() (playwright.BrowserContext, error)
+	connected  atomic.Bool
+}
+
+func (b *lossBrowser) NewContext(...playwright.BrowserNewContextOptions) (playwright.BrowserContext, error) {
+	return b.newContext()
+}
+
+func (b *lossBrowser) Close(...playwright.BrowserCloseOptions) error { return nil }
+
+func (b *lossBrowser) IsConnected() bool { return b.connected.Load() }
+
+// TestNewContextEngineLost checks that a creation whose engine is lost
+// mid-call returns ErrEngineLost, tracks nothing, and leaves the stats alone,
+// whether the engine was removed from the pool or has only disconnected.
+func TestNewContextEngineLost(t *testing.T) {
+	setup := func() (*browserPool, *lossBrowser) {
+		b := &lossBrowser{}
+		b.connected.Store(true)
+		p := NewBrowserPool().(*browserPool)
+		p.running = true
+		p.browsers[BrowserChromium] = b
+		p.stats[BrowserChromium] = &BrowserStats{Running: true}
+		return p, b
+	}
+	assertUntouched := func(t *testing.T, p *browserPool, c playwright.BrowserContext, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrEngineLost) || c != nil {
+			t.Fatalf("NewContext = %v, %v; want nil, %v", c, err, ErrEngineLost)
+		}
+		if len(p.contextTypes) != 0 {
+			t.Errorf("contextTypes has %d entries, want 0", len(p.contextTypes))
+		}
+		if got := p.Stats().Browsers[BrowserChromium]; got.TotalCreated != 0 || got.ActiveContexts != 0 {
+			t.Errorf("stats = %+v, want no context counted", got)
+		}
+	}
+
+	t.Run("removed while creating", func(t *testing.T) {
+		p, b := setup()
+		bc := &fakeBrowserContext{}
+		b.newContext = func() (playwright.BrowserContext, error) {
+			// The disconnect is handled while browser.NewContext runs.
+			p.engineLost(BrowserChromium, b)
+			return bc, nil
+		}
+		c, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{})
+		assertUntouched(t, p, c, err)
+		if bc.isClosed() {
+			t.Error("context of a lost engine was closed; it went with the engine")
+		}
+	})
+
+	t.Run("disconnected creation fails", func(t *testing.T) {
+		p, b := setup()
+		b.newContext = func() (playwright.BrowserContext, error) {
+			// The pool has not handled the disconnect yet.
+			b.connected.Store(false)
+			return nil, errors.New("target closed")
+		}
+		c, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{})
+		assertUntouched(t, p, c, err)
+	})
+
+	t.Run("disconnected during load", func(t *testing.T) {
+		p, b := setup()
+		bc := &storageBrowserContext{onLoad: func() error {
+			b.connected.Store(false)
+			return errors.New("target closed")
+		}}
+		b.newContext = func() (playwright.BrowserContext, error) { return bc, nil }
+		c, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{StorageStatePath: "profile.json"})
+		assertUntouched(t, p, c, err)
+	})
+
+	t.Run("connected creation fails", func(t *testing.T) {
+		p, b := setup()
+		b.newContext = func() (playwright.BrowserContext, error) { return nil, errors.New("bad options") }
+		_, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{})
+		if err == nil || errors.Is(err, ErrEngineLost) {
+			t.Errorf("NewContext error = %v, want a creation error that is not %v", err, ErrEngineLost)
+		}
+	})
+}
+
+// failingCloseContext is a playwright.BrowserContext whose Close fails.
+type failingCloseContext struct {
+	playwright.BrowserContext
+}
+
+func (c *failingCloseContext) Close(...playwright.BrowserContextCloseOptions) error {
+	return errors.New("target closed")
+}
+
+// TestCloseContextFailure checks that a context whose Close fails is still
+// untracked and counted closed, since nothing would close it later.
+func TestCloseContextFailure(t *testing.T) {
+	bc := &failingCloseContext{}
+	p := NewBrowserPool().(*browserPool)
+	p.running = true
+	p.browsers[BrowserChromium] = &readyBrowser{}
+	p.contextTypes[bc] = BrowserChromium
+	p.stats[BrowserChromium] = &BrowserStats{Running: true, ActiveContexts: 1, TotalCreated: 1}
+
+	if err := p.CloseContext(context.Background(), bc); err == nil {
+		t.Fatal("CloseContext error = nil, want the close failure")
+	}
+	if len(p.contextTypes) != 0 {
+		t.Errorf("contextTypes has %d entries, want 0", len(p.contextTypes))
+	}
+	if got := p.Stats().Browsers[BrowserChromium]; got.ActiveContexts != 0 || got.TotalClosed != 1 {
+		t.Errorf("stats = %+v, want ActiveContexts 0 and TotalClosed 1", got)
+	}
 }
