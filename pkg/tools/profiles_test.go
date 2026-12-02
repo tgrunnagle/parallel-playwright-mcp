@@ -212,7 +212,7 @@ func TestSessionCreateProfileLoadErrors(t *testing.T) {
 			created = true
 			return &session.BrowserSession{ID: "sess-1"}, nil
 		}}
-		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}), "session_create", map[string]any{"profile": "edgar"})
+		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true), "session_create", map[string]any{"profile": "edgar"})
 		text := extractTextContent(result.Content)
 		if !result.IsError || !strings.Contains(text, "session.profileDir") {
 			t.Errorf("result = %q (error %v), want an error naming session.profileDir", text, result.IsError)
@@ -235,7 +235,7 @@ func TestSessionCreateProfileLoadErrors(t *testing.T) {
 			created = true
 			return &session.BrowserSession{ID: "sess-1"}, nil
 		}}
-		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}), "session_create", map[string]any{"profile": "edgar"})
+		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true), "session_create", map[string]any{"profile": "edgar"})
 		text := extractTextContent(result.Content)
 		if !result.IsError || !strings.Contains(text, "Failed to read profile edgar") {
 			t.Errorf("result = %q (error %v), want a failed-to-read error", text, result.IsError)
@@ -384,7 +384,7 @@ func TestProfileDirPerPrincipal(t *testing.T) {
 					return &session.BrowserSession{ID: "sess-1", Context: &storageStateContext{content: "{}"}}, true
 				},
 			}
-			result := callToolAs(t, alice, SessionCreateHandler(mgr, DefaultTimeoutConfig(), cfg), "session_create", map[string]any{"profile": "shop"})
+			result := callToolAs(t, alice, SessionCreateHandler(mgr, DefaultTimeoutConfig(), cfg, true), "session_create", map[string]any{"profile": "shop"})
 			if text := extractTextContent(result.Content); !result.IsError || !strings.Contains(text, want.Error()) {
 				t.Errorf("session_create = %q, want an error containing %q", text, want)
 			}

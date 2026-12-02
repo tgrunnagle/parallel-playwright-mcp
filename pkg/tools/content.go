@@ -96,7 +96,12 @@ func textPageParams(args map[string]any, budget int) (maxChars, offset int, err 
 }
 
 // maxCharsParam parses maxChars, defaulting to the budget and clamping to it.
+// A whole number above the budget is clamped whatever its size, even past the
+// int range intParam accepts.
 func maxCharsParam(args map[string]any, budget int) (int, error) {
+	if n, ok := args["maxChars"].(float64); ok && n == math.Trunc(n) && n > float64(budget) {
+		return budget, nil
+	}
 	maxChars, err := intParam(args, "maxChars", budget, 1)
 	if err != nil {
 		return 0, err

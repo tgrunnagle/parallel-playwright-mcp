@@ -76,6 +76,17 @@ func TestInvalidSessionID(t *testing.T) {
 		t.Errorf("error message should contain the session ID %q, got: %s", invalidSessionID, errText)
 	}
 
+	// session_close reports an unknown ID as not found, not as a closed
+	// session whose cleanup is still running.
+	result, err = client.CallTool(ctx, "session_close", map[string]any{"sessionId": invalidSessionID})
+	if err != nil {
+		t.Fatalf("tool call should not return transport error: %v", err)
+	}
+	errText = getErrorText(result)
+	if !result.IsError || parseErrorCode(t, errText) != codeSessionNotFound || !strings.Contains(errText, invalidSessionID) {
+		t.Errorf("session_close with an unknown sessionId = %q, want a [%d] error naming it", errText, codeSessionNotFound)
+	}
+
 	// Every tool that takes sessionId reports an unknown ID as session not
 	// found. The arguments are only what each tool's schema requires, filled
 	// with placeholders; the lookup fails before any of them is used.

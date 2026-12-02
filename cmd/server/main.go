@@ -263,7 +263,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) 
 		server.WithToolCapabilities(true),
 	)
 
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Tools.ToURLPolicy()) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy()) {
 		// ToolEnabled also leaves out the auth-only tools, such as
 		// session_list, when auth is off.
 		if !cfg.ToolEnabled(st.Tool.Name) {

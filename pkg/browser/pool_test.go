@@ -787,3 +787,143 @@ func TestHasProxyArg(t *testing.T) {
 		}
 	}
 }
+
+// TestNewContextAbandoned checks that NewContext returns ctx's error once ctx
+// ends, whichever step is waiting, and that a context arriving after the
+// caller gave up is closed and never tracked.
+func TestNewContextAbandoned(t *testing.T) {
+	const deadline = 500 * time.Millisecond
+
+	newPool := func(b playwright.Browser) *browserPool {
+		p := NewBrowserPool().(*browserPool)
+		p.running = true
+		p.browsers[BrowserChromium] = b
+		p.stats[BrowserChromium] = &BrowserStats{Running: true}
+		return p
+	}
+
+	// callWithDeadline calls NewContext with a deadline and checks that it
+	// returns the deadline error within one second.
+	callWithDeadline := func(t *testing.T, p *browserPool) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), deadline)
+		defer cancel()
+		start := time.Now()
+		c, err := p.NewContext(ctx, BrowserChromium, ContextOptions{})
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("NewContext returned after %v, want within one second", elapsed)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("NewContext error = %v, want %v", err, context.DeadlineExceeded)
+		}
+		if c != nil {
+			t.Errorf("NewContext returned context %v, want nil", c)
+		}
+	}
+
+	// waitClosed waits for the abandoned creation to close bc in the background.
+	waitClosed := func(t *testing.T, bc *fakeBrowserContext) {
+		t.Helper()
+		for start := time.Now(); !bc.isClosed(); time.Sleep(10 * time.Millisecond) {
+			if time.Since(start) > 5*time.Second {
+				t.Fatal("context that arrived after the deadline was left open")
+			}
+		}
+	}
+
+	// assertUntracked checks that the pool tracks no context and counts none.
+	assertUntracked := func(t *testing.T, p *browserPool) {
+		t.Helper()
+		p.mu.RLock()
+		tracked := len(p.contextTypes)
+		p.mu.RUnlock()
+		if tracked != 0 {
+			t.Errorf("contextTypes has %d entries, want 0", tracked)
+		}
+		stats := p.Stats().Browsers[BrowserChromium]
+		if stats.ActiveContexts != 0 || stats.TotalCreated != 0 {
+			t.Errorf("stats = %+v, want no contexts counted", stats)
+		}
+	}
+
+	t.Run("creation blocks", func(t *testing.T) {
+		fb := &fakeBrowser{started: make(chan struct{}), release: make(chan struct{}), ctx: &fakeBrowserContext{}}
+		p := newPool(fb)
+		defer close(fb.release)
+		callWithDeadline(t, p)
+	})
+
+	t.Run("lock held", func(t *testing.T) {
+		bc := &fakeBrowserContext{}
+		p := newPool(&readyBrowser{ctx: bc})
+		// Hold the pool lock as prepareContext does across a launch of
+		// another engine that does not answer.
+		p.mu.Lock()
+		callWithDeadline(t, p)
+		p.mu.Unlock()
+
+		// Once the lock frees, the abandoned creation gets its context and
+		// closes it.
+		waitClosed(t, bc)
+		assertUntracked(t, p)
+	})
+
+	t.Run("late context is closed", func(t *testing.T) {
+		fb := &fakeBrowser{started: make(chan struct{}), release: make(chan struct{}), ctx: &fakeBrowserContext{}}
+		p := newPool(fb)
+		callWithDeadline(t, p)
+
+		close(fb.release)
+		waitClosed(t, fb.ctx)
+		assertUntracked(t, p)
+	})
+
+	t.Run("storage state blocks", func(t *testing.T) {
+		release := make(chan struct{})
+		bc := &storageBrowserContext{onLoad: func() error {
+			<-release
+			return nil
+		}}
+		p := newPool(&readyBrowser{ctx: bc})
+		ctx, cancel := context.WithTimeout(context.Background(), deadline)
+		defer cancel()
+		start := time.Now()
+		c, err := p.NewContext(ctx, BrowserChromium, ContextOptions{StorageStatePath: "profile.json"})
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("NewContext returned after %v, want within one second", elapsed)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || c != nil {
+			t.Errorf("NewContext = %v, %v; want nil, %v", c, err, context.DeadlineExceeded)
+		}
+
+		// Once the profile loads, the abandoned creation closes the context.
+		close(release)
+		waitClosed(t, &bc.fakeBrowserContext)
+		assertUntracked(t, p)
+	})
+}
+
+// TestCreationHandshake checks that a creation's context goes to exactly one
+// owner: once tracked, the caller can no longer abandon it, and once
+// abandoned, the worker can no longer track it.
+func TestCreationHandshake(t *testing.T) {
+	t.Run("tracked first", func(t *testing.T) {
+		c := &creation{}
+		if !c.track() {
+			t.Fatal("track() = false on a fresh creation, want true")
+		}
+		if c.abandon() {
+			t.Error("abandon() = true after track(), want false: the caller must take the tracked context")
+		}
+	})
+
+	t.Run("abandoned first", func(t *testing.T) {
+		c := &creation{}
+		if !c.abandon() {
+			t.Fatal("abandon() = false on a fresh creation, want true")
+		}
+		if c.track() {
+			t.Error("track() = true after abandon(), want false: the worker must close the context")
+		}
+	})
+}

@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1365,6 +1366,30 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 			},
 			expectError:    true,
 			expectedResult: "Invalid browserType: invalid",
+		},
+		{
+			name: "session creation times out",
+			arguments: map[string]any{
+				"url": "https://example.com",
+			},
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return nil, fmt.Errorf("failed to create browser context: %w", context.DeadlineExceeded)
+			},
+			expectError:    true,
+			expectedResult: "[-32003] Operation timed out (operation: creating a browser session)",
+		},
+		{
+			name: "unknown waitUntil",
+			arguments: map[string]any{
+				"url":       "https://example.com",
+				"waitUntil": "commit",
+			},
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+				t.Error("CreateSession called for an unknown waitUntil")
+				return nil, context.Canceled
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: waitUntil)",
 		},
 		{
 			name: "default browserType is chromium",

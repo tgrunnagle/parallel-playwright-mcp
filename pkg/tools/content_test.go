@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -456,6 +457,34 @@ func TestPageParams(t *testing.T) {
 		if err != nil || maxChars != 1000 {
 			t.Errorf("got %d, %v", maxChars, err)
 		}
+	})
+
+	t.Run("huge maxChars is clamped", func(t *testing.T) {
+		const budget = 1000
+		clamp := []struct {
+			name     string
+			maxChars float64
+			want     int
+		}{
+			{"at the budget", budget, budget},
+			{"one above the budget", budget + 1, budget},
+			{"above int32", math.MaxInt32 + 1, budget},
+			{"huge", 99999999999, budget},
+		}
+		for _, tc := range clamp {
+			t.Run(tc.name, func(t *testing.T) {
+				maxChars, _, err := textPageParams(map[string]any{"maxChars": tc.maxChars}, budget)
+				if err != nil || maxChars != tc.want {
+					t.Errorf("maxChars %v: got %d, %v; want %d", tc.maxChars, maxChars, err, tc.want)
+				}
+			})
+		}
+
+		t.Run("huge non-integer is rejected", func(t *testing.T) {
+			if _, _, err := textPageParams(map[string]any{"maxChars": 99999999999.5}, budget); err == nil {
+				t.Error("maxChars 99999999999.5: got no error, want an invalid parameter error")
+			}
+		})
 	})
 
 	t.Run("list defaults to 50 and offset 0", func(t *testing.T) {

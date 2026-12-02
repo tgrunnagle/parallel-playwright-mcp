@@ -186,6 +186,17 @@ func TestFetchHandler(t *testing.T) {
 
 	mgr := fetchMockManager("TestAgent/1.0", map[string]string{"X-Test": "extra"})
 
+	t.Run("session creation times out", func(t *testing.T) {
+		m := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			return nil, fmt.Errorf("failed to create browser context: %w", context.DeadlineExceeded)
+		}}
+		result := callFetch(t, m, map[string]any{"url": ts.URL + "/data.json"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, "creating a browser session") {
+			t.Fatalf("result = %q (error %v), want a [-32003] error naming creating a browser session", text, result.IsError)
+		}
+	})
+
 	t.Run("scheme rejected", func(t *testing.T) {
 		// A manager with no sessions and no create function: reaching either
 		// would fail the test differently, so [-32602] proves no request.

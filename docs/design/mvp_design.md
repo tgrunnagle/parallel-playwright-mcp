@@ -387,13 +387,15 @@ type BrowserStats struct {
 }
 ```
 
+**Deadlines.** Playwright's calls take no context, and a browser engine that stops answering blocks them indefinitely. `NewContext` therefore runs its steps (waiting for the pool lock, which a launch of any engine holds; `browser.NewContext`; `SetStorageState`) in a goroutine and returns `ctx`'s error as soon as `ctx` ends. The abandoned creation finishes in the background, and a context that arrives after its caller gave up is closed there and never tracked or counted. The session manager bounds `BlockResources` and the first `NewPage` the same way, closing the new context in the background, and releases the session's `maxTotal` (and `maxPerPrincipal`) slot on every such path. Each abandoned creation logs one `warn` with `browserType`. `session_create`, and the tools that open a temporary session (`navigate_and_extract_text`, and `fetch` without `sessionId`), report it as `[-32003]` with the operation `creating a browser session`. Until an engine that stopped answering is recovered (#161), each call that times out against it leaves one goroutine waiting on the browser.
+
 ---
 
 ## 5. Tool Definitions
 
 > **Note:** All tools except `session_create`, `navigate_and_extract_text`, and `fetch` require the `sessionId` parameter. `navigate_and_extract_text` and `fetch` take it optionally and otherwise run in a temporary session.
 
-Every tool takes an optional `timeout` in milliseconds. Its default is the server's timeout for the tool's category (`session.timeout` in config): navigation (30000) for `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `fetch` (download and PDF extraction together); element (5000) for the interaction tools, `extract_text`, `get_html`, and `query_selector`; script (30000) for `evaluate`; and default (30000) for the rest. Each tool's `timeout` description names its category.
+Every tool takes an optional `timeout` in milliseconds. Its default is the server's timeout for the tool's category (`session.timeout` in config): navigation (30000) for `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `fetch` (download and PDF extraction together); element (5000) for the interaction tools, `extract_text`, `get_html`, and `query_selector`; script (30000) for `evaluate`; and default (30000) for the rest. Each tool's `timeout` description names its category and the accepted range: a `timeout` must be a number from 1 to 600000 (ten minutes). Zero, a negative value, a non-number, or anything above 600000 returns `[-32602]` naming `timeout` and the range; the check runs once for every tool, in `Registry`, before the tool's handler. The `waitUntil` of `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `navigate_and_extract_text` must be `load`, `domcontentloaded`, or `networkidle`; any other value returns `[-32602]` listing them, rather than falling back to `load`. A `maxChars` above the response budget is clamped to the budget, however large.
 
 **Annotations.** Every tool sets all four MCP annotation hints explicitly, since mcp-go defaults a tool to destructive and open-world. Clients may use them to decide what to auto-approve; tools that can submit forms or trigger page actions stay destructive.
 
@@ -421,6 +423,8 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 *Required parameter
 
+`session_close` removes the session and releases its slot first, then closes its pages and browser context, waiting up to 10 seconds. An unknown handle, or with auth on another principal's, returns `[-32001]`. Any other outcome is a success, since the session is already gone: a cleanup still running at 10 seconds (or when the call's context ends) returns `Session <id> closed; browser cleanup is still finishing in the background`, and a cleanup that failed returns `Session <id> closed; browser cleanup reported an error: <cause>`. The manager marks the first case with the `session.ErrCloseTimeout` sentinel.
+
 `session_list` (FR-2.6) is served only with auth on, and returns JSON `{"sessions": [...]}` with each of the caller's sessions' `sessionId`, `browserType`, active tab `url` and `title`, `createdAt`, and `lastAccess`, oldest first. Temporary sessions are never listed, and listing does not touch `LastAccess`. With auth off there is no owner to scope it to, so it is not registered; listed in `enabled_tools` (or `MCP_ENABLED_TOOLS`), it is skipped with one `warn` at startup saying it needs auth.
 
 `session_create` context options:
@@ -429,6 +433,8 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 - `extraHeaders` (header name to string value) is sent with every request, to every origin the page loads from, third-party hosts included, so it must not carry credentials. A non-string value returns `[-32602]` naming the header.
 - `locale` (for example `en-US`) sets `navigator.language` and `Accept-Language`.
 - `timezoneId` (for example `America/New_York`) sets the page's time zone. A zone Playwright rejects returns `[-32602]`.
+- `viewport` is `{width, height}` in pixels, each a whole number from 100 to 4096 inclusive. Omitted (or null), the session uses 1280x720. A value outside the range, a non-number, a viewport with only one dimension, or a viewport that is not an object returns `[-32602]` naming `viewport` and the range, before any browser call. The size goes to the browser as is, and an oversized one can stall the engine every session shares.
+- `headless` is set by the server's `browser.headless` setting, since the browser is launched once for every session. Omit it; a value that differs from the setting returns `[-32602]` saying so, and one that matches it is accepted.
 - `blockResources` is an array from `image`, `media`, `font`, `stylesheet` (anything else, `script` included, returns `[-32602]`). When it is non-empty the context registers one route that aborts requests of those resource types and continues the rest; when it is empty no route is registered. A blocked request appears in `get_network_logs` with status 0 and `blocked: true` (the field is omitted otherwise) and is left out of the state summary's `failedRequests`. Routing turns off the browser's HTTP cache for the context, so unblocked scripts and documents are refetched on every load. There is no server-wide default; each session opts in.
 
 **Profiles.** A profile is a named, saved Playwright storage state (cookies, local storage, and IndexedDB) kept as `<session.profileDir>/<profile>.json`. `session_save_profile` writes the session's state to a temporary file with mode 0600 and renames it over any earlier profile of that name. `session_create` with `profile` loads the file into the new session's context when it exists and starts a clean context when it does not, so the first sign-in can create it; the loaded state is a copy, never shared with another live session. Names match `^[a-z0-9_-]{1,64}$`; any other name, or `profile` on either tool while `session.profileDir` is empty (the default), returns `[-32602]`. Both tools refuse a `session.profileDir` that is a symlink or is writable by group or others (on Windows only the symlink check applies), since another local user could otherwise swap the temporary file for a symlink or plant a forged profile; a directory that does not exist yet is created with mode 0700. With auth off, profiles are server-wide: any client can load or overwrite any profile by name, which is what lets a sign-in outlive the connection that made it. With auth on, profiles are per principal: they resolve inside `<session.profileDir>/<hex sha256(iss NUL sub)>/`, created with mode 0700 and held to the same symlink and permission checks as `session.profileDir`, on load and on save. Names are unchanged; no principal can reach another's profiles, or the flat profiles saved with auth off (operators move those by hand). `sessionStorage` is not part of the storage state and does not persist.
@@ -578,15 +584,14 @@ With `includeSnapshot: true`, the result appends a second content block holding 
       },
       "headless": {
         "type": "boolean",
-        "default": true,
-        "description": "Run browser in headless mode"
+        "description": "Leave unset: the server's browser.headless setting decides headless mode for every session, and a value that differs from it is rejected"
       },
       "viewport": {
         "type": "object",
-        "description": "Optional viewport size (defaults to 1280x720)",
+        "description": "Viewport size in pixels, width and height each a whole number from 100 to 4096 (default: 1280x720)",
         "properties": {
-          "width": { "type": "integer" },
-          "height": { "type": "integer" }
+          "width": { "type": "number", "minimum": 100, "maximum": 4096 },
+          "height": { "type": "number", "minimum": 100, "maximum": 4096 }
         }
       }
     }
@@ -596,8 +601,8 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 
 All parameters are optional with sensible defaults:
 - `browserType`: "chromium"
-- `headless`: true
-- `viewport`: 1280x720
+- `headless`: the server's `browser.headless` (a differing value is rejected)
+- `viewport`: 1280x720 (each dimension 100 to 4096)
 
 **navigate:**
 ```json
@@ -622,9 +627,8 @@ All parameters are optional with sensible defaults:
         "default": "load"
       },
       "timeout": {
-        "type": "integer",
-        "default": 30000,
-        "description": "Timeout in milliseconds"
+        "type": "number",
+        "description": "Maximum time for the call in milliseconds, from 1 to 600000 (default: 30000, or the server's configured navigation timeout)"
       }
     }
   }
@@ -759,6 +763,11 @@ session:
   defaultTimeout: 30s
   idleTimeout: 15m        # Auto-close sessions idle this long
   profileDir: ""          # Directory for saved sign-ins (profiles); empty disables them
+  timeout:                # Per-category tool call defaults, in ms; each 1..600000
+    default: 30000
+    navigation: 30000
+    element: 5000
+    script: 30000
 
 logging:
   level: "info"
@@ -782,6 +791,7 @@ Session limits and lifecycle:
 - `maxTotal` is the hard bound on browser resources. It is enforced when a session is created; a slot is reserved before the browser context is created, so concurrent creates cannot exceed it. At the limit, `session_create`, `navigate_and_extract_text`, and `fetch` return a `[-32603]` error naming `maxTotal` and its value. The temporary session `navigate_and_extract_text` or `fetch` opens counts toward it like any other.
 - `maxPerPrincipal` (default `10`) applies only with auth on: `CreateSession` reserves a per-principal slot under the manager lock alongside the total slot, counting every session the principal holds, temporary ones included, and releases it on every path that releases the total slot (`session_close`, the idle sweep, `CloseAll`, a failed create). At the limit the same tools return a `[-32603]` error naming `maxPerPrincipal` that tells the caller to close one of its sessions (`session_list` lists them). With auth on, `Validate` requires `1 <= maxPerPrincipal <= maxTotal`; with auth off it is not checked. It limits one `sub`, not an issuer that mints subjects freely; `maxTotal` stays the hard bound.
 - With auth off there is no per-client limit: there is no client key to count by. `session.maxPerConnection` is removed; a config file that still sets it loads with one `warn` at startup saying `maxTotal` is the bound.
+- `session.timeout.default`, `.navigation`, `.element`, and `.script` (and `MCP_TIMEOUT_DEFAULT`, `MCP_TIMEOUT_NAVIGATION`, `MCP_TIMEOUT_ELEMENT`, `MCP_TIMEOUT_SCRIPT`) are the per-category defaults for a tool call's `timeout` (§ 5). Each must be from 1 to 600000 ms, the same range a call's `timeout` argument accepts; a value outside it fails validation at startup.
 - `idleTimeout` (default `15m`) is enforced by a sweep every `min(idleTimeout/2, 1m)`; a session with no tool call for that long is closed. The shutdown coordinator stops the sweep before it closes all sessions.
 - A session ends only on `session_close`, at `idleTimeout`, or at shutdown (FR-2.5). A legacy client's `DELETE /mcp` closes no browser sessions, and a modern client never sends one, so a session a client abandons holds its `maxTotal` slot until `idleTimeout`.
 
@@ -814,6 +824,10 @@ Authentication (`auth`):
 | `MCP_BROWSER_HEADLESS` | Run browsers headless | `true` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); empty disables profiles | empty |
+| `MCP_TIMEOUT_DEFAULT` | Default `timeout` for tools in the default category, in ms (`session.timeout.default`; 1 to 600000) | `30000` |
+| `MCP_TIMEOUT_NAVIGATION` | Default `timeout` for navigation tools, in ms (`session.timeout.navigation`; 1 to 600000) | `30000` |
+| `MCP_TIMEOUT_ELEMENT` | Default `timeout` for element tools, in ms (`session.timeout.element`; 1 to 600000) | `5000` |
+| `MCP_TIMEOUT_SCRIPT` | Default `timeout` for script tools, in ms (`session.timeout.script`; 1 to 600000) | `30000` |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; must be a positive integer) | `40000` |
 | `MCP_ALLOW_PRIVATE_NETWORK` | Let tools and pages reach private network addresses (`tools.allowPrivateNetwork`; true/false, 1/0, yes/no, on/off). Off, every browser session routes its requests to refuse them, which turns off the browser's HTTP cache | `false` |
 

@@ -460,6 +460,56 @@ func TestValidatePortRange(t *testing.T) {
 	}
 }
 
+// TestValidateTimeoutBounds checks that each session.timeout setting must be
+// positive and at most tools.MaxTimeoutMs.
+func TestValidateTimeoutBounds(t *testing.T) {
+	setters := map[string]func(*Config, int){
+		"defaultMs":    func(c *Config, ms int) { c.Session.Timeout.DefaultMs = ms },
+		"navigationMs": func(c *Config, ms int) { c.Session.Timeout.NavigationMs = ms },
+		"elementMs":    func(c *Config, ms int) { c.Session.Timeout.ElementMs = ms },
+		"scriptMs":     func(c *Config, ms int) { c.Session.Timeout.ScriptMs = ms },
+	}
+	tests := []struct {
+		ms      int
+		wantErr string
+	}{
+		{ms: 700000, wantErr: "must be at most 600000"},
+		{ms: 600001, wantErr: "must be at most 600000"},
+		{ms: 600000},
+		{ms: 1},
+		{ms: 0, wantErr: "must be positive"},
+	}
+	for key, set := range setters {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s_%d", key, tt.ms), func(t *testing.T) {
+				cfg := LoadWithDefaults()
+				set(cfg, tt.ms)
+				errs := cfg.Validate()
+				if tt.wantErr == "" {
+					if len(errs) != 0 {
+						t.Errorf("Validate() = %v, want no errors", errs)
+					}
+					return
+				}
+				if len(errs) != 1 || !strings.Contains(errs[0].Error(), tt.wantErr) {
+					t.Errorf("Validate() = %v, want one error containing %q", errs, tt.wantErr)
+				}
+			})
+		}
+	}
+
+	t.Run("session.timeout.navigation 700000 in YAML fails to load", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("session:\n  timeout:\n    navigation: 700000\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), "invalid timeout navigation 700000ms: must be at most 600000") {
+			t.Errorf("Load() error = %v, want the navigation timeout rejected", err)
+		}
+	})
+}
+
 func TestValidateBrowserType(t *testing.T) {
 	tests := []struct {
 		browserType string

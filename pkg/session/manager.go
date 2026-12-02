@@ -38,6 +38,11 @@ var (
 	// no principal. CreateSession refuses it rather than create an unowned
 	// session.
 	ErrNoPrincipal = errors.New("no authenticated principal in the request")
+	// ErrCloseTimeout indicates a session's browser cleanup did not finish
+	// in time: it ran past closeTimeout, or the caller's context ended
+	// first. The session is already removed and its slot released; the
+	// cleanup finishes in the background.
+	ErrCloseTimeout = errors.New("session close did not finish in time")
 )
 
 // Names of the session limits, as the configuration spells them.
@@ -327,39 +332,32 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		StorageStatePath: opts.StorageStatePath,
 	}
 
-	// Create browser context via pool (may trigger lazy browser launch)
+	// Create browser context via pool (may trigger lazy browser launch). The
+	// pool returns ctx's error, and logs the abandoned creation, when ctx ends
+	// first.
 	browserContext, err := m.pool.NewContext(ctx, browserType, contextOpts)
 	if err != nil {
-		slog.Error("failed to create browser context for session", "browserType", browserType, "error", err)
+		if ctx.Err() == nil {
+			slog.Error("failed to create browser context for session", "browserType", browserType, "error", err)
+		}
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
 	}
 
 	// Initialize network log buffer before any route can mark a request in it
 	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
 
-	// One route serves both the host policy and resource blocking. It is
-	// registered only when one of them applies, since routing turns off the
-	// browser's HTTP cache.
+	// One route serves both the host policy and resource blocking.
 	var guard *hostGuard
 	if m.opts.HostPolicy != nil {
 		guard = newHostGuard(m.opts.HostPolicy, sessionID, m.opts.ProxiedBrowsers[browserType])
 	}
-	if len(opts.BlockResources) > 0 || guard != nil {
-		if err := routeRequests(browserContext, opts.BlockResources, guard, networkLogs); err != nil {
-			slog.Error("failed to register request route", "sessionID", LogID(sessionID), "error", err)
-			_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
-			return nil, fmt.Errorf("failed to route requests: %w", err)
-		}
-	}
-
-	// Create initial page in the context
-	page, err := browserContext.NewPage()
+	page, err := m.openInitialPage(ctx, browserType, browserContext, opts.BlockResources, guard, networkLogs)
 	if err != nil {
-		slog.Error("failed to create initial page", "sessionID", LogID(sessionID), "error", err)
-		// Clean up context if page creation fails - use pool.CloseContext to maintain proper tracking
-		// The call's context may have expired; the pool refuses an expired one.
-		_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
-		return nil, fmt.Errorf("failed to create initial page: %w", err)
+		// openInitialPage logs the abandoned creation when ctx ended.
+		if ctx.Err() == nil {
+			slog.Error("failed to set up session page", "sessionID", LogID(sessionID), "error", err)
+		}
+		return nil, err
 	}
 
 	// Generate tab ID for initial page
@@ -392,6 +390,50 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 	}
 	session.trackTabs(initialTabID, page)
 	return session, nil
+}
+
+// openInitialPage registers the session's route, when blockResources or guard
+// is set, and opens the session's first page in browserContext. As in the
+// pool's NewContext, the calls run in their own goroutine and openInitialPage
+// returns ctx's error as soon as ctx ends. On any failure the context is
+// closed through the pool, in the background when ctx ended, since the browser
+// may not be answering.
+func (m *manager) openInitialPage(ctx context.Context, browserType browser.BrowserType, browserContext playwright.BrowserContext, blockResources []string, guard *hostGuard, networkLogs *NetworkLogBuffer) (playwright.Page, error) {
+	type result struct {
+		page playwright.Page
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		// The route is registered only when it has something to refuse,
+		// since routing turns off the browser's HTTP cache.
+		if len(blockResources) > 0 || guard != nil {
+			if err := routeRequests(browserContext, blockResources, guard, networkLogs); err != nil {
+				done <- result{err: fmt.Errorf("failed to route requests: %w", err)}
+				return
+			}
+		}
+		page, err := browserContext.NewPage()
+		if err != nil {
+			err = fmt.Errorf("failed to create initial page: %w", err)
+		}
+		done <- result{page, err}
+	}()
+
+	// The pool refuses an expired context, so every close here is detached.
+	detached := context.WithoutCancel(ctx)
+	select {
+	case r := <-done:
+		if r.err != nil {
+			_ = m.pool.CloseContext(detached, browserContext)
+		}
+		return r.page, r.err
+	case <-ctx.Done():
+		slog.Warn("abandoned session creation: the call's deadline passed before the browser opened the first page; closing its context in the background",
+			"browserType", browserType, "error", ctx.Err())
+		go func() { _ = m.pool.CloseContext(detached, browserContext) }()
+		return nil, fmt.Errorf("failed to create initial page: %w", ctx.Err())
+	}
 }
 
 // GetSession retrieves a browser session by its handle.
@@ -651,8 +693,9 @@ func (m *manager) removeLocked(session *BrowserSession) {
 // refuses an expired context, and a navigate_and_extract_text call that timed
 // out closes its temporary session with one. Playwright's close calls take no
 // context, so the wait is bounded here instead: after m.closeWait, or when a
-// ctx that was live at the start ends, the caller gets an error and the close
-// finishes in the background. Ending with ctx keeps CloseAll within the
+// ctx that was live at the start ends, the caller gets an error matching
+// ErrCloseTimeout (and, for an ended ctx, ctx's error) and the close finishes
+// in the background. Ending with ctx keeps CloseAll within the
 // shutdown phase's deadline. A ctx already done at the start gets the full
 // closeWait, so a timed-out tool call still waits for its close.
 func (m *manager) closeSessionResources(ctx context.Context, session *BrowserSession) error {
@@ -671,10 +714,10 @@ func (m *manager) closeSessionResources(ctx context.Context, session *BrowserSes
 		return err
 	case <-ctxDone:
 		slog.Warn("context ended while closing session; finishing in the background", "sessionID", LogID(session.ID), "error", ctx.Err())
-		return fmt.Errorf("closing session %s: %w", LogID(session.ID), ctx.Err())
+		return fmt.Errorf("closing session %s: %w: %w", LogID(session.ID), ErrCloseTimeout, ctx.Err())
 	case <-timer.C:
 		slog.Warn("session close is taking longer than the close timeout; finishing in the background", "sessionID", LogID(session.ID), "timeout", m.closeWait)
-		return fmt.Errorf("closing session %s did not finish within %v", LogID(session.ID), m.closeWait)
+		return fmt.Errorf("closing session %s: %w: still running after %v", LogID(session.ID), ErrCloseTimeout, m.closeWait)
 	}
 }
 

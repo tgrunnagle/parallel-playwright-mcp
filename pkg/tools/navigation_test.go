@@ -8,6 +8,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
+	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -335,6 +336,16 @@ func TestNavigateHandler(t *testing.T) {
 			},
 			expectError:    true,
 			expectedResult: "url is required",
+		},
+		{
+			name: "unknown waitUntil",
+			arguments: map[string]any{
+				"sessionId": "sess-123",
+				"url":       "https://example.com",
+				"waitUntil": "commit",
+			},
+			expectError:    true,
+			expectedResult: `[-32602] Invalid parameters (parameter: waitUntil) (reason: invalid waitUntil "commit": must be one of load, domcontentloaded, networkidle)`,
 		},
 		{
 			name: "empty url",
@@ -912,12 +923,28 @@ func TestBuildGotoOptions(t *testing.T) {
 		waitValue    string
 		expectTime   bool
 		timeoutValue float64
+		wantErr      bool
 	}{
 		{
 			name:       "empty args",
 			args:       map[string]any{},
 			expectWait: false,
 			expectTime: false,
+		},
+		{
+			name:    "unknown waitUntil is rejected",
+			args:    map[string]any{"waitUntil": "commit"},
+			wantErr: true,
+		},
+		{
+			name:    "non-string waitUntil is rejected",
+			args:    map[string]any{"waitUntil": float64(1)},
+			wantErr: true,
+		},
+		{
+			name:       "null waitUntil is absent",
+			args:       map[string]any{"waitUntil": nil},
+			expectWait: false,
 		},
 		{
 			name: "waitUntil load",
@@ -987,7 +1014,22 @@ func TestBuildGotoOptions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := buildGotoOptions(tt.args)
+			opts, err := buildGotoOptions(tt.args)
+			if tt.wantErr {
+				var invalid *pkgerrors.InvalidParamsError
+				if !errors.As(err, &invalid) || invalid.Param != "waitUntil" {
+					t.Fatalf("buildGotoOptions error = %v, want an InvalidParamsError naming waitUntil", err)
+				}
+				for _, want := range []string{"load", "domcontentloaded", "networkidle"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not list %q", err, want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildGotoOptions error = %v", err)
+			}
 
 			if tt.expectWait {
 				if opts.WaitUntil == nil {
@@ -1048,7 +1090,10 @@ func TestBuildGoBackOptions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := buildGoBackOptions(tt.args)
+			opts, err := buildGoBackOptions(tt.args)
+			if err != nil {
+				t.Fatalf("buildGoBackOptions error = %v", err)
+			}
 
 			if tt.expectWait {
 				if opts.WaitUntil == nil {
@@ -1105,7 +1150,10 @@ func TestBuildGoForwardOptions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := buildGoForwardOptions(tt.args)
+			opts, err := buildGoForwardOptions(tt.args)
+			if err != nil {
+				t.Fatalf("buildGoForwardOptions error = %v", err)
+			}
 
 			if tt.expectWait {
 				if opts.WaitUntil == nil {
@@ -1162,7 +1210,10 @@ func TestBuildReloadOptions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := buildReloadOptions(tt.args)
+			opts, err := buildReloadOptions(tt.args)
+			if err != nil {
+				t.Fatalf("buildReloadOptions error = %v", err)
+			}
 
 			if tt.expectWait {
 				if opts.WaitUntil == nil {
@@ -1191,6 +1242,7 @@ func TestMapWaitUntil(t *testing.T) {
 		name     string
 		input    string
 		expected playwright.WaitUntilState
+		wantErr  bool
 	}{
 		{
 			name:     "load",
@@ -1208,9 +1260,9 @@ func TestMapWaitUntil(t *testing.T) {
 			expected: *playwright.WaitUntilStateNetworkidle,
 		},
 		{
-			name:     "unknown defaults to load",
-			input:    "unknown",
-			expected: *playwright.WaitUntilStateLoad,
+			name:    "unknown is rejected",
+			input:   "commit",
+			wantErr: true,
 		},
 		{
 			name:     "empty defaults to load",
@@ -1221,7 +1273,21 @@ func TestMapWaitUntil(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := mapWaitUntil(tt.input)
+			result, err := mapWaitUntil(tt.input)
+			if tt.wantErr {
+				var invalid *pkgerrors.InvalidParamsError
+				if !errors.As(err, &invalid) || invalid.Param != "waitUntil" {
+					t.Fatalf("mapWaitUntil(%q) error = %v, want an InvalidParamsError naming waitUntil", tt.input, err)
+				}
+				text := pkgerrors.FormatErrorForTool(err)
+				if !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "load, domcontentloaded, networkidle") {
+					t.Errorf("formatted error = %q, want [-32602] listing the accepted values", text)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("mapWaitUntil(%q) error = %v", tt.input, err)
+			}
 			if result == nil {
 				t.Fatal("Expected non-nil result")
 			}

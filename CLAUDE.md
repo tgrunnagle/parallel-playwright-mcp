@@ -38,7 +38,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | [network.go](pkg/tools/network.go) | `get_network_logs` |
 | [fetch.go](pkg/tools/fetch.go) | `fetch` (PDF extraction with the embedded pdf.js in [pdf.go](pkg/tools/pdf.go)) |
 
-[registry.go](pkg/tools/registry.go) holds `Registry`, which pairs every tool with its handler and is what `main.go` registers, and `AllToolNames`, which config validation uses. A new tool goes in both; `TestAllToolNamesMatchesRegistry` checks they agree. Every tool sets all four annotation hints ([annotations.go](pkg/tools/annotations.go)) and declares `timeout` through `timeoutParam`.
+[registry.go](pkg/tools/registry.go) holds `Registry`, which pairs every tool with its handler and is what `main.go` registers, and `AllToolNames`, which config validation uses. A new tool goes in both; `TestAllToolNamesMatchesRegistry` checks they agree. Every tool sets all four annotation hints ([annotations.go](pkg/tools/annotations.go)) and declares `timeout` through `timeoutParam`. `Registry` wraps every handler with `withTimeoutCheck`, which rejects a `timeout` outside 1 to `MaxTimeoutMs` (600000) before the handler runs, and passes the server's `browser.headless` to `session_create`.
 
 ### Infrastructure
 
