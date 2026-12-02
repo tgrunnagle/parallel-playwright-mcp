@@ -1873,7 +1873,8 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			gotoOpts.WaitUntil = mapWaitUntil(waitUntil)
 		}
 
-		// Navigate to URL
+		// Navigate to URL. The session is new, so it has no earlier refused
+		// navigation to clear with TakeRefusedNavigation first.
 		resp, err := page.Goto(url, gotoOpts)
 		if err != nil {
 			if result, ok := navigationRefusedResult(sess, page, url); ok {

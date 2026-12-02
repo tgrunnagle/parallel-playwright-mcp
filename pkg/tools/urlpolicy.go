@@ -465,12 +465,6 @@ func checkBrowserURL(u *url.URL) error {
 	}
 }
 
-// parseFetchURL parses rawURL and checks it against checkFetchURL.
-func parseFetchURL(rawURL string) (*url.URL, error) {
-	var p *URLPolicy
-	return p.checkURL(context.Background(), rawURL, useFetch)
-}
-
 // restrictedPorts are the ports Chromium refuses to navigate to: the "bad
 // ports" of the Fetch standard (https://fetch.spec.whatwg.org/#port-blocking),
 // which Chromium's net/base/port_util.cc follows. fetch refuses them too, so it

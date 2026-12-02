@@ -100,6 +100,8 @@ func policyByPort(privatePort int) *URLPolicy {
 type policyHandlers struct {
 	mgr         session.BrowserSessionManager
 	navigate    func(args map[string]any) *mcp.CallToolResult
+	getLinks    func(args map[string]any) *mcp.CallToolResult
+	navExtract  func(args map[string]any) *mcp.CallToolResult
 	extract     func(args map[string]any) *mcp.CallToolResult
 	networkLogs func(args map[string]any) *mcp.CallToolResult
 }
@@ -111,11 +113,17 @@ func newPolicyHandlers(t *testing.T, pool browser.BrowserPool, policy *URLPolicy
 	mgr := session.NewManagerWithOptions(pool, session.ManagerOptions{HostPolicy: policy.HostPolicy()})
 	t.Cleanup(func() { mgr.CloseAll(context.Background()) })
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
+	getLinks := GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
+	navExtract := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
 	extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	logs := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	return &policyHandlers{
-		mgr:         mgr,
-		navigate:    func(args map[string]any) *mcp.CallToolResult { return callTool(t, navigate, "navigate", args) },
+		mgr:      mgr,
+		navigate: func(args map[string]any) *mcp.CallToolResult { return callTool(t, navigate, "navigate", args) },
+		getLinks: func(args map[string]any) *mcp.CallToolResult { return callTool(t, getLinks, "get_links", args) },
+		navExtract: func(args map[string]any) *mcp.CallToolResult {
+			return callTool(t, navExtract, "navigate_and_extract_text", args)
+		},
 		extract:     func(args map[string]any) *mcp.CallToolResult { return callTool(t, extract, "extract_text", args) },
 		networkLogs: func(args map[string]any) *mcp.CallToolResult { return callTool(t, logs, "get_network_logs", args) },
 	}
@@ -131,6 +139,30 @@ func (h *policyHandlers) newSession(t *testing.T, browserType browser.BrowserTyp
 	}
 	t.Cleanup(func() { h.mgr.CloseSession(context.Background(), sess.ID) })
 	return sess.ID
+}
+
+// waitForLogEntry polls the session's network log until it has an entry
+// whose URL ends with suffix, and returns it. Failures are logged
+// asynchronously, so a refused request's entry can lag the tool call.
+func (h *policyHandlers) waitForLogEntry(t *testing.T, id, suffix string) map[string]any {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		r := h.networkLogs(map[string]any{"sessionId": id})
+		if r.IsError {
+			t.Fatalf("get_network_logs failed: %s", extractTextContent(r.Content))
+		}
+		var entries []map[string]any
+		if err := json.Unmarshal([]byte(r.Content[0].(mcp.TextContent).Text), &entries); err != nil {
+			t.Fatalf("network log is not a JSON array: %v", err)
+		}
+		for _, e := range entries {
+			if u, _ := e["url"].(string); strings.HasSuffix(u, suffix) {
+				return e
+			}
+		}
+	}
+	t.Fatalf("network log has no entry ending %s", suffix)
+	return nil
 }
 
 // sourceTitle returns the title in an extract_text result's source block.
@@ -199,8 +231,11 @@ func TestURLPolicyIntegration(t *testing.T) {
 		if r := strict.navigate(map[string]any{"sessionId": id, "url": page}); r.IsError {
 			t.Fatalf("navigate to the data: page failed: %s", extractTextContent(r.Content))
 		}
-		// Give the refresh time to fire and be refused.
-		time.Sleep(1500 * time.Millisecond)
+		// Wait for the refresh to fire and be refused before asserting
+		// that it never reached the fixture.
+		if entry := strict.waitForLogEntry(t, id, "/refreshed"); entry["blocked"] != true {
+			t.Errorf("refresh entry = %v, want blocked: true", entry)
+		}
 		if n := private.count("") - before; n != 0 {
 			t.Errorf("fixture received %d requests, want 0", n)
 		}
@@ -281,6 +316,10 @@ func TestURLPolicyIntegration(t *testing.T) {
 		if sess.TakeRefusedNavigation(sess.ActivePage()) != session.NotRefused {
 			t.Error("the refusal was still recorded after navigate reported it")
 		}
+
+		// get_links with url and navigate_and_extract_text report it the same way.
+		wantError(t, h.getLinks(map[string]any{"sessionId": id, "url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
+		wantError(t, h.navExtract(map[string]any{"url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
 	})
 
 	t.Run("subresource refused", func(t *testing.T) {
@@ -299,30 +338,7 @@ func TestURLPolicyIntegration(t *testing.T) {
 					t.Errorf("failedRequests lists the refused image: %v", summaryOf(t, nav).FailedRequests)
 				}
 			}
-			// Failures are logged asynchronously; wait for the entry.
-			var entry map[string]any
-			for deadline := time.Now().Add(5 * time.Second); entry == nil && time.Now().Before(deadline); {
-				r := byPort.networkLogs(map[string]any{"sessionId": id})
-				if r.IsError {
-					t.Fatalf("get_network_logs failed: %s", extractTextContent(r.Content))
-				}
-				var entries []map[string]any
-				if err := json.Unmarshal([]byte(r.Content[0].(mcp.TextContent).Text), &entries); err != nil {
-					t.Fatalf("network log is not a JSON array: %v", err)
-				}
-				for _, e := range entries {
-					if u, _ := e["url"].(string); strings.HasSuffix(u, "/x.png") {
-						entry = e
-					}
-				}
-				if entry == nil {
-					time.Sleep(100 * time.Millisecond)
-				}
-			}
-			if entry == nil {
-				t.Fatal("network log has no entry for the refused image")
-			}
-			if entry["blocked"] != true {
+			if entry := byPort.waitForLogEntry(t, id, "/x.png"); entry["blocked"] != true {
 				t.Errorf("image entry = %v, want blocked: true", entry)
 			}
 		})

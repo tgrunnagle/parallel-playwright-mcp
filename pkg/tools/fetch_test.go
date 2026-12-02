@@ -425,7 +425,7 @@ func TestFetchBodyLimit(t *testing.T) {
 	}
 
 	t.Run("body at the limit is read", func(t *testing.T) {
-		resp, err := doFetch(context.Background(), fetchRequest{url: mustParseURL(t, ts.URL+"/at-limit")})
+		resp, err := doFetch(context.Background(), fetchRequest{url: mustParseURL(t, ts.URL+"/at-limit"), transport: (*URLPolicy)(nil).fetchTransport()})
 		if err != nil {
 			t.Fatalf("doFetch: %v", err)
 		}
@@ -563,7 +563,7 @@ func TestCheckFetchURL(t *testing.T) {
 		{"https://example.com:10080/", "port 10080"},
 	} {
 		t.Run(tc.url, func(t *testing.T) {
-			_, err := parseFetchURL(tc.url)
+			_, err := (*URLPolicy)(nil).checkURL(context.Background(), tc.url, useFetch)
 			if tc.want == "" {
 				if err != nil {
 					t.Errorf("unexpected error: %v", err)
@@ -702,9 +702,10 @@ func TestFetchSendsSessionCookies(t *testing.T) {
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			resp, err := doFetch(context.Background(), fetchRequest{
-				url:     mustParseURL(t, ts.URL+tc.path),
-				headers: map[string]string{"accept-encoding": "br"},
-				cookies: bctx,
+				url:       mustParseURL(t, ts.URL+tc.path),
+				transport: (*URLPolicy)(nil).fetchTransport(),
+				headers:   map[string]string{"accept-encoding": "br"},
+				cookies:   bctx,
 			})
 			if err != nil {
 				t.Fatalf("doFetch: %v", err)

@@ -48,11 +48,11 @@ func TestBlockResources(t *testing.T) {
 		buffer := NewNetworkLogBuffer(10)
 		page := &mockNetworkPage{}
 		SetupNetworkLogging(page, buffer)
-		if err := BlockResources(bc, []string{"image", "font"}, buffer); err != nil {
-			t.Fatalf("BlockResources: %v", err)
+		if err := routeRequests(bc, []string{"image", "font"}, nil, buffer); err != nil {
+			t.Fatalf("routeRequests: %v", err)
 		}
 		if bc.route == nil {
-			t.Fatal("BlockResources registered no route")
+			t.Fatal("routeRequests registered no route")
 		}
 		return bc, buffer, page
 	}
@@ -104,7 +104,7 @@ func TestBlockResources(t *testing.T) {
 	t.Run("route registration error is returned", func(t *testing.T) {
 		want := errors.New("route failed")
 		bc := &mockBrowserContext{routeErr: want}
-		if err := BlockResources(bc, []string{"image"}, NewNetworkLogBuffer(10)); !errors.Is(err, want) {
+		if err := routeRequests(bc, []string{"image"}, nil, NewNetworkLogBuffer(10)); !errors.Is(err, want) {
 			t.Errorf("err = %v, want %v", err, want)
 		}
 	})

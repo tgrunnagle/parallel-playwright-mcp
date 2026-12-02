@@ -291,7 +291,7 @@ func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) string 
 // the session adds to the request.
 type fetchRequest struct {
 	url *url.URL
-	// transport sends the request; nil uses a clone of http.DefaultTransport.
+	// transport sends the request: the handler's, from URLPolicy.fetchTransport.
 	transport http.RoundTripper
 	userAgent string
 	headers   map[string]string
@@ -319,9 +319,6 @@ type fetchResponse struct {
 func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	target := fr.url.String()
 	transport := fr.transport
-	if transport == nil {
-		transport = http.DefaultTransport.(*http.Transport).Clone()
-	}
 	if fr.cookies != nil {
 		transport = sessionCookieTransport{base: transport, bctx: fr.cookies}
 	}

@@ -9,15 +9,6 @@ import (
 // BlockableResourceTypes are the resource types a session may block.
 var BlockableResourceTypes = []string{"image", "media", "font", "stylesheet"}
 
-// BlockResources registers one route on the browser context that aborts every
-// request whose resource type is in types and continues the rest. Each aborted
-// request is marked in buffer, so the network log records it as blocked
-// rather than failed. Callers register it only when types is non-empty, so
-// sessions that block nothing pay no routing cost.
-func BlockResources(browserContext playwright.BrowserContext, types []string, buffer *NetworkLogBuffer) error {
-	return routeRequests(browserContext, types, nil, buffer)
-}
-
 // routeRequests registers the session's one route on the browser context. It
 // aborts a request whose host guard refuses, then one whose resource type is
 // in types, and continues the rest. Each aborted request is marked in buffer,
