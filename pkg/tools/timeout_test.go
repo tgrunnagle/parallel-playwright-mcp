@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -434,6 +435,15 @@ func TestTimeoutParamValidation(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("schema declares the range", func(t *testing.T) {
+		for _, st := range Registry(nil, nil, nil, nil, true) {
+			prop, _ := st.Tool.InputSchema.Properties["timeout"].(map[string]any)
+			if fmt.Sprint(prop["minimum"]) != "1" || fmt.Sprint(prop["maximum"]) != fmt.Sprint(MaxTimeoutMs) {
+				t.Errorf("%s timeout schema: minimum %v, maximum %v, want 1 and %d", st.Tool.Name, prop["minimum"], prop["maximum"], MaxTimeoutMs)
+			}
+		}
+	})
 
 	t.Run("absent timeout reaches the handler", func(t *testing.T) {
 		text := extractTextContent(callTool(t, handlers["extract_text"], "extract_text", map[string]any{"sessionId": "sess-x"}).Content)

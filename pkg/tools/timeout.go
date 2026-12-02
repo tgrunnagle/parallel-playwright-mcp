@@ -202,6 +202,8 @@ func timeoutParam(category TimeoutCategory) mcp.ToolOption {
 	ms := DefaultTimeoutConfig().GetCategoryTimeout(category).Milliseconds()
 	return mcp.WithNumber("timeout",
 		mcp.Description(fmt.Sprintf("Maximum time for the call in milliseconds, from 1 to %d (default: %d, or the server's configured %s timeout)", MaxTimeoutMs, ms, category)),
+		mcp.Min(1),
+		mcp.Max(MaxTimeoutMs),
 	)
 }
 

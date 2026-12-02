@@ -100,8 +100,16 @@ func TestSessionCreateTool(t *testing.T) {
 	if _, ok := props["headless"]; !ok {
 		t.Error("Expected 'headless' property in input schema")
 	}
-	if _, ok := props["viewport"]; !ok {
-		t.Error("Expected 'viewport' property in input schema")
+	viewport, ok := props["viewport"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected 'viewport' property in input schema")
+	}
+	dims, _ := viewport["properties"].(map[string]any)
+	for _, name := range []string{"width", "height"} {
+		dim, _ := dims[name].(map[string]any)
+		if dim["type"] != "integer" || dim["minimum"] != minViewportSize || dim["maximum"] != maxViewportSize {
+			t.Errorf("viewport %s schema = %v, want an integer from %d to %d", name, dim, minViewportSize, maxViewportSize)
+		}
 	}
 }
 

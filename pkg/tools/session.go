@@ -53,13 +53,13 @@ func SessionCreateTool() mcp.Tool {
 			mcp.Description(fmt.Sprintf("Viewport size in pixels, width and height each a whole number from %d to %d (default: %dx%d)", minViewportSize, maxViewportSize, defaultViewportWidth, defaultViewportHeight)),
 			mcp.Properties(map[string]any{
 				"width": map[string]any{
-					"type":        "number",
+					"type":        "integer",
 					"description": fmt.Sprintf("Viewport width in pixels, %d to %d", minViewportSize, maxViewportSize),
 					"minimum":     minViewportSize,
 					"maximum":     maxViewportSize,
 				},
 				"height": map[string]any{
-					"type":        "number",
+					"type":        "integer",
 					"description": fmt.Sprintf("Viewport height in pixels, %d to %d", minViewportSize, maxViewportSize),
 					"minimum":     minViewportSize,
 					"maximum":     maxViewportSize,

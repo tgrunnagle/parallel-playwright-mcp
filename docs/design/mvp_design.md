@@ -810,6 +810,10 @@ Authentication (`auth`):
 | `MCP_BROWSER_HEADLESS` | Run browsers headless | `true` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); empty disables profiles | empty |
+| `MCP_TIMEOUT_DEFAULT` | Default `timeout` for tools in the default category, in ms (`session.timeout.default`; 1 to 600000) | `30000` |
+| `MCP_TIMEOUT_NAVIGATION` | Default `timeout` for navigation tools, in ms (`session.timeout.navigation`; 1 to 600000) | `30000` |
+| `MCP_TIMEOUT_ELEMENT` | Default `timeout` for element tools, in ms (`session.timeout.element`; 1 to 600000) | `5000` |
+| `MCP_TIMEOUT_SCRIPT` | Default `timeout` for script tools, in ms (`session.timeout.script`; 1 to 600000) | `30000` |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; must be a positive integer) | `40000` |
 
 ---
