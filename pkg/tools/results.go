@@ -67,12 +67,15 @@ const createSessionOperation = "creating a browser session"
 // engineErrorResult returns the error for a session creation its browser
 // engine refused, and false for any other error: [-32003] when the engine is
 // not responding, which the pool reports at once rather than at the call's
-// deadline, and [-32603] when the engine was lost during the creation, after
-// which the next creation launches a new engine.
+// deadline, so the text advises a later retry rather than a longer timeout;
+// and [-32603] when the engine was lost during the creation, after which the
+// next creation launches a new engine.
 func engineErrorResult(err error) (*mcp.CallToolResult, bool) {
 	var unresponsive *browser.EngineUnresponsiveError
 	if stderrors.As(err, &unresponsive) {
-		return errorResult(errors.WrapTimeoutError(createSessionOperation, 0, unresponsive)), true
+		return mcp.NewToolResultError(fmt.Sprintf("[%d] Failed to create session: %s. A longer timeout will not help: "+
+			"retry later; /health reports the engine as unresponsive until it answers again.",
+			errors.CodeTimeout, unresponsive)), true
 	}
 	if stderrors.Is(err, browser.ErrEngineLost) {
 		return mcp.NewToolResultError(fmt.Sprintf("[%d] Failed to create session: %s. Retry: the next session starts a new browser engine.",

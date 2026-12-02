@@ -27,6 +27,12 @@ type mockBrowserContext struct {
 	route    func(playwright.Route)
 	// pageHandlers holds the handlers registered with OnPage.
 	pageHandlers []func(playwright.Page)
+	// browser is returned by Browser; nil by default.
+	browser playwright.Browser
+}
+
+func (m *mockBrowserContext) Browser() playwright.Browser {
+	return m.browser
 }
 
 func (m *mockBrowserContext) OnPage(fn func(playwright.Page)) {
@@ -2205,3 +2211,79 @@ func TestCreateSessionEngineLost(t *testing.T) {
 		t.Errorf("total = %d, sessions = %d after a lost creation, want 0, 0", mgr.total, len(mgr.sessions))
 	}
 }
+
+// disconnectedBrowser is a playwright.Browser that is no longer connected.
+type disconnectedBrowser struct {
+	playwright.Browser
+}
+
+func (disconnectedBrowser) IsConnected() bool { return false }
+
+// TestOpenInitialPageEngineLost checks that a first page failing because the
+// engine was lost reports ErrEngineLost and keeps no slot, whether the pool
+// has handled the disconnect (the context went with the engine and is not
+// closed) or not yet (the browser is disconnected and the context is closed
+// through the pool).
+func TestOpenInitialPageEngineLost(t *testing.T) {
+	tests := []struct {
+		name       string
+		pool       *mockBrowserPool
+		browser    playwright.Browser
+		wantClosed bool
+	}{
+		{
+			name:       "pool handled the disconnect",
+			pool:       &mockBrowserPool{checkContextFunc: func(playwright.BrowserContext) error { return browser.ErrEngineLost }},
+			wantClosed: false,
+		},
+		{
+			name:       "disconnect not handled yet",
+			pool:       &mockBrowserPool{},
+			browser:    disconnectedBrowser{},
+			wantClosed: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bc := &mockBrowserContext{newPageErr: errors.New("target closed"), browser: tt.browser}
+			tt.pool.newContextFunc = func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				return bc, nil
+			}
+			mgr := NewManagerWithOptions(tt.pool, ManagerOptions{MaxTotal: 1}).(*manager)
+
+			s, err := mgr.CreateSession(context.Background(), SessionOptions{})
+			if !errors.Is(err, browser.ErrEngineLost) || s != nil {
+				t.Fatalf("CreateSession = %v, %v; want nil, %v", s, err, browser.ErrEngineLost)
+			}
+			if bc.closed != tt.wantClosed {
+				t.Errorf("context closed = %v, want %v", bc.closed, tt.wantClosed)
+			}
+			if mgr.total != 0 || len(mgr.sessions) != 0 {
+				t.Errorf("total = %d, sessions = %d after a lost creation, want 0, 0", mgr.total, len(mgr.sessions))
+			}
+		})
+	}
+}
+
+// TestOpenInitialPageConnectedFailure checks that a first page failing on a
+// connected engine is not reported as a lost engine.
+func TestOpenInitialPageConnectedFailure(t *testing.T) {
+	bc := &mockBrowserContext{newPageErr: errors.New("no page"), browser: &connectedBrowser{}}
+	pool := &mockBrowserPool{newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+		return bc, nil
+	}}
+	mgr := NewManagerWithOptions(pool, ManagerOptions{}).(*manager)
+	if _, err := mgr.CreateSession(context.Background(), SessionOptions{}); err == nil || errors.Is(err, browser.ErrEngineLost) {
+		t.Errorf("CreateSession error = %v, want a page error that is not %v", err, browser.ErrEngineLost)
+	}
+	if !bc.closed {
+		t.Error("context was left open after the first page failed")
+	}
+}
+
+// connectedBrowser is a playwright.Browser that is connected.
+type connectedBrowser struct {
+	playwright.Browser
+}
+
+func (*connectedBrowser) IsConnected() bool { return true }

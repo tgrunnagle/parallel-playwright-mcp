@@ -460,11 +460,18 @@ func (m *manager) openInitialPage(ctx context.Context, browserType browser.Brows
 	case r := <-done:
 		if r.err != nil {
 			// A lost engine fails the page too; say so, as the pool does
-			// for a context. Its context went with the engine.
+			// for a context. When the pool has handled the disconnect, the
+			// context went with the engine and is not closed.
 			if errors.Is(m.pool.CheckContext(browserContext), browser.ErrEngineLost) {
 				return nil, fmt.Errorf("%w: %w", r.err, browser.ErrEngineLost)
 			}
 			_ = m.pool.CloseContext(detached, browserContext)
+			// The pool handles a disconnect in the background, so the
+			// engine may be gone before it has; the close above untracked
+			// the context either way.
+			if b := browserContext.Browser(); b != nil && !b.IsConnected() {
+				return nil, fmt.Errorf("%w: %w", r.err, browser.ErrEngineLost)
+			}
 		}
 		return r.page, r.err
 	case <-ctx.Done():

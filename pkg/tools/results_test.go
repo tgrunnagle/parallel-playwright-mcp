@@ -72,6 +72,9 @@ func TestEngineErrorResult(t *testing.T) {
 			if !result.IsError || !strings.HasPrefix(text, tt.prefix) || !strings.Contains(text, tt.cause) {
 				t.Errorf("result %q (IsError %v), want a %s error with cause %q", text, result.IsError, tt.prefix, tt.cause)
 			}
+			if strings.Contains(strings.ToLower(text), "increase the timeout") {
+				t.Errorf("result %q advises a longer timeout, which cannot help", text)
+			}
 		})
 	}
 }
