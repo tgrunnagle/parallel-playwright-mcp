@@ -32,9 +32,13 @@ func routeRequests(browserContext playwright.BrowserContext, types []string, gua
 	return browserContext.Route("**/*", func(route playwright.Route) {
 		request := route.Request()
 		if guard != nil {
-			if refused, host := guard.refuses(request.URL()); refused {
-				slog.Debug("refused a page request to a private network address", "host", host, "sessionID", LogID(guard.sessionID))
-				guard.noteRefused(request)
+			if refusal, host := guard.refuses(request.URL()); refusal != NotRefused {
+				msg := "refused a page request to a private network address"
+				if refusal == RefusedUnchecked {
+					msg = "refused a page request whose host could not be checked against the URL policy"
+				}
+				slog.Debug(msg, "host", host, "sessionID", LogID(guard.sessionID))
+				guard.noteRefused(request, refusal)
 				abortBlocked(route, request, buffer)
 				return
 			}

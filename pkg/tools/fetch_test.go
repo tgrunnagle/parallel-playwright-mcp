@@ -767,7 +767,7 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		"http://[::ffff:127.0.0.1]/",
 		"http://[64:ff9b::7f00:1]/",
 		"http://127.0.0.1:8080/",
-		"http://localhost:8080/",
+		"http://192.0.0.192/",
 	} {
 		t.Run(target, func(t *testing.T) {
 			policy := NewURLPolicy(false)
@@ -870,14 +870,15 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 			t.Errorf("proxy received %d requests, want still 1", n)
 		}
 
-		// A name that does not exist locally goes to the proxy, which may
-		// resolve it: proxy-only networks often cannot resolve names.
+		// A name the server's resolver does not find is not sent to the
+		// proxy either: the proxy's resolver may find it at a private address.
 		result = callFetchWithPolicy(t, mgr, policy, map[string]any{"url": "http://unknown.test/", "sessionId": "sess-fetch"})
-		if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, "proxied unknown.test") {
-			t.Fatalf("fetch of an unresolvable name through the proxy = %q, want the proxy's answer", text)
+		text = extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, unresolvedProxyHostReason) {
+			t.Fatalf("fetch of an unresolvable name through the proxy = %q, want [-32602] with the unresolved host reason", text)
 		}
-		if n := proxyHits.Load(); n != 2 {
-			t.Errorf("proxy received %d requests, want 2", n)
+		if n := proxyHits.Load(); n != 1 {
+			t.Errorf("proxy received %d requests, want still 1", n)
 		}
 	})
 }

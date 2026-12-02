@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -11,16 +12,24 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
-// fakeHostPolicy refuses the hosts in refused and fails the ones in failing,
-// counting its calls.
+// fakeHostPolicy refuses the hosts in refused, fails the ones in failing,
+// and for the ones in hanging waits until the context ends. It counts its
+// calls and records the last port it was asked about.
 type fakeHostPolicy struct {
-	refused map[string]bool
-	failing map[string]bool
-	calls   int
+	refused  map[string]bool
+	failing  map[string]bool
+	hanging  map[string]bool
+	calls    int
+	lastPort int
 }
 
-func (p *fakeHostPolicy) RefusesHost(_ context.Context, host string, _ int) (bool, error) {
+func (p *fakeHostPolicy) RefusesHost(ctx context.Context, host string, port int) (bool, error) {
 	p.calls++
+	p.lastPort = port
+	if p.hanging[host] {
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
 	if p.failing[host] {
 		return false, errors.New("lookup failed")
 	}
@@ -53,6 +62,7 @@ func TestRouteRequestsHostPolicy(t *testing.T) {
 		policy := &fakeHostPolicy{
 			refused: map[string]bool{"127.0.0.1": true, "internal.test": true},
 			failing: map[string]bool{"broken.test": true},
+			hanging: map[string]bool{"slow.test": true},
 		}
 		guard := newHostGuard(policy, "sess-guard")
 		bc := &mockBrowserContext{}
@@ -82,8 +92,8 @@ func TestRouteRequestsHostPolicy(t *testing.T) {
 		if !buffer.takeBlocked(req) {
 			t.Error("refused request has no blocked mark")
 		}
-		if guard.takeRefusedNavigation(page) {
-			t.Error("a subresource was remembered as a refused navigation")
+		if got := guard.takeRefusedNavigation(page); got != NotRefused {
+			t.Errorf("a subresource was remembered as a refused navigation (%v)", got)
 		}
 	})
 
@@ -108,11 +118,11 @@ func TestRouteRequestsHostPolicy(t *testing.T) {
 	t.Run("refused main-frame navigation is remembered once", func(t *testing.T) {
 		bc, _, page, guard, _ := setup(t, nil)
 		bc.route(&mockRoute{request: request(page, "http://internal.test/", "document", true, nil)})
-		if !guard.takeRefusedNavigation(page) {
-			t.Fatal("refused navigation was not remembered")
+		if got := guard.takeRefusedNavigation(page); got != RefusedPrivate {
+			t.Fatalf("takeRefusedNavigation = %v, want RefusedPrivate", got)
 		}
-		if guard.takeRefusedNavigation(page) {
-			t.Error("refused navigation was remembered after it was taken")
+		if got := guard.takeRefusedNavigation(page); got != NotRefused {
+			t.Errorf("refused navigation was remembered after it was taken (%v)", got)
 		}
 	})
 
@@ -120,13 +130,13 @@ func TestRouteRequestsHostPolicy(t *testing.T) {
 		bc, _, page, guard, _ := setup(t, nil)
 		parent := &guardFrame{mockFrame: &mockFrame{page: page}}
 		bc.route(&mockRoute{request: request(page, "http://internal.test/", "document", true, parent)})
-		if guard.takeRefusedNavigation(page) {
-			t.Error("an iframe's refused navigation was remembered for the page")
+		if got := guard.takeRefusedNavigation(page); got != NotRefused {
+			t.Errorf("an iframe's refused navigation was remembered for the page (%v)", got)
 		}
 	})
 
-	t.Run("lookup failure refuses and is not cached", func(t *testing.T) {
-		bc, _, page, _, policy := setup(t, nil)
+	t.Run("lookup failure refuses as unchecked and is not cached", func(t *testing.T) {
+		bc, _, page, guard, policy := setup(t, nil)
 		for i := 0; i < 2; i++ {
 			route := &mockRoute{request: request(page, "http://broken.test/", "document", true, nil)}
 			bc.route(route)
@@ -136,6 +146,76 @@ func TestRouteRequestsHostPolicy(t *testing.T) {
 		}
 		if policy.calls != 2 {
 			t.Errorf("policy calls = %d, want 2: a failure must not be cached", policy.calls)
+		}
+		if got := guard.takeRefusedNavigation(page); got != RefusedUnchecked {
+			t.Errorf("takeRefusedNavigation = %v, want RefusedUnchecked", got)
+		}
+	})
+
+	t.Run("slow lookup refuses as unchecked when the check times out", func(t *testing.T) {
+		bc, _, page, guard, _ := setup(t, nil)
+		guard.timeout = 10 * time.Millisecond
+		route := &mockRoute{request: request(page, "http://slow.test/", "document", true, nil)}
+		bc.route(route)
+		if route.aborted != "blockedbyclient" {
+			t.Errorf("aborted=%q, want blockedbyclient", route.aborted)
+		}
+		if got := guard.takeRefusedNavigation(page); got != RefusedUnchecked {
+			t.Errorf("takeRefusedNavigation = %v, want RefusedUnchecked", got)
+		}
+	})
+
+	t.Run("path Go cannot parse is judged by its host", func(t *testing.T) {
+		bc, _, page, _, policy := setup(t, nil)
+		public := &mockRoute{request: request(page, "https://example.com/a/50%off.png", "image", false, nil)}
+		bc.route(public)
+		if !public.continued || public.aborted != "" {
+			t.Errorf("public host: continued=%v aborted=%q, want continued", public.continued, public.aborted)
+		}
+		private := &mockRoute{request: request(page, "http://internal.test/a%zz#50%", "image", false, nil)}
+		bc.route(private)
+		if private.aborted != "blockedbyclient" {
+			t.Errorf("private host: aborted=%q, want blockedbyclient", private.aborted)
+		}
+		if policy.calls != 2 {
+			t.Errorf("policy calls = %d, want 2", policy.calls)
+		}
+	})
+
+	t.Run("URL whose host cannot be read refuses as unchecked", func(t *testing.T) {
+		bc, _, page, guard, policy := setup(t, nil)
+		route := &mockRoute{request: request(page, "http://[::1/", "document", true, nil)}
+		bc.route(route)
+		if route.aborted != "blockedbyclient" || policy.calls != 0 {
+			t.Errorf("aborted=%q calls=%d, want blockedbyclient without judging", route.aborted, policy.calls)
+		}
+		if got := guard.takeRefusedNavigation(page); got != RefusedUnchecked {
+			t.Errorf("takeRefusedNavigation = %v, want RefusedUnchecked", got)
+		}
+	})
+
+	t.Run("port too large for an int is judged as -1", func(t *testing.T) {
+		bc, _, page, _, policy := setup(t, nil)
+		bc.route(&mockRoute{request: request(page, "http://example.com:999999999999999999999/", "script", false, nil)})
+		if policy.calls != 1 || policy.lastPort != -1 {
+			t.Errorf("calls=%d lastPort=%d, want one call with port -1", policy.calls, policy.lastPort)
+		}
+	})
+
+	t.Run("expired decisions are pruned past the cache size", func(t *testing.T) {
+		bc, _, page, guard, _ := setup(t, nil)
+		now := time.Now()
+		guard.now = func() time.Time { return now }
+		for i := 0; i < hostDecisionPruneSize; i++ {
+			bc.route(&mockRoute{request: request(page, fmt.Sprintf("https://h%d.example/", i), "script", false, nil)})
+		}
+		if n := len(guard.decisions); n != hostDecisionPruneSize {
+			t.Fatalf("cache holds %d decisions, want %d", n, hostDecisionPruneSize)
+		}
+		now = now.Add(hostDecisionTTL)
+		bc.route(&mockRoute{request: request(page, "https://fresh.example/", "script", false, nil)})
+		if n := len(guard.decisions); n != 1 {
+			t.Errorf("cache holds %d decisions after pruning, want 1", n)
 		}
 	})
 
@@ -197,13 +277,13 @@ func TestCreateSessionHostPolicy(t *testing.T) {
 		navigation:  true,
 	}
 	bc.route(&mockRoute{request: req})
-	if !sess.TakeRefusedNavigation(page) {
-		t.Error("session did not report the refused navigation")
+	if got := sess.TakeRefusedNavigation(page); got != RefusedPrivate {
+		t.Errorf("TakeRefusedNavigation = %v, want RefusedPrivate", got)
 	}
 
 	t.Run("session without a policy reports none", func(t *testing.T) {
-		if (&BrowserSession{}).TakeRefusedNavigation(page) {
-			t.Error("TakeRefusedNavigation = true without a host policy")
+		if got := (&BrowserSession{}).TakeRefusedNavigation(page); got != NotRefused {
+			t.Errorf("TakeRefusedNavigation = %v without a host policy, want NotRefused", got)
 		}
 	})
 }

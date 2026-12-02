@@ -263,21 +263,22 @@ func TestURLPolicyIntegration(t *testing.T) {
 	t.Run("navigation aborted by the route", func(t *testing.T) {
 		// A host whose lookup fails passes the check before page.Goto, which
 		// leaves it to the route; the route refuses it, and the tool reports
-		// the refusal rather than a bare network error.
+		// that the host could not be checked rather than a bare network
+		// error or a private address.
 		policy := NewURLPolicy(false)
 		policy.lookup = func(context.Context, string) ([]netip.Addr, error) {
 			return nil, &net.DNSError{Err: "server misbehaving", Name: "flaky.test"}
 		}
 		h := newPolicyHandlers(t, pool, policy)
 		id := h.newSession(t, browser.BrowserChromium)
-		wantError(t, h.navigate(map[string]any{"sessionId": id, "url": "http://flaky.test/"}), "[-32004]", refusedNavigationReason)
+		wantError(t, h.navigate(map[string]any{"sessionId": id, "url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
 		// The refusal is consumed, so a later ordinary failure is not
 		// reported as one.
 		sess, ok := h.mgr.GetSession(context.Background(), id)
 		if !ok {
 			t.Fatal("session not found")
 		}
-		if sess.TakeRefusedNavigation(sess.ActivePage()) {
+		if sess.TakeRefusedNavigation(sess.ActivePage()) != session.NotRefused {
 			t.Error("the refusal was still recorded after navigate reported it")
 		}
 	})

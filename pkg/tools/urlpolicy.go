@@ -64,6 +64,16 @@ func (p *URLPolicy) HostPolicy() session.HostPolicy {
 // page itself sends it to a private network address.
 const refusedNavigationReason = "the page tried to load a private network address, which this server refuses"
 
+// uncheckedNavigationReason is the [-32004] reason when a session's route
+// aborted the navigation a browser tool started because the host could not
+// be judged, as when its lookup failed or timed out.
+const uncheckedNavigationReason = "the page tried to load a host that could not be resolved to check it against the URL policy"
+
+// unresolvedProxyHostReason is the refusal of a fetch through a proxy whose
+// host the server's resolver does not find: the proxy may resolve it to a
+// private address, and the server cannot check that.
+const unresolvedProxyHostReason = "host cannot be resolved to check it against the URL policy before it is sent to the proxy; the server's tools.allowPrivateNetwork setting is off"
+
 // privateNetworkReason is the refusal of a URL whose host is a private
 // network address. It names the setting that allows them.
 const privateNetworkReason = "host resolves to a private network address; the server's tools.allowPrivateNetwork setting is off"
@@ -101,6 +111,23 @@ func (p *URLPolicy) isPrivate(addr netip.Addr, port int) bool {
 // fail anyway; any other lookup failure is returned, and the caller refuses
 // the request. It is the session.HostPolicy the session manager uses.
 func (p *URLPolicy) RefusesHost(ctx context.Context, host string, port int) (bool, error) {
+	refused, err := p.judgeHost(ctx, host, port)
+	if isNotFound(err) {
+		return false, nil
+	}
+	return refused, err
+}
+
+// isNotFound reports whether err is a lookup's answer that the name does not
+// exist.
+func isNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return stderrors.As(err, &dnsErr) && dnsErr.IsNotFound
+}
+
+// judgeHost is RefusesHost, except that a name that does not exist is
+// returned as the lookup's error, for which isNotFound is true.
+func (p *URLPolicy) judgeHost(ctx context.Context, host string, port int) (bool, error) {
 	if !p.refusesPrivateNetwork() {
 		return false, nil
 	}
@@ -115,10 +142,6 @@ func (p *URLPolicy) RefusesHost(ctx context.Context, host string, port int) (boo
 	defer cancel()
 	addrs, err := p.lookupHost(ctx, host)
 	if err != nil {
-		var dnsErr *net.DNSError
-		if stderrors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			return false, nil
-		}
 		return false, err
 	}
 	for _, addr := range addrs {
@@ -137,21 +160,6 @@ func (p *URLPolicy) lookupHost(ctx context.Context, host string) ([]netip.Addr, 
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-// urlPort returns u's port, or the default port of its scheme.
-func urlPort(u *url.URL) int {
-	if p := u.Port(); p != "" {
-		port, err := strconv.Atoi(p)
-		if err != nil {
-			return -1
-		}
-		return port
-	}
-	if u.Scheme == "https" {
-		return 443
-	}
-	return 80
-}
-
 // privatePrefixes are the private network address ranges.
 var privatePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),      // "this network", the unspecified address included
@@ -160,22 +168,29 @@ var privatePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("127.0.0.0/8"),    // loopback
 	netip.MustParsePrefix("169.254.0.0/16"), // link-local
 	netip.MustParsePrefix("172.16.0.0/12"),  // RFC 1918
+	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments, 192.0.0.192 (a cloud metadata address) included
 	netip.MustParsePrefix("192.168.0.0/16"), // RFC 1918
+	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking, routed inside some private networks
 	netip.MustParsePrefix("::/128"),         // unspecified
 	netip.MustParsePrefix("::1/128"),        // loopback
 	netip.MustParsePrefix("fc00::/7"),       // unique local
 	netip.MustParsePrefix("fe80::/10"),      // link-local
+	netip.MustParsePrefix("fec0::/10"),      // site-local, deprecated
 }
 
 // nat64Prefix is the well-known NAT64 prefix, 64:ff9b::/96.
 var nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
 
+// localNAT64Prefix is the local-use NAT64 prefix, 64:ff9b:1::/48 (RFC 8215).
+var localNAT64Prefix = netip.MustParsePrefix("64:ff9b:1::/48")
+
 // sixToFourPrefix is the 6to4 prefix, 2002::/16.
 var sixToFourPrefix = netip.MustParsePrefix("2002::/16")
 
 // IsPrivateNetworkAddr reports whether addr is a private network address:
-// loopback, 0.0.0.0/8, RFC 1918, link-local, carrier-grade NAT, unique local,
-// or unspecified. An IPv4-mapped, IPv4-compatible, NAT64 (64:ff9b::/96), or
+// loopback, 0.0.0.0/8, RFC 1918, link-local, carrier-grade NAT, 192.0.0.0/24,
+// benchmarking (198.18.0.0/15), unique local, site-local, or unspecified. An
+// IPv4-mapped, IPv4-compatible, NAT64 (64:ff9b::/96 and 64:ff9b:1::/48), or
 // 6to4 (2002::/16) IPv6 address is judged by the IPv4 address it embeds.
 func IsPrivateNetworkAddr(addr netip.Addr) bool {
 	addr = addr.WithZone("")
@@ -192,7 +207,8 @@ func IsPrivateNetworkAddr(addr netip.Addr) bool {
 
 // embeddedIPv4 returns the IPv4 address an IPv6 address carries: mapped
 // (::ffff:a.b.c.d), compatible (::a.b.c.d, which takes in :: and ::1),
-// NAT64, or 6to4.
+// NAT64, or 6to4. A local-use NAT64 address is read from its last 32 bits,
+// where the common /96 prefixes inside 64:ff9b:1::/48 put it.
 func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	if !addr.Is6() {
 		return netip.Addr{}, false
@@ -204,7 +220,7 @@ func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	switch {
 	case [12]byte(b[:12]) == [12]byte{}:
 		return netip.AddrFrom4([4]byte(b[12:16])), true
-	case nat64Prefix.Contains(addr):
+	case nat64Prefix.Contains(addr), localNAT64Prefix.Contains(addr):
 		return netip.AddrFrom4([4]byte(b[12:16])), true
 	case sixToFourPrefix.Contains(addr):
 		return netip.AddrFrom4([4]byte(b[2:6])), true
@@ -280,8 +296,9 @@ func parseIPv4Number(s string) (uint64, bool) {
 // a direct request's dialer refuses to connect to one, so every redirect hop
 // and every address a name resolves to is checked as the connection is made;
 // a request sent through a proxy, where the dialer sees only the proxy, has
-// its host looked up and refused by the same rule first. The proxy's own
-// address is not judged.
+// its host looked up and refused by the same rule first, and is refused too
+// when the lookup finds no such name, since the proxy's resolver may find it.
+// The proxy's own address is not judged.
 func (p *URLPolicy) fetchTransport() http.RoundTripper {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	if !p.refusesPrivateNetwork() {
@@ -333,7 +350,10 @@ func (t *policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if proxyURL == nil {
 		return t.direct.RoundTrip(req)
 	}
-	refused, err := t.policy.RefusesHost(req.Context(), req.URL.Hostname(), urlPort(req.URL))
+	refused, err := t.policy.judgeHost(req.Context(), req.URL.Hostname(), session.URLPort(req.URL))
+	if isNotFound(err) {
+		return nil, errors.NewInvalidParamsError("url", unresolvedProxyHostReason)
+	}
 	if err != nil {
 		return nil, errors.NewNavigationError(req.URL.Redacted(), fmt.Sprintf("cannot resolve the host to check it against the URL policy: %v", err))
 	}
@@ -368,7 +388,9 @@ const noSchemeReason = "URL has no scheme; start it with https://"
 // checkURL parses rawURL and checks it against the rules for use. Its errors
 // are [-32602]. It makes no request to the URL, so a tool calls it before it
 // touches a page or creates a session; for a browser URL, while p refuses
-// private network addresses, it may look the host up.
+// private network addresses, it may look the host up. A browser URL is parsed
+// with session.ParseURLHost, so only its scheme and host are meaningful in
+// the URL returned.
 func (p *URLPolicy) checkURL(ctx context.Context, rawURL string, use urlUse) (*url.URL, error) {
 	if use == useBrowser {
 		rawURL = browserURLText(rawURL)
@@ -376,7 +398,13 @@ func (p *URLPolicy) checkURL(ctx context.Context, rawURL string, use urlUse) (*u
 	if use == useBrowser && rawURL == aboutBlank {
 		return &url.URL{Scheme: "about", Opaque: "blank"}, nil
 	}
-	u, err := url.Parse(rawURL)
+	parse := url.Parse
+	if use == useBrowser {
+		// The browser escapes a stray "%" or other character Go rejects in
+		// a path, query, or fragment; only the scheme and host are judged.
+		parse = session.ParseURLHost
+	}
+	u, err := parse(rawURL)
 	if err != nil {
 		return nil, errors.NewInvalidParamsError("url", fmt.Sprintf("invalid URL: %v", err))
 	}
@@ -397,7 +425,7 @@ func (p *URLPolicy) checkURL(ctx context.Context, rawURL string, use urlUse) (*u
 		// A host that cannot be judged is left to the route, which refuses
 		// the request.
 		if (u.Scheme == "http" || u.Scheme == "https") && p.refusesPrivateNetwork() {
-			if refused, err := p.RefusesHost(ctx, u.Hostname(), urlPort(u)); err == nil && refused {
+			if refused, err := p.RefusesHost(ctx, u.Hostname(), session.URLPort(u)); err == nil && refused {
 				return nil, privateNetworkError()
 			}
 		}
@@ -491,9 +519,15 @@ func checkFetchURL(u *url.URL) error {
 // the policy did not. Call sess.TakeRefusedNavigation(page) before the
 // navigation, so an earlier refusal is not read as this one's.
 func navigationRefusedResult(sess *session.BrowserSession, page playwright.Page, target string) (*mcp.CallToolResult, bool) {
-	if !sess.TakeRefusedNavigation(page) {
+	var reason string
+	switch sess.TakeRefusedNavigation(page) {
+	case session.RefusedPrivate:
+		reason = refusedNavigationReason
+	case session.RefusedUnchecked:
+		reason = uncheckedNavigationReason
+	default:
 		return nil, false
 	}
-	slog.Warn("navigation refused by the URL policy", "target", target, "sessionID", session.LogID(sess.ID))
-	return errorResult(errors.NewNavigationError(target, refusedNavigationReason)), true
+	slog.Warn("navigation refused by the URL policy", "target", target, "reason", reason, "sessionID", session.LogID(sess.ID))
+	return errorResult(errors.NewNavigationError(target, reason)), true
 }

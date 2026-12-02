@@ -13,25 +13,60 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
+// browserURLTools are the browser tools that take a URL, each with the other
+// arguments it needs.
+var browserURLTools = []struct {
+	name    string
+	handler func(session.BrowserSessionManager, *URLPolicy) server.ToolHandlerFunc
+	args    map[string]any
+}{
+	{"navigate", func(m session.BrowserSessionManager, p *URLPolicy) server.ToolHandlerFunc {
+		return NavigateHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), p)
+	}, map[string]any{"sessionId": "sess-x"}},
+	{"get_links", func(m session.BrowserSessionManager, p *URLPolicy) server.ToolHandlerFunc {
+		return GetLinksHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), p)
+	}, map[string]any{"sessionId": "sess-x"}},
+	{"navigate_and_extract_text", func(m session.BrowserSessionManager, p *URLPolicy) server.ToolHandlerFunc {
+		return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), p)
+	}, map[string]any{}},
+}
+
+// wantRefusedBeforeSession calls the tool at index i of browserURLTools with
+// rawURL on a manager that fails the test if a session is created or looked
+// up, and checks the result is [-32602] containing want.
+func wantRefusedBeforeSession(t *testing.T, i int, policy *URLPolicy, rawURL, want string) {
+	t.Helper()
+	tool := browserURLTools[i]
+	mgr := &mockSessionManager{
+		createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			t.Error("a session was created for a refused URL")
+			return nil, context.Canceled
+		},
+		getSessionFunc: func(string) (*session.BrowserSession, bool) {
+			t.Error("a session was looked up for a refused URL")
+			return nil, false
+		},
+	}
+	args := map[string]any{"url": rawURL}
+	for k, v := range tool.args {
+		args[k] = v
+	}
+	result, err := tool.handler(mgr, policy)(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: tool.name, Arguments: args},
+	})
+	if err != nil {
+		t.Fatalf("handler returned error: %v", err)
+	}
+	text := extractTextContent(result.Content)
+	if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, want) {
+		t.Errorf("want [-32602] containing %q, got %q", want, text)
+	}
+}
+
 // TestURLPolicyCheck calls each browser tool that takes a URL with URLs the
 // policy refuses, on a manager that fails the test if a session is created or
 // looked up: the check runs before any browser call.
 func TestURLPolicyCheck(t *testing.T) {
-	tools := []struct {
-		name    string
-		handler func(session.BrowserSessionManager) server.ToolHandlerFunc
-		args    map[string]any
-	}{
-		{"navigate", func(m session.BrowserSessionManager) server.ToolHandlerFunc {
-			return NavigateHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
-		}, map[string]any{"sessionId": "sess-x"}},
-		{"get_links", func(m session.BrowserSessionManager) server.ToolHandlerFunc {
-			return GetLinksHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
-		}, map[string]any{"sessionId": "sess-x"}},
-		{"navigate_and_extract_text", func(m session.BrowserSessionManager) server.ToolHandlerFunc {
-			return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
-		}, map[string]any{}},
-	}
 	urls := []struct {
 		url  string
 		want string
@@ -48,34 +83,48 @@ func TestURLPolicyCheck(t *testing.T) {
 		{"java\tscript:alert(1)", `scheme "javascript"`},
 		{" \njavascript:alert(1)", `scheme "javascript"`},
 	}
-	for _, tool := range tools {
+	for i, tool := range browserURLTools {
 		for _, u := range urls {
 			t.Run(tool.name+" "+u.url, func(t *testing.T) {
-				mgr := &mockSessionManager{
-					createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
-						t.Error("a session was created for a refused URL")
-						return nil, context.Canceled
-					},
-					getSessionFunc: func(string) (*session.BrowserSession, bool) {
-						t.Error("a session was looked up for a refused URL")
-						return nil, false
-					},
-				}
-				args := map[string]any{"url": u.url}
-				for k, v := range tool.args {
-					args[k] = v
-				}
-				result, err := tool.handler(mgr)(context.Background(), mcp.CallToolRequest{
-					Params: mcp.CallToolParams{Name: tool.name, Arguments: args},
-				})
-				if err != nil {
-					t.Fatalf("handler returned error: %v", err)
-				}
-				text := extractTextContent(result.Content)
-				if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, u.want) {
-					t.Errorf("want [-32602] containing %q, got %q", u.want, text)
-				}
+				wantRefusedBeforeSession(t, i, nil, u.url, u.want)
 			})
+		}
+	}
+}
+
+// TestURLPolicyPrivateHost calls each browser tool that takes a URL with
+// hosts that are private network addresses, while the policy refuses them:
+// each is refused before a session is created or looked up. A host whose
+// lookup fails, or that does not exist, passes the check and is left to the
+// session's route.
+func TestURLPolicyPrivateHost(t *testing.T) {
+	policy := NewURLPolicy(false)
+	policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		switch host {
+		case "internal.test":
+			return []netip.Addr{netip.MustParseAddr("10.0.0.5")}, nil
+		case "missing.test":
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		return nil, stderrors.New("server misbehaving")
+	}
+	for i, tool := range browserURLTools {
+		for _, rawURL := range []string{
+			"http://127.0.0.1/",
+			"http://2130706433/",
+			"http://foo.localhost/",
+			"http://internal.test:8080/x",
+			"http://192.0.0.192/latest/meta-data/",
+			"http://[::1]/sale-50%",
+		} {
+			t.Run(tool.name+" "+rawURL, func(t *testing.T) {
+				wantRefusedBeforeSession(t, i, policy, rawURL, privateNetworkReason)
+			})
+		}
+	}
+	for _, rawURL := range []string{"http://broken.test/", "http://missing.test/"} {
+		if _, err := policy.checkURL(context.Background(), rawURL, useBrowser); err != nil {
+			t.Errorf("checkURL(%q) = %v, want it left to the route", rawURL, err)
 		}
 	}
 }
@@ -94,6 +143,12 @@ func TestCheckURLAccepts(t *testing.T) {
 		{" about:blank\n", useBrowser, true},
 		{"https://example.com/", useBrowser, true},
 		{"http://example.com:8080/x?y=1", useBrowser, true},
+		{"https://example.com/sale-50%", useBrowser, true},
+		{"https://example.com/#50%", useBrowser, true},
+		{"https://example.com/a?q=50%&b=%zz", useBrowser, true},
+		{"data:text/html,<a href='#x'>50%</a>#50%", useBrowser, true},
+		{"javascript:alert('50%')#50%", useBrowser, false},
+		{"https://example.com/sale-50%", useFetch, false},
 		{"about:blank", useFetch, false},
 		{"data:text/plain,hi", useFetch, false},
 		{"https://example.com/", useFetch, true},
@@ -121,6 +176,12 @@ func TestIsPrivateNetworkAddr(t *testing.T) {
 		{"172.31.255.255", true},
 		{"172.32.0.1", false},
 		{"192.168.1.1", true},
+		{"192.0.0.192", true},
+		{"192.0.0.1", true},
+		{"192.0.1.1", false},
+		{"198.18.0.1", true},
+		{"198.19.255.255", true},
+		{"198.20.0.1", false},
 		{"169.254.169.254", true},
 		{"100.64.0.1", true},
 		{"100.127.255.255", true},
@@ -133,6 +194,7 @@ func TestIsPrivateNetworkAddr(t *testing.T) {
 		{"fe80::1%eth0", true},
 		{"fc00::1", true},
 		{"fd12:3456::1", true},
+		{"fec0::1", true},
 		{"2606:4700::1111", false},
 		{"::ffff:127.0.0.1", true},
 		{"::ffff:8.8.8.8", false},
@@ -140,6 +202,8 @@ func TestIsPrivateNetworkAddr(t *testing.T) {
 		{"::8.8.8.8", false},
 		{"64:ff9b::7f00:1", true},
 		{"64:ff9b::808:808", false},
+		{"64:ff9b:1::a9fe:a9fe", true},
+		{"64:ff9b:1::808:808", false},
 		{"2002:7f00:1::", true},
 		{"2002:a00:1::1", true},
 		{"2002:808:808::", false},

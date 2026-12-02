@@ -359,14 +359,14 @@ func (s *BrowserSession) readTitle(read *titleRead) {
 	close(read.done)
 }
 
-// TakeRefusedNavigation reports whether the session's host policy aborted a
-// main-frame navigation of page since the last call, and forgets it. A tool
-// calls it before a navigation, to clear an old refusal, and after the
-// navigation fails, to tell a refusal from any other failure. It is always
-// false for a session without a host policy.
-func (s *BrowserSession) TakeRefusedNavigation(page playwright.Page) bool {
+// TakeRefusedNavigation reports why the session's host policy aborted a
+// main-frame navigation of page since the last call, NotRefused when it did
+// not, and forgets it. A tool calls it before a navigation, to clear an old
+// refusal, and after the navigation fails, to tell a refusal from any other
+// failure. It is always NotRefused for a session without a host policy.
+func (s *BrowserSession) TakeRefusedNavigation(page playwright.Page) Refusal {
 	if s.guard == nil {
-		return false
+		return NotRefused
 	}
 	return s.guard.takeRefusedNavigation(page)
 }

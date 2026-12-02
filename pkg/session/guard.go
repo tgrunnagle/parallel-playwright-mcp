@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +31,19 @@ const hostDecisionTTL = 60 * time.Second
 // whose host takes longer is refused.
 const hostCheckTimeout = 2 * time.Second
 
+// Refusal is whether, and why, a session's host guard refused a request.
+type Refusal int
+
+const (
+	// NotRefused means the request was not refused.
+	NotRefused Refusal = iota
+	// RefusedPrivate means the request's host is a private network address.
+	RefusedPrivate
+	// RefusedUnchecked means the request's host could not be judged, as when
+	// its lookup failed or timed out, or its URL could not be read.
+	RefusedUnchecked
+)
+
 // hostDecisionPruneSize is the cache size past which expired decisions are
 // dropped when a new one is stored.
 const hostDecisionPruneSize = 256
@@ -42,15 +56,16 @@ type hostGuard struct {
 	policy    HostPolicy
 	sessionID string
 	now       func() time.Time
+	timeout   time.Duration
 
 	mu        sync.Mutex
 	decisions map[string]hostDecision
-	refused   map[playwright.Page]struct{}
+	refused   map[playwright.Page]Refusal
 }
 
 // hostDecision is a cached RefusesHost result.
 type hostDecision struct {
-	refused bool
+	refusal Refusal
 	expires time.Time
 }
 
@@ -60,40 +75,46 @@ func newHostGuard(policy HostPolicy, sessionID string) *hostGuard {
 		policy:    policy,
 		sessionID: sessionID,
 		now:       time.Now,
+		timeout:   hostCheckTimeout,
 		decisions: make(map[string]hostDecision),
-		refused:   make(map[playwright.Page]struct{}),
+		refused:   make(map[playwright.Page]Refusal),
 	}
 }
 
-// refuses reports whether a request for rawURL must be aborted, and its host.
-// Only http and https requests are judged; data:, blob:, and the like make no
-// network request. A URL the browser reports that cannot be parsed is refused.
-func (g *hostGuard) refuses(rawURL string) (bool, string) {
-	u, err := url.Parse(rawURL)
+// refuses reports whether, and why, a request for rawURL must be aborted, and
+// its host. Only http and https requests are judged; data:, blob:, and the
+// like make no network request. A URL whose host cannot be read is refused as
+// unchecked.
+func (g *hostGuard) refuses(rawURL string) (Refusal, string) {
+	u, err := ParseURLHost(rawURL)
 	if err != nil {
-		return true, ""
+		return RefusedUnchecked, ""
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return false, ""
+		return NotRefused, ""
 	}
 	host := u.Hostname()
-	port := defaultPort(u)
+	port := URLPort(u)
 	key := net.JoinHostPort(host, strconv.Itoa(port))
 
 	g.mu.Lock()
 	d, ok := g.decisions[key]
 	g.mu.Unlock()
 	if ok && g.now().Before(d.expires) {
-		return d.refused, host
+		return d.refusal, host
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), hostCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), g.timeout)
 	defer cancel()
 	refused, err := g.policy.RefusesHost(ctx, host, port)
 	if err != nil {
 		// Not cached, so the next request tries the lookup again.
-		slog.Debug("could not judge a page request's host; refusing it", "host", host, "sessionID", LogID(g.sessionID), "error", err)
-		return true, host
+		slog.Debug("could not judge a page request's host", "host", host, "sessionID", LogID(g.sessionID), "error", err)
+		return RefusedUnchecked, host
+	}
+	refusal := NotRefused
+	if refused {
+		refusal = RefusedPrivate
 	}
 
 	g.mu.Lock()
@@ -106,13 +127,13 @@ func (g *hostGuard) refuses(rawURL string) (bool, string) {
 			}
 		}
 	}
-	g.decisions[key] = hostDecision{refused: refused, expires: now.Add(hostDecisionTTL)}
-	return refused, host
+	g.decisions[key] = hostDecision{refusal: refusal, expires: now.Add(hostDecisionTTL)}
+	return refusal, host
 }
 
-// noteRefused records a refused request that was its page's main-frame
-// navigation.
-func (g *hostGuard) noteRefused(request playwright.Request) {
+// noteRefused records a request refused for refusal, when it was its page's
+// main-frame navigation.
+func (g *hostGuard) noteRefused(request playwright.Request, refusal Refusal) {
 	if !request.IsNavigationRequest() {
 		return
 	}
@@ -122,21 +143,57 @@ func (g *hostGuard) noteRefused(request playwright.Request) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.refused[frame.Page()] = struct{}{}
+	g.refused[frame.Page()] = refusal
 }
 
-// takeRefusedNavigation reports whether a main-frame navigation of page was
-// refused since the last call, and forgets it.
-func (g *hostGuard) takeRefusedNavigation(page playwright.Page) bool {
+// takeRefusedNavigation reports why a main-frame navigation of page was
+// refused since the last call, NotRefused when none was, and forgets it.
+func (g *hostGuard) takeRefusedNavigation(page playwright.Page) Refusal {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	_, ok := g.refused[page]
+	refusal, ok := g.refused[page]
 	delete(g.refused, page)
-	return ok
+	if !ok {
+		return NotRefused
+	}
+	return refusal
 }
 
-// defaultPort returns u's port, or the default port of its scheme.
-func defaultPort(u *url.URL) int {
+// ParseURLHost parses rawURL far enough to read its scheme, host, and port.
+// It parses the whole URL when Go can. Otherwise it parses only the scheme and
+// authority, or for a URL without "//" the part before any query or fragment:
+// a path, query, or fragment Go rejects, such as one with a stray "%", is one
+// a browser loads as it is. Only the scheme, host, and port of a URL parsed
+// that way are meaningful.
+func ParseURLHost(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err == nil {
+		return u, nil
+	}
+	head := rawURL
+	colon := strings.IndexByte(rawURL, ':')
+	if colon > 0 && strings.HasPrefix(rawURL[colon:], "://") {
+		start := colon + len("://")
+		if end := strings.IndexAny(rawURL[start:], "/?#\\"); end >= 0 {
+			head = rawURL[:start+end]
+		}
+	} else if end := strings.IndexAny(rawURL, "?#"); end >= 0 {
+		head = rawURL[:end]
+	}
+	if head == rawURL {
+		return nil, err
+	}
+	u, headErr := url.Parse(head)
+	if headErr != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// URLPort returns u's port, or the default port of its scheme: 443 for https
+// and 80 for any other. It returns -1 for a port too large for an int, the one
+// port url.Parse accepts that cannot be read.
+func URLPort(u *url.URL) int {
 	if p := u.Port(); p != "" {
 		if port, err := strconv.Atoi(p); err == nil {
 			return port

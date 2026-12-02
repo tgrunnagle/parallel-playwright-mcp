@@ -74,11 +74,12 @@ retry:
 tools:
   maxResponseChars: 40000  # Response budget: max characters a content tool returns per call (default: 40000)
   # Let tools and pages reach private network addresses: loopback (localhost),
-  # RFC 1918, link-local (169.254.0.0/16, fe80::/10), carrier-grade NAT, and
-  # unique local addresses. Off by default: navigate, get_links,
-  # navigate_and_extract_text, and fetch refuse them with [-32602], and every
-  # browser session routes its requests to refuse them, which turns off the
-  # browser's HTTP cache. Turn it on to browse sites on this host or network.
+  # RFC 1918, link-local (169.254.0.0/16, fe80::/10), carrier-grade NAT,
+  # unique local, and other reserved addresses (see docs/design §5.4). Off by
+  # default: navigate, get_links, navigate_and_extract_text, and fetch refuse
+  # them with [-32602], and every browser session routes its requests to
+  # refuse them, which turns off the browser's HTTP cache. Turn it on to
+  # browse sites on this host or network.
   # Server redirects to a private address are not refused in the browser.
   allowPrivateNetwork: false
 
