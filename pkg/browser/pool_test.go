@@ -1403,4 +1403,28 @@ func TestCloseRacingDisconnect(t *testing.T) {
 		}
 		assertClean(t, p)
 	})
+
+	t.Run("disconnect during close", func(t *testing.T) {
+		p, b, _ := setup()
+		// The engine is lost while Close is waiting on the browser.
+		bc := &closeHookContext{onClose: func() { p.engineLost(BrowserChromium, b) }}
+		p.mu.Lock()
+		p.contextTypes = map[playwright.BrowserContext]BrowserType{bc: BrowserChromium}
+		p.mu.Unlock()
+		if err := p.CloseContext(context.Background(), bc); err != nil {
+			t.Fatalf("CloseContext: %v", err)
+		}
+		assertClean(t, p)
+	})
+}
+
+// closeHookContext is a playwright.BrowserContext whose Close runs onClose.
+type closeHookContext struct {
+	fakeBrowserContext
+	onClose func()
+}
+
+func (c *closeHookContext) Close(opts ...playwright.BrowserContextCloseOptions) error {
+	c.onClose()
+	return c.fakeBrowserContext.Close(opts...)
 }
