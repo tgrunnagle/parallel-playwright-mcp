@@ -338,7 +338,10 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 
 	page, err := m.openInitialPage(ctx, browserType, browserContext, opts.BlockResources, networkLogs)
 	if err != nil {
-		slog.Error("failed to set up session page", "sessionID", LogID(sessionID), "error", err)
+		// openInitialPage logs the abandoned creation when ctx ended.
+		if ctx.Err() == nil {
+			slog.Error("failed to set up session page", "sessionID", LogID(sessionID), "error", err)
+		}
 		return nil, err
 	}
 
