@@ -447,20 +447,29 @@ func (m *manager) ListSessions(ctx context.Context) []*SessionInfo {
 	m.mu.RUnlock()
 
 	sort.Slice(owned, func(i, j int) bool { return owned[i].CreatedAt.Before(owned[j].CreatedAt) })
-	result := make([]*SessionInfo, 0, len(owned))
-	for _, session := range owned {
-		url, title := session.ActivePageInfo()
-		result = append(result, &SessionInfo{
+	result := make([]*SessionInfo, len(owned))
+	var wg sync.WaitGroup
+	for i, session := range owned {
+		result[i] = &SessionInfo{
 			ID:          session.ID,
 			BrowserType: session.BrowserType,
-			URL:         url,
-			Title:       title,
 			CreatedAt:   session.CreatedAt,
 			LastAccess:  session.LastAccessTime(),
-		})
+		}
+		wg.Add(1)
+		go func(info *SessionInfo, session *BrowserSession) {
+			defer wg.Done()
+			info.URL, info.Title = session.activePageInfo(ctx, listTitleWait)
+		}(result[i], session)
 	}
+	wg.Wait()
 	return result
 }
+
+// listTitleWait caps how long ListSessions waits for one page's title. A
+// page busy running script answers late, and its title is then left empty
+// rather than holding up the list.
+const listTitleWait = 2 * time.Second
 
 // CloseAll closes all browser sessions.
 // The sessions leave the map under the lock and are closed after it is

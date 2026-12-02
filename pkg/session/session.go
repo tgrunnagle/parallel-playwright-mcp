@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"log/slog"
 	"slices"
 	"sync"
@@ -294,6 +295,35 @@ func (s *BrowserSession) ActivePageInfo() (url, title string) {
 	// (Playwright returns empty values rather than panicking)
 	url = page.URL()
 	title, _ = page.Title()
+	return url, title
+}
+
+// activePageInfo is ActivePageInfo bounded in time. The URL is read locally
+// and never blocks; the title is evaluated in the page, which waits for the
+// page's main thread, so it is left empty when ctx ends or wait passes first.
+// The title read finishes in the background.
+func (s *BrowserSession) activePageInfo(ctx context.Context, wait time.Duration) (url, title string) {
+	s.mu.RLock()
+	page := s.Pages[s.ActiveTabID]
+	s.mu.RUnlock()
+
+	if page == nil {
+		return "", ""
+	}
+	url = page.URL()
+
+	titles := make(chan string, 1)
+	go func() {
+		t, _ := page.Title()
+		titles <- t
+	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case title = <-titles:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 	return url, title
 }
 

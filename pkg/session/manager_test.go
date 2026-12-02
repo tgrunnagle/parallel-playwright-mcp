@@ -86,6 +86,9 @@ type mockPage struct {
 	opener playwright.Page
 	// closeCalls receives a value each time Close is called, when non-nil.
 	closeCalls chan struct{}
+	// titleBlock, when non-nil, makes Title wait until it is closed, as a
+	// page busy running script does.
+	titleBlock chan struct{}
 }
 
 func (m *mockPage) OnClose(fn func(playwright.Page)) {
@@ -108,6 +111,9 @@ func (m *mockPage) URL() string {
 }
 
 func (m *mockPage) Title() (string, error) {
+	if m.titleBlock != nil {
+		<-m.titleBlock
+	}
 	return m.title, m.titleErr
 }
 
@@ -1957,4 +1963,44 @@ func infoIDs(infos []*SessionInfo) []string {
 		ids = append(ids, LogID(i.ID))
 	}
 	return ids
+}
+
+// TestListSessionsBusyPage checks that a page whose title cannot be read, as
+// when it is busy running script, does not hold session_list past its
+// deadline: the session is still listed, with its URL and no title.
+func TestListSessionsBusyPage(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	pages := []*mockPage{
+		{url: "https://busy.example/", title: "Busy", titleBlock: block},
+		{url: "https://idle.example/", title: "Idle"},
+	}
+	var next atomic.Int32
+	pool := &mockBrowserPool{
+		newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+			page := pages[next.Add(1)-1]
+			return &mockBrowserContext{newPageFunc: func() (playwright.Page, error) { return page, nil }}, nil
+		},
+	}
+	mgr := NewManagerWithOptions(pool, ManagerOptions{EnforceOwnership: true})
+	busy, _ := mgr.CreateSession(as(alice), SessionOptions{})
+	time.Sleep(time.Millisecond)
+	idle, _ := mgr.CreateSession(as(alice), SessionOptions{})
+
+	ctx, cancel := context.WithTimeout(as(alice), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	got := mgr.ListSessions(ctx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("ListSessions took %v with a busy page, want it bounded by the 200ms deadline", elapsed)
+	}
+	if len(got) != 2 || got[0].ID != busy.ID || got[1].ID != idle.ID {
+		t.Fatalf("list = %v, want [%s %s]", infoIDs(got), LogID(busy.ID), LogID(idle.ID))
+	}
+	if got[0].URL != "https://busy.example/" || got[0].Title != "" {
+		t.Errorf("busy session = %q, %q; want its URL and no title", got[0].URL, got[0].Title)
+	}
+	if got[1].URL != "https://idle.example/" || got[1].Title != "Idle" {
+		t.Errorf("idle session = %q, %q; want its URL and title", got[1].URL, got[1].Title)
+	}
 }
