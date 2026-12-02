@@ -53,11 +53,6 @@ const noTextLayerNotice = "[no text layer: this PDF may be scanned images]"
 // emptyBodyNotice is the content of a response with an empty body.
 const emptyBodyNotice = "[empty response body]"
 
-// fetchTransport is shared by every fetch call so connections are reused. It
-// requests gzip and decompresses it itself, so the body limit counts the
-// decompressed bytes.
-var fetchTransport http.RoundTripper = http.DefaultTransport.(*http.Transport).Clone()
-
 // FetchTool returns the fetch MCP tool definition.
 func FetchTool() mcp.Tool {
 	return mcp.NewTool("fetch",
@@ -87,6 +82,9 @@ func FetchTool() mcp.Tool {
 // policy decides which URLs and addresses it may reach; nil applies the scheme
 // and port rules only.
 func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy) server.ToolHandlerFunc {
+	// The transport belongs to the handler and is shared by its calls, so
+	// connections are reused.
+	transport := policy.fetchTransport()
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "fetch")
 
@@ -120,6 +118,7 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 
 		resp, err := doFetch(ctx, fetchRequest{
 			url:       target,
+			transport: transport,
 			userAgent: sessionUserAgent(ctx, sess),
 			headers:   sess.ExtraHeaders,
 			cookies:   sess.Context,
@@ -288,9 +287,12 @@ func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) string 
 	return ua
 }
 
-// fetchRequest is one fetch: the URL, and what the session adds to the request.
+// fetchRequest is one fetch: the URL, the transport it goes through, and what
+// the session adds to the request.
 type fetchRequest struct {
-	url       *url.URL
+	url *url.URL
+	// transport sends the request; nil uses a clone of http.DefaultTransport.
+	transport http.RoundTripper
 	userAgent string
 	headers   map[string]string
 	// cookies is the browser context whose cookies the request carries; nil
@@ -316,9 +318,12 @@ type fetchResponse struct {
 // over the limit.
 func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	target := fr.url.String()
-	transport := fetchTransport
+	transport := fr.transport
+	if transport == nil {
+		transport = http.DefaultTransport.(*http.Transport).Clone()
+	}
 	if fr.cookies != nil {
-		transport = sessionCookieTransport{base: fetchTransport, bctx: fr.cookies}
+		transport = sessionCookieTransport{base: transport, bctx: fr.cookies}
 	}
 	client := &http.Client{
 		Transport: transport,
@@ -397,7 +402,8 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 }
 
 // fetchRequestError turns a failed request or body read into an MCP error. A
-// redirect refused by checkFetchURL keeps its own error.
+// redirect refused by checkFetchURL, and a connection the URL policy refused,
+// keep their own error.
 func fetchRequestError(ctx context.Context, target string, err error) error {
 	var mcpErr errors.MCPError
 	if stderrors.As(err, &mcpErr) {

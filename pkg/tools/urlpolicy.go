@@ -2,9 +2,16 @@ package tools
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 )
@@ -19,11 +26,302 @@ type URLPolicy struct {
 	// AllowPrivateNetwork lets tools and pages reach private network
 	// addresses. It is the tools.allowPrivateNetwork setting.
 	AllowPrivateNetwork bool
+	// PrivateAddr is the address test: it reports whether a connection to
+	// addr on port is to a private network address. nil uses
+	// IsPrivateNetworkAddr, which ignores the port. Tests replace it, so one
+	// loopback port can stand for a private address and another for a public
+	// one.
+	PrivateAddr func(addr netip.Addr, port int) bool
+
+	// lookup resolves a host name; nil uses net.DefaultResolver.
+	lookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	// proxy picks the proxy for a fetch request; nil uses
+	// http.ProxyFromEnvironment.
+	proxy func(*http.Request) (*url.URL, error)
 }
 
 // NewURLPolicy returns the policy for the tools.allowPrivateNetwork setting.
 func NewURLPolicy(allowPrivateNetwork bool) *URLPolicy {
 	return &URLPolicy{AllowPrivateNetwork: allowPrivateNetwork}
+}
+
+// privateNetworkReason is the refusal of a URL whose host is a private
+// network address. It names the setting that allows them.
+const privateNetworkReason = "host resolves to a private network address; the server's tools.allowPrivateNetwork setting is off"
+
+// hostLookupTimeout bounds one host lookup the policy makes.
+const hostLookupTimeout = 2 * time.Second
+
+// refusesPrivateNetwork reports whether p refuses private network addresses.
+// A nil policy allows them.
+func (p *URLPolicy) refusesPrivateNetwork() bool {
+	return p != nil && !p.AllowPrivateNetwork
+}
+
+// privateNetworkError is the [-32602] refusal of a private network address.
+func privateNetworkError() error {
+	return errors.NewInvalidParamsError("url", privateNetworkReason)
+}
+
+// isPrivate applies the address test to addr and port.
+func (p *URLPolicy) isPrivate(addr netip.Addr, port int) bool {
+	addr = addr.Unmap()
+	if p.PrivateAddr != nil {
+		return p.PrivateAddr(addr, port)
+	}
+	return IsPrivateNetworkAddr(addr)
+}
+
+// RefusesHost reports whether a request to host on port goes to a private
+// network address while p refuses them. host is an IP literal (IPv6 with or
+// without brackets, and the decimal, hex, and octal IPv4 forms browsers
+// accept, such as 2130706433), localhost or a name ending .localhost, which
+// count as loopback without a lookup, or a name, which is looked up within
+// hostLookupTimeout: it is refused when any address it resolves to is
+// private. A name that does not exist is not refused, since the request will
+// fail anyway; any other lookup failure is returned, and the caller refuses
+// the request. It is the session.HostPolicy the session manager uses.
+func (p *URLPolicy) RefusesHost(ctx context.Context, host string, port int) (bool, error) {
+	if !p.refusesPrivateNetwork() {
+		return false, nil
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if addr, ok := parseHostAddr(host); ok {
+		return p.isPrivate(addr, port), nil
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return p.isPrivate(netip.AddrFrom4([4]byte{127, 0, 0, 1}), port), nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, hostLookupTimeout)
+	defer cancel()
+	addrs, err := p.lookupHost(ctx, host)
+	if err != nil {
+		var dnsErr *net.DNSError
+		if stderrors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, addr := range addrs {
+		if p.isPrivate(addr, port) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// lookupHost resolves host with p.lookup, or with net.DefaultResolver.
+func (p *URLPolicy) lookupHost(ctx context.Context, host string) ([]netip.Addr, error) {
+	if p.lookup != nil {
+		return p.lookup(ctx, host)
+	}
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// urlPort returns u's port, or the default port of its scheme.
+func urlPort(u *url.URL) int {
+	if p := u.Port(); p != "" {
+		port, err := strconv.Atoi(p)
+		if err != nil {
+			return -1
+		}
+		return port
+	}
+	if u.Scheme == "https" {
+		return 443
+	}
+	return 80
+}
+
+// privatePrefixes are the private network address ranges.
+var privatePrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),      // "this network", the unspecified address included
+	netip.MustParsePrefix("10.0.0.0/8"),     // RFC 1918
+	netip.MustParsePrefix("100.64.0.0/10"),  // carrier-grade NAT
+	netip.MustParsePrefix("127.0.0.0/8"),    // loopback
+	netip.MustParsePrefix("169.254.0.0/16"), // link-local
+	netip.MustParsePrefix("172.16.0.0/12"),  // RFC 1918
+	netip.MustParsePrefix("192.168.0.0/16"), // RFC 1918
+	netip.MustParsePrefix("::/128"),         // unspecified
+	netip.MustParsePrefix("::1/128"),        // loopback
+	netip.MustParsePrefix("fc00::/7"),       // unique local
+	netip.MustParsePrefix("fe80::/10"),      // link-local
+}
+
+// nat64Prefix is the well-known NAT64 prefix, 64:ff9b::/96.
+var nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+
+// sixToFourPrefix is the 6to4 prefix, 2002::/16.
+var sixToFourPrefix = netip.MustParsePrefix("2002::/16")
+
+// IsPrivateNetworkAddr reports whether addr is a private network address:
+// loopback, 0.0.0.0/8, RFC 1918, link-local, carrier-grade NAT, unique local,
+// or unspecified. An IPv4-mapped, IPv4-compatible, NAT64 (64:ff9b::/96), or
+// 6to4 (2002::/16) IPv6 address is judged by the IPv4 address it embeds.
+func IsPrivateNetworkAddr(addr netip.Addr) bool {
+	addr = addr.WithZone("")
+	if v4, ok := embeddedIPv4(addr); ok {
+		addr = v4
+	}
+	for _, prefix := range privatePrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// embeddedIPv4 returns the IPv4 address an IPv6 address carries: mapped
+// (::ffff:a.b.c.d), compatible (::a.b.c.d, which takes in :: and ::1),
+// NAT64, or 6to4.
+func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	if addr.Is4In6() {
+		return addr.Unmap(), true
+	}
+	b := addr.As16()
+	switch {
+	case [12]byte(b[:12]) == [12]byte{}:
+		return netip.AddrFrom4([4]byte(b[12:16])), true
+	case nat64Prefix.Contains(addr):
+		return netip.AddrFrom4([4]byte(b[12:16])), true
+	case sixToFourPrefix.Contains(addr):
+		return netip.AddrFrom4([4]byte(b[2:6])), true
+	}
+	return netip.Addr{}, false
+}
+
+// parseHostAddr parses a URL host that is an IP literal: IPv6, bracketed or
+// not, or IPv4 in any form the WHATWG URL standard accepts.
+func parseHostAddr(host string) (netip.Addr, bool) {
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr, true
+	}
+	return parseLegacyIPv4(host)
+}
+
+// parseLegacyIPv4 parses the IPv4 forms browsers accept beyond dotted
+// decimal (WHATWG URL standard, "IPv4 parser"): one to four parts, each
+// decimal, hex (0x), or octal (leading 0), the last filling the remaining
+// bytes, so 2130706433, 0x7f.1, and 0177.0.0.1 are all 127.0.0.1.
+func parseLegacyIPv4(host string) (netip.Addr, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parseIPv4Number(part)
+		if !ok {
+			return netip.Addr{}, false
+		}
+		nums[i] = n
+	}
+	last := len(nums) - 1
+	for _, n := range nums[:last] {
+		if n > 255 {
+			return netip.Addr{}, false
+		}
+	}
+	if nums[last] >= 1<<(8*(4-last)) {
+		return netip.Addr{}, false
+	}
+	v := nums[last]
+	for i, n := range nums[:last] {
+		v += n << (8 * (3 - i))
+	}
+	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}), true
+}
+
+// parseIPv4Number parses one part of a legacy IPv4 address.
+func parseIPv4Number(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	base := 10
+	switch {
+	case len(s) >= 2 && (s[:2] == "0x" || s[:2] == "0X"):
+		s, base = s[2:], 16
+	case len(s) >= 2 && s[0] == '0':
+		s, base = s[1:], 8
+	}
+	if s == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseUint(s, base, 32)
+	return n, err == nil
+}
+
+// fetchTransport returns the transport a fetch handler sends its requests
+// through. It requests gzip and decompresses it itself, so the body limit
+// counts the decompressed bytes. When p refuses private network addresses,
+// a direct request's dialer refuses to connect to one, so every redirect hop
+// and every address a name resolves to is checked as the connection is made;
+// a request sent through a proxy, where the dialer sees only the proxy, has
+// its host looked up and refused by the same rule first. The proxy's own
+// address is not judged.
+func (p *URLPolicy) fetchTransport() http.RoundTripper {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	if !p.refusesPrivateNetwork() {
+		return base
+	}
+	proxy := p.proxy
+	if proxy == nil {
+		proxy = http.ProxyFromEnvironment
+	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: p.dialControl}
+	direct := base.Clone()
+	direct.Proxy = nil
+	direct.DialContext = dialer.DialContext
+	proxied := base.Clone()
+	proxied.Proxy = proxy
+	return &policyTransport{policy: p, proxy: proxy, direct: direct, proxied: proxied}
+}
+
+// dialControl refuses a connection to a private network address. The dialer
+// calls it with the resolved address before it connects.
+func (p *URLPolicy) dialControl(_, address string, _ syscall.RawConn) error {
+	addrPort, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("cannot check the address %q against the URL policy: %w", address, err)
+	}
+	if p.isPrivate(addrPort.Addr(), int(addrPort.Port())) {
+		return privateNetworkError()
+	}
+	return nil
+}
+
+// policyTransport sends a fetch request directly, through a dialer that
+// refuses private network addresses, or through a proxy after checking the
+// request's host itself.
+type policyTransport struct {
+	policy  *URLPolicy
+	proxy   func(*http.Request) (*url.URL, error)
+	direct  *http.Transport
+	proxied *http.Transport
+}
+
+// RoundTrip sends req. http.Client calls it for the first request and for
+// each redirect hop, so each is checked.
+func (t *policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	proxyURL, err := t.proxy(req)
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL == nil {
+		return t.direct.RoundTrip(req)
+	}
+	refused, err := t.policy.RefusesHost(req.Context(), req.URL.Hostname(), urlPort(req.URL))
+	if err != nil {
+		return nil, errors.NewNavigationError(req.URL.Redacted(), fmt.Sprintf("cannot resolve the host to check it against the URL policy: %v", err))
+	}
+	if refused {
+		return nil, privateNetworkError()
+	}
+	return t.proxied.RoundTrip(req)
 }
 
 // urlUse is what a URL is requested for, which decides the schemes accepted.

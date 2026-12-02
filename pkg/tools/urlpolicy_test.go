@@ -2,6 +2,9 @@ package tools
 
 import (
 	"context"
+	stderrors "errors"
+	"net"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -96,4 +99,155 @@ func TestCheckURLAccepts(t *testing.T) {
 			t.Errorf("checkURL(%q, %d) error = %v, want ok=%v", tc.url, tc.use, err, tc.ok)
 		}
 	}
+}
+
+// TestIsPrivateNetworkAddr checks the address ranges the policy treats as
+// private, and the IPv4 addresses embedded in IPv6 forms.
+func TestIsPrivateNetworkAddr(t *testing.T) {
+	for _, tc := range []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1", true},
+		{"127.255.0.9", true},
+		{"0.0.0.0", true},
+		{"0.1.2.3", true},
+		{"10.0.0.1", true},
+		{"172.16.0.1", true},
+		{"172.31.255.255", true},
+		{"172.32.0.1", false},
+		{"192.168.1.1", true},
+		{"169.254.169.254", true},
+		{"100.64.0.1", true},
+		{"100.127.255.255", true},
+		{"100.128.0.1", false},
+		{"8.8.8.8", false},
+		{"93.184.216.34", false},
+		{"::1", true},
+		{"::", true},
+		{"fe80::1", true},
+		{"fe80::1%eth0", true},
+		{"fc00::1", true},
+		{"fd12:3456::1", true},
+		{"2606:4700::1111", false},
+		{"::ffff:127.0.0.1", true},
+		{"::ffff:8.8.8.8", false},
+		{"::127.0.0.1", true},
+		{"::8.8.8.8", false},
+		{"64:ff9b::7f00:1", true},
+		{"64:ff9b::808:808", false},
+		{"2002:7f00:1::", true},
+		{"2002:a00:1::1", true},
+		{"2002:808:808::", false},
+	} {
+		addr := netip.MustParseAddr(tc.addr)
+		if got := IsPrivateNetworkAddr(addr); got != tc.want {
+			t.Errorf("IsPrivateNetworkAddr(%s) = %v, want %v", tc.addr, got, tc.want)
+		}
+	}
+}
+
+// TestParseHostAddr checks the IP literal spellings browsers accept.
+func TestParseHostAddr(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		want string // "" when host is not an IP literal
+	}{
+		{"127.0.0.1", "127.0.0.1"},
+		{"[::1]", "::1"},
+		{"::1", "::1"},
+		{"2130706433", "127.0.0.1"},
+		{"0x7f000001", "127.0.0.1"},
+		{"0x7f.1", "127.0.0.1"},
+		{"0177.0.0.1", "127.0.0.1"},
+		{"127.1", "127.0.0.1"},
+		{"10.1.2", "10.1.0.2"},
+		{"0", "0.0.0.0"},
+		{"4294967296", ""},
+		{"256.1.1.1", ""},
+		{"example.com", ""},
+		{"1.2.3.com", ""},
+		{"0x7g.1", ""},
+		{"09.0.0.1", ""},
+	} {
+		addr, ok := parseHostAddr(tc.host)
+		if tc.want == "" {
+			if ok {
+				t.Errorf("parseHostAddr(%q) = %s, want not an address", tc.host, addr)
+			}
+			continue
+		}
+		if !ok || addr != netip.MustParseAddr(tc.want) {
+			t.Errorf("parseHostAddr(%q) = %s, %v, want %s", tc.host, addr, ok, tc.want)
+		}
+	}
+}
+
+// TestRefusesHost checks how a host name is judged: literals and localhost
+// names without a lookup, other names by every address they resolve to, and
+// lookup failures.
+func TestRefusesHost(t *testing.T) {
+	lookupErr := stderrors.New("server misbehaving")
+	p := NewURLPolicy(false)
+	lookups := 0
+	p.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		lookups++
+		switch host {
+		case "public.test":
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		case "mixed.test":
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("10.0.0.5")}, nil
+		case "missing.test":
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		case "slow.test":
+			return nil, &net.DNSError{Err: "i/o timeout", Name: host, IsTimeout: true}
+		default:
+			return nil, lookupErr
+		}
+	}
+	for _, tc := range []struct {
+		host    string
+		refused bool
+		err     bool
+	}{
+		{"127.0.0.1", true, false},
+		{"[::1]", true, false},
+		{"2130706433", true, false},
+		{"localhost", true, false},
+		{"LOCALHOST.", true, false},
+		{"foo.localhost", true, false},
+		{"8.8.8.8", false, false},
+		{"public.test", false, false},
+		{"mixed.test", true, false},
+		{"missing.test", false, false},
+		{"slow.test", false, true},
+		{"broken.test", false, true},
+	} {
+		refused, err := p.RefusesHost(context.Background(), tc.host, 80)
+		if refused != tc.refused || (err != nil) != tc.err {
+			t.Errorf("RefusesHost(%q) = %v, %v; want refused=%v err=%v", tc.host, refused, err, tc.refused, tc.err)
+		}
+	}
+	if lookups != 5 {
+		t.Errorf("lookups = %d, want 5: literals and localhost names must not be looked up", lookups)
+	}
+
+	t.Run("allowed policy refuses nothing", func(t *testing.T) {
+		for _, p := range []*URLPolicy{nil, NewURLPolicy(true)} {
+			if refused, err := p.RefusesHost(context.Background(), "127.0.0.1", 80); refused || err != nil {
+				t.Errorf("RefusesHost on %+v = %v, %v; want false, nil", p, refused, err)
+			}
+		}
+	})
+
+	t.Run("address test sees the port", func(t *testing.T) {
+		p := NewURLPolicy(false)
+		p.PrivateAddr = func(_ netip.Addr, port int) bool { return port == 8081 }
+		if refused, _ := p.RefusesHost(context.Background(), "127.0.0.1", 8080); refused {
+			t.Error("port 8080 refused, want allowed")
+		}
+		if refused, _ := p.RefusesHost(context.Background(), "127.0.0.1", 8081); !refused {
+			t.Error("port 8081 allowed, want refused")
+		}
+	})
 }
