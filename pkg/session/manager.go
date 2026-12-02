@@ -317,32 +317,24 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		StorageStatePath: opts.StorageStatePath,
 	}
 
-	// Create browser context via pool (may trigger lazy browser launch)
+	// Create browser context via pool (may trigger lazy browser launch). The
+	// pool returns ctx's error, and logs the abandoned creation, when ctx ends
+	// first.
 	browserContext, err := m.pool.NewContext(ctx, browserType, contextOpts)
 	if err != nil {
-		slog.Error("failed to create browser context for session", "browserType", browserType, "error", err)
+		if ctx.Err() == nil {
+			slog.Error("failed to create browser context for session", "browserType", browserType, "error", err)
+		}
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
 	}
 
 	// Initialize network log buffer before any route can mark a request in it
 	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
 
-	if len(opts.BlockResources) > 0 {
-		if err := BlockResources(browserContext, opts.BlockResources, networkLogs); err != nil {
-			slog.Error("failed to register resource-blocking route", "sessionID", LogID(sessionID), "error", err)
-			_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
-			return nil, fmt.Errorf("failed to block resources: %w", err)
-		}
-	}
-
-	// Create initial page in the context
-	page, err := browserContext.NewPage()
+	page, err := m.openInitialPage(ctx, browserType, browserContext, opts.BlockResources, networkLogs)
 	if err != nil {
-		slog.Error("failed to create initial page", "sessionID", LogID(sessionID), "error", err)
-		// Clean up context if page creation fails - use pool.CloseContext to maintain proper tracking
-		// The call's context may have expired; the pool refuses an expired one.
-		_ = m.pool.CloseContext(context.WithoutCancel(ctx), browserContext)
-		return nil, fmt.Errorf("failed to create initial page: %w", err)
+		slog.Error("failed to set up session page", "sessionID", LogID(sessionID), "error", err)
+		return nil, err
 	}
 
 	// Generate tab ID for initial page
@@ -374,6 +366,48 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 	}
 	session.trackTabs(initialTabID, page)
 	return session, nil
+}
+
+// openInitialPage registers the resource-blocking route, when blockResources
+// is set, and opens the session's first page in browserContext. Playwright's
+// calls take no context, so they run in their own goroutine and
+// openInitialPage returns ctx's error as soon as ctx ends. On any failure the
+// context is closed through the pool, in the background when ctx ended, since
+// the browser may not be answering.
+func (m *manager) openInitialPage(ctx context.Context, browserType browser.BrowserType, browserContext playwright.BrowserContext, blockResources []string, networkLogs *NetworkLogBuffer) (playwright.Page, error) {
+	type result struct {
+		page playwright.Page
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		if len(blockResources) > 0 {
+			if err := BlockResources(browserContext, blockResources, networkLogs); err != nil {
+				done <- result{err: fmt.Errorf("failed to block resources: %w", err)}
+				return
+			}
+		}
+		page, err := browserContext.NewPage()
+		if err != nil {
+			err = fmt.Errorf("failed to create initial page: %w", err)
+		}
+		done <- result{page, err}
+	}()
+
+	// The pool refuses an expired context, so every close here is detached.
+	detached := context.WithoutCancel(ctx)
+	select {
+	case r := <-done:
+		if r.err != nil {
+			_ = m.pool.CloseContext(detached, browserContext)
+		}
+		return r.page, r.err
+	case <-ctx.Done():
+		slog.Warn("abandoned session creation: the call's deadline passed before the browser opened the first page; closing its context in the background",
+			"browserType", browserType, "error", ctx.Err())
+		go func() { _ = m.pool.CloseContext(detached, browserContext) }()
+		return nil, fmt.Errorf("failed to create initial page: %w", ctx.Err())
+	}
 }
 
 // GetSession retrieves a browser session by its handle.

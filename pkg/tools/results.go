@@ -2,6 +2,7 @@
 package tools
 
 import (
+	"context"
 	stderrors "errors"
 	"fmt"
 
@@ -57,4 +58,17 @@ func sessionLimitResult(err error) (*mcp.CallToolResult, bool) {
 			errors.CodeInternalError, limitErr.Limit, limitErr.Value)
 	}
 	return mcp.NewToolResultError(text), true
+}
+
+// createSessionOperation names a browser session creation in a timeout error.
+const createSessionOperation = "creating a browser session"
+
+// sessionCreateTimeoutResult returns the [-32003] error for a session creation
+// that ended because the call's context did, and false for any other error.
+// The browser may not be answering; the creation finishes in the background.
+func sessionCreateTimeoutResult(err error) (*mcp.CallToolResult, bool) {
+	if !stderrors.Is(err, context.DeadlineExceeded) && !stderrors.Is(err, context.Canceled) {
+		return nil, false
+	}
+	return errorResult(errors.WrapTimeoutError(createSessionOperation, 0, err)), true
 }

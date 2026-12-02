@@ -414,6 +414,15 @@ func TestSessionCreateHandler(t *testing.T) {
 			},
 		},
 		{
+			name:      "session creation times out",
+			arguments: map[string]any{},
+			createFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return nil, fmt.Errorf("failed to create browser context: %w", context.DeadlineExceeded)
+			},
+			expectedResult: "[-32003] Operation timed out (operation: creating a browser session)",
+			expectError:    true,
+		},
+		{
 			name:      "manager error",
 			arguments: map[string]any{},
 			createFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {

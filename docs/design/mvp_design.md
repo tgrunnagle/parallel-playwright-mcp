@@ -387,6 +387,8 @@ type BrowserStats struct {
 }
 ```
 
+**Deadlines.** Playwright's calls take no context, and a browser engine that stops answering blocks them indefinitely. `NewContext` therefore runs its steps (waiting for the pool lock, which a launch of any engine holds; `browser.NewContext`; `SetStorageState`) in a goroutine and returns `ctx`'s error as soon as `ctx` ends. The abandoned creation finishes in the background, and a context that arrives after its caller gave up is closed there and never tracked or counted. The session manager bounds `BlockResources` and the first `NewPage` the same way, closing the new context in the background, and releases the session's `maxTotal` (and `maxPerPrincipal`) slot on every such path. Each abandoned creation logs one `warn` with `browserType`. `session_create`, and the tools that open a temporary session (`navigate_and_extract_text`, and `fetch` without `sessionId`), report it as `[-32003]` with the operation `creating a browser session`. Until an engine that stopped answering is recovered (#161), each call that times out against it leaves one goroutine waiting on the browser.
+
 ---
 
 ## 5. Tool Definitions

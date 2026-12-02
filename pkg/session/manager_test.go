@@ -2035,3 +2035,96 @@ func TestListSessionsBusyPage(t *testing.T) {
 		}
 	})
 }
+
+// hangingPageContext is a mock context whose NewPage blocks until the context
+// is closed, as a browser that stopped answering would.
+type hangingPageContext struct {
+	mockBrowserContext
+	closeOnce sync.Once
+	closedCh  chan struct{}
+}
+
+func (c *hangingPageContext) NewPage() (playwright.Page, error) {
+	<-c.closedCh
+	return nil, errors.New("target closed")
+}
+
+func (c *hangingPageContext) Close(...playwright.BrowserContextCloseOptions) error {
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	return nil
+}
+
+// TestCreateSessionDeadline checks that CreateSession returns the deadline
+// error when the pool's context creation or the first page does not finish
+// in time, and that the slot it reserved is released either way.
+func TestCreateSessionDeadline(t *testing.T) {
+	const deadline = 100 * time.Millisecond
+
+	tests := []struct {
+		name string
+		// first returns the context for the create that times out; a nil
+		// context means the pool blocks until the call's ctx ends.
+		first func() playwright.BrowserContext
+		// check runs after the timed-out create, with its context.
+		check func(t *testing.T, c playwright.BrowserContext)
+	}{
+		{
+			name:  "pool context creation blocks",
+			first: func() playwright.BrowserContext { return nil },
+		},
+		{
+			name:  "NewPage blocks",
+			first: func() playwright.BrowserContext { return &hangingPageContext{closedCh: make(chan struct{})} },
+			check: func(t *testing.T, c playwright.BrowserContext) {
+				select {
+				case <-c.(*hangingPageContext).closedCh:
+				case <-time.After(5 * time.Second):
+					t.Error("context of the abandoned create was not closed")
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			firstCtx := tt.first()
+			calls := 0
+			pool := &mockBrowserPool{
+				newContextFunc: func(ctx context.Context, _ browser.BrowserType, _ browser.ContextOptions) (playwright.BrowserContext, error) {
+					calls++
+					if calls > 1 {
+						return &mockBrowserContext{}, nil
+					}
+					if firstCtx == nil {
+						// The real pool returns ctx's error once ctx ends.
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return firstCtx, nil
+				},
+			}
+			mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1}).(*manager)
+
+			ctx, cancel := context.WithTimeout(context.Background(), deadline)
+			defer cancel()
+			start := time.Now()
+			s, err := mgr.CreateSession(ctx, SessionOptions{})
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Errorf("CreateSession returned after %v, want about %v", elapsed, deadline)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("CreateSession error = %v, want %v", err, context.DeadlineExceeded)
+			}
+			if s != nil {
+				t.Errorf("CreateSession returned session %v, want nil", s)
+			}
+			if tt.check != nil {
+				tt.check(t, firstCtx)
+			}
+
+			// maxTotal is 1, so this succeeds only if the slot was released.
+			if _, err := mgr.CreateSession(context.Background(), SessionOptions{}); err != nil {
+				t.Errorf("CreateSession after the timed-out one failed: %v; its slot was not released", err)
+			}
+		})
+	}
+}
