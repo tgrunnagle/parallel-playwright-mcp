@@ -83,6 +83,13 @@ func TestSessionUserAgent(t *testing.T) {
 	}
 }
 
+// noPageContext is a browser context that cannot open a page.
+type noPageContext struct{ playwright.BrowserContext }
+
+func (noPageContext) NewPage() (playwright.Page, error) {
+	return nil, fmt.Errorf("target closed")
+}
+
 // fetchMockManager returns a manager holding one session, sess-fetch, with no
 // browser context and a page reporting userAgent.
 func fetchMockManager(userAgent string, headers map[string]string) *mockSessionManager {
@@ -225,6 +232,26 @@ func TestFetchHandler(t *testing.T) {
 		}
 		if created != 1 {
 			t.Errorf("CreateSession called %d times, want once, after the download", created)
+		}
+	})
+
+	t.Run("pdf temporary session closed when extraction fails", func(t *testing.T) {
+		var closed []string
+		m := &mockSessionManager{
+			createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+				return &session.BrowserSession{ID: "sess-tmp", Context: noPageContext{}}, nil
+			},
+			closeSessionFunc: func(_ context.Context, id string) error {
+				closed = append(closed, id)
+				return nil
+			},
+		}
+		result := callFetch(t, m, map[string]any{"url": ts.URL + "/doc.pdf"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.Contains(text, "could not open a page for PDF extraction") {
+			t.Fatalf("result = %q (error %v), want the extraction error", text, result.IsError)
+		}
+		if len(closed) != 1 || closed[0] != "sess-tmp" {
+			t.Errorf("closed sessions = %q, want the temporary session closed once", closed)
 		}
 	})
 
