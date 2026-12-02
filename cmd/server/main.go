@@ -234,7 +234,7 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	// Create request tracker for connection draining
 	requestTracker := shutdown.NewRequestTracker()
 
-	handler := newHTTPHandler(ctx, cfg, newMCPServer(cfg, sessionMgr), requestTracker, pool.Engines)
+	handler := newHTTPHandler(ctx, cfg, newMCPServer(cfg, sessionMgr, pool), requestTracker, pool.Engines)
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 
@@ -306,7 +306,9 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 }
 
 // newMCPServer builds the MCP server with the tools the configuration enables.
-func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) *server.MCPServer {
+// pool supplies the user agent of session-less fetches; nil sends the
+// built-in one.
+func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, pool browser.BrowserPool) *server.MCPServer {
 	// Create timeout config from loaded configuration
 	timeoutConfig := cfg.Session.Timeout.ToTimeoutConfig()
 
@@ -322,7 +324,12 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) 
 
 	// At most session.maxTotal session-less fetches run at once, each of
 	// which may hold a body of up to 20 MB.
-	fetchOptions := &tools.FetchOptions{MaxConcurrent: cfg.Session.MaxTotal}
+	// A session-less fetch sends the user agent a new Chromium session
+	// would, without launching Chromium to find it out.
+	fetchOptions := &tools.FetchOptions{
+		UserAgent:     browser.UserAgentFunc(pool, browser.BrowserChromium, cfg.Browser.Chromium.UserAgent),
+		MaxConcurrent: cfg.Session.MaxTotal,
+	}
 
 	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), fetchOptions) {
 		// ToolEnabled also leaves out the auth-only tools, such as

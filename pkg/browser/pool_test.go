@@ -640,6 +640,56 @@ func TestBuildUserAgent(t *testing.T) {
 	}
 }
 
+// otherPool is a BrowserPool that is not the concrete pool.
+type otherPool struct{ BrowserPool }
+
+// TestUserAgentFunc checks the order UserAgentFunc reads user agents in, and
+// that it does not wait on a launch holding the pool's lock.
+func TestUserAgentFunc(t *testing.T) {
+	const launchedUA = "Mozilla/5.0 Chrome/140.0.0.0"
+	launched := NewBrowserPool().(*browserPool)
+	launched.launchedUserAgents.Store(BrowserChromium, launchedUA)
+	never := NewBrowserPool()
+
+	for _, tc := range []struct {
+		name       string
+		pool       BrowserPool
+		configured string
+		want       string
+	}{
+		{"configured wins", launched, "Configured/1", "Configured/1"},
+		{"launched engine's default", launched, "", launchedUA},
+		{"never launched uses the built-in entry", never, "", BuiltinUserAgent(BrowserChromium)},
+		{"other pool uses the built-in entry", otherPool{}, "", BuiltinUserAgent(BrowserChromium)},
+		{"nil pool uses the built-in entry", nil, "", BuiltinUserAgent(BrowserChromium)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := UserAgentFunc(tc.pool, BrowserChromium, tc.configured)(); got != tc.want {
+				t.Errorf("user agent = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("does not wait on a launch", func(t *testing.T) {
+		launched.mu.Lock()
+		defer launched.mu.Unlock()
+		done := make(chan string, 1)
+		go func() { done <- UserAgentFunc(launched, BrowserChromium, "")() }()
+		select {
+		case got := <-done:
+			if got != launchedUA {
+				t.Errorf("user agent = %q, want %q", got, launchedUA)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("UserAgentFunc waited on the pool lock")
+		}
+	})
+
+	if got := BuiltinUserAgent(BrowserChromium); !strings.Contains(got, "Chrome/") {
+		t.Errorf("built-in Chromium user agent = %q, want a Chrome user agent", got)
+	}
+}
+
 // storageBrowserContext is a playwright.BrowserContext whose SetStorageState
 // runs onLoad and returns its error.
 type storageBrowserContext struct {

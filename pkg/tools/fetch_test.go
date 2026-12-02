@@ -22,6 +22,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -319,6 +320,36 @@ func TestFetchHandler(t *testing.T) {
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/echo", "sessionId": "sess-fetch"})
 		if got := resultTexts(result)[0]; got != "ua=TestAgent/1.0 x=extra" {
 			t.Errorf("content = %q", got)
+		}
+	})
+
+	t.Run("session-less user agent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts *FetchOptions
+			want string
+		}{
+			{"from the function", &FetchOptions{UserAgent: func() string { return "Mozilla/5.0 Chrome/150.0.0.0" }}, "Mozilla/5.0 Chrome/150.0.0.0"},
+			{"no options", nil, browser.BuiltinUserAgent(browser.BrowserChromium)},
+			{"no function", &FetchOptions{}, browser.BuiltinUserAgent(browser.BrowserChromium)},
+			{"empty from the function", &FetchOptions{UserAgent: func() string { return "" }}, browser.BuiltinUserAgent(browser.BrowserChromium)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, tc.opts)
+				result, err := handler(context.Background(), mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Name: "fetch", Arguments: map[string]any{"url": ts.URL + "/echo"}},
+				})
+				if err != nil || result.IsError {
+					t.Fatalf("fetch failed: %v %s", err, extractTextContent(result.Content))
+				}
+				got := resultTexts(result)[0]
+				if got != "ua="+tc.want+" x=" {
+					t.Errorf("content = %q, want the user agent %q and no extra header", got, tc.want)
+				}
+				if strings.Contains(got, "Go-http-client") {
+					t.Errorf("request sent Go's default user agent: %q", got)
+				}
+			})
 		}
 	})
 

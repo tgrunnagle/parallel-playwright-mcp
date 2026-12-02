@@ -81,9 +81,14 @@ func FetchTool() mcp.Tool {
 // fetchSlotOperation names the wait for a fetch slot in a timeout error.
 const fetchSlotOperation = "waiting for a fetch slot"
 
-// FetchOptions configures the fetch tool. A nil *FetchOptions sets no
-// concurrency limit.
+// FetchOptions configures the fetch tool. A nil *FetchOptions sends the
+// built-in Chromium user agent and sets no concurrency limit.
 type FetchOptions struct {
+	// UserAgent returns the user agent a session-less fetch sends. It must not
+	// launch a browser or wait on one. Nil, or a function returning "", sends
+	// browser.BuiltinUserAgent(browser.BrowserChromium). The server passes
+	// browser.UserAgentFunc for Chromium.
+	UserAgent func() string
 	// MaxConcurrent is the most session-less fetches that run at once; a call
 	// over it waits for a place within its timeout. Zero or less is no limit.
 	// The server sets it to session.maxTotal.
@@ -126,8 +131,10 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 	// connections are reused.
 	transport := policy.fetchTransport()
 	var slots fetchSlots
+	var userAgent func() string
 	if opts != nil {
 		slots = newFetchSlots(opts.MaxConcurrent)
+		userAgent = opts.UserAgent
 	}
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "fetch")
@@ -171,13 +178,15 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		}
 		defer closeSession()
 
-		resp, err := doFetch(ctx, fetchRequest{
-			url:       target,
-			transport: transport,
-			userAgent: sessionUserAgent(ctx, sess),
-			headers:   sess.ExtraHeaders,
-			cookies:   sess.Context,
-		})
+		fr := fetchRequest{url: target, transport: transport}
+		if sessionID != "" {
+			fr.userAgent = sessionUserAgent(ctx, sess)
+			fr.headers = sess.ExtraHeaders
+			fr.cookies = sess.Context
+		} else {
+			fr.userAgent = sessionlessUserAgent(userAgent)
+		}
+		resp, err := doFetch(ctx, fr)
 		if err != nil {
 			return errorResult(err), nil
 		}
@@ -203,6 +212,18 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			ContentHash: contentHash(text),
 		}), nil
 	}
+}
+
+// sessionlessUserAgent returns the user agent a fetch without a session
+// sends: userAgent's, or the built-in Chromium entry when userAgent is nil or
+// returns "", so the request never goes out with Go's default.
+func sessionlessUserAgent(userAgent func() string) string {
+	if userAgent != nil {
+		if ua := userAgent(); ua != "" {
+			return ua
+		}
+	}
+	return browser.BuiltinUserAgent(browser.BrowserChromium)
 }
 
 // fetchSession returns the session a fetch runs in and the function that
