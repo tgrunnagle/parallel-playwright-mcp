@@ -2,7 +2,9 @@ package tools
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -201,6 +203,37 @@ func TestFetchHandler(t *testing.T) {
 	mux.HandleFunc("/unknown-charset", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=no-such-charset")
 		fmt.Fprint(w, "na\xefve")
+	})
+	mux.HandleFunc("/data.csv", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/csv")
+		fmt.Fprint(w, "date,value\r\n2024-01-01,1.5\r\n")
+	})
+	mux.HandleFunc("/png-octet", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write([]byte("\x89PNG\r\n\x1a\n"))
+	})
+	mux.HandleFunc("/nul-octet", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write([]byte("bin\x00ary"))
+	})
+	mux.HandleFunc("/br", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "br")
+		w.Write([]byte("\x8b\x03\x80{}\x03"))
+	})
+	mux.HandleFunc("/deflate-zlib", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "deflate")
+		zw := zlib.NewWriter(w)
+		fmt.Fprint(zw, `{"a":1}`)
+		zw.Close()
+	})
+	mux.HandleFunc("/deflate-raw", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "Deflate")
+		fw, _ := flate.NewWriter(w, flate.BestCompression)
+		fmt.Fprint(fw, `{"a":1}`)
+		fw.Close()
 	})
 	release := make(chan struct{})
 	defer close(release)
@@ -498,10 +531,51 @@ func TestFetchHandler(t *testing.T) {
 	})
 
 	t.Run("unsupported type", func(t *testing.T) {
-		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/image.png", "sessionId": "sess-fetch"})
+		for _, tc := range []struct{ path, contentType string }{
+			{"/image.png", "image/png"},
+			{"/png-octet", "application/octet-stream"},
+			{"/nul-octet", "application/octet-stream"},
+		} {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "unsupported content type "+tc.contentType) {
+				t.Errorf("%s: want [-32004] naming %s, got %q", tc.path, tc.contentType, text)
+			}
+		}
+	})
+
+	t.Run("csv", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/data.csv", "sessionId": "sess-fetch"})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		texts := resultTexts(result)
+		if texts[0] != "date,value\r\n2024-01-01,1.5\r\n" {
+			t.Errorf("content = %q, want the CSV as served", texts[0])
+		}
+		var src sourceBlock
+		if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil || src.ContentType != "application/csv" {
+			t.Errorf("source block %q: want contentType application/csv (%v)", texts[len(texts)-1], err)
+		}
+	})
+
+	t.Run("unsupported content encoding", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/br", "sessionId": "sess-fetch"})
 		text := extractTextContent(result.Content)
-		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "image/png") {
-			t.Fatalf("want [-32004] naming image/png, got %q", text)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "unsupported content encoding br") {
+			t.Fatalf("want [-32004] naming the encoding br, got %q", text)
+		}
+	})
+
+	t.Run("deflate decoded", func(t *testing.T) {
+		for _, path := range []string{"/deflate-zlib", "/deflate-raw"} {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + path, "sessionId": "sess-fetch"})
+			if result.IsError {
+				t.Fatalf("%s: unexpected error: %s", path, extractTextContent(result.Content))
+			}
+			if got := resultTexts(result)[0]; got != "{\n  \"a\": 1\n}" {
+				t.Errorf("%s: content = %q, want the decoded, re-indented JSON", path, got)
+			}
 		}
 	})
 
@@ -724,15 +798,34 @@ func TestFetchBodyLimit(t *testing.T) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Write(make([]byte, fetchMaxBodyBytes))
 	})
+	// 64 MB of spaces as a zlib-wrapped deflate stream, which the transport
+	// does not decode itself.
+	var deflateBomb bytes.Buffer
+	dw, _ := zlib.NewWriterLevel(&deflateBomb, zlib.BestCompression)
+	spaces := bytes.Repeat([]byte(" "), 1<<20)
+	for range 64 {
+		dw.Write(spaces)
+	}
+	dw.Close()
+	mux.HandleFunc("/deflate-bomb", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "deflate")
+		w.Write(deflateBomb.Bytes())
+	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
 	mgr := fetchMockManager("", nil)
-	for _, path := range []string{"/big", "/big-declared", "/bomb"} {
-		t.Run(path, func(t *testing.T) {
+	for _, tc := range []struct{ name, path string }{
+		{"/big", "/big"},
+		{"/big-declared", "/big-declared"},
+		{"/bomb", "/bomb"},
+		{"deflate bomb", "/deflate-bomb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var result *mcp.CallToolResult
 			growth := peakHeapGrowth(func() {
-				result = callFetch(t, mgr, map[string]any{"url": ts.URL + path, "sessionId": "sess-fetch"})
+				result = callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
 			})
 
 			text := extractTextContent(result.Content)
@@ -900,24 +993,44 @@ func TestCheckFetchURL(t *testing.T) {
 
 func TestFetchedKind(t *testing.T) {
 	for _, tc := range []struct {
+		name      string
 		mediaType string
 		body      string
 		want      bodyKind
 	}{
-		{"application/json", "{}", kindJSON},
-		{"application/ld+json", "{}", kindJSON},
-		{"text/csv", "a,b", kindText},
-		{"text/html", "<p>", kindText},
-		{"application/xml", "<a/>", kindText},
-		{"application/atom+xml", "<a/>", kindText},
-		{"application/octet-stream", "binary", kindUnsupported},
-		{"", "plain text", kindText},
-		{"", "bin\x00ary", kindUnsupported},
-		{"image/png", "\x89PNG", kindUnsupported},
+		{"json", "application/json", "{}", kindJSON},
+		{"json suffix", "application/ld+json", "{}", kindJSON},
+		{"text/csv", "text/csv", "a,b", kindText},
+		{"text/html", "text/html", "<p>", kindText},
+		{"application/xml", "application/xml", "<a/>", kindText},
+		{"xml suffix", "application/atom+xml", "<a/>", kindText},
+		{"application/csv is text", "application/csv", "date,value\n2024-01-01,1.5\r\n", kindText},
+		{"ndjson is text", "application/x-ndjson", "{\"a\":1}\n{\"a\":2}\n", kindText},
+		{"javascript is text", "application/javascript", "let a = 1;\f\n", kindText},
+		{"yaml is text", "application/x-yaml", "a: 1\n\tb: é\n", kindText},
+		{"octet-stream ascii", "application/octet-stream", "binary", kindText},
+		{"octet-stream text", "application/octet-stream", "line one\nline two\n", kindText},
+		{"octet-stream empty", "application/octet-stream", "", kindText},
+		{"octet-stream utf-16 byte order mark", "application/octet-stream", "\xff\xfeh\x00i\x00", kindText},
+		{"octet-stream utf-32 byte order mark", "application/octet-stream", "\x00\x00\xfe\xff\x00\x00\x00h", kindText},
+		{"octet-stream pdf", "application/octet-stream", "%PDF-1.4\n", kindPDF},
+		{"no type pdf", "", "%PDF-1.4\n", kindPDF},
+		{"no type text", "", "plain text", kindText},
+		{"no type with NUL", "", "bin\x00ary", kindUnsupported},
+		{"octet-stream png signature", "application/octet-stream", "\x89PNG\r\n\x1a\n", kindUnsupported},
+		{"octet-stream with NUL", "application/octet-stream", "bin\x00ary", kindUnsupported},
+		{"octet-stream with escape", "application/octet-stream", "a\x1bb", kindUnsupported},
+		{"octet-stream with DEL", "application/octet-stream", "a\x7fb", kindUnsupported},
+		{"octet-stream with C1 control", "application/octet-stream", "a\u0085b", kindUnsupported},
+		{"octet-stream invalid utf-8", "application/octet-stream", "caf\xe9", kindUnsupported},
+		{"png", "image/png", "\x89PNG\r\n\x1a\n", kindUnsupported},
+		{"pdf header with another type is not sniffed", "application/zip", "%PDF-1.4\n\x00", kindUnsupported},
+		{"control past the sniffed bytes", "application/octet-stream", strings.Repeat("a", textSniffBytes) + "\x00", kindText},
+		{"character cut at the sniffed bytes", "application/octet-stream", strings.Repeat("a", textSniffBytes-1) + "é", kindText},
 	} {
-		t.Run(tc.mediaType+" "+tc.body, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			if got := fetchedKind(tc.mediaType, []byte(tc.body)); got != tc.want {
-				t.Errorf("fetchedKind = %v, want %v", got, tc.want)
+				t.Errorf("fetchedKind(%q, %q) = %v, want %v", tc.mediaType, tc.body, got, tc.want)
 			}
 		})
 	}

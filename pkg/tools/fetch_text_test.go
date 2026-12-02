@@ -31,3 +31,30 @@ func TestDecodeText(t *testing.T) {
 		})
 	}
 }
+
+// TestCleanRemoteText checks that remote text is put on one line, escaped,
+// and cut without splitting an escape.
+func TestCleanRemoteText(t *testing.T) {
+	for _, tc := range []struct {
+		name, in string
+		max      int
+		want     string
+	}{
+		{"plain", "Not Found", 40, "Not Found"},
+		{"whitespace collapsed and trimmed", "  a\r\n\t b  ", 40, "a b"},
+		{"controls removed", "a\x00b\x1bc\u0080d\x7fe", 40, "abcde"},
+		{"line separators are whitespace", "a\u0085b c", 40, "a b c"},
+		{"quote escaped", `say "hi"`, 40, `say \"hi\"`},
+		{"cut at max", "abcdef", 4, "abcd"},
+		{"escape not split", `abc"`, 4, "abc"},
+		{"no trailing space at the cut", "abc def", 4, "abc"},
+		{"counts characters, not bytes", "日本語です", 3, "日本語"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := cleanRemoteText(tc.in, tc.max)
+			if got != tc.want {
+				t.Errorf("cleanRemoteText(%q, %d) = %q, want %q", tc.in, tc.max, got, tc.want)
+			}
+		})
+	}
+}

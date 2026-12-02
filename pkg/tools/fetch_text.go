@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"mime"
 	"strings"
+	gounicode "unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/html"
@@ -141,4 +142,85 @@ func contentTypeCharset(contentType string) string {
 		return ""
 	}
 	return params["charset"]
+}
+
+// textSniffBytes is how much of a body the text test checks for control
+// characters.
+const textSniffBytes = 8192
+
+// looksLikeText reports whether a body with no text media type is text: it
+// starts with a UTF-8, UTF-16, or UTF-32 byte order mark, or it is valid
+// UTF-8 and its first textSniffBytes bytes hold no control character other
+// than tab, line feed, form feed, and carriage return.
+func looksLikeText(body []byte) bool {
+	for _, m := range byteOrderMarks {
+		if bytes.HasPrefix(body, m.bom) {
+			return true
+		}
+	}
+	if !utf8.Valid(body) {
+		return false
+	}
+	head := body[:min(len(body), textSniffBytes)]
+	for len(head) > 0 {
+		r, size := utf8.DecodeRune(head)
+		if r == utf8.RuneError && size == 1 {
+			// A character cut by the end of head; the body is valid UTF-8.
+			break
+		}
+		switch r {
+		case '\t', '\n', '\f', '\r':
+		default:
+			if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+				return false
+			}
+		}
+		head = head[size:]
+	}
+	return true
+}
+
+// fetchMaxHeaderChars is the most characters of a response header value, such
+// as Retry-After or Content-Encoding, that an error quotes.
+const fetchMaxHeaderChars = 40
+
+// cleanRemoteText returns s, text from a remote server, made safe to quote in
+// an error on one line: runs of whitespace collapsed to one space and trimmed
+// from the ends, other control characters removed, and double quotes written
+// as \". It is cut at maxChars characters, counting the escapes, without
+// splitting one.
+func cleanRemoteText(s string, maxChars int) string {
+	var b strings.Builder
+	n := 0
+	space := false
+	for _, r := range s {
+		if gounicode.IsSpace(r) {
+			space = b.Len() > 0
+			continue
+		}
+		if gounicode.IsControl(r) {
+			continue
+		}
+		width := 1
+		if r == '"' {
+			width = 2
+		}
+		if space {
+			width++
+		}
+		if n+width > maxChars {
+			break
+		}
+		if space {
+			b.WriteByte(' ')
+			space = false
+		}
+		if r == '"' {
+			b.WriteString(`\"`)
+		} else {
+			b.WriteRune(r)
+		}
+		n += width
+	}
+	return b.String()
 }

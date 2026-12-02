@@ -1,7 +1,10 @@
 package tools
 
 import (
+	"bufio"
 	"bytes"
+	"compress/flate"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	stderrors "errors"
@@ -439,10 +442,28 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 
 	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
 
+	// The transport has already decoded gzip and removed its header. A server
+	// may still answer with another encoding it was not offered: deflate is
+	// decoded here, and any other is refused rather than returned as text.
+	var body io.Reader = resp.Body
+	switch encoding := strings.Join(resp.Header.Values("Content-Encoding"), ", "); strings.ToLower(strings.TrimSpace(encoding)) {
+	case "", "identity":
+	case "deflate":
+		dr, err := deflateReader(resp.Body)
+		if err != nil {
+			return nil, fetchRequestError(ctx, finalURL, err)
+		}
+		defer dr.Close()
+		body = dr
+	default:
+		slog.Error("fetch response has an unsupported content encoding", "tool", "fetch", "url", finalURL, "encoding", encoding)
+		return nil, errors.NewNavigationError(finalURL, "unsupported content encoding "+cleanRemoteText(encoding, fetchMaxHeaderChars))
+	}
+
 	// A declared length over the limit is refused before reading. Otherwise the
 	// body is read through the limit, plus one byte to tell a body of exactly
-	// the limit from a larger one. A gzip body's declared length is the
-	// compressed one, so only the read counts it.
+	// the limit from a larger one. A compressed body's declared length is the
+	// compressed one, so only the read counts the decoded bytes.
 	limitErr := errors.NewNavigationError(finalURL, "response body exceeds the "+fetchMaxBodyDescription+" limit")
 	if resp.ContentLength > fetchMaxBodyBytes {
 		return nil, limitErr
@@ -451,7 +472,7 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	if resp.ContentLength > 0 {
 		buf.Grow(int(resp.ContentLength))
 	}
-	n, err := buf.ReadFrom(io.LimitReader(resp.Body, fetchMaxBodyBytes+1))
+	n, err := buf.ReadFrom(io.LimitReader(body, fetchMaxBodyBytes+1))
 	if err != nil {
 		return nil, fetchRequestError(ctx, finalURL, err)
 	}
@@ -595,8 +616,9 @@ var pdfMagic = []byte("%PDF-")
 
 // fetchedKind classifies a body by its media type. A body served as
 // application/octet-stream, or with no type, is a PDF when it starts with the
-// PDF header; a body with no type is text when it is valid UTF-8 without NUL
-// bytes.
+// PDF header. A body of any other type that is not PDF, JSON, XML, or text/*
+// is text when it passes looksLikeText, so CSV, NDJSON, JavaScript, YAML, and
+// text served as application/octet-stream are read.
 func fetchedKind(mediaType string, body []byte) bodyKind {
 	switch {
 	case mediaType == "application/pdf" || mediaType == "application/x-pdf":
@@ -605,13 +627,28 @@ func fetchedKind(mediaType string, body []byte) bodyKind {
 		return kindJSON
 	case strings.HasPrefix(mediaType, "text/"), mediaType == "application/xml", strings.HasSuffix(mediaType, "+xml"):
 		return kindText
-	case mediaType == "application/octet-stream" || mediaType == "":
-		if bytes.HasPrefix(body, pdfMagic) {
-			return kindPDF
-		}
-		if mediaType == "" && utf8.Valid(body) && bytes.IndexByte(body, 0) < 0 {
-			return kindText
-		}
+	case (mediaType == "application/octet-stream" || mediaType == "") && bytes.HasPrefix(body, pdfMagic):
+		return kindPDF
+	case looksLikeText(body):
+		return kindText
 	}
 	return kindUnsupported
+}
+
+// deflateReader decodes a body served with Content-Encoding deflate: a zlib
+// stream, as RFC 9110 defines it, or a raw deflate stream when the zlib header
+// is absent, as some servers send it.
+func deflateReader(r io.Reader) (io.ReadCloser, error) {
+	br := bufio.NewReader(r)
+	if head, _ := br.Peek(2); len(head) == 2 && isZlibHeader(head) {
+		return zlib.NewReader(br)
+	}
+	return flate.NewReader(br), nil
+}
+
+// isZlibHeader reports whether h, two bytes, is a zlib header (RFC 1950): the
+// deflate method, a window of at most 32 KB, and a check value that makes the
+// pair a multiple of 31.
+func isZlibHeader(h []byte) bool {
+	return h[0]&0x0f == 8 && h[0]>>4 <= 7 && (uint16(h[0])<<8|uint16(h[1]))%31 == 0
 }
