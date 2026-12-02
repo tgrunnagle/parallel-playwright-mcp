@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -13,11 +14,13 @@ import (
 )
 
 // fakeHostPolicy refuses the hosts in refused, fails the ones in failing,
-// and for the ones in hanging waits until the context ends. It counts its
-// calls and records the last port it was asked about.
+// answers that the ones in missing do not exist, and for the ones in hanging
+// waits until the context ends. It counts its calls and records the last
+// port it was asked about.
 type fakeHostPolicy struct {
 	refused  map[string]bool
 	failing  map[string]bool
+	missing  map[string]bool
 	hanging  map[string]bool
 	calls    int
 	lastPort int
@@ -32,6 +35,9 @@ func (p *fakeHostPolicy) RefusesHost(ctx context.Context, host string, port int)
 	}
 	if p.failing[host] {
 		return false, errors.New("lookup failed")
+	}
+	if p.missing[host] {
+		return false, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 	}
 	return p.refused[host], nil
 }
@@ -62,9 +68,10 @@ func TestRouteRequestsHostPolicy(t *testing.T) {
 		policy := &fakeHostPolicy{
 			refused: map[string]bool{"127.0.0.1": true, "internal.test": true},
 			failing: map[string]bool{"broken.test": true},
+			missing: map[string]bool{"missing.test": true},
 			hanging: map[string]bool{"slow.test": true},
 		}
-		guard := newHostGuard(policy, "sess-guard")
+		guard := newHostGuard(policy, "sess-guard", false)
 		bc := &mockBrowserContext{}
 		buffer := NewNetworkLogBuffer(10)
 		page := &mockNetworkPage{}
@@ -149,6 +156,31 @@ func TestRouteRequestsHostPolicy(t *testing.T) {
 		}
 		if got := guard.takeRefusedNavigation(page); got != RefusedUnchecked {
 			t.Errorf("takeRefusedNavigation = %v, want RefusedUnchecked", got)
+		}
+	})
+
+	t.Run("name that does not exist continues unless the browser is proxied", func(t *testing.T) {
+		bc, _, page, guard, policy := setup(t, nil)
+		for i := 0; i < 2; i++ {
+			route := &mockRoute{request: request(page, "http://missing.test/", "document", true, nil)}
+			bc.route(route)
+			if !route.continued || route.aborted != "" {
+				t.Errorf("request %d: continued=%v aborted=%q, want continued", i, route.continued, route.aborted)
+			}
+		}
+		if policy.calls != 1 {
+			t.Errorf("policy calls = %d, want 1: the answer is cached", policy.calls)
+		}
+
+		bc, _, page, guard, _ = setup(t, nil)
+		guard.refuseNotFound = true
+		route := &mockRoute{request: request(page, "http://missing.test/", "document", true, nil)}
+		bc.route(route)
+		if route.aborted != "blockedbyclient" {
+			t.Errorf("proxied: aborted=%q, want blockedbyclient", route.aborted)
+		}
+		if got := guard.takeRefusedNavigation(page); got != RefusedUnchecked {
+			t.Errorf("proxied: takeRefusedNavigation = %v, want RefusedUnchecked", got)
 		}
 	})
 
@@ -280,6 +312,25 @@ func TestCreateSessionHostPolicy(t *testing.T) {
 	if got := sess.TakeRefusedNavigation(page); got != RefusedPrivate {
 		t.Errorf("TakeRefusedNavigation = %v, want RefusedPrivate", got)
 	}
+
+	t.Run("proxied browser type refuses names that do not exist", func(t *testing.T) {
+		mgr := NewManagerWithOptions(pool, ManagerOptions{
+			HostPolicy:      policy,
+			ProxiedBrowsers: map[browser.BrowserType]bool{browser.BrowserFirefox: true},
+		})
+		for _, tc := range []struct {
+			bt   browser.BrowserType
+			want bool
+		}{{"", false}, {browser.BrowserFirefox, true}} {
+			s, err := mgr.CreateSession(context.Background(), SessionOptions{BrowserType: tc.bt})
+			if err != nil {
+				t.Fatalf("CreateSession(%q): %v", tc.bt, err)
+			}
+			if s.guard.refuseNotFound != tc.want {
+				t.Errorf("CreateSession(%q): refuseNotFound = %v, want %v", tc.bt, s.guard.refuseNotFound, tc.want)
+			}
+		}
+	})
 
 	t.Run("session without a policy reports none", func(t *testing.T) {
 		if got := (&BrowserSession{}).TakeRefusedNavigation(page); got != NotRefused {

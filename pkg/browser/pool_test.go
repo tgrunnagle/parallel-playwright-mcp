@@ -766,3 +766,24 @@ func TestStopResetsUserAgents(t *testing.T) {
 		t.Errorf("userAgents = %v after Stop, want empty", p.userAgents)
 	}
 }
+
+// TestHasProxyArg checks the launch arguments that send a browser's requests
+// through a proxy.
+func TestHasProxyArg(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"--disable-gpu"}, false},
+		{[]string{"--proxy-server=http://proxy:3128"}, true},
+		{[]string{"-proxy-server=socks5://proxy:1080"}, true},
+		{[]string{"--disable-gpu", "--proxy-pac-url=http://pac/proxy.pac"}, true},
+		{[]string{"--proxy-bypass-list=*.internal"}, false},
+		{[]string{"--no-proxy-server"}, false},
+	} {
+		if got := HasProxyArg(tc.args); got != tc.want {
+			t.Errorf("HasProxyArg(%q) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/url"
@@ -19,8 +20,18 @@ import (
 type HostPolicy interface {
 	// RefusesHost reports whether a request to host on port must be
 	// refused. An error means the host could not be judged, for example
-	// because its lookup failed; the request is refused then too.
+	// because its lookup failed; the request is refused then too, except
+	// that a name that does not exist (a *net.DNSError with IsNotFound) is
+	// let through when the session's browser is not proxied, since the
+	// browser cannot resolve it either.
 	RefusesHost(ctx context.Context, host string, port int) (bool, error)
+}
+
+// IsHostNotFound reports whether err is a lookup's answer that the name does
+// not exist.
+func IsHostNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
 // hostDecisionTTL is how long a session remembers whether a host is refused,
@@ -57,6 +68,10 @@ type hostGuard struct {
 	sessionID string
 	now       func() time.Time
 	timeout   time.Duration
+	// refuseNotFound refuses a name the server's resolver does not find,
+	// because the session's browser sends its requests through a proxy whose
+	// resolver may find it.
+	refuseNotFound bool
 
 	mu        sync.Mutex
 	decisions map[string]hostDecision
@@ -70,14 +85,16 @@ type hostDecision struct {
 }
 
 // newHostGuard returns a guard applying policy to the session sessionID.
-func newHostGuard(policy HostPolicy, sessionID string) *hostGuard {
+// refuseNotFound is set for a session whose browser is proxied.
+func newHostGuard(policy HostPolicy, sessionID string, refuseNotFound bool) *hostGuard {
 	return &hostGuard{
-		policy:    policy,
-		sessionID: sessionID,
-		now:       time.Now,
-		timeout:   hostCheckTimeout,
-		decisions: make(map[string]hostDecision),
-		refused:   make(map[playwright.Page]Refusal),
+		policy:         policy,
+		refuseNotFound: refuseNotFound,
+		sessionID:      sessionID,
+		now:            time.Now,
+		timeout:        hostCheckTimeout,
+		decisions:      make(map[string]hostDecision),
+		refused:        make(map[playwright.Page]Refusal),
 	}
 }
 
@@ -107,6 +124,10 @@ func (g *hostGuard) refuses(rawURL string) (Refusal, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), g.timeout)
 	defer cancel()
 	refused, err := g.policy.RefusesHost(ctx, host, port)
+	if IsHostNotFound(err) && !g.refuseNotFound {
+		// The browser resolves the name the same way and fails it.
+		refused, err = false, nil
+	}
 	if err != nil {
 		// Not cached, so the next request tries the lookup again.
 		slog.Debug("could not judge a page request's host", "host", host, "sessionID", LogID(g.sessionID), "error", err)

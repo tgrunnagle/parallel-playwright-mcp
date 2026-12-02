@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -107,27 +106,12 @@ func (p *URLPolicy) isPrivate(addr netip.Addr, port int) bool {
 // accept, such as 2130706433), localhost or a name ending .localhost, which
 // count as loopback without a lookup, or a name, which is looked up within
 // hostLookupTimeout: it is refused when any address it resolves to is
-// private. A name that does not exist is not refused, since the request will
-// fail anyway; any other lookup failure is returned, and the caller refuses
-// the request. It is the session.HostPolicy the session manager uses.
+// private. A lookup failure is returned, a name that does not exist included
+// (a *net.DNSError with IsNotFound), and the caller decides: the session
+// guard lets a name that does not exist through unless its browser is
+// proxied, and fetch refuses it through a proxy. It is the
+// session.HostPolicy the session manager uses.
 func (p *URLPolicy) RefusesHost(ctx context.Context, host string, port int) (bool, error) {
-	refused, err := p.judgeHost(ctx, host, port)
-	if isNotFound(err) {
-		return false, nil
-	}
-	return refused, err
-}
-
-// isNotFound reports whether err is a lookup's answer that the name does not
-// exist.
-func isNotFound(err error) bool {
-	var dnsErr *net.DNSError
-	return stderrors.As(err, &dnsErr) && dnsErr.IsNotFound
-}
-
-// judgeHost is RefusesHost, except that a name that does not exist is
-// returned as the lookup's error, for which isNotFound is true.
-func (p *URLPolicy) judgeHost(ctx context.Context, host string, port int) (bool, error) {
 	if !p.refusesPrivateNetwork() {
 		return false, nil
 	}
@@ -176,13 +160,11 @@ var privatePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fc00::/7"),       // unique local
 	netip.MustParsePrefix("fe80::/10"),      // link-local
 	netip.MustParsePrefix("fec0::/10"),      // site-local, deprecated
+	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64 (RFC 8215), refused whole since its IPv4 layout varies
 }
 
 // nat64Prefix is the well-known NAT64 prefix, 64:ff9b::/96.
 var nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
-
-// localNAT64Prefix is the local-use NAT64 prefix, 64:ff9b:1::/48 (RFC 8215).
-var localNAT64Prefix = netip.MustParsePrefix("64:ff9b:1::/48")
 
 // sixToFourPrefix is the 6to4 prefix, 2002::/16.
 var sixToFourPrefix = netip.MustParsePrefix("2002::/16")
@@ -190,8 +172,9 @@ var sixToFourPrefix = netip.MustParsePrefix("2002::/16")
 // IsPrivateNetworkAddr reports whether addr is a private network address:
 // loopback, 0.0.0.0/8, RFC 1918, link-local, carrier-grade NAT, 192.0.0.0/24,
 // benchmarking (198.18.0.0/15), unique local, site-local, or unspecified. An
-// IPv4-mapped, IPv4-compatible, NAT64 (64:ff9b::/96 and 64:ff9b:1::/48), or
-// 6to4 (2002::/16) IPv6 address is judged by the IPv4 address it embeds.
+// IPv4-mapped, IPv4-compatible, well-known NAT64 (64:ff9b::/96), or 6to4
+// (2002::/16) IPv6 address is judged by the IPv4 address it embeds; the
+// local-use NAT64 block, 64:ff9b:1::/48, is private as a whole.
 func IsPrivateNetworkAddr(addr netip.Addr) bool {
 	addr = addr.WithZone("")
 	if v4, ok := embeddedIPv4(addr); ok {
@@ -207,8 +190,7 @@ func IsPrivateNetworkAddr(addr netip.Addr) bool {
 
 // embeddedIPv4 returns the IPv4 address an IPv6 address carries: mapped
 // (::ffff:a.b.c.d), compatible (::a.b.c.d, which takes in :: and ::1),
-// NAT64, or 6to4. A local-use NAT64 address is read from its last 32 bits,
-// where the common /96 prefixes inside 64:ff9b:1::/48 put it.
+// well-known NAT64, or 6to4.
 func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	if !addr.Is6() {
 		return netip.Addr{}, false
@@ -220,7 +202,7 @@ func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	switch {
 	case [12]byte(b[:12]) == [12]byte{}:
 		return netip.AddrFrom4([4]byte(b[12:16])), true
-	case nat64Prefix.Contains(addr), localNAT64Prefix.Contains(addr):
+	case nat64Prefix.Contains(addr):
 		return netip.AddrFrom4([4]byte(b[12:16])), true
 	case sixToFourPrefix.Contains(addr):
 		return netip.AddrFrom4([4]byte(b[2:6])), true
@@ -350,8 +332,8 @@ func (t *policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if proxyURL == nil {
 		return t.direct.RoundTrip(req)
 	}
-	refused, err := t.policy.judgeHost(req.Context(), req.URL.Hostname(), session.URLPort(req.URL))
-	if isNotFound(err) {
+	refused, err := t.policy.RefusesHost(req.Context(), req.URL.Hostname(), session.URLPort(req.URL))
+	if session.IsHostNotFound(err) {
 		return nil, errors.NewInvalidParamsError("url", unresolvedProxyHostReason)
 	}
 	if err != nil {

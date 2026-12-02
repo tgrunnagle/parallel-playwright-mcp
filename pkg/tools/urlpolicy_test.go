@@ -203,7 +203,8 @@ func TestIsPrivateNetworkAddr(t *testing.T) {
 		{"64:ff9b::7f00:1", true},
 		{"64:ff9b::808:808", false},
 		{"64:ff9b:1::a9fe:a9fe", true},
-		{"64:ff9b:1::808:808", false},
+		{"64:ff9b:1::808:808", true},
+		{"64:ff9b:1:0:a9:fea9:fe00:0", true},
 		{"2002:7f00:1::", true},
 		{"2002:a00:1::1", true},
 		{"2002:808:808::", false},
@@ -253,7 +254,8 @@ func TestParseHostAddr(t *testing.T) {
 
 // TestRefusesHost checks how a host name is judged: literals and localhost
 // names without a lookup, other names by every address they resolve to, and
-// lookup failures.
+// lookup failures, a name that does not exist included: the caller decides
+// what to do with that one.
 func TestRefusesHost(t *testing.T) {
 	lookupErr := stderrors.New("server misbehaving")
 	p := NewURLPolicy(false)
@@ -287,7 +289,7 @@ func TestRefusesHost(t *testing.T) {
 		{"8.8.8.8", false, false},
 		{"public.test", false, false},
 		{"mixed.test", true, false},
-		{"missing.test", false, false},
+		{"missing.test", false, true},
 		{"slow.test", false, true},
 		{"broken.test", false, true},
 	} {

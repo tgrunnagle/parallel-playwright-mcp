@@ -82,6 +82,11 @@ type ManagerOptions struct {
 	// then routes all its requests, which turns off the browser's HTTP cache.
 	// Nil judges no host and adds no route.
 	HostPolicy HostPolicy
+	// ProxiedBrowsers are the browser types launched with a proxy
+	// (browser.HasProxyArg). Their sessions' host policy refuses a name the
+	// server's resolver does not find, since the proxy's resolver may find it
+	// at a private address.
+	ProxiedBrowsers map[browser.BrowserType]bool
 }
 
 // SessionOptions configures a new browser session.
@@ -337,7 +342,7 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 	// browser's HTTP cache.
 	var guard *hostGuard
 	if m.opts.HostPolicy != nil {
-		guard = newHostGuard(m.opts.HostPolicy, sessionID)
+		guard = newHostGuard(m.opts.HostPolicy, sessionID, m.opts.ProxiedBrowsers[browserType])
 	}
 	if len(opts.BlockResources) > 0 || guard != nil {
 		if err := routeRequests(browserContext, opts.BlockResources, guard, networkLogs); err != nil {
