@@ -13,7 +13,8 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 | File | Description |
 |------|-------------|
-| [cmd/server/main.go](cmd/server/main.go) | Server entry point - initializes browser pool, session manager, and MCP tools |
+| [cmd/server/main.go](cmd/server/main.go) | Server entry point - initializes browser pool, session manager, and MCP tools; serves `/health` |
+| [cmd/server/unresponsive.go](cmd/server/unresponsive.go) | `browser.exitWhenUnresponsive`: exits with status 1 once an engine has been unresponsive for 60s, so a supervisor restarts the server |
 | [pkg/config/config.go](pkg/config/config.go) | Configuration loading from file/environment |
 
 ## Key Components
@@ -22,7 +23,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 | Package | Purpose |
 |---------|---------|
-| [pkg/browser/](pkg/browser/) | Browser pool management (`pool.go`) |
+| [pkg/browser/](pkg/browser/) | Browser pool management (`pool.go`); lost and unresponsive engine handling (`engine_health.go`) |
 | [pkg/session/](pkg/session/) | Session lifecycle management (`manager.go`, `session.go`) |
 | [pkg/tools/](pkg/tools/) | MCP tool implementations |
 | [pkg/auth/](pkg/auth/) | Bearer JWT verification with lazy issuer discovery (`verifier.go`, `discovery.go`), the request `Principal` (`principal.go`), and `authtest`, an in-process OIDC issuer for tests |
@@ -75,7 +76,7 @@ task run           # Build and run the server
 ## Architecture Notes
 
 - **Session handles**: A browser session's ID (`sess-` + random UUID) is its only handle; no MCP session owns it, so it works for sessionless MCP 2026-07-28 and legacy clients alike. With auth off, any request that presents the ID can use or close the session. With auth on (`ManagerOptions.EnforceOwnership`), the session is owned by the principal (`iss`, `sub`) that created it, and any other caller gets the same not-found result as for an unknown ID; profiles and `session.maxPerPrincipal` are per principal too. Manager lookups take `ctx` so they can read the principal. Log a session ID only through `session.LogID`
-- **Browser Pool**: Lazy-initializes browser engines (Chromium, Firefox, WebKit)
+- **Browser Pool**: Lazy-initializes browser engines (Chromium, Firefox, WebKit). An engine whose browser disconnects is *lost*: the pool drops it, tells the session manager (`SetContextsLostHandler`) to drop its sessions, and the next `NewContext` relaunches it; `CheckContext` reports a lost context the manager missed. An engine that fails the probe after an abandoned creation is *unresponsive*: `NewContext` refuses it at once until a probe answers, `Engines` reports it, and `/health` answers 503 with an `engines` object. With `browser.exitWhenUnresponsive` the server exits so a supervisor restarts it
 - **Session Isolation**: Each browser session has its own context with separate cookies/storage
 - **Graceful Shutdown**: Coordinated cleanup with request draining and emergency cleanup on panic
 

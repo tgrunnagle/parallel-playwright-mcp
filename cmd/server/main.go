@@ -37,7 +37,7 @@ type HealthResponse struct {
 // engines reports the launched browser engines; nil reports none. While any
 // engine is unresponsive the endpoint answers 503 with status "unhealthy", so
 // a container health check sees the server as unhealthy.
-func healthHandler(version string, engines func() map[browser.BrowserType]browser.EngineStatus) http.HandlerFunc {
+func healthHandler(version string, engines enginesFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -105,14 +105,25 @@ func main() {
 	// trigger graceful shutdown. On Unix-like systems, both SIGTERM and SIGINT work.
 	setupSignalHandler(cancel)
 
-	if err := run(ctx, &emergencyCleanup); err != nil && !errors.Is(err, context.Canceled) {
+	err := run(ctx, &emergencyCleanup)
+	if err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("server error", "error", err)
-		exitCode = 1
-		var exitErr *exitStatusError
-		if errors.As(err, &exitErr) {
-			exitCode = exitErr.code
-		}
 	}
+	exitCode = exitStatus(err)
+}
+
+// exitStatus is the status the process exits with after run returns err: 0
+// when run ended cleanly or by cancellation, the code an exitStatusError
+// carries, and 1 for any other error.
+func exitStatus(err error) int {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return 0
+	}
+	var exitErr *exitStatusError
+	if errors.As(err, &exitErr) {
+		return exitErr.code
+	}
+	return 1
 }
 
 func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) error {
@@ -313,10 +324,10 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager) 
 
 // newHTTPHandler builds the server's HTTP handler: mcpServer at /mcp and the
 // health endpoint at /health, which reports engines, behind CORS, panic
-// recovery, and request tracking. With auth enabled, /mcp also requires a bearer token and the
-// protected resource metadata is served; the verifier's background key
-// refreshes stop when ctx is done.
-func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.MCPServer, requestTracker *shutdown.RequestTracker, engines func() map[browser.BrowserType]browser.EngineStatus) http.Handler {
+// recovery, and request tracking. With auth enabled, /mcp also requires a
+// bearer token and the protected resource metadata is served; the verifier's
+// background key refreshes stop when ctx is done.
+func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.MCPServer, requestTracker *shutdown.RequestTracker, engines enginesFunc) http.Handler {
 	// Create the MCP transport. mcp-go decides each request's protocol era:
 	// a legacy client initializes and carries Mcp-Session-Id; a 2026-07-28
 	// client sends neither, and GET and DELETE answer it with 405. Both eras

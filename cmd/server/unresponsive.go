@@ -18,6 +18,10 @@ const (
 	unresponsiveCheckInterval = 5 * time.Second
 )
 
+// enginesFunc reports each launched engine's status, as BrowserPool.Engines
+// does.
+type enginesFunc func() map[browser.BrowserType]browser.EngineStatus
+
 // exitStatusError ends run and tells main which status to exit with.
 type exitStatusError struct {
 	code   int
@@ -34,7 +38,7 @@ func (e *exitStatusError) Error() string {
 // the engine unresponsive; an engine seen responding again starts over.
 type unresponsiveExit struct {
 	enabled bool
-	engines func() map[browser.BrowserType]browser.EngineStatus
+	engines enginesFunc
 	limit   time.Duration
 	now     func() time.Time
 	exit    func(code int)
@@ -45,7 +49,7 @@ type unresponsiveExit struct {
 
 // newUnresponsiveExit returns the watch for browser.exitWhenUnresponsive, with
 // the real clock and unresponsiveLimit.
-func newUnresponsiveExit(enabled bool, engines func() map[browser.BrowserType]browser.EngineStatus, exit func(code int)) *unresponsiveExit {
+func newUnresponsiveExit(enabled bool, engines enginesFunc, exit func(code int)) *unresponsiveExit {
 	return &unresponsiveExit{
 		enabled: enabled,
 		engines: engines,
