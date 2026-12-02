@@ -58,3 +58,20 @@ func TestCleanRemoteText(t *testing.T) {
 		})
 	}
 }
+
+func TestTrimCutRune(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"ascii", "abc", "abc"},
+		{"whole character kept", "abé", "abé"},
+		{"cut two-byte character dropped", "ab\xc3", "ab"},
+		{"cut three-byte character dropped", "ab\xe6\x97", "ab"},
+		{"cut four-byte character dropped", "ab\xf0\x9f\x98", "ab"},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := string(trimCutRune([]byte(tc.in))); got != tc.want {
+				t.Errorf("trimCutRune(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

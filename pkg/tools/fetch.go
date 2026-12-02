@@ -61,10 +61,11 @@ func FetchTool() mcp.Tool {
 	return mcp.NewTool("fetch",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+byteSizeDescription(fetchMaxTextBytes)+" of text with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset). "+
+		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+byteSizeDescription(fetchMaxTextBytes)+" of text with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset); "+
+			"text is decoded to UTF-8 from its byte order mark, Content-Type charset, or HTML <meta> declaration, else read as UTF-8 when valid and as windows-1252 otherwise; a body of any media type, application/octet-stream included, is read as text when it is valid UTF-8 without control characters or starts with a byte order mark. "+
 			"With sessionId the request carries that session's cookies, user agent, and extra headers, and the response's Set-Cookie headers are not saved to the session; without it the request carries no cookies, sends the user agent a new Chromium session would, and opens a temporary browser session only to read a PDF. "+
 			"Use it for PDFs, JSON APIs, and other documents a browser downloads instead of rendering; use navigate and extract_text to read a rendered web page. "+
-			"Only http and https URLs are fetched, ports Chromium refuses are refused too, and a host that resolves to a private network address (loopback, localhost, RFC 1918, link-local) is refused when the connection is made while the server's tools.allowPrivateNetwork setting is off; up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked by the same rules, with a refused URL or redirect returning [-32602]; a status of 400 or above, a body over "+fetchMaxBodyDescription+", or an unsupported binary type returns a [-32004] error, and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
+			"Only http and https URLs are fetched, ports Chromium refuses are refused too, and a host that resolves to a private network address (loopback, localhost, RFC 1918, link-local) is refused when the connection is made while the server's tools.allowPrivateNetwork setting is off; up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked by the same rules, with a refused URL or redirect returning [-32602]; a status of 400 or above returns a [-32004] error naming the status and final URL, with the response's Retry-After value and the start of its body when that is text, and a hint for the status; a body over "+fetchMaxBodyDescription+", a content encoding other than gzip or deflate, or a body that is not text returns a [-32004] error; and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
 		mcp.WithString("url",
 			mcp.Required(),
 			mcp.Description("http or https URL to download"),
@@ -437,9 +438,7 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	finalURL := resp.Request.URL.String()
 	if resp.StatusCode >= 400 {
 		slog.Error("fetch returned HTTP error", "tool", "fetch", "url", finalURL, "status", resp.StatusCode)
-		navErr := errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", resp.StatusCode))
-		navErr.Hint = errors.HTTPStatusHint(resp.StatusCode)
-		return nil, navErr
+		return nil, httpStatusError(finalURL, resp)
 	}
 
 	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
@@ -489,6 +488,55 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 		charset:   charsetLabel,
 		body:      buf.Bytes(),
 	}, nil
+}
+
+// fetchErrorBodyBytes is the most of an HTTP error response's body fetch
+// reads, for the excerpt its error quotes.
+const fetchErrorBodyBytes = 2048
+
+// fetchErrorExcerptChars is the most characters of an HTTP error response's
+// body that its error quotes.
+const fetchErrorExcerptChars = 300
+
+// httpStatusError returns the [-32004] error for a response with a status of
+// 400 or above. Its reason is "HTTP <code>", then the Retry-After header as
+// retry after "<value>" when the response has one, then the start of the body
+// as response began: "<excerpt>" when it is text; both are cleaned with
+// cleanRemoteText. Its hint is HTTPStatusHint's for the status.
+func httpStatusError(finalURL string, resp *http.Response) *errors.NavigationError {
+	reason := "HTTP " + strconv.Itoa(resp.StatusCode)
+	if retryAfter := cleanRemoteText(resp.Header.Get("Retry-After"), fetchMaxHeaderChars); retryAfter != "" {
+		reason += `, retry after "` + retryAfter + `"`
+	}
+	if excerpt := errorExcerpt(resp); excerpt != "" {
+		reason += `, response began: "` + excerpt + `"`
+	}
+	navErr := errors.NewNavigationError(finalURL, reason)
+	navErr.Hint = errors.HTTPStatusHint(resp.StatusCode)
+	return navErr
+}
+
+// errorExcerpt returns the start of an HTTP error response's body, from at
+// most fetchErrorBodyBytes read, decoded from its character set and cleaned
+// with cleanRemoteText. It returns "" when the body is encoded other than by
+// gzip, which the transport has decoded, or when what was read is not text by
+// looksLikeText.
+func errorExcerpt(resp *http.Response) string {
+	switch strings.ToLower(strings.TrimSpace(strings.Join(resp.Header.Values("Content-Encoding"), ", "))) {
+	case "", "identity", "gzip":
+	default:
+		return ""
+	}
+	// A failed read still leaves what arrived, which is enough for an excerpt.
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, fetchErrorBodyBytes))
+	if len(head) == fetchErrorBodyBytes {
+		head = trimCutRune(head)
+	}
+	if !looksLikeText(head) {
+		return ""
+	}
+	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
+	return cleanRemoteText(string(decodeText(head, mediaType, charsetLabel)), fetchErrorExcerptChars)
 }
 
 // parseContentType returns a Content-Type's media type, lowercased, and its

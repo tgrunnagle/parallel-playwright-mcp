@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -168,7 +169,40 @@ func TestFetchHandler(t *testing.T) {
 		http.Redirect(w, r, "/loop", http.StatusFound)
 	})
 	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"message":"Not Found"}`)
+	})
+	mux.HandleFunc("/rate-limited", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	mux.HandleFunc("/rate-limited-long", func(w http.ResponseWriter, r *http.Request) {
+		// 200 characters with a quote and a newline; net/http writes the
+		// newline as a space, and cleanRemoteText removes any that arrive.
+		w.Header().Set("Retry-After", `"`+strings.Repeat("a", 20)+"\n"+strings.Repeat("b", 178))
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	mux.HandleFunc("/server-error-big", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte("<p>" + strings.Repeat("x", 1<<20)))
+	})
+	mux.HandleFunc("/forbidden-png", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte("\x89PNG\r\n\x1a\n"))
+	})
+	mux.HandleFunc("/missing-br", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "br")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, "compressed bytes")
+	})
+	mux.HandleFunc("/bad-request", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, "  He said \"no\"\r\n\tbye\n")
 	})
 	mux.HandleFunc("/image.png", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -522,6 +556,9 @@ func TestFetchHandler(t *testing.T) {
 		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "HTTP 404") || !strings.Contains(text, ts.URL+"/missing") {
 			t.Fatalf("want [-32004] naming 404 and the URL, got %q", text)
 		}
+		if !strings.Contains(text, `response began: "{\"message\":\"Not Found\"}"`) {
+			t.Errorf("want the response body's message, got %q", text)
+		}
 		if !strings.Contains(text, "Check the URL") || strings.Contains(text, "correctly formatted") {
 			t.Errorf("want the not-found hint in place of the default suggestion, got %q", text)
 		}
@@ -530,6 +567,70 @@ func TestFetchHandler(t *testing.T) {
 		result = callFetch(t, noCreate(t), map[string]any{"url": ts.URL + "/missing"})
 		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "404") {
 			t.Fatalf("session-less: want [-32004] naming 404, got %q", text)
+		}
+	})
+
+	t.Run("rate limited", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/rate-limited", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, `HTTP 429, retry after "30"`) {
+			t.Fatalf("want [-32004] naming 429 and the Retry-After value, got %q", text)
+		}
+		if !strings.Contains(text, "The server is rate limiting; wait before retrying") || strings.Contains(text, "response began") {
+			t.Errorf("want the rate-limit hint and no excerpt of the empty body, got %q", text)
+		}
+
+		result = callFetch(t, mgr, map[string]any{"url": ts.URL + "/rate-limited-long", "sessionId": "sess-fetch"})
+		text = extractTextContent(result.Content)
+		want := `retry after "\"` + strings.Repeat("a", 20) + " " + strings.Repeat("b", 17) + `"`
+		if !strings.Contains(text, want) || strings.ContainsAny(text, "\r\n") {
+			t.Errorf("want %s, cut at 40 characters on one line, got %q", want, text)
+		}
+	})
+
+	t.Run("error body is bounded", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/server-error-big", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		want := `HTTP 500, response began: "<p>` + strings.Repeat("x", fetchErrorExcerptChars-3) + `"`
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, want) {
+			t.Fatalf("want [-32004] with a 300-character excerpt, got %q", text)
+		}
+		if !strings.Contains(text, "The server failed; retrying later may work") {
+			t.Errorf("want the server-error hint, got %q", text)
+		}
+
+		var read atomic.Int64
+		transport := countingTransport{base: (*URLPolicy)(nil).fetchTransport(), read: &read}
+		_, err := doFetch(context.Background(), fetchRequest{url: mustParseURL(t, ts.URL+"/server-error-big"), transport: transport})
+		if err == nil {
+			t.Fatal("doFetch succeeded, want the HTTP error")
+		}
+		if n := read.Load(); n == 0 || n > fetchErrorBodyBytes {
+			t.Errorf("read %d bytes of the error body, want between 1 and %d", n, fetchErrorBodyBytes)
+		}
+	})
+
+	t.Run("error body without an excerpt", func(t *testing.T) {
+		for _, tc := range []struct{ path, status string }{
+			{"/forbidden-png", "HTTP 403"},
+			{"/missing-br", "HTTP 404"},
+		} {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "(reason: "+tc.status+")") {
+				t.Errorf("%s: want [-32004] naming %s alone, got %q", tc.path, tc.status, text)
+			}
+		}
+	})
+
+	t.Run("excerpt is escaped", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/bad-request", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !strings.Contains(text, `HTTP 400, response began: "He said \"no\" bye"`) || strings.ContainsAny(text, "\r\n\t") {
+			t.Errorf("want the excerpt on one line with the quotes escaped, got %q", text)
+		}
+		if !strings.Contains(text, "correctly formatted") {
+			t.Errorf("want the default suggestion for a status with no hint, got %q", text)
 		}
 	})
 
@@ -610,6 +711,33 @@ func TestFetchHandler(t *testing.T) {
 			t.Errorf("content = %q, want %q", got, emptyBodyNotice)
 		}
 	})
+}
+
+// countingTransport counts the bytes read from the bodies of the responses
+// it returns.
+type countingTransport struct {
+	base http.RoundTripper
+	read *atomic.Int64
+}
+
+func (t countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = countingBody{ReadCloser: resp.Body, read: t.read}
+	return resp, nil
+}
+
+type countingBody struct {
+	io.ReadCloser
+	read *atomic.Int64
+}
+
+func (b countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read.Add(int64(n))
+	return n, err
 }
 
 // TestFetchConcurrencyLimit checks that session-less fetches over the limit

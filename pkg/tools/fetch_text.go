@@ -224,3 +224,17 @@ func cleanRemoteText(s string, maxChars int) string {
 	}
 	return b.String()
 }
+
+// trimCutRune returns b without a UTF-8 character cut short at its end, as
+// when b is the first bytes of a longer body.
+func trimCutRune(b []byte) []byte {
+	for i := 1; i < utf8.UTFMax && i <= len(b); i++ {
+		if start := len(b) - i; utf8.RuneStart(b[start]) {
+			if !utf8.FullRune(b[start:]) {
+				return b[:start]
+			}
+			return b
+		}
+	}
+	return b
+}
