@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -548,6 +549,33 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html")
 			fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Example</title></head><body>%s</body></html>`, markup)
+		})
+	}
+	// The block-marker pages carry a short body, or with long=1 (and at
+	// /sorry/about) 5000 characters of body text, past every short-page limit.
+	blockMarkerPage := func(w http.ResponseWriter, title, extra string, long bool) {
+		body := "Please verify that you are a person."
+		if long {
+			body = strings.Repeat("An ordinary article paragraph. ", 200)[:5000]
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>%s</title></head><body><p>%s</p>%s</body></html>`, html.EscapeString(title), body, extra)
+	}
+	mux.HandleFunc("/captcha-iframe-long", func(w http.ResponseWriter, r *http.Request) {
+		blockMarkerPage(w, "Example", `<iframe src="/captcha-widget"></iframe>`, true)
+	})
+	mux.HandleFunc("/block-title", func(w http.ResponseWriter, r *http.Request) {
+		blockMarkerPage(w, r.URL.Query().Get("title"), "", r.URL.Query().Get("long") == "1")
+	})
+	mux.HandleFunc("/showcaptcha", func(w http.ResponseWriter, r *http.Request) {
+		blockMarkerPage(w, "Example", "", false)
+	})
+	mux.HandleFunc("/sorry/", func(w http.ResponseWriter, r *http.Request) {
+		blockMarkerPage(w, "Example", "", r.URL.Path == "/sorry/about")
+	})
+	for path, status := range map[string]int{"/empty-202": http.StatusAccepted, "/empty-200": http.StatusOK} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
 		})
 	}
 	// The boundary pages carry exactly n code points of body text, four of them
@@ -1746,22 +1774,41 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		ts := startTestHTTPServer(t)
 		for _, tc := range []struct {
 			path       string
+			selector   string // empty means no selector argument
 			wantReason string // empty means no suspectedBlock field
 		}{
-			{"/challenge", `title "Just a moment..."`},
-			{"/attention-required", `title starts with "Attention Required!"`},
-			{"/challenge-form", "element #challenge-form"},
-			{"/cf-challenge-running", "element #cf-challenge-running"},
-			{"/px-captcha", "element #px-captcha"},
-			{"/captcha-iframe", `element iframe[src*="captcha"]`},
-			{"/access-denied-short", `title "Access Denied" with`},
-			{"/access-denied-1999", `title "Access Denied" with 1999 characters`},
-			{"/access-denied-2000", ""},
-			{"/access-denied-long", ""},
+			{"/challenge", "", `title "Just a moment..."`},
+			{"/attention-required", "", `title starts with "Attention Required!"`},
+			{"/challenge-form", "", "element #challenge-form"},
+			{"/cf-challenge-running", "", "element #cf-challenge-running"},
+			{"/px-captcha", "", "element #px-captcha"},
+			{"/captcha-iframe", "", `element iframe[src*="captcha"]`},
+			{"/access-denied-short", "", `title "Access Denied" with`},
+			{"/access-denied-1999", "", `title "Access Denied" with 1999 characters`},
+			{"/access-denied-2000", "", ""},
+			{"/access-denied-long", "", ""},
+			{"/captcha-iframe-long", "", ""},
+			{"/captcha-iframe-long", "p", ""},
+			{"/block-title?title=Client+Challenge", "", `title "Client Challenge" with`},
+			{"/block-title?title=Client+Challenge&long=1", "", ""},
+			{"/block-title?title=Are+you+not+a+robot%3F", "", `title "Are you not a robot?" with`},
+			{"/block-title?title=Are+you+not+a+robot%3F&long=1", "", ""},
+			{"/block-title?title=Access+to+this+page+has+been+denied", "", `title "Access to this page has been denied" with`},
+			{"/block-title?title=Access+to+this+page+has+been+denied&long=1", "", ""},
+			{"/block-title?title=Robot+or+human%3F", "", `title "Robot or human?" with`},
+			{"/block-title?title=Robot+or+human%3F&long=1", "", ""},
+			{"/block-title?title=Blocked%3A+Undeclared+Automated+Tool+detected", "", `title contains "Undeclared Automated Tool" with`},
+			{"/block-title?title=Blocked%3A+Undeclared+Automated+Tool+detected&long=1", "", ""},
+			{"/showcaptcha?x=1", "", `path starts with "/showcaptcha" with`},
+			{"/sorry/about", "", ""},
 		} {
-			t.Run(tc.path, func(t *testing.T) {
+			t.Run(tc.path+" "+tc.selector, func(t *testing.T) {
 				id := openSessionAt(t, mgr, ts.URL+tc.path)
-				result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": id})
+				args := map[string]any{"sessionId": id}
+				if tc.selector != "" {
+					args["selector"] = tc.selector
+				}
+				result := callIntegrationTool(t, extractTextHandler, "extract_text", args)
 				if result.IsError {
 					t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
 				}
@@ -4102,6 +4149,21 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusOK {
 			t.Errorf("httpStatus = %v, want 200", src.HTTPStatus)
+		}
+	})
+
+	t.Run("empty 202 flagged", func(t *testing.T) {
+		_, raw := sourceOf(t, ts.URL+"/empty-202")
+		src := decodeSourceBlock(t, raw)
+		if src.SuspectedBlock != "HTTP 202 with 0 characters of body text" {
+			t.Errorf("suspectedBlock = %q, want the 202 reason", src.SuspectedBlock)
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusAccepted {
+			t.Errorf("httpStatus = %v, want 202", src.HTTPStatus)
+		}
+		_, raw = sourceOf(t, ts.URL+"/empty-200")
+		if src := decodeSourceBlock(t, raw); src.SuspectedBlock != "" {
+			t.Errorf("empty 200 page: suspectedBlock = %q, want none", src.SuspectedBlock)
 		}
 	})
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1329,12 +1331,44 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			gotArg, _ = arg[0].(map[string]any)
 			return map[string]any{"reason": `title "Just a moment..."`}, nil
 		}}
-		if got := detectSuspectedBlock(context.Background(), page); got != `title "Just a moment..."` {
+		status := http.StatusAccepted
+		if got := detectSuspectedBlock(context.Background(), page, &status); got != `title "Just a moment..."` {
 			t.Errorf("reason = %q", got)
 		}
 		markers, _ := gotArg["markers"].([]any)
-		if len(markers) != len(suspectedBlockMarkers) || gotArg["maxBodyChars"] != suspectedBlockMaxBodyChars {
-			t.Errorf("evaluate arg = %v, want all %d markers and the body limit", gotArg, len(suspectedBlockMarkers))
+		if len(markers) != len(suspectedBlockMarkers) || gotArg["maxBodyChars"] != suspectedBlockMaxBodyChars ||
+			gotArg["maxStatusBodyChars"] != suspectedBlockStatusMaxBodyChars {
+			t.Errorf("evaluate arg = %v, want all %d markers and the body limits", gotArg, len(suspectedBlockMarkers))
+		}
+		if got := gotArg["status"]; got != http.StatusAccepted {
+			t.Errorf("evaluate arg status = %v, want 202", gotArg["status"])
+		}
+	})
+
+	t.Run("markers keep their order with new ones after the existing ones", func(t *testing.T) {
+		var got []string
+		for _, m := range suspectedBlockMarkers {
+			got = append(got, string(m.kind)+" "+m.value)
+		}
+		want := []string{
+			"title Just a moment...",
+			"titlePrefix Attention Required!",
+			"selector #challenge-form",
+			"selector #cf-challenge-running",
+			"selector #px-captcha",
+			`shortPageSelector iframe[src*="captcha"]`,
+			"shortPageTitle Access Denied",
+			"shortPageTitle Client Challenge",
+			"shortPageTitle Are you not a robot?",
+			"shortPageTitle Access to this page has been denied",
+			"shortPageTitle Robot or human?",
+			"shortPageTitleContains Undeclared Automated Tool",
+			"shortPagePath /showcaptcha",
+			"shortPagePath /sorry/",
+			"status 202",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("markers = %q, want %q", got, want)
 		}
 	})
 
@@ -1344,7 +1378,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			"failure":    func(string, ...any) (any, error) { return nil, fmt.Errorf("execution context was destroyed") },
 			"unexpected": func(string, ...any) (any, error) { return "a string", nil },
 		} {
-			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}); got != "" {
+			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil); got != "" {
 				t.Errorf("%s: reason = %q, want none", name, got)
 			}
 		}
@@ -1356,7 +1390,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
 			return map[string]any{"reason": "element #px-captcha"}, nil
 		}}
-		if got := detectSuspectedBlock(ctx, page); got != "" || page.evaluated != 0 {
+		if got := detectSuspectedBlock(ctx, page, nil); got != "" || page.evaluated != 0 {
 			t.Errorf("reason = %q after %d evaluations, want none and no evaluation", got, page.evaluated)
 		}
 	})
@@ -1370,7 +1404,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			<-release
 			return map[string]any{"reason": "element #px-captcha"}, nil
 		}}
-		if got := detectSuspectedBlock(ctx, page); got != "" {
+		if got := detectSuspectedBlock(ctx, page, nil); got != "" {
 			t.Errorf("reason = %q, want none once the context ends", got)
 		}
 	})

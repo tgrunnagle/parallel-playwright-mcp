@@ -355,7 +355,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 
 		// Check the whole page for block-page markers before extracting
 		status := shownStatus(sess, page, nil)
-		suspected := detectSuspectedBlock(ctx, page)
+		suspected := detectSuspectedBlock(ctx, page, status)
 
 		// Extract from the selector's first match, or from the body
 		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
@@ -390,6 +390,10 @@ func extractMarkdown(page playwright.Page, selector string, timeout *float64) (s
 }
 
 // blockMarkerKind says how a suspected-block marker is matched against a page.
+// The short-page kinds match only a page whose body has fewer than
+// suspectedBlockMaxBodyChars characters of text, since an ordinary page can
+// carry the same sign, such as a sign-in widget's captcha iframe, beside its
+// content.
 type blockMarkerKind string
 
 const (
@@ -399,19 +403,34 @@ const (
 	markerTitlePrefix blockMarkerKind = "titlePrefix"
 	// markerSelector matches a page with an element matching the CSS selector value.
 	markerSelector blockMarkerKind = "selector"
-	// markerShortPageTitle matches a page whose title equals the value and whose
-	// body has fewer than suspectedBlockMaxBodyChars characters of text.
+	// markerShortPageSelector matches a short page with an element matching
+	// the CSS selector value.
+	markerShortPageSelector blockMarkerKind = "shortPageSelector"
+	// markerShortPageTitle matches a short page whose title equals the value.
 	markerShortPageTitle blockMarkerKind = "shortPageTitle"
+	// markerShortPageTitleContains matches a short page whose title contains the value.
+	markerShortPageTitleContains blockMarkerKind = "shortPageTitleContains"
+	// markerShortPagePath matches a short page whose URL path starts with the value.
+	markerShortPagePath blockMarkerKind = "shortPagePath"
+	// markerStatus matches a page whose shown document answered the status in
+	// the value and whose body has fewer than suspectedBlockStatusMaxBodyChars
+	// characters of text.
+	markerStatus blockMarkerKind = "status"
 )
 
-// suspectedBlockMaxBodyChars is the body text length under which a
-// markerShortPageTitle page is taken for a block page.
+// suspectedBlockMaxBodyChars is the body text length under which a page
+// matches the short-page markers.
 const suspectedBlockMaxBodyChars = 2000
+
+// suspectedBlockStatusMaxBodyChars is the body text length under which a page
+// matches a markerStatus marker.
+const suspectedBlockStatusMaxBodyChars = 200
 
 // suspectedBlockMarkers are the signs that a page is a bot challenge or block
 // page rather than the content asked for. Such pages often answer 200, so the
 // HTTP status alone does not catch them. The first marker that matches gives the
-// source block's suspectedBlock reason.
+// suspectedBlock reason. Challenge pages change their titles, so a new marker
+// is one more line here.
 var suspectedBlockMarkers = []struct {
 	kind  blockMarkerKind
 	value string
@@ -421,15 +440,32 @@ var suspectedBlockMarkers = []struct {
 	{markerSelector, "#challenge-form"},
 	{markerSelector, "#cf-challenge-running"},
 	{markerSelector, "#px-captcha"},
-	{markerSelector, `iframe[src*="captcha"]`},
+	{markerShortPageSelector, `iframe[src*="captcha"]`},
 	{markerShortPageTitle, "Access Denied"},
+	{markerShortPageTitle, "Client Challenge"},
+	{markerShortPageTitle, "Are you not a robot?"},
+	{markerShortPageTitle, "Access to this page has been denied"},
+	{markerShortPageTitle, "Robot or human?"},
+	{markerShortPageTitleContains, "Undeclared Automated Tool"},
+	{markerShortPagePath, "/showcaptcha"},
+	{markerShortPagePath, "/sorry/"},
+	{markerStatus, "202"},
 }
 
 // detectSuspectedBlockJS checks the page against the markers it receives and
 // returns {reason}, where reason names the first marker that matched, or is
-// empty when none did.
-const detectSuspectedBlockJS = `({markers, maxBodyChars}) => {
+// empty when none did. status is the shown document's HTTP status, or null.
+// The body text is counted in code points, once, and only when a marker needs it.
+const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, status}) => {
 	const title = document.title || '';
+	const path = location.pathname || '';
+	let n = -1;
+	const bodyChars = () => {
+		if (n < 0) n = document.body ? Array.from(document.body.innerText || '').length : 0;
+		return n;
+	};
+	const short = () => bodyChars() < maxBodyChars;
+	const withBody = (reason) => reason + ' with ' + bodyChars() + ' characters of body text';
 	for (const m of markers) {
 		switch (m.kind) {
 		case 'title':
@@ -441,11 +477,20 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars}) => {
 		case 'selector':
 			if (document.querySelector(m.value)) return {reason: 'element ' + m.value};
 			break;
+		case 'shortPageSelector':
+			if (document.querySelector(m.value) && short()) return {reason: 'element ' + m.value};
+			break;
 		case 'shortPageTitle':
-			if (title === m.value) {
-				const n = document.body ? Array.from(document.body.innerText || '').length : 0;
-				if (n < maxBodyChars) return {reason: 'title "' + m.value + '" with ' + n + ' characters of body text'};
-			}
+			if (title === m.value && short()) return {reason: withBody('title "' + m.value + '"')};
+			break;
+		case 'shortPageTitleContains':
+			if (title.includes(m.value) && short()) return {reason: withBody('title contains "' + m.value + '"')};
+			break;
+		case 'shortPagePath':
+			if (path.startsWith(m.value) && short()) return {reason: withBody('path starts with "' + m.value + '"')};
+			break;
+		case 'status':
+			if (status === Number(m.value) && bodyChars() < maxStatusBodyChars) return {reason: withBody('HTTP ' + m.value)};
 			break;
 		}
 	}
@@ -474,10 +519,11 @@ func evaluateWithContext(ctx context.Context, page playwright.Page, expression s
 }
 
 // detectSuspectedBlock returns a short reason when page looks like a bot
-// challenge or block page, and the empty string otherwise. A check that fails,
-// or that ctx ends before it finishes, is logged and treated as no match; it
-// never fails the read.
-func detectSuspectedBlock(ctx context.Context, page playwright.Page) string {
+// challenge or block page, and the empty string otherwise. status is the shown
+// document's HTTP status, or nil when it has none. A check that fails, or that
+// ctx ends before it finishes, is logged and treated as no match; it never
+// fails the read.
+func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int) string {
 	if ctx.Err() != nil {
 		slog.Debug("suspected-block check skipped", "error", ctx.Err())
 		return ""
@@ -485,6 +531,11 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page) string {
 	markers := make([]any, 0, len(suspectedBlockMarkers))
 	for _, m := range suspectedBlockMarkers {
 		markers = append(markers, map[string]any{"kind": string(m.kind), "value": m.value})
+	}
+	// Evaluate serializes plain values only, so the status goes as an int or null.
+	var statusArg any
+	if status != nil {
+		statusArg = *status
 	}
 
 	// page.Evaluate takes no timeout, so it runs in a goroutine bounded by ctx,
@@ -497,8 +548,10 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page) string {
 	ch := make(chan evalResult, 1)
 	go func() {
 		v, err := page.Evaluate(detectSuspectedBlockJS, map[string]any{
-			"markers":      markers,
-			"maxBodyChars": suspectedBlockMaxBodyChars,
+			"markers":            markers,
+			"maxBodyChars":       suspectedBlockMaxBodyChars,
+			"maxStatusBodyChars": suspectedBlockStatusMaxBodyChars,
+			"status":             statusArg,
 		})
 		ch <- evalResult{v, err}
 	}()
@@ -1910,7 +1963,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		}
 
 		// Check the whole page for block-page markers before extracting
-		suspected := detectSuspectedBlock(ctx, page)
+		suspected := detectSuspectedBlock(ctx, page, status)
 
 		// Extract from the selector's first match, or from the body
 		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
