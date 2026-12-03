@@ -24,6 +24,9 @@ func TestLoadWithDefaults(t *testing.T) {
 	if cfg.Server.Port != DefaultPort {
 		t.Errorf("Server.Port = %d, want %d", cfg.Server.Port, DefaultPort)
 	}
+	if len(cfg.Server.AllowedHosts) != 0 {
+		t.Errorf("Server.AllowedHosts = %q, want empty", cfg.Server.AllowedHosts)
+	}
 
 	// Private network addresses are refused unless configured
 	if cfg.Tools.AllowPrivateNetwork {
@@ -291,6 +294,14 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			wantDesc: "Server.Port = 9999",
 		},
 		{
+			name:    "MCP_ALLOWED_HOSTS override",
+			envVars: map[string]string{"MCP_ALLOWED_HOSTS": " localhost , mcp.internal "},
+			checkFn: func(c *Config) bool {
+				return reflect.DeepEqual(c.Server.AllowedHosts, []string{"localhost", "mcp.internal"})
+			},
+			wantDesc: "Server.AllowedHosts = [localhost mcp.internal]",
+		},
+		{
 			name:     "MCP_BROWSER_HEADLESS=false",
 			envVars:  map[string]string{"MCP_BROWSER_HEADLESS": "false"},
 			checkFn:  func(c *Config) bool { return c.Browser.Headless == false },
@@ -431,6 +442,50 @@ func TestInvalidEnvVarAllowPrivateNetworkReturnsError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "MCP_ALLOW_PRIVATE_NETWORK") {
 		t.Errorf("Load() error = %v, want one naming MCP_ALLOW_PRIVATE_NETWORK", err)
 	}
+}
+
+// TestValidate checks the server.allowedHosts rules: any non-empty entry is
+// accepted, and an empty entry, from the file or MCP_ALLOWED_HOSTS, is not.
+func TestValidate(t *testing.T) {
+	for _, hosts := range [][]string{nil, {"localhost"}, {"localhost", "mcp.internal:8443", "[::1]"}} {
+		cfg := LoadWithDefaults()
+		cfg.Server.AllowedHosts = hosts
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("allowedHosts %q: Validate() = %v, want no errors", hosts, errs)
+		}
+	}
+
+	for _, hosts := range [][]string{{""}, {"localhost", " "}} {
+		cfg := LoadWithDefaults()
+		cfg.Server.AllowedHosts = hosts
+		errs := cfg.Validate()
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "allowedHosts") {
+			t.Errorf("allowedHosts %q: Validate() = %v, want one error naming allowedHosts", hosts, errs)
+		}
+	}
+
+	t.Run("yaml sets allowedHosts", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		yaml := "server:\n  allowedHosts: [\"localhost\", \"mcp.internal:8443\"]\n"
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if want := []string{"localhost", "mcp.internal:8443"}; !reflect.DeepEqual(cfg.Server.AllowedHosts, want) {
+			t.Errorf("Server.AllowedHosts = %v, want %v", cfg.Server.AllowedHosts, want)
+		}
+	})
+
+	t.Run("an empty entry in MCP_ALLOWED_HOSTS fails Load", func(t *testing.T) {
+		t.Setenv("MCP_ALLOWED_HOSTS", "localhost,,mcp.internal")
+		_, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
+		if err == nil || !strings.Contains(err.Error(), "MCP_ALLOWED_HOSTS") {
+			t.Errorf("Load() error = %v, want one naming MCP_ALLOWED_HOSTS", err)
+		}
+	})
 }
 
 func TestValidateValidConfig(t *testing.T) {

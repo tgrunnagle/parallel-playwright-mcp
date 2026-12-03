@@ -4,9 +4,13 @@ vars:
   BINARY_NAME: playwright-mcp-server
   BUILD_DIR: bin
   DOCKER_IMAGE: playwright-mcp
-  MCP_PORT: '3000'
+  # docker:up variables. An empty MCP_PORT keeps this checkout's port or has
+  # Docker assign one; an empty MCP_ENABLED_TOOLS serves every tool.
+  MCP_PORT: ''
   MCP_CONFIG_PATH: ''
-  MCP_ENABLED_TOOLS: 'session_create,session_close,navigate,wait_for,scroll,extract_text,get_links,navigate_and_extract_text,fetch'
+  MCP_ENABLED_TOOLS: ''
+  MCP_ALLOWED_HOSTS: 'localhost'
+  MIN_TOOLS: 'session_create,session_close,navigate,wait_for,scroll,extract_text,get_links,navigate_and_extract_text,fetch'
 
 tasks:
   default:
@@ -101,28 +105,33 @@ tasks:
     cmds:
       - docker build -t {{.DOCKER_IMAGE}} .
 
-  docker:run:
-    desc: Run the Docker container (override port with `task docker:run MCP_PORT=8080`)
-    deps: [docker:build]
+  docker:up:
+    desc: Build and run this checkout's deployment on 127.0.0.1 (pin the port with `task docker:up MCP_PORT=3000`)
     cmds:
-      - docker rm -f {{.DOCKER_IMAGE}} 2>/dev/null || true
       - >-
-        docker run --rm -d -p {{.MCP_PORT}}:{{.MCP_PORT}} --name {{.DOCKER_IMAGE}}
-        -e MCP_PORT={{.MCP_PORT}}
-        {{if .MCP_CONFIG_PATH}}-v {{.MCP_CONFIG_PATH}}:/app/custom-config.yaml -e MCP_CONFIG_PATH=/app/custom-config.yaml{{end}}
-        {{.DOCKER_IMAGE}}
+        go run ./cmd/devdocker up
+        --root {{shellQuote .ROOT_DIR}}
+        --port {{shellQuote .MCP_PORT}}
+        --config {{shellQuote .MCP_CONFIG_PATH}}
+        --enabled-tools {{shellQuote .MCP_ENABLED_TOOLS}}
+        --allowed-hosts {{shellQuote .MCP_ALLOWED_HOSTS}}
 
-  docker:run:min-tools:
-    desc: Run the Docker container with a minimal tool set (override with `task docker:run:min-tools MCP_ENABLED_TOOLS=...`)
-    deps: [docker:build]
+  docker:up:min-tools:
+    desc: Run this checkout's deployment with a minimal tool set (override with `task docker:up:min-tools MIN_TOOLS=...`)
     cmds:
-      - docker rm -f {{.DOCKER_IMAGE}} 2>/dev/null || true
-      - >-
-        docker run --rm -d -p {{.MCP_PORT}}:{{.MCP_PORT}} --name {{.DOCKER_IMAGE}}
-        -e MCP_PORT={{.MCP_PORT}}
-        -e MCP_ENABLED_TOOLS={{.MCP_ENABLED_TOOLS}}
-        {{if .MCP_CONFIG_PATH}}-v {{.MCP_CONFIG_PATH}}:/app/custom-config.yaml -e MCP_CONFIG_PATH=/app/custom-config.yaml{{end}}
-        {{.DOCKER_IMAGE}}
+      - task: docker:up
+        vars:
+          MCP_ENABLED_TOOLS: '{{.MIN_TOOLS}}'
+
+  docker:down:
+    desc: Remove this checkout's deployment (container and image tag)
+    cmds:
+      - go run ./cmd/devdocker down --root {{shellQuote .ROOT_DIR}}
+
+  docker:gc:
+    desc: List every checkout's deployment; `task docker:gc -- --yes [--older-than <hours>]` removes orphans
+    cmds:
+      - go run ./cmd/devdocker gc {{.CLI_ARGS}}
 
   check:
     desc: Run all checks (lint, vet, test, build)

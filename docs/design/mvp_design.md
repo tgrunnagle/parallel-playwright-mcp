@@ -758,6 +758,7 @@ server:
   host: "127.0.0.1"
   port: 3000
   allowedOrigins: []      # Browser origins allowed to call /mcp; empty = http loopback origins on any port
+  allowedHosts: []        # Host values /mcp accepts besides loopback names, on every connection; empty = check Host on loopback connections only
 
 browser:
   # Default browser if not specified in session_create
@@ -818,6 +819,7 @@ Private network addresses (`tools`):
 Origins and logs:
 
 - `server.allowedOrigins` lists the exact browser origins (`scheme://host[:port]`) that may call the server. Empty, the default, allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on any port, which covers MCP Inspector. A request whose `Origin` is outside the list gets no `Access-Control-Allow-*` headers, and a request to `/mcp` with that `Origin` gets 403, so a page in a browser on the host cannot drive sessions. A request with no `Origin`, a non-browser client, is unaffected. Preflights allow `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and, for legacy clients, `Mcp-Session-Id`.
+- `server.allowedHosts` lists `Host` header values (host or `host:port`) `/mcp` accepts besides `localhost` and loopback IPs; it is passed to mcp-go's `WithAllowedHosts`. Empty, the default, the `Host` header is checked only on loopback connections, so a request arriving through a container's published port is not checked. Non-empty, `/mcp` answers 403 to any other `Host` whatever address the request arrived on, which keeps the DNS-rebinding check behind a published port; `task docker:up` sets it to `localhost`. An entry without a port matches any port. `Validate` refuses an empty entry. `/health` is not checked.
 - At every log level a session handle is logged only as `sess-` and its next 8 characters. Errors returned to the caller keep the full handle, since only the caller sees them.
 
 Authentication (`auth`):
@@ -837,6 +839,7 @@ Authentication (`auth`):
 |----------|-------------|---------|
 | `MCP_HOST` | Server bind address | `127.0.0.1` |
 | `MCP_PORT` | Server port | `3000` |
+| `MCP_ALLOWED_HOSTS` | Comma-separated `Host` allowlist (`server.allowedHosts`); an empty entry fails validation | empty |
 | `MCP_BROWSER_HEADLESS` | Run browsers headless | `true` |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Shut down and exit with status 1 once a browser engine has been unresponsive for 60 seconds (`browser.exitWhenUnresponsive`) | `false` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |

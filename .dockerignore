@@ -14,3 +14,4 @@ coverage.*
 e2e/
 CODE_REVIEW_ISSUES.md
 PR_SUMMARY.md
+worktrees/

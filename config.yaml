@@ -10,6 +10,11 @@ server:
   # loopback origins http://localhost, http://127.0.0.1, and http://[::1] on any
   # port, which covers MCP Inspector. Clients that send no Origin are unaffected.
   allowedOrigins: []
+  # Host header values (host or host:port) /mcp accepts besides localhost and
+  # loopback IPs. Empty (the default) checks Host only on loopback connections.
+  # Set, any other Host gets 403 whatever address the request arrived on, which
+  # protects a published port (task docker:up sets MCP_ALLOWED_HOSTS=localhost).
+  allowedHosts: []
 
 # Browser Configuration
 browser:
@@ -109,6 +114,7 @@ tools:
 # Environment Variable Overrides:
 #   MCP_HOST               - Override server.host
 #   MCP_PORT               - Override server.port
+#   MCP_ALLOWED_HOSTS      - Override server.allowedHosts (comma-separated; an empty entry is refused)
 #   MCP_BROWSER_HEADLESS   - Override browser.headless (true/false, 1/0, yes/no, on/off)
 #   MCP_EXIT_WHEN_UNRESPONSIVE - Override browser.exitWhenUnresponsive (true/false, 1/0, yes/no, on/off)
 #   MCP_LOG_LEVEL          - Override logging.level (debug, info, warn, error)
