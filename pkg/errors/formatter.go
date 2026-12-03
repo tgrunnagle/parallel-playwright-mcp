@@ -73,6 +73,14 @@ const (
 	SuggestInteractionFailed = "Check that the element is in a state that accepts this action, or take a new snapshot with get_accessibility_tree"
 )
 
+// Suggestions HTTPStatusHint returns for an HTTP error status.
+const (
+	SuggestHTTPRefused     = "The server refused the request; it may need a sign-in session or a different user agent"
+	SuggestHTTPNotFound    = "Check the URL"
+	SuggestHTTPRateLimited = "The server is rate limiting; wait before retrying"
+	SuggestHTTPServerError = "The server failed; retrying later may work"
+)
+
 // MsgStaleRef is the message of the error returned for an element ref that is no
 // longer on the page.
 const MsgStaleRef = "Stale element ref"
@@ -210,7 +218,7 @@ func formatTimeoutError(e *TimeoutError) *ErrorResponse {
 // formatNavigationError formats a NavigationError into an ErrorResponse.
 func formatNavigationError(e *NavigationError) *ErrorResponse {
 	data := &ErrorData{
-		Suggestion: SuggestNavigationFailed,
+		Suggestion: e.suggestion(),
 	}
 
 	if e.URL != "" {

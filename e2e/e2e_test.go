@@ -796,6 +796,21 @@ func TestFetchTool(t *testing.T) {
 	if src.URL != fixtures.URL("data.json") || src.HTTPStatus != http.StatusOK || src.ContentType != "application/json" {
 		t.Errorf("source block = %+v, want the fixture URL, status 200, and application/json", src)
 	}
+
+	t.Run("http error", func(t *testing.T) {
+		missing := fixtures.URL("no-such-fixture.json")
+		result, err := client.CallTool(ctx, "fetch", map[string]any{"url": missing})
+		if err != nil {
+			t.Fatalf("fetch call failed: %v", err)
+		}
+		if !result.IsError || len(result.Content) == 0 {
+			t.Fatalf("fetch of a missing file: want an error result, got %+v", result)
+		}
+		text := result.Content[0].Text
+		if !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "HTTP 404") || !strings.Contains(text, missing) {
+			t.Errorf("error = %q, want [-32004] naming HTTP 404 and %s", text, missing)
+		}
+	})
 }
 
 // TestSessionCreateWithUserAgent verifies that a userAgent passed to

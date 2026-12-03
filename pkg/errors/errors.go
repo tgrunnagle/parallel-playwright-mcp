@@ -286,6 +286,9 @@ type NavigationError struct {
 	URL string
 	// Reason describes why the navigation failed.
 	Reason string
+	// Hint replaces SuggestNavigationFailed as the suggestion when set, for
+	// example with HTTPStatusHint for an HTTP error status.
+	Hint string
 	// Err is the optional underlying error for error wrapping.
 	Err error
 }
@@ -324,7 +327,7 @@ func (e *NavigationError) ErrorCode() int {
 // ErrorData returns additional context for the error response.
 func (e *NavigationError) ErrorData() map[string]any {
 	data := map[string]any{
-		"suggestion": SuggestNavigationFailed,
+		"suggestion": e.suggestion(),
 	}
 	if e.URL != "" {
 		data["url"] = e.URL
@@ -338,6 +341,33 @@ func (e *NavigationError) ErrorData() map[string]any {
 // Unwrap returns the underlying error for error chain traversal.
 func (e *NavigationError) Unwrap() error {
 	return e.Err
+}
+
+// suggestion returns the hint, or the default suggestion.
+func (e *NavigationError) suggestion() string {
+	if e.Hint != "" {
+		return e.Hint
+	}
+	return SuggestNavigationFailed
+}
+
+// HTTPStatusHint returns the suggestion for a response with the given HTTP
+// error status, for NavigationError.Hint: what the status says about the
+// server, not about the URL's format. It returns "" for a status with no hint
+// of its own, which keeps the default suggestion.
+func HTTPStatusHint(status int) string {
+	switch {
+	case status == 401, status == 403:
+		return SuggestHTTPRefused
+	case status == 404, status == 410:
+		return SuggestHTTPNotFound
+	case status == 429:
+		return SuggestHTTPRateLimited
+	case status >= 500:
+		return SuggestHTTPServerError
+	default:
+		return ""
+	}
 }
 
 // NewNavigationError creates a new NavigationError with the given URL and reason.

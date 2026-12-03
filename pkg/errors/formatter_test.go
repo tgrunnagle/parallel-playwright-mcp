@@ -316,6 +316,27 @@ func TestFormatError_NavigationError(t *testing.T) {
 			t.Errorf("Data.Reason = %q, want empty string", result.Data.Reason)
 		}
 	})
+
+	for _, tc := range []struct {
+		name, hint, want string
+	}{
+		{"hint replaces the default suggestion", SuggestHTTPNotFound, SuggestHTTPNotFound},
+		{"no hint keeps the default suggestion", "", SuggestNavigationFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := &NavigationError{URL: "https://example.com/x", Reason: "HTTP 404", Hint: tc.hint}
+			text := FormatErrorForTool(err)
+			if !strings.HasSuffix(text, ". "+tc.want) {
+				t.Errorf("formatted text = %q, want it to end with the suggestion %q", text, tc.want)
+			}
+			if tc.hint != "" && strings.Contains(text, SuggestNavigationFailed) {
+				t.Errorf("formatted text = %q, want no default suggestion", text)
+			}
+			if got := err.ErrorData()["suggestion"]; got != tc.want {
+				t.Errorf("ErrorData suggestion = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestFormatError_GenericError(t *testing.T) {

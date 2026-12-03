@@ -2,10 +2,13 @@ package tools
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,11 +22,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/unicode"
 )
 
 // fetchMockPage is a page whose only use in fetch is reading the user agent.
@@ -163,7 +169,66 @@ func TestFetchHandler(t *testing.T) {
 		http.Redirect(w, r, "/loop", http.StatusFound)
 	})
 	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"message":"Not Found"}`)
+	})
+	mux.HandleFunc("/rate-limited", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	mux.HandleFunc("/rate-limited-long", func(w http.ResponseWriter, r *http.Request) {
+		// 200 characters with a quote and a newline; net/http writes the
+		// newline as a space, so the handler sees none. "retry after is
+		// cleaned" passes one to httpStatusError directly.
+		w.Header().Set("Retry-After", `"`+strings.Repeat("a", 20)+"\n"+strings.Repeat("b", 178))
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	mux.HandleFunc("/server-error-big", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte("<p>" + strings.Repeat("x", 1<<20)))
+	})
+	mux.HandleFunc("/server-error-cut", func(w http.ResponseWriter, r *http.Request) {
+		// "é" straddles byte 2048, the end of what is read for the excerpt.
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, strings.Repeat("a", fetchErrorBodyBytes-1)+"é and more")
+	})
+	mux.HandleFunc("/missing-deflate", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "deflate")
+		w.WriteHeader(http.StatusNotFound)
+		zw := zlib.NewWriter(w)
+		fmt.Fprint(zw, "not found")
+		zw.Close()
+	})
+	mux.HandleFunc("/missing-shift-jis", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=shift_jis")
+		w.WriteHeader(http.StatusNotFound)
+		body, _ := japanese.ShiftJIS.NewEncoder().String("<p>ページが見つかりません</p>")
+		fmt.Fprint(w, body)
+	})
+	mux.HandleFunc("/csv-shift-jis", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/csv; charset=shift_jis")
+		body, _ := japanese.ShiftJIS.NewEncoder().String("日付,値\r\n")
+		fmt.Fprint(w, body)
+	})
+	mux.HandleFunc("/forbidden-png", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte("\x89PNG\r\n\x1a\n"))
+	})
+	mux.HandleFunc("/missing-br", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "br")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, "compressed bytes")
+	})
+	mux.HandleFunc("/bad-request", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, "  He said \"no\"\r\n\tbye\n")
 	})
 	mux.HandleFunc("/image.png", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -176,9 +241,82 @@ func TestFetchHandler(t *testing.T) {
 	mux.HandleFunc("/empty", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 	})
+	mux.HandleFunc("/shift-jis", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=shift_jis")
+		body, _ := japanese.ShiftJIS.NewEncoder().String("<p>日本語のテキスト</p>")
+		fmt.Fprint(w, body)
+	})
+	mux.HandleFunc("/utf-16", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		body, _ := unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewEncoder().String("Grüße, 世界")
+		fmt.Fprint(w, body)
+	})
+	mux.HandleFunc("/meta-1252", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		// 0x93 and 0x94 are curly quotes in windows-1252 and controls in Latin-1.
+		fmt.Fprint(w, "<head><meta charset=\"windows-1252\"></head><p>caf\xe9 \x93na\xefve\x94</p>")
+	})
+	mux.HandleFunc("/latin-1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "caf\xe9 cr\xe8me br\xfbl\xe9e")
+	})
+	mux.HandleFunc("/unknown-charset", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=no-such-charset")
+		fmt.Fprint(w, "na\xefve")
+	})
+	mux.HandleFunc("/data.csv", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/csv")
+		fmt.Fprint(w, "date,value\r\n2024-01-01,1.5\r\n")
+	})
+	mux.HandleFunc("/png-octet", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write([]byte("\x89PNG\r\n\x1a\n"))
+	})
+	mux.HandleFunc("/nul-octet", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write([]byte("bin\x00ary"))
+	})
+	mux.HandleFunc("/br", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "br")
+		w.Write([]byte("\x8b\x03\x80{}\x03"))
+	})
+	mux.HandleFunc("/deflate-zlib", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "deflate")
+		zw := zlib.NewWriter(w)
+		fmt.Fprint(zw, `{"a":1}`)
+		zw.Close()
+	})
+	mux.HandleFunc("/encoding-long", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", `br") next`+strings.Repeat("x", 60))
+		fmt.Fprint(w, "compressed bytes")
+	})
+	mux.HandleFunc("/deflate-empty", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "deflate")
+	})
+	mux.HandleFunc("/deflate-raw", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "Deflate")
+		fw, _ := flate.NewWriter(w, flate.BestCompression)
+		fmt.Fprint(fw, `{"a":1}`)
+		fw.Close()
+	})
 	release := make(chan struct{})
 	defer close(release)
 	mux.HandleFunc("/slow-headers", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	mux.HandleFunc("/stalled-error", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
 		select {
 		case <-release:
 		case <-r.Context().Done():
@@ -384,6 +522,34 @@ func TestFetchHandler(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"charset from header", "/shift-jis", "<p>日本語のテキスト</p>"},
+		{"utf-16 byte order mark", "/utf-16", "Grüße, 世界"},
+		{"charset from meta", "/meta-1252", "<head><meta charset=\"windows-1252\"></head><p>café “naïve”</p>"},
+		{"undeclared latin-1", "/latin-1", "café crème brûlée"},
+		{"unknown charset label ignored", "/unknown-charset", "naïve"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
+			if result.IsError {
+				t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+			}
+			texts := resultTexts(result)
+			if texts[0] != tc.want {
+				t.Errorf("content = %q, want %q", texts[0], tc.want)
+			}
+			var src sourceBlock
+			if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil {
+				t.Fatalf("source block is not JSON: %v", err)
+			}
+			if src.TotalChars != utf8.RuneCountInString(tc.want) || src.ContentHash != contentHash(tc.want) {
+				t.Errorf("source block totals = %d, %s; want them for the decoded text", src.TotalChars, src.ContentHash)
+			}
+		})
+	}
+
 	t.Run("session user agent and headers", func(t *testing.T) {
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/echo", "sessionId": "sess-fetch"})
 		if got := resultTexts(result)[0]; got != "ua=TestAgent/1.0 x=extra" {
@@ -432,8 +598,14 @@ func TestFetchHandler(t *testing.T) {
 	t.Run("http error", func(t *testing.T) {
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/missing", "sessionId": "sess-fetch"})
 		text := extractTextContent(result.Content)
-		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "404") || !strings.Contains(text, ts.URL+"/missing") {
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "HTTP 404") || !strings.Contains(text, ts.URL+"/missing") {
 			t.Fatalf("want [-32004] naming 404 and the URL, got %q", text)
+		}
+		if !strings.Contains(text, `response began: "{\"message\":\"Not Found\"}"`) {
+			t.Errorf("want the response body's message, got %q", text)
+		}
+		if !strings.Contains(text, "Check the URL") || strings.Contains(text, "correctly formatted") {
+			t.Errorf("want the not-found hint in place of the default suggestion, got %q", text)
 		}
 
 		// Without a session, no session is created for it.
@@ -443,11 +615,183 @@ func TestFetchHandler(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported type", func(t *testing.T) {
-		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/image.png", "sessionId": "sess-fetch"})
+	t.Run("rate limited", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/rate-limited", "sessionId": "sess-fetch"})
 		text := extractTextContent(result.Content)
-		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "image/png") {
-			t.Fatalf("want [-32004] naming image/png, got %q", text)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, `HTTP 429, retry after "30"`) {
+			t.Fatalf("want [-32004] naming 429 and the Retry-After value, got %q", text)
+		}
+		if !strings.Contains(text, "The server is rate limiting; wait before retrying") || strings.Contains(text, "response began") {
+			t.Errorf("want the rate-limit hint and no excerpt of the empty body, got %q", text)
+		}
+
+		result = callFetch(t, mgr, map[string]any{"url": ts.URL + "/rate-limited-long", "sessionId": "sess-fetch"})
+		text = extractTextContent(result.Content)
+		want := `retry after "\"` + strings.Repeat("a", 20) + " " + strings.Repeat("b", 17) + `"`
+		if !strings.Contains(text, want) || strings.ContainsAny(text, "\r\n") {
+			t.Errorf("want %s, cut at 40 characters on one line, got %q", want, text)
+		}
+	})
+
+	t.Run("error body is bounded", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/server-error-big", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		want := `HTTP 500, response began: "<p>` + strings.Repeat("x", fetchErrorExcerptChars-3) + `"`
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, want) {
+			t.Fatalf("want [-32004] with a 300-character excerpt, got %q", text)
+		}
+		if !strings.Contains(text, "The server failed; retrying later may work") {
+			t.Errorf("want the server-error hint, got %q", text)
+		}
+
+		var read atomic.Int64
+		transport := countingTransport{base: (*URLPolicy)(nil).fetchTransport(), read: &read}
+		_, err := doFetch(context.Background(), fetchRequest{url: mustParseURL(t, ts.URL+"/server-error-big"), transport: transport})
+		if err == nil {
+			t.Fatal("doFetch succeeded, want the HTTP error")
+		}
+		if n := read.Load(); n == 0 || n > fetchErrorBodyBytes {
+			t.Errorf("read %d bytes of the error body, want between 1 and %d", n, fetchErrorBodyBytes)
+		}
+	})
+
+	t.Run("character cut at the end of the error body read", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/server-error-cut", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		want := `HTTP 500, response began: "` + strings.Repeat("a", fetchErrorExcerptChars) + `"`
+		if !result.IsError || !strings.Contains(text, want) || strings.Contains(text, "�") {
+			t.Errorf("want a 300-character excerpt without U+FFFD, got %q", text)
+		}
+	})
+
+	t.Run("error body in a declared charset", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/missing-shift-jis", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !strings.Contains(text, `HTTP 404, response began: "<p>ページが見つかりません</p>"`) {
+			t.Errorf("want the decoded Shift_JIS excerpt, got %q", text)
+		}
+	})
+
+	t.Run("stalled error body", func(t *testing.T) {
+		start := time.Now()
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/stalled-error", "sessionId": "sess-fetch", "timeout": float64(30000)})
+		elapsed := time.Since(start)
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.Contains(text, `HTTP 503, response began: "partial"`) {
+			t.Errorf("want [-32004] quoting what arrived, got %q", text)
+		}
+		if elapsed > fetchErrorBodyWait+5*time.Second {
+			t.Errorf("took %v, want about %v", elapsed, fetchErrorBodyWait)
+		}
+	})
+
+	t.Run("retry after is cleaned", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{"Retry-After": {"12\r\n34"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}
+		if got, want := httpStatusError("https://example.com/", resp).Reason, `HTTP 503, retry after "12 34"`; got != want {
+			t.Errorf("reason = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("error body without an excerpt", func(t *testing.T) {
+		for _, tc := range []struct{ path, status string }{
+			{"/forbidden-png", "HTTP 403"},
+			{"/missing-br", "HTTP 404"},
+			{"/missing-deflate", "HTTP 404"},
+		} {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "(reason: "+tc.status+")") {
+				t.Errorf("%s: want [-32004] naming %s alone, got %q", tc.path, tc.status, text)
+			}
+		}
+	})
+
+	t.Run("excerpt is escaped", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/bad-request", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !strings.Contains(text, `HTTP 400, response began: "He said \"no\" bye"`) || strings.ContainsAny(text, "\r\n\t") {
+			t.Errorf("want the excerpt on one line with the quotes escaped, got %q", text)
+		}
+		if !strings.Contains(text, "correctly formatted") {
+			t.Errorf("want the default suggestion for a status with no hint, got %q", text)
+		}
+	})
+
+	t.Run("unsupported type", func(t *testing.T) {
+		for _, tc := range []struct{ path, contentType string }{
+			{"/image.png", "image/png"},
+			{"/png-octet", "application/octet-stream"},
+			{"/nul-octet", "application/octet-stream"},
+		} {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "unsupported content type "+tc.contentType) {
+				t.Errorf("%s: want [-32004] naming %s, got %q", tc.path, tc.contentType, text)
+			}
+		}
+	})
+
+	t.Run("csv", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/data.csv", "sessionId": "sess-fetch"})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		texts := resultTexts(result)
+		if texts[0] != "date,value\r\n2024-01-01,1.5\r\n" {
+			t.Errorf("content = %q, want the CSV as served", texts[0])
+		}
+		var src sourceBlock
+		if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil || src.ContentType != "application/csv" {
+			t.Errorf("source block %q: want contentType application/csv (%v)", texts[len(texts)-1], err)
+		}
+	})
+
+	t.Run("csv in a declared charset", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/csv-shift-jis", "sessionId": "sess-fetch"})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if got := resultTexts(result)[0]; got != "日付,値\r\n" {
+			t.Errorf("content = %q, want the decoded CSV", got)
+		}
+	})
+
+	t.Run("unsupported content encoding", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/br", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, `unsupported content encoding "br"`) {
+			t.Fatalf("want [-32004] naming the encoding br, got %q", text)
+		}
+
+		// The value is quoted, escaped, and cut at 40 characters.
+		result = callFetch(t, mgr, map[string]any{"url": ts.URL + "/encoding-long", "sessionId": "sess-fetch"})
+		text = extractTextContent(result.Content)
+		want := `unsupported content encoding "br\") next` + strings.Repeat("x", 30) + `"`
+		if !strings.Contains(text, want) {
+			t.Errorf("want %s, got %q", want, text)
+		}
+	})
+
+	t.Run("empty deflate body", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/deflate-empty", "sessionId": "sess-fetch"})
+		if result.IsError || resultTexts(result)[0] != emptyBodyNotice {
+			t.Errorf("want the empty-body notice, got %q", resultTexts(result))
+		}
+	})
+
+	t.Run("deflate decoded", func(t *testing.T) {
+		for _, path := range []string{"/deflate-zlib", "/deflate-raw"} {
+			result := callFetch(t, mgr, map[string]any{"url": ts.URL + path, "sessionId": "sess-fetch"})
+			if result.IsError {
+				t.Fatalf("%s: unexpected error: %s", path, extractTextContent(result.Content))
+			}
+			if got := resultTexts(result)[0]; got != "{\n  \"a\": 1\n}" {
+				t.Errorf("%s: content = %q, want the decoded, re-indented JSON", path, got)
+			}
 		}
 	})
 
@@ -479,6 +823,33 @@ func TestFetchHandler(t *testing.T) {
 			t.Errorf("content = %q, want %q", got, emptyBodyNotice)
 		}
 	})
+}
+
+// countingTransport counts the bytes read from the bodies of the responses
+// it returns.
+type countingTransport struct {
+	base http.RoundTripper
+	read *atomic.Int64
+}
+
+func (t countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = countingBody{ReadCloser: resp.Body, read: t.read}
+	return resp, nil
+}
+
+type countingBody struct {
+	io.ReadCloser
+	read *atomic.Int64
+}
+
+func (b countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read.Add(int64(n))
+	return n, err
 }
 
 // TestFetchConcurrencyLimit checks that session-less fetches over the limit
@@ -670,15 +1041,34 @@ func TestFetchBodyLimit(t *testing.T) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Write(make([]byte, fetchMaxBodyBytes))
 	})
+	// 64 MB of spaces as a zlib-wrapped deflate stream, which the transport
+	// does not decode itself.
+	var deflateBomb bytes.Buffer
+	dw, _ := zlib.NewWriterLevel(&deflateBomb, zlib.BestCompression)
+	spaces := bytes.Repeat([]byte(" "), 1<<20)
+	for range 64 {
+		dw.Write(spaces)
+	}
+	dw.Close()
+	mux.HandleFunc("/deflate-bomb", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "deflate")
+		w.Write(deflateBomb.Bytes())
+	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
 	mgr := fetchMockManager("", nil)
-	for _, path := range []string{"/big", "/big-declared", "/bomb"} {
-		t.Run(path, func(t *testing.T) {
+	for _, tc := range []struct{ name, path string }{
+		{"/big", "/big"},
+		{"/big-declared", "/big-declared"},
+		{"/bomb", "/bomb"},
+		{"deflate bomb", "/deflate-bomb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var result *mcp.CallToolResult
 			growth := peakHeapGrowth(func() {
-				result = callFetch(t, mgr, map[string]any{"url": ts.URL + path, "sessionId": "sess-fetch"})
+				result = callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
 			})
 
 			text := extractTextContent(result.Content)
@@ -844,26 +1234,111 @@ func TestCheckFetchURL(t *testing.T) {
 	}
 }
 
+func TestIsZlibHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		head []byte
+		want bool
+	}{
+		{"default compression", []byte{0x78, 0x9c}, true},
+		{"no compression", []byte{0x78, 0x01}, true},
+		{"best compression", []byte{0x78, 0xda}, true},
+		{"smallest window", []byte{0x08, 0x1d}, true},
+		{"window over 32 KB", []byte{0x88, 0x1c}, false},
+		{"check value not a multiple of 31", []byte{0x78, 0x9d}, false},
+		{"method other than deflate", []byte{0x77, 0x09}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isZlibHeader(tc.head); got != tc.want {
+				t.Errorf("isZlibHeader(% x) = %v, want %v", tc.head, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDeflateReader(t *testing.T) {
+	var zlibBody, rawBody bytes.Buffer
+	zw := zlib.NewWriter(&zlibBody)
+	zw.Write([]byte("hello"))
+	zw.Close()
+	fw, _ := flate.NewWriter(&rawBody, flate.BestSpeed)
+	fw.Write([]byte("hello"))
+	fw.Close()
+
+	for _, tc := range []struct {
+		name    string
+		body    []byte
+		want    string
+		wantErr bool
+	}{
+		{"zlib", zlibBody.Bytes(), "hello", false},
+		{"raw", rawBody.Bytes(), "hello", false},
+		{"empty", nil, "", false},
+		{"one byte", []byte{0x78}, "", true},
+		{"corrupt", []byte{0x78, 0x9c, 0xff, 0xff, 0xff}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := deflateReader(bytes.NewReader(tc.body))
+			var got []byte
+			if err == nil {
+				got, err = io.ReadAll(r)
+				r.Close()
+			}
+			if (err != nil) != tc.wantErr || (!tc.wantErr && string(got) != tc.want) {
+				t.Errorf("read %q, %v; want %q, error %v", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestFetchedKind(t *testing.T) {
 	for _, tc := range []struct {
+		name      string
 		mediaType string
+		charset   string
 		body      string
 		want      bodyKind
 	}{
-		{"application/json", "{}", kindJSON},
-		{"application/ld+json", "{}", kindJSON},
-		{"text/csv", "a,b", kindText},
-		{"text/html", "<p>", kindText},
-		{"application/xml", "<a/>", kindText},
-		{"application/atom+xml", "<a/>", kindText},
-		{"application/octet-stream", "binary", kindUnsupported},
-		{"", "plain text", kindText},
-		{"", "bin\x00ary", kindUnsupported},
-		{"image/png", "\x89PNG", kindUnsupported},
+		{"json", "application/json", "", "{}", kindJSON},
+		{"json suffix", "application/ld+json", "", "{}", kindJSON},
+		{"text/csv", "text/csv", "", "a,b", kindText},
+		{"text/html", "text/html", "", "<p>", kindText},
+		{"application/xml", "application/xml", "", "<a/>", kindText},
+		{"xml suffix", "application/atom+xml", "", "<a/>", kindText},
+		{"application/csv is text", "application/csv", "", "date,value\n2024-01-01,1.5\r\n", kindText},
+		{"ndjson is text", "application/x-ndjson", "", "{\"a\":1}\n{\"a\":2}\n", kindText},
+		{"javascript is text", "application/javascript", "", "let a = 1;\f\n", kindText},
+		{"yaml is text", "application/x-yaml", "", "a: 1\n\tb: é\n", kindText},
+		{"octet-stream ascii", "application/octet-stream", "", "binary", kindText},
+		{"octet-stream text", "application/octet-stream", "", "line one\nline two\n", kindText},
+		{"octet-stream empty", "application/octet-stream", "", "", kindText},
+		{"octet-stream utf-16 byte order mark", "application/octet-stream", "", "\xff\xfeh\x00i\x00", kindText},
+		{"octet-stream utf-32 byte order mark", "application/octet-stream", "", "\x00\x00\xfe\xff\x00\x00\x00h", kindText},
+		{"octet-stream pdf", "application/octet-stream", "", "%PDF-1.4\n", kindPDF},
+		{"no type pdf", "", "", "%PDF-1.4\n", kindPDF},
+		{"no type text", "", "", "plain text", kindText},
+		{"no type with NUL", "", "", "bin\x00ary", kindUnsupported},
+		{"octet-stream png signature", "application/octet-stream", "", "\x89PNG\r\n\x1a\n", kindUnsupported},
+		{"octet-stream with NUL", "application/octet-stream", "", "bin\x00ary", kindUnsupported},
+		{"octet-stream with escape", "application/octet-stream", "", "a\x1bb", kindUnsupported},
+		{"octet-stream with DEL", "application/octet-stream", "", "a\x7fb", kindUnsupported},
+		{"octet-stream with C1 control", "application/octet-stream", "", "a\u0085b", kindUnsupported},
+		{"octet-stream invalid utf-8", "application/octet-stream", "", "caf\xe9", kindUnsupported},
+		{"png", "image/png", "", "\x89PNG\r\n\x1a\n", kindUnsupported},
+		{"pdf header with another type is not sniffed", "application/zip", "", "%PDF-1.4\n\x00", kindUnsupported},
+		{"control past the sniffed bytes", "application/octet-stream", "", strings.Repeat("a", textSniffBytes) + "\x00", kindText},
+		{"character cut at the sniffed bytes", "application/octet-stream", "", strings.Repeat("a", textSniffBytes-1) + "é", kindText},
+		{"declared shift_jis", "application/csv", "shift_jis", "\x93\xfa\x96{,1\r\n", kindText},
+		{"declared windows-1252", "application/javascript", "windows-1252", "let s = \"caf\xe9\";\n", kindText},
+		{"declared charset with NUL", "application/octet-stream", "windows-1252", "bin\x00ary", kindUnsupported},
+		{"declared charset with escape", "application/octet-stream", "iso-8859-2", "a\x1bb", kindUnsupported},
+		{"declared utf-8 invalid", "application/octet-stream", "utf-8", "caf\xe9", kindUnsupported},
+		{"unknown charset invalid utf-8", "application/octet-stream", "no-such-charset", "caf\xe9", kindUnsupported},
+		{"shift_jis character cut at the sniffed bytes", "application/octet-stream", "shift_jis", strings.Repeat("a", textSniffBytes-1) + "\x93\xfa", kindText},
 	} {
-		t.Run(tc.mediaType+" "+tc.body, func(t *testing.T) {
-			if got := fetchedKind(tc.mediaType, []byte(tc.body)); got != tc.want {
-				t.Errorf("fetchedKind = %v, want %v", got, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fetchedKind(tc.mediaType, tc.charset, []byte(tc.body)); got != tc.want {
+				t.Errorf("fetchedKind(%q, %q, %q) = %v, want %v", tc.mediaType, tc.charset, tc.body, got, tc.want)
 			}
 		})
 	}

@@ -1,7 +1,10 @@
 package tools
 
 import (
+	"bufio"
 	"bytes"
+	"compress/flate"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	stderrors "errors"
@@ -58,10 +61,11 @@ func FetchTool() mcp.Tool {
 	return mcp.NewTool("fetch",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+byteSizeDescription(fetchMaxTextBytes)+" of text with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset). "+
+		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+byteSizeDescription(fetchMaxTextBytes)+" of text with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset); "+
+			"text is decoded to UTF-8 from its byte order mark, Content-Type charset, or HTML <meta> declaration, else read as UTF-8 when valid and as windows-1252 otherwise; a body of any media type, application/octet-stream included, is read as text when it is valid UTF-8 without control characters or starts with a byte order mark. "+
 			"With sessionId the request carries that session's cookies, user agent, and extra headers, and the response's Set-Cookie headers are not saved to the session; without it the request carries no cookies, sends the user agent a new Chromium session would, and opens a temporary browser session only to read a PDF. "+
 			"Use it for PDFs, JSON APIs, and other documents a browser downloads instead of rendering; use navigate and extract_text to read a rendered web page. "+
-			"Only http and https URLs are fetched, ports Chromium refuses are refused too, and a host that resolves to a private network address (loopback, localhost, RFC 1918, link-local) is refused when the connection is made while the server's tools.allowPrivateNetwork setting is off; up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked by the same rules, with a refused URL or redirect returning [-32602]; a status of 400 or above, a body over "+fetchMaxBodyDescription+", or an unsupported binary type returns a [-32004] error, and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
+			"Only http and https URLs are fetched, ports Chromium refuses are refused too, and a host that resolves to a private network address (loopback, localhost, RFC 1918, link-local) is refused when the connection is made while the server's tools.allowPrivateNetwork setting is off; up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked by the same rules, with a refused URL or redirect returning [-32602]; a status of 400 or above returns a [-32004] error naming the status and final URL, with the response's Retry-After value and the start of its body when that is text, and a hint for the status; a body over "+fetchMaxBodyDescription+", a content encoding other than gzip or deflate, or a body that is not text returns a [-32004] error; and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
 		mcp.WithString("url",
 			mcp.Required(),
 			mcp.Description("http or https URL to download"),
@@ -193,7 +197,7 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			return errorResult(err), nil
 		}
 
-		kind := fetchedKind(resp.mediaType, resp.body)
+		kind := fetchedKind(resp.mediaType, resp.charset, resp.body)
 		if kind == kindPDF && sessionID == "" {
 			tmp, closeTmp, errResult := createTemporarySession(ctx, mgr, "fetch", browser.BrowserChromium)
 			if errResult != nil {
@@ -381,7 +385,10 @@ type fetchResponse struct {
 	// mediaType is the Content-Type's media type, lowercased and without
 	// parameters; empty when the header is missing or cannot be parsed.
 	mediaType string
-	body      []byte
+	// charset is the Content-Type's charset parameter as served; empty when
+	// it has none.
+	charset string
+	body    []byte
 }
 
 // doFetch makes the GET request and reads the body through the size limit. Its
@@ -431,21 +438,33 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	finalURL := resp.Request.URL.String()
 	if resp.StatusCode >= 400 {
 		slog.Error("fetch returned HTTP error", "tool", "fetch", "url", finalURL, "status", resp.StatusCode)
-		return nil, errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		return nil, httpStatusError(finalURL, resp)
 	}
 
-	mediaType := ""
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		// A malformed parameter still yields the media type.
-		if mt, _, err := mime.ParseMediaType(ct); err == nil || stderrors.Is(err, mime.ErrInvalidMediaParameter) {
-			mediaType = strings.ToLower(mt)
+	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
+
+	// The transport has already decoded gzip and removed its header. A server
+	// may still answer with another encoding it was not offered: deflate is
+	// decoded here, and any other is refused rather than returned as text.
+	var body io.Reader = resp.Body
+	switch encoding := contentEncoding(resp.Header); encoding {
+	case "", "identity":
+	case "deflate":
+		dr, err := deflateReader(resp.Body)
+		if err != nil {
+			return nil, fetchRequestError(ctx, finalURL, err)
 		}
+		defer dr.Close()
+		body = dr
+	default:
+		slog.Error("fetch response has an unsupported content encoding", "tool", "fetch", "url", finalURL, "encoding", encoding)
+		return nil, errors.NewNavigationError(finalURL, `unsupported content encoding "`+cleanRemoteText(encoding, fetchMaxHeaderChars)+`"`)
 	}
 
 	// A declared length over the limit is refused before reading. Otherwise the
 	// body is read through the limit, plus one byte to tell a body of exactly
-	// the limit from a larger one. A gzip body's declared length is the
-	// compressed one, so only the read counts it.
+	// the limit from a larger one. A compressed body's declared length is the
+	// compressed one, so only the read counts the decoded bytes.
 	limitErr := errors.NewNavigationError(finalURL, "response body exceeds the "+fetchMaxBodyDescription+" limit")
 	if resp.ContentLength > fetchMaxBodyBytes {
 		return nil, limitErr
@@ -454,7 +473,7 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	if resp.ContentLength > 0 {
 		buf.Grow(int(resp.ContentLength))
 	}
-	n, err := buf.ReadFrom(io.LimitReader(resp.Body, fetchMaxBodyBytes+1))
+	n, err := buf.ReadFrom(io.LimitReader(body, fetchMaxBodyBytes+1))
 	if err != nil {
 		return nil, fetchRequestError(ctx, finalURL, err)
 	}
@@ -466,8 +485,86 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 		finalURL:  finalURL,
 		status:    resp.StatusCode,
 		mediaType: mediaType,
+		charset:   charsetLabel,
 		body:      buf.Bytes(),
 	}, nil
+}
+
+// fetchErrorBodyBytes is the most of an HTTP error response's body fetch
+// reads, for the excerpt its error quotes.
+const fetchErrorBodyBytes = 2048
+
+// fetchErrorExcerptChars is the most characters of an HTTP error response's
+// body that its error quotes.
+const fetchErrorExcerptChars = 300
+
+// fetchErrorBodyWait is the longest fetch waits for the bytes of an HTTP
+// error response's body it reads for the excerpt. The excerpt is optional, so
+// a server that stalls the body does not hold the call to its timeout.
+const fetchErrorBodyWait = 2 * time.Second
+
+// httpStatusError returns the [-32004] error for a response with a status of
+// 400 or above. Its reason is "HTTP <code>", then the Retry-After header as
+// retry after "<value>" when the response has one, then the start of the body
+// as response began: "<excerpt>" when it is text; both are cleaned with
+// cleanRemoteText. Its hint is HTTPStatusHint's for the status.
+func httpStatusError(finalURL string, resp *http.Response) *errors.NavigationError {
+	reason := "HTTP " + strconv.Itoa(resp.StatusCode)
+	if retryAfter := cleanRemoteText(resp.Header.Get("Retry-After"), fetchMaxHeaderChars); retryAfter != "" {
+		reason += `, retry after "` + retryAfter + `"`
+	}
+	if excerpt := errorExcerpt(resp); excerpt != "" {
+		reason += `, response began: "` + excerpt + `"`
+	}
+	navErr := errors.NewNavigationError(finalURL, reason)
+	navErr.Hint = errors.HTTPStatusHint(resp.StatusCode)
+	return navErr
+}
+
+// errorExcerpt returns the start of an HTTP error response's body, from at
+// most fetchErrorBodyBytes read within fetchErrorBodyWait, decoded from its
+// character set and cleaned with cleanRemoteText. It returns "" when the body
+// still has a Content-Encoding (the transport removes gzip's once it has
+// decoded it), or when the body is not text: its media type is neither one
+// isTextMediaType nor isJSONMediaType names, and what was read fails
+// looksLikeText.
+func errorExcerpt(resp *http.Response) string {
+	if enc := contentEncoding(resp.Header); enc != "" && enc != "identity" {
+		return ""
+	}
+	// Closing the body ends a read the server stalls. A failed read still
+	// leaves what arrived, which is enough for an excerpt.
+	stop := time.AfterFunc(fetchErrorBodyWait, func() { resp.Body.Close() })
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, fetchErrorBodyBytes))
+	stop.Stop()
+	if len(head) == fetchErrorBodyBytes {
+		head = trimCutRune(head)
+	}
+	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
+	if !isTextMediaType(mediaType) && !isJSONMediaType(mediaType) && !looksLikeText(head, charsetLabel) {
+		return ""
+	}
+	return cleanRemoteText(string(decodeText(head, mediaType, charsetLabel)), fetchErrorExcerptChars)
+}
+
+// contentEncoding returns a response's Content-Encoding values, joined with
+// ", ", trimmed and lowercased; "" when it has none.
+func contentEncoding(h http.Header) string {
+	return strings.ToLower(strings.TrimSpace(strings.Join(h.Values("Content-Encoding"), ", ")))
+}
+
+// parseContentType returns a Content-Type's media type, lowercased, and its
+// charset parameter. A malformed parameter still yields the media type; a
+// header that cannot be parsed yields neither.
+func parseContentType(ct string) (mediaType, charsetLabel string) {
+	if ct == "" {
+		return "", ""
+	}
+	mt, params, err := mime.ParseMediaType(ct)
+	if err != nil && !stderrors.Is(err, mime.ErrInvalidMediaParameter) {
+		return "", ""
+	}
+	return strings.ToLower(mt), params["charset"]
 }
 
 // fetchRequestError turns a failed request or body read into an MCP error. A
@@ -487,16 +584,17 @@ func fetchRequestError(ctx context.Context, target string, err error) error {
 }
 
 // fetchedText returns the text of a fetched body of the given kind: PDF text
-// extracted in a page of bctx, JSON re-indented, and other text as served,
-// decoded as UTF-8. Any other kind is refused with [-32004].
+// extracted in a page of bctx, JSON re-indented, and other text as served.
+// JSON and text are first decoded to UTF-8 from their character set (see
+// decodeText). Any other kind is refused with [-32004].
 func fetchedText(ctx context.Context, bctx playwright.BrowserContext, kind bodyKind, resp *fetchResponse) (string, error) {
 	switch kind {
 	case kindPDF:
 		return extractPDFText(ctx, bctx, resp.body, fetchMaxTextBytes)
 	case kindJSON:
-		return indentedJSON(resp.body), nil
+		return indentedJSON(decodeText(resp.body, resp.mediaType, resp.charset)), nil
 	case kindText:
-		return strings.ToValidUTF8(string(resp.body), "�"), nil
+		return string(decodeText(resp.body, resp.mediaType, resp.charset)), nil
 	default:
 		contentType := resp.mediaType
 		if contentType == "" {
@@ -506,19 +604,18 @@ func fetchedText(ctx context.Context, bctx playwright.BrowserContext, kind bodyK
 	}
 }
 
-// indentedJSON returns body without a leading byte order mark, re-indented.
-// A body that is not valid JSON, or whose indented form could pass
+// indentedJSON returns body, already decoded to UTF-8, re-indented. A body
+// that is not valid JSON, or whose indented form could pass
 // fetchMaxIndentedBytes, is returned as served.
 func indentedJSON(body []byte) string {
-	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
 	if indentedSizeExceeds(body, fetchMaxIndentedBytes) {
 		slog.Debug("JSON body returned as served: its indented form is too large", "tool", "fetch", "bytes", len(body))
-		return strings.ToValidUTF8(string(body), "�")
+		return string(body)
 	}
 	var out bytes.Buffer
 	if err := json.Indent(&out, body, "", "  "); err != nil {
 		// Not valid JSON despite its type: return it as served.
-		return strings.ToValidUTF8(string(body), "�")
+		return string(body)
 	}
 	return out.String()
 }
@@ -583,23 +680,56 @@ var pdfMagic = []byte("%PDF-")
 
 // fetchedKind classifies a body by its media type. A body served as
 // application/octet-stream, or with no type, is a PDF when it starts with the
-// PDF header; a body with no type is text when it is valid UTF-8 without NUL
-// bytes.
-func fetchedKind(mediaType string, body []byte) bodyKind {
+// PDF header. A body of any other type that is not PDF, JSON, XML, or text/*
+// is text when it passes looksLikeText in the declared charsetLabel, so CSV,
+// NDJSON, JavaScript, YAML, and text served as application/octet-stream are
+// read.
+func fetchedKind(mediaType, charsetLabel string, body []byte) bodyKind {
 	switch {
 	case mediaType == "application/pdf" || mediaType == "application/x-pdf":
 		return kindPDF
-	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
+	case isJSONMediaType(mediaType):
 		return kindJSON
-	case strings.HasPrefix(mediaType, "text/"), mediaType == "application/xml", strings.HasSuffix(mediaType, "+xml"):
+	case isTextMediaType(mediaType):
 		return kindText
-	case mediaType == "application/octet-stream" || mediaType == "":
-		if bytes.HasPrefix(body, pdfMagic) {
-			return kindPDF
-		}
-		if mediaType == "" && utf8.Valid(body) && bytes.IndexByte(body, 0) < 0 {
-			return kindText
-		}
+	case (mediaType == "application/octet-stream" || mediaType == "") && bytes.HasPrefix(body, pdfMagic):
+		return kindPDF
+	case looksLikeText(body, charsetLabel):
+		return kindText
 	}
 	return kindUnsupported
+}
+
+// isJSONMediaType reports whether mediaType is application/json or a +json
+// type.
+func isJSONMediaType(mediaType string) bool {
+	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+}
+
+// isTextMediaType reports whether mediaType is read as text by its type
+// alone: text/*, application/xml, or a +xml type.
+func isTextMediaType(mediaType string) bool {
+	return strings.HasPrefix(mediaType, "text/") || mediaType == "application/xml" || strings.HasSuffix(mediaType, "+xml")
+}
+
+// deflateReader decodes a body served with Content-Encoding deflate: a zlib
+// stream, as RFC 9110 defines it, or a raw deflate stream when the zlib header
+// is absent, as some servers send it. An empty body stays empty.
+func deflateReader(r io.Reader) (io.ReadCloser, error) {
+	br := bufio.NewReader(r)
+	head, _ := br.Peek(2)
+	switch {
+	case len(head) == 0:
+		return io.NopCloser(br), nil
+	case len(head) == 2 && isZlibHeader(head):
+		return zlib.NewReader(br)
+	}
+	return flate.NewReader(br), nil
+}
+
+// isZlibHeader reports whether h, two bytes, is a zlib header (RFC 1950): the
+// deflate method, a window of at most 32 KB, and a check value that makes the
+// pair a multiple of 31.
+func isZlibHeader(h []byte) bool {
+	return h[0]&0x0f == 8 && h[0]>>4 <= 7 && (uint16(h[0])<<8|uint16(h[1]))%31 == 0
 }

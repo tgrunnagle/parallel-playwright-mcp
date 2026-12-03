@@ -192,7 +192,7 @@ func TestFetchedKindPDF(t *testing.T) {
 		{"application/octet-stream", "%PDF-1.7\n"},
 		{"", "%PDF-1.4\n"},
 	} {
-		if got := fetchedKind(tc.mediaType, []byte(tc.body)); got != kindPDF {
+		if got := fetchedKind(tc.mediaType, "", []byte(tc.body)); got != kindPDF {
 			t.Errorf("fetchedKind(%q, %q) = %v, want kindPDF", tc.mediaType, tc.body, got)
 		}
 	}

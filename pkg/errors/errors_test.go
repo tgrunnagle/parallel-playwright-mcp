@@ -561,3 +561,26 @@ func TestInvalidParamsError(t *testing.T) {
 		t.Errorf("Error() without reason = %q", got)
 	}
 }
+
+func TestHTTPStatusHint(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{400, ""},
+		{401, SuggestHTTPRefused},
+		{403, SuggestHTTPRefused},
+		{404, SuggestHTTPNotFound},
+		{405, ""},
+		{410, SuggestHTTPNotFound},
+		{429, SuggestHTTPRateLimited},
+		{499, ""},
+		{500, SuggestHTTPServerError},
+		{503, SuggestHTTPServerError},
+		{599, SuggestHTTPServerError},
+	} {
+		if got := HTTPStatusHint(tc.status); got != tc.want {
+			t.Errorf("HTTPStatusHint(%d) = %q, want %q", tc.status, got, tc.want)
+		}
+	}
+}
