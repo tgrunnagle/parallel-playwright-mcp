@@ -295,7 +295,7 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 		},
 		{
 			name:    "MCP_ALLOWED_HOSTS override",
-			envVars: map[string]string{"MCP_ALLOWED_HOSTS": "localhost,mcp.internal"},
+			envVars: map[string]string{"MCP_ALLOWED_HOSTS": " localhost , mcp.internal "},
 			checkFn: func(c *Config) bool {
 				return reflect.DeepEqual(c.Server.AllowedHosts, []string{"localhost", "mcp.internal"})
 			},
@@ -463,6 +463,21 @@ func TestValidate(t *testing.T) {
 			t.Errorf("allowedHosts %q: Validate() = %v, want one error naming allowedHosts", hosts, errs)
 		}
 	}
+
+	t.Run("yaml sets allowedHosts", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		yaml := "server:\n  allowedHosts: [\"localhost\", \"mcp.internal:8443\"]\n"
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if want := []string{"localhost", "mcp.internal:8443"}; !reflect.DeepEqual(cfg.Server.AllowedHosts, want) {
+			t.Errorf("Server.AllowedHosts = %v, want %v", cfg.Server.AllowedHosts, want)
+		}
+	})
 
 	t.Run("an empty entry in MCP_ALLOWED_HOSTS fails Load", func(t *testing.T) {
 		t.Setenv("MCP_ALLOWED_HOSTS", "localhost,,mcp.internal")
