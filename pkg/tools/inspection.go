@@ -835,7 +835,9 @@ const extractTextAsMarkdownJS = `(el) => {
 		};
 		const startLine = () => {
 			if (pendingBreak) { pendingBreak = false; out += '\n'; return; }
-			out = out.replace(/(^|\n)[ \t]+$/, '$1');
+			// Only the current line is examined, so the walk stays linear.
+			const lineStart = out.lastIndexOf('\n') + 1;
+			if (lineStart < out.length && /^[ \t]+$/.test(out.slice(lineStart))) out = out.slice(0, lineStart);
 			if (out && !out.endsWith('\n')) out += '\n';
 		};
 		const walk = n => {
