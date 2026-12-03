@@ -639,6 +639,12 @@ const extractTextAsMarkdownJS = `(el) => {
 	const CURRENCY_SYMBOLS = new Set(['$','€','£']);
 	const PREFIX_SYMBOLS = new Set(['$','€','£','(']);
 	const SUFFIX_SYMBOLS = new Set([')','%',')%']);
+	// Inside a pre, these elements contribute nothing, and a descendant with one of
+	// these displays is a line of its own.
+	const PRE_SKIP = new Set(['BUTTON','SCRIPT','STYLE']);
+	const PRE_LINE_DISPLAYS = new Set(['block','flex','grid','list-item','table-row']);
+	// A code fence names its language from a language-<x> or lang-<x> class.
+	const FENCE_LANGUAGE = /^(?:language|lang)-([A-Za-z0-9+#-]{1,20})$/;
 	let cellDepth = 0;
 
 	function isHidden(node) {
@@ -758,6 +764,47 @@ const extractTextAsMarkdownJS = `(el) => {
 	// pre or code.
 	function codeText(node) {
 		return clean(withoutSecrets(node).textContent);
+	}
+
+	// preText returns a pre element's code, built from its live descendants so that
+	// computed style is available. Text nodes are kept exactly and a br is a
+	// newline. A descendant laid out as a block (PRE_LINE_DISPLAYS) starts and ends
+	// a line, adding a newline only when the text does not already end with one, so
+	// highlighters that put each line in its own block element keep their lines.
+	// Buttons (copy buttons), script and style, hidden elements, and secret content
+	// contribute nothing. Trailing newlines are dropped.
+	function preText(node) {
+		let out = '';
+		const endLine = () => { if (out && !out.endsWith('\n')) out += '\n'; };
+		const walk = n => {
+			for (const k of n.childNodes) {
+				if (k.nodeType === Node.TEXT_NODE) { out += k.textContent; continue; }
+				if (k.nodeType !== Node.ELEMENT_NODE) continue;
+				if (PRE_SKIP.has(k.tagName) || isHidden(k) || isSecretContent(k)) continue;
+				if (k.tagName === 'BR') { out += '\n'; continue; }
+				let block = false;
+				try { block = PRE_LINE_DISPLAYS.has(window.getComputedStyle(k).display); } catch(e) {}
+				if (block) endLine();
+				walk(k);
+				if (block) endLine();
+			}
+		};
+		walk(node);
+		return clean(out.replace(/\n+$/, ''));
+	}
+
+	// fenceLanguage returns the language named by a language-<x> or lang-<x> class
+	// on a pre or its first code child, or '' when neither names a valid one.
+	function fenceLanguage(pre) {
+		const code = Array.from(pre.children).find(c => c.tagName === 'CODE');
+		for (const el of [pre, code]) {
+			if (!el) continue;
+			for (const c of el.classList) {
+				const m = FENCE_LANGUAGE.exec(c);
+				if (m) return m[1];
+			}
+		}
+		return '';
 	}
 
 	// secretToken renders a secret control with only whether it holds a value.
@@ -1109,9 +1156,9 @@ const extractTextAsMarkdownJS = `(el) => {
 			return t ? BT + t + BT : '';
 		}
 		case 'pre': {
-			const t = codeText(node);
+			const t = preText(node);
 			if (!t) return '';
-			return '\n\n' + CODE_OPEN + BT.repeat(3) + '\n' + t + '\n' + BT.repeat(3) + CODE_CLOSE + '\n\n';
+			return '\n\n' + CODE_OPEN + BT.repeat(3) + fenceLanguage(node) + '\n' + t + '\n' + BT.repeat(3) + CODE_CLOSE + '\n\n';
 		}
 		case 'blockquote': {
 			const t = inner().trim();

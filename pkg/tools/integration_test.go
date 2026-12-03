@@ -492,6 +492,18 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 }</code></pre>
 		</body></html>`)
 	})
+	mux.HandleFunc("/md-code-lines", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><style>.line { display: block; }</style></head><body>`+
+			`<pre id="spans"><code><span class="line">cd my-website</span><span class="line">  npm run start</span><span class="line">    <span>echo</span> done</span></code></pre>`+
+			`<pre id="br">first<br>  second<br>third</pre>`+
+			`<pre id="chrome"><button>Copy</button><code>let x = 1;<span style="display:none">hidden-code</span></code></pre>`+
+			`<pre id="go" class="language-go">package main</pre>`+
+			`<pre id="lang-code"><code class="lang-c++">int x;</code></pre>`+
+			`<pre id="too-long" class="language-abcdefghijklmnopqrstuvwxyz1234">long</pre>`+
+			`<pre id="bad-char" class="language-go.mod">bad</pre>`+
+			`</body></html>`)
+	})
 	mux.HandleFunc("/md-blockquote", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
@@ -4836,6 +4848,40 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if !strings.Contains(text, "```") {
 			t.Errorf("Expected fenced code block markers, got:\n%s", text)
+		}
+	})
+
+	t.Run("code lines from block spans", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": "#spans"})
+		if want := "```\ncd my-website\n  npm run start\n    echo done\n```"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("code lines from br", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": "#br"})
+		if want := "```\nfirst\n  second\nthird\n```"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("buttons and hidden text left out of code", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": "#chrome"})
+		if want := "```\nlet x = 1;\n```"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("fence language", func(t *testing.T) {
+		for _, tc := range []struct{ selector, want string }{
+			{"#go", "```go\npackage main\n```"},
+			{"#lang-code", "```c++\nint x;\n```"},
+			{"#too-long", "```\nlong\n```"},
+			{"#bad-char", "```\nbad\n```"},
+		} {
+			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": tc.selector}); text != tc.want {
+				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
+			}
 		}
 	})
 
