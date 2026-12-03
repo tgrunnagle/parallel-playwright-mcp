@@ -504,6 +504,25 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			`<pre id="bad-char" class="language-go.mod">bad</pre>`+
 			`</body></html>`)
 	})
+	mux.HandleFunc("/md-table-parts", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<table>
+				<thead><tr><th>Head A</th><th>Head B</th><th>Head C</th></tr></thead>
+				<tbody id="body">
+					<tr id="row"><td>R1 a</td><td>R1 b</td><td>R1 c</td></tr>
+					<tr><td>R2 a</td><td>R2 b</td><td>R2 c</td></tr>
+				</tbody>
+			</table>
+			<table><tr><td id="cell"><a href="/doc">Doc link</a><p>First para</p><p>Second para</p></td></tr></table>
+			<div id="stray"><p>Before stray</p></div>
+			<script>
+				const tr = document.createElement('tr');
+				tr.innerHTML = '<td>Stray cell</td>';
+				document.getElementById('stray').appendChild(tr);
+			</script>
+		</body></html>`)
+	})
 	mux.HandleFunc("/md-blockquote", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
@@ -1761,6 +1780,48 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		}
 		if strings.Contains(text, "Site menu") || strings.Contains(text, "Site footer") {
 			t.Errorf("Expected only the main landmark, got: %s", text)
+		}
+	})
+
+	// partsText reads the /md-table-parts page through extract_text with selector
+	// and returns the markdown block.
+	partsServer := startTestHTTPServer(t)
+	partsID := openSessionAt(t, mgr, partsServer.URL+"/md-table-parts")
+	partsText := func(t *testing.T, selector string) string {
+		t.Helper()
+		result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": partsID, "selector": selector})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		return integrationTextBlocks(t, result)[0]
+	}
+
+	t.Run("table cell as root", func(t *testing.T) {
+		want := "[Doc link](" + partsServer.URL + "/doc)\n\nFirst para\n\nSecond para"
+		if text := partsText(t, "#cell"); text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("table row as root", func(t *testing.T) {
+		if text, want := partsText(t, "#row"), "| R1 a | R1 b | R1 c |\n| --- | --- | --- |"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("table section as root", func(t *testing.T) {
+		text := partsText(t, "#body")
+		if want := "| R1 a | R1 b | R1 c |\n| --- | --- | --- |\n| R2 a | R2 b | R2 c |"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		if strings.Contains(text, "Head") {
+			t.Errorf("Expected none of the thead text, got %q", text)
+		}
+	})
+
+	t.Run("stray table row", func(t *testing.T) {
+		if text := partsText(t, "#stray"); text != "Before stray" {
+			t.Errorf("text = %q, want only the paragraph; a tr below the root renders nothing", text)
 		}
 	})
 

@@ -1080,6 +1080,24 @@ const extractTextAsMarkdownJS = `(el) => {
 		return out + '\n';
 	}
 
+	// renderHTMLTable renders the rows of an HTML table, or of one of its sections.
+	function renderHTMLTable(rows) {
+		return renderTable(rows, r => Array.from(r.cells, el => ({el, before: [], after: []})), 'colspan', 'rowspan');
+	}
+
+	// renderRoot renders the extraction root. A table part there is what the caller
+	// asked for, so it renders instead of being dropped as a stray: a cell as block
+	// content, a row as a one-row table, and a section as a table of its rows.
+	// Anything else, and a hidden or masked part, renders through md.
+	function renderRoot(node) {
+		const tag = node.nodeType === Node.ELEMENT_NODE ? node.tagName.toLowerCase() : '';
+		if (!/^(td|th|tr|thead|tbody|tfoot)$/.test(tag) || isHidden(node) || (node.isContentEditable && isMasked(node))) {
+			return md(node);
+		}
+		if (tag === 'td' || tag === 'th') return kids(node).map(md).join('');
+		return renderHTMLTable(tag === 'tr' ? [node] : Array.from(node.rows));
+	}
+
 	function md(node) {
 		if (node.nodeType === Node.TEXT_NODE) {
 			return clean(node.textContent).replace(/[ \t]+/g, ' ');
@@ -1182,8 +1200,10 @@ const extractTextAsMarkdownJS = `(el) => {
 			return marker + t.split('\n').map((l, k) => k ? pad + l : l).join('\n') + '\n';
 		}
 		case 'table':
-			return renderTable(Array.from(node.rows), r => Array.from(r.cells, el => ({el, before: [], after: []})), 'colspan', 'rowspan');
+			return renderHTMLTable(Array.from(node.rows));
 		case 'thead': case 'tbody': case 'tfoot': case 'tr': case 'th': case 'td':
+			// Table parts render through their table; one met on its own below the
+			// extraction root is a stray and renders nothing.
 			return '';
 		default: {
 			const content = inner();
@@ -1206,7 +1226,7 @@ const extractTextAsMarkdownJS = `(el) => {
 	// marker, a list item's continuation indent, "> ", or a mix of them), because pre
 	// emits a blank line before its sentinel, so that prefix is kept as is. Runs of
 	// blank quote lines collapse like runs of blank lines.
-	const parts = md(el).split(/(\u0000[^\u0000\u0001]*\u0001)/);
+	const parts = renderRoot(el).split(/(\u0000[^\u0000\u0001]*\u0001)/);
 	const text = parts.map((part, i) => {
 		if (i % 2 === 1) return part.slice(1, -1);
 		const lines = part.split('\n');
