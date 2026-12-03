@@ -824,21 +824,40 @@ const extractTextAsMarkdownJS = `(el) => {
 	// Buttons (copy buttons), script and style, hidden elements, and secret content
 	// contribute nothing. Trailing newlines are dropped.
 	function preText(node) {
-		let out = '';
+		// The code is collected in chunks and joined once, and line is the text
+		// after the last newline written, so no step reads back the whole output
+		// and the walk stays linear in the code's length.
+		const chunks = [];
+		let line = '';
+		let empty = true;
 		let pendingBreak = false;
+		const append = s => {
+			chunks.push(s);
+			empty = false;
+			const i = s.lastIndexOf('\n');
+			line = i < 0 ? line + s : s.slice(i + 1);
+		};
+		const atLineStart = () => empty || line === '';
 		const write = s => {
 			if (pendingBreak) {
 				pendingBreak = false;
-				if (!s.startsWith('\n')) out += '\n';
+				if (!s.startsWith('\n')) append('\n');
 			}
-			out += s;
+			append(s);
+		};
+		// dropLine removes the current line's text from the end of the chunks.
+		const dropLine = () => {
+			let n = line.length;
+			while (n > 0) {
+				const last = chunks.pop();
+				if (last.length > n) { chunks.push(last.slice(0, last.length - n)); n = 0; } else { n -= last.length; }
+			}
+			line = '';
 		};
 		const startLine = () => {
-			if (pendingBreak) { pendingBreak = false; out += '\n'; return; }
-			// Only the current line is examined, so the walk stays linear.
-			const lineStart = out.lastIndexOf('\n') + 1;
-			if (lineStart < out.length && /^[ \t]+$/.test(out.slice(lineStart))) out = out.slice(0, lineStart);
-			if (out && !out.endsWith('\n')) out += '\n';
+			if (pendingBreak) { pendingBreak = false; append('\n'); return; }
+			if (line && /^[ \t]+$/.test(line)) dropLine();
+			if (!atLineStart()) append('\n');
 		};
 		const walk = n => {
 			for (const k of n.childNodes) {
@@ -850,11 +869,11 @@ const extractTextAsMarkdownJS = `(el) => {
 				try { block = PRE_LINE_DISPLAYS.has(window.getComputedStyle(k).display); } catch(e) {}
 				if (block) startLine();
 				walk(k);
-				if (block && out && !out.endsWith('\n')) pendingBreak = true;
+				if (block && !atLineStart()) pendingBreak = true;
 			}
 		};
 		walk(node);
-		return clean(out.replace(/\n+$/, ''));
+		return clean(chunks.join('').replace(/\n+$/, ''));
 	}
 
 	// fenceLanguage returns the language named by a language-<x> or lang-<x> class
