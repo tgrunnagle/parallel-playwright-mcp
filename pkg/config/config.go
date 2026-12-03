@@ -113,6 +113,13 @@ type ServerConfig struct {
 	// allowed to call the server. Empty, the default, allows the loopback
 	// origins http://localhost, http://127.0.0.1, and http://[::1] on any port.
 	AllowedOrigins []string `yaml:"allowedOrigins"`
+	// AllowedHosts lists the Host header values (host or host:port) /mcp
+	// accepts besides the loopback names. Empty, the default, checks the Host
+	// header only on loopback connections. Non-empty, every /mcp request
+	// whose Host is neither a loopback name nor listed gets 403, whatever
+	// address it arrived on, which protects a published port against DNS
+	// rebinding.
+	AllowedHosts []string `yaml:"allowedHosts"`
 }
 
 // BrowserConfig contains browser-related settings.
@@ -453,6 +460,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if hosts := os.Getenv("MCP_ALLOWED_HOSTS"); hosts != "" {
+		// Empty entries are kept so Validate refuses them.
+		var parsed []string
+		for _, host := range strings.Split(hosts, ",") {
+			parsed = append(parsed, strings.TrimSpace(host))
+		}
+		c.Server.AllowedHosts = parsed
+	}
+
 	if headless := os.Getenv("MCP_BROWSER_HEADLESS"); headless != "" {
 		val, ok := parseBool(headless)
 		if !ok {
@@ -577,6 +593,13 @@ func (c *Config) Validate() []error {
 	for _, origin := range c.Server.AllowedOrigins {
 		if err := validateOrigin(origin); err != nil {
 			errs = append(errs, err)
+		}
+	}
+
+	// Validate allowed hosts
+	for _, host := range c.Server.AllowedHosts {
+		if strings.TrimSpace(host) == "" {
+			errs = append(errs, errors.New("invalid allowed host \"\": server.allowedHosts (MCP_ALLOWED_HOSTS) must not have an empty entry"))
 		}
 	}
 

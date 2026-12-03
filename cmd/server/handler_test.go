@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -49,6 +50,48 @@ func TestHTTPHandlerUsesConfiguredAllowedOrigins(t *testing.T) {
 	}
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
 		t.Errorf("Access-Control-Allow-Origin = %q, want https://app.example", got)
+	}
+}
+
+// TestAllowedHostsOffLoopback checks that server.allowedHosts reaches the
+// transport: with a list, a /mcp request arriving on a non-loopback address,
+// as through a container's published port, is refused for a foreign Host and
+// served for a listed one; with the default empty list it is served.
+func TestAllowedHostsOffLoopback(t *testing.T) {
+	initialize := func(handler http.Handler, host string) *httptest.ResponseRecorder {
+		body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",` +
+			`"capabilities":{},"clientInfo":{"name":"handler-test","version":"1.0.0"}}}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Host = host
+		containerAddr := &net.TCPAddr{IP: net.ParseIP("172.17.0.2"), Port: 3000}
+		req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, containerAddr))
+		return serve(handler, req)
+	}
+	newHandler := func(hosts []string) http.Handler {
+		cfg := config.LoadWithDefaults()
+		cfg.Server.AllowedHosts = hosts
+		return newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+	}
+
+	listed := newHandler([]string{"localhost"})
+	if rec := initialize(listed, "evil.example"); rec.Code != http.StatusForbidden {
+		t.Errorf("allowedHosts [localhost], Host evil.example: status = %d, want 403", rec.Code)
+	}
+	if rec := initialize(listed, "localhost:49200"); rec.Code != http.StatusOK {
+		t.Errorf("allowedHosts [localhost], Host localhost:49200: status = %d, want 200; body: %s", rec.Code, rec.Body)
+	}
+	if rec := serve(listed, func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		req.Host = "evil.example"
+		return req
+	}()); rec.Code != http.StatusOK {
+		t.Errorf("allowedHosts [localhost], GET /health with Host evil.example: status = %d, want 200", rec.Code)
+	}
+
+	if rec := initialize(newHandler(nil), "evil.example"); rec.Code != http.StatusOK {
+		t.Errorf("default allowedHosts, Host evil.example off loopback: status = %d, want 200; body: %s", rec.Code, rec.Body)
 	}
 }
 

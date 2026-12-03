@@ -360,7 +360,10 @@ func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.M
 	// are served together, since no tool depends on an MCP session: a browser
 	// session's ID is its only handle. mcp-go builds each tool handler's
 	// context from the request's, so the auth principal reaches the tools.
-	var mcpHandler http.Handler = server.NewStreamableHTTPServer(mcpServer)
+	// mcp-go refuses a non-loopback Host on loopback connections; with
+	// server.allowedHosts set it refuses any Host that is neither a loopback
+	// name nor listed, whatever address the request arrived on.
+	var mcpHandler http.Handler = server.NewStreamableHTTPServer(mcpServer, server.WithAllowedHosts(cfg.Server.AllowedHosts...))
 
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()
