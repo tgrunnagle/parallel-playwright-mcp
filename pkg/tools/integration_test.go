@@ -1713,12 +1713,24 @@ func TestExtractTextToolIntegration(t *testing.T) {
 				t.Errorf("source block lacks %s: %s", key, blocks[1])
 			}
 		}
-		for _, key := range []string{"httpStatus", "suspectedBlock"} {
-			if _, ok := fields[key]; ok {
-				t.Errorf("source block has %s on a normal extract_text page: %s", key, blocks[1])
-			}
+		if _, ok := fields["suspectedBlock"]; ok {
+			t.Errorf("source block has suspectedBlock on a normal extract_text page: %s", blocks[1])
 		}
 		src := decodeSourceBlock(t, blocks[1])
+		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusOK {
+			t.Errorf("httpStatus = %v, want 200: %s", src.HTTPStatus, blocks[1])
+		}
+
+		deniedID := openSessionAt(t, mgr, ts.URL+"/denied")
+		denied := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": deniedID})
+		if denied.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(denied.Content))
+		}
+		deniedBlocks := integrationTextBlocks(t, denied)
+		deniedSrc := decodeSourceBlock(t, deniedBlocks[len(deniedBlocks)-1])
+		if deniedSrc.HTTPStatus == nil || *deniedSrc.HTTPStatus != http.StatusForbidden {
+			t.Errorf("httpStatus = %v, want 403: %s", deniedSrc.HTTPStatus, deniedBlocks[len(deniedBlocks)-1])
+		}
 		if src.URL != ts.URL+"/titled" || src.Title == nil || *src.Title != "Quarterly Report" {
 			t.Errorf("url/title = %q/%v", src.URL, src.Title)
 		}

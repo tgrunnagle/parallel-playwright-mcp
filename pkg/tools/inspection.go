@@ -290,7 +290,7 @@ func parseClipRegion(vp map[string]any) *playwright.Rect {
 }
 
 // sourceBlockDescription describes the source block in the text tools' descriptions.
-const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (navigate_and_extract_text only), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."
+const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."
 
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
@@ -354,6 +354,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		}
 
 		// Check the whole page for block-page markers before extracting
+		status := shownStatus(sess, page, nil)
 		suspected := detectSuspectedBlock(ctx, page)
 
 		// Extract from the selector's first match, or from the body
@@ -363,7 +364,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		}
 
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, nil, suspected)), nil
+		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, status, suspected)), nil
 	}
 }
 
@@ -1896,18 +1897,16 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 				errors.WrapNavigationError(url, "", err))), nil
 		}
 
-		// A nil response (data: URLs, about:blank, same-document navigation) has
-		// no status to report. An HTTP error page is refused rather than returned
-		// as content, so a block or error page is never read as the page asked for.
-		var status *int
-		if resp != nil {
-			code := resp.Status()
-			status = &code
-			if code >= 400 {
-				finalURL := page.URL()
-				slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", code)
-				return errorResult(errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", code))), nil
-			}
+		// The status is the shown document's, which a script redirect during
+		// the load may have replaced; a document with no response (data: URLs,
+		// about:blank) has none. An HTTP error page is refused rather than
+		// returned as content, so a block or error page is never read as the
+		// page asked for.
+		status := shownStatus(sess, page, resp)
+		if status != nil && *status >= 400 {
+			finalURL := page.URL()
+			slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", *status)
+			return errorResult(errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", *status))), nil
 		}
 
 		// Check the whole page for block-page markers before extracting

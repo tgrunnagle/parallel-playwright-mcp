@@ -16,6 +16,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
 // DefaultMaxResponseChars is the default response budget: the maximum number of
@@ -190,8 +191,8 @@ type sourceBlock struct {
 	URL string `json:"url"`
 	// Title is the page title; nil when it could not be read.
 	Title *string `json:"title,omitempty"`
-	// HTTPStatus is the main document's response status; nil when the tool did
-	// not navigate or the navigation had no response (data: URLs, about:blank).
+	// HTTPStatus is the response status of the document the page shows; nil
+	// when it had no response (data: URLs, about:blank).
 	HTTPStatus *int `json:"httpStatus,omitempty"`
 	// ContentType is the response's media type, without parameters; set by
 	// fetch only, and omitted when the response did not declare one.
@@ -215,8 +216,23 @@ func contentHash(content string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])[:16]
 }
 
+// shownStatus returns the HTTP status of the document page shows, from the
+// session's record of it, or else resp's status, or nil when there is neither.
+// The record follows a script redirect that resp, page.Goto's response, does
+// not; resp covers sessions with no record, as in unit tests.
+func shownStatus(sess *session.BrowserSession, page playwright.Page, resp playwright.Response) *int {
+	if code, ok := sess.ShownDocumentStatus(page); ok {
+		return &code
+	}
+	if resp != nil {
+		code := resp.Status()
+		return &code
+	}
+	return nil
+}
+
 // newSourceBlock describes the source of content, the full extraction read from
-// page. status is the navigation response status, or nil when there is none;
+// page. status is the shown document's response status, or nil when there is none;
 // suspected is the suspected-block reason, or empty. A title that cannot be read
 // is omitted; it never fails the read.
 func newSourceBlock(page playwright.Page, content string, status *int, suspected string) sourceBlock {

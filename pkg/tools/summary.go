@@ -54,7 +54,8 @@ type stateSummary struct {
 	OpenedTab string `json:"openedTab,omitempty"`
 	// Navigated reports whether the action moved the page to another document or URL.
 	Navigated bool `json:"navigated"`
-	// HTTPStatus is the main document's response status, for navigation tools only.
+	// HTTPStatus is the response status of the document the page shows, for
+	// navigation tools only; omitted when it had no response.
 	HTTPStatus *int `json:"httpStatus,omitempty"`
 	// NewConsoleErrors lists console errors logged since the action started.
 	NewConsoleErrors []string `json:"newConsoleErrors"`
@@ -260,10 +261,11 @@ func buildStateSummary(r *actionRecorder) stateSummary {
 	}
 
 	summary.Navigated = r.page.URL() != r.urlBefore
-	if r.navigation && r.response != nil {
-		summary.Navigated = true
-		status := r.response.Status()
-		summary.HTTPStatus = &status
+	if r.navigation {
+		if r.response != nil {
+			summary.Navigated = true
+		}
+		summary.HTTPStatus = shownStatus(r.sess, r.page, r.response)
 	}
 
 	var consoleErrors []string
