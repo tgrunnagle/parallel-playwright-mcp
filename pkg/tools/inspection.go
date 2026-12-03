@@ -905,11 +905,13 @@ const extractTextAsMarkdownJS = `(el) => {
 
 	// renderCell renders a cell unit {el, before, after} on one line: the cell
 	// element's content, if it has one, between the loose nodes attached to it.
+	// Only the outermost cell escapes pipes: a table nested in it flattens into
+	// its text unescaped, so each pipe is escaped once however deep it sits.
 	function renderCell(unit) {
 		cellDepth++;
 		try {
-			const t = [...unit.before.map(md), unit.el ? cellContent(unit.el) : '', ...unit.after.map(md)].join(' ');
-			return oneLine(t).replace(/\|/g, '\\|');
+			const t = oneLine([...unit.before.map(md), unit.el ? cellContent(unit.el) : '', ...unit.after.map(md)].join(' '));
+			return cellDepth === 1 ? t.replace(/\|/g, '\\|') : t;
 		} finally {
 			cellDepth--;
 		}

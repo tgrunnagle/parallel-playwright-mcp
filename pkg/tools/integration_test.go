@@ -179,6 +179,7 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				<tbody>
 					<tr><td>Alice</td><td>30</td></tr>
 					<tr><td>Bob</td><td>25</td></tr>
+					<tr><td>Carol|Dee</td><td>40</td></tr>
 				</tbody>
 			</table>
 		</body></html>`)
@@ -380,6 +381,7 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				<tr><th>Key</th><th>Detail</th></tr>
 				<tr><td>Outer row</td><td><table><tr><td>Inner A</td><td>Inner B</td></tr></table></td></tr>
 				<tr><td>Linked</td><td><a href="/cell">Cell link</a></td></tr>
+				<tr><td>Piped</td><td><table><tr><td><table><tr><td>a|b</td></tr></table></td></tr></table></td></tr>
 			</table>
 		</body></html>`)
 	})
@@ -4411,6 +4413,10 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		if want := "| Linked | [Cell link](" + ts.URL + "/cell) |"; !strings.Contains(text, want) {
 			t.Errorf("Expected %q in output, got:\n%s", want, text)
 		}
+		// A pipe two tables deep is escaped once, by the outermost cell.
+		if want := `| Piped | a\|b |`; !strings.Contains(text, want) {
+			t.Errorf("Expected %q in output, got:\n%s", want, text)
+		}
 	})
 
 	t.Run("form controls", func(t *testing.T) {
@@ -4615,6 +4621,9 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if !strings.Contains(text, "| Bob | 25 |") {
 			t.Errorf("Expected table data row in output, got:\n%s", text)
+		}
+		if want := `| Carol\|Dee | 40 |`; !strings.Contains(text, want) {
+			t.Errorf("Expected %q, a pipe in a cell escaped once, got:\n%s", want, text)
 		}
 	})
 
