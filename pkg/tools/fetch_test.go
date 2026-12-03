@@ -179,7 +179,8 @@ func TestFetchHandler(t *testing.T) {
 	})
 	mux.HandleFunc("/rate-limited-long", func(w http.ResponseWriter, r *http.Request) {
 		// 200 characters with a quote and a newline; net/http writes the
-		// newline as a space, and cleanRemoteText removes any that arrive.
+		// newline as a space, so the handler sees none. "retry after is
+		// cleaned" passes one to httpStatusError directly.
 		w.Header().Set("Retry-After", `"`+strings.Repeat("a", 20)+"\n"+strings.Repeat("b", 178))
 		w.WriteHeader(http.StatusTooManyRequests)
 	})
@@ -187,6 +188,20 @@ func TestFetchHandler(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write([]byte("<p>" + strings.Repeat("x", 1<<20)))
+	})
+	mux.HandleFunc("/server-error-cut", func(w http.ResponseWriter, r *http.Request) {
+		// "é" straddles byte 2048, the end of what is read for the excerpt.
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, strings.Repeat("a", fetchErrorBodyBytes-1)+"é and more")
+	})
+	mux.HandleFunc("/missing-deflate", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "deflate")
+		w.WriteHeader(http.StatusNotFound)
+		zw := zlib.NewWriter(w)
+		fmt.Fprint(zw, "not found")
+		zw.Close()
 	})
 	mux.HandleFunc("/forbidden-png", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -262,6 +277,15 @@ func TestFetchHandler(t *testing.T) {
 		fmt.Fprint(zw, `{"a":1}`)
 		zw.Close()
 	})
+	mux.HandleFunc("/encoding-long", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", `br") next`+strings.Repeat("x", 60))
+		fmt.Fprint(w, "compressed bytes")
+	})
+	mux.HandleFunc("/deflate-empty", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "deflate")
+	})
 	mux.HandleFunc("/deflate-raw", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Encoding", "Deflate")
@@ -272,6 +296,16 @@ func TestFetchHandler(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	mux.HandleFunc("/slow-headers", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	mux.HandleFunc("/stalled-error", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
 		select {
 		case <-release:
 		case <-r.Context().Done():
@@ -610,10 +644,44 @@ func TestFetchHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("character cut at the end of the error body read", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/server-error-cut", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		want := `HTTP 500, response began: "` + strings.Repeat("a", fetchErrorExcerptChars) + `"`
+		if !result.IsError || !strings.Contains(text, want) || strings.Contains(text, "�") {
+			t.Errorf("want a 300-character excerpt without U+FFFD, got %q", text)
+		}
+	})
+
+	t.Run("stalled error body", func(t *testing.T) {
+		start := time.Now()
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/stalled-error", "sessionId": "sess-fetch", "timeout": float64(30000)})
+		elapsed := time.Since(start)
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.Contains(text, `HTTP 503, response began: "partial"`) {
+			t.Errorf("want [-32004] quoting what arrived, got %q", text)
+		}
+		if elapsed > fetchErrorBodyWait+5*time.Second {
+			t.Errorf("took %v, want about %v", elapsed, fetchErrorBodyWait)
+		}
+	})
+
+	t.Run("retry after is cleaned", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{"Retry-After": {"12\r\n34"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}
+		if got, want := httpStatusError("https://example.com/", resp).Reason, `HTTP 503, retry after "12 34"`; got != want {
+			t.Errorf("reason = %q, want %q", got, want)
+		}
+	})
+
 	t.Run("error body without an excerpt", func(t *testing.T) {
 		for _, tc := range []struct{ path, status string }{
 			{"/forbidden-png", "HTTP 403"},
 			{"/missing-br", "HTTP 404"},
+			{"/missing-deflate", "HTTP 404"},
 		} {
 			result := callFetch(t, mgr, map[string]any{"url": ts.URL + tc.path, "sessionId": "sess-fetch"})
 			text := extractTextContent(result.Content)
@@ -666,8 +734,23 @@ func TestFetchHandler(t *testing.T) {
 	t.Run("unsupported content encoding", func(t *testing.T) {
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/br", "sessionId": "sess-fetch"})
 		text := extractTextContent(result.Content)
-		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "unsupported content encoding br") {
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, `unsupported content encoding "br"`) {
 			t.Fatalf("want [-32004] naming the encoding br, got %q", text)
+		}
+
+		// The value is quoted, escaped, and cut at 40 characters.
+		result = callFetch(t, mgr, map[string]any{"url": ts.URL + "/encoding-long", "sessionId": "sess-fetch"})
+		text = extractTextContent(result.Content)
+		want := `unsupported content encoding "br\") next` + strings.Repeat("x", 30) + `"`
+		if !strings.Contains(text, want) {
+			t.Errorf("want %s, got %q", want, text)
+		}
+	})
+
+	t.Run("empty deflate body", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/deflate-empty", "sessionId": "sess-fetch"})
+		if result.IsError || resultTexts(result)[0] != emptyBodyNotice {
+			t.Errorf("want the empty-body notice, got %q", resultTexts(result))
 		}
 	})
 
@@ -1117,6 +1200,63 @@ func TestCheckFetchURL(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error = %v, want one containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsZlibHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		head []byte
+		want bool
+	}{
+		{"default compression", []byte{0x78, 0x9c}, true},
+		{"no compression", []byte{0x78, 0x01}, true},
+		{"best compression", []byte{0x78, 0xda}, true},
+		{"smallest window", []byte{0x08, 0x1d}, true},
+		{"window over 32 KB", []byte{0x88, 0x1c}, false},
+		{"check value not a multiple of 31", []byte{0x78, 0x9d}, false},
+		{"method other than deflate", []byte{0x77, 0x09}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isZlibHeader(tc.head); got != tc.want {
+				t.Errorf("isZlibHeader(% x) = %v, want %v", tc.head, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDeflateReader(t *testing.T) {
+	var zlibBody, rawBody bytes.Buffer
+	zw := zlib.NewWriter(&zlibBody)
+	zw.Write([]byte("hello"))
+	zw.Close()
+	fw, _ := flate.NewWriter(&rawBody, flate.BestSpeed)
+	fw.Write([]byte("hello"))
+	fw.Close()
+
+	for _, tc := range []struct {
+		name    string
+		body    []byte
+		want    string
+		wantErr bool
+	}{
+		{"zlib", zlibBody.Bytes(), "hello", false},
+		{"raw", rawBody.Bytes(), "hello", false},
+		{"empty", nil, "", false},
+		{"one byte", []byte{0x78}, "", true},
+		{"corrupt", []byte{0x78, 0x9c, 0xff, 0xff, 0xff}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := deflateReader(bytes.NewReader(tc.body))
+			var got []byte
+			if err == nil {
+				got, err = io.ReadAll(r)
+				r.Close()
+			}
+			if (err != nil) != tc.wantErr || (!tc.wantErr && string(got) != tc.want) {
+				t.Errorf("read %q, %v; want %q, error %v", got, err, tc.want, tc.wantErr)
 			}
 		})
 	}

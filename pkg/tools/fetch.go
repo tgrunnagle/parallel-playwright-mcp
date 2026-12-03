@@ -447,7 +447,7 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 	// may still answer with another encoding it was not offered: deflate is
 	// decoded here, and any other is refused rather than returned as text.
 	var body io.Reader = resp.Body
-	switch encoding := strings.Join(resp.Header.Values("Content-Encoding"), ", "); strings.ToLower(strings.TrimSpace(encoding)) {
+	switch encoding := contentEncoding(resp.Header); encoding {
 	case "", "identity":
 	case "deflate":
 		dr, err := deflateReader(resp.Body)
@@ -458,7 +458,7 @@ func doFetch(ctx context.Context, fr fetchRequest) (*fetchResponse, error) {
 		body = dr
 	default:
 		slog.Error("fetch response has an unsupported content encoding", "tool", "fetch", "url", finalURL, "encoding", encoding)
-		return nil, errors.NewNavigationError(finalURL, "unsupported content encoding "+cleanRemoteText(encoding, fetchMaxHeaderChars))
+		return nil, errors.NewNavigationError(finalURL, `unsupported content encoding "`+cleanRemoteText(encoding, fetchMaxHeaderChars)+`"`)
 	}
 
 	// A declared length over the limit is refused before reading. Otherwise the
@@ -498,6 +498,11 @@ const fetchErrorBodyBytes = 2048
 // body that its error quotes.
 const fetchErrorExcerptChars = 300
 
+// fetchErrorBodyWait is the longest fetch waits for the bytes of an HTTP
+// error response's body it reads for the excerpt. The excerpt is optional, so
+// a server that stalls the body does not hold the call to its timeout.
+const fetchErrorBodyWait = 2 * time.Second
+
 // httpStatusError returns the [-32004] error for a response with a status of
 // 400 or above. Its reason is "HTTP <code>", then the Retry-After header as
 // retry after "<value>" when the response has one, then the start of the body
@@ -517,18 +522,19 @@ func httpStatusError(finalURL string, resp *http.Response) *errors.NavigationErr
 }
 
 // errorExcerpt returns the start of an HTTP error response's body, from at
-// most fetchErrorBodyBytes read, decoded from its character set and cleaned
-// with cleanRemoteText. It returns "" when the body is encoded other than by
-// gzip, which the transport has decoded, or when what was read is not text by
-// looksLikeText.
+// most fetchErrorBodyBytes read within fetchErrorBodyWait, decoded from its
+// character set and cleaned with cleanRemoteText. It returns "" when the body
+// still has a Content-Encoding (the transport removes gzip's once it has
+// decoded it), or when what was read is not text by looksLikeText.
 func errorExcerpt(resp *http.Response) string {
-	switch strings.ToLower(strings.TrimSpace(strings.Join(resp.Header.Values("Content-Encoding"), ", "))) {
-	case "", "identity", "gzip":
-	default:
+	if enc := contentEncoding(resp.Header); enc != "" && enc != "identity" {
 		return ""
 	}
-	// A failed read still leaves what arrived, which is enough for an excerpt.
+	// Closing the body ends a read the server stalls. A failed read still
+	// leaves what arrived, which is enough for an excerpt.
+	stop := time.AfterFunc(fetchErrorBodyWait, func() { resp.Body.Close() })
 	head, _ := io.ReadAll(io.LimitReader(resp.Body, fetchErrorBodyBytes))
+	stop.Stop()
 	if len(head) == fetchErrorBodyBytes {
 		head = trimCutRune(head)
 	}
@@ -537,6 +543,12 @@ func errorExcerpt(resp *http.Response) string {
 	}
 	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
 	return cleanRemoteText(string(decodeText(head, mediaType, charsetLabel)), fetchErrorExcerptChars)
+}
+
+// contentEncoding returns a response's Content-Encoding values, joined with
+// ", ", trimmed and lowercased; "" when it has none.
+func contentEncoding(h http.Header) string {
+	return strings.ToLower(strings.TrimSpace(strings.Join(h.Values("Content-Encoding"), ", ")))
 }
 
 // parseContentType returns a Content-Type's media type, lowercased, and its
@@ -687,10 +699,14 @@ func fetchedKind(mediaType string, body []byte) bodyKind {
 
 // deflateReader decodes a body served with Content-Encoding deflate: a zlib
 // stream, as RFC 9110 defines it, or a raw deflate stream when the zlib header
-// is absent, as some servers send it.
+// is absent, as some servers send it. An empty body stays empty.
 func deflateReader(r io.Reader) (io.ReadCloser, error) {
 	br := bufio.NewReader(r)
-	if head, _ := br.Peek(2); len(head) == 2 && isZlibHeader(head) {
+	head, _ := br.Peek(2)
+	switch {
+	case len(head) == 0:
+		return io.NopCloser(br), nil
+	case len(head) == 2 && isZlibHeader(head):
 		return zlib.NewReader(br)
 	}
 	return flate.NewReader(br), nil
