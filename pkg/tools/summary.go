@@ -54,8 +54,15 @@ type stateSummary struct {
 	OpenedTab string `json:"openedTab,omitempty"`
 	// Navigated reports whether the action moved the page to another document or URL.
 	Navigated bool `json:"navigated"`
-	// HTTPStatus is the main document's response status, for navigation tools only.
+	// HTTPStatus is the response status of the document the navigated page
+	// shows, for navigation tools only; omitted when it had no response. Like
+	// SuspectedBlock, it describes the page the navigation ran on, not a tab
+	// it opened, which URL and Title then describe.
 	HTTPStatus *int `json:"httpStatus,omitempty"`
+	// SuspectedBlock is a short reason when the navigated page looks like a
+	// bot challenge or block page, for navigation tools only; omitted
+	// otherwise.
+	SuspectedBlock string `json:"suspectedBlock,omitempty"`
 	// NewConsoleErrors lists console errors logged since the action started.
 	NewConsoleErrors []string `json:"newConsoleErrors"`
 	// FailedRequests lists requests since the action started that got status 400
@@ -185,7 +192,8 @@ func (r *actionRecorder) snapshotBlocks(ctx context.Context) []mcp.Content {
 // tab watch ends after the settle window, so a tab the action opened in it
 // counts; the summary then waits for that tab's document and describes it. A
 // watch the deadline already ended still reports the tab it saw, so a tab that
-// became active is never left out of the summary.
+// became active is never left out of the summary. A navigation tool's summary
+// also checks the page for bot-challenge markers.
 func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 	waited := false
 	if r.page.URL() != r.urlBefore {
@@ -200,7 +208,11 @@ func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 		r.opened = opened
 		r.waitForDOMContentLoaded(ctx, opened)
 	}
-	return buildStateSummary(r)
+	summary := buildStateSummary(r)
+	if r.navigation {
+		summary.SuspectedBlock = detectSuspectedBlock(ctx, r.page, summary.HTTPStatus)
+	}
+	return summary
 }
 
 // waitForDOMContentLoaded waits for page's document after a URL change or a new
@@ -260,10 +272,11 @@ func buildStateSummary(r *actionRecorder) stateSummary {
 	}
 
 	summary.Navigated = r.page.URL() != r.urlBefore
-	if r.navigation && r.response != nil {
-		summary.Navigated = true
-		status := r.response.Status()
-		summary.HTTPStatus = &status
+	if r.navigation {
+		if r.response != nil {
+			summary.Navigated = true
+		}
+		summary.HTTPStatus = shownStatus(r.sess, r.page, r.response)
 	}
 
 	var consoleErrors []string

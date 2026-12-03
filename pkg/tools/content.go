@@ -16,6 +16,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
 // DefaultMaxResponseChars is the default response budget: the maximum number of
@@ -190,8 +191,8 @@ type sourceBlock struct {
 	URL string `json:"url"`
 	// Title is the page title; nil when it could not be read.
 	Title *string `json:"title,omitempty"`
-	// HTTPStatus is the main document's response status; nil when the tool did
-	// not navigate or the navigation had no response (data: URLs, about:blank).
+	// HTTPStatus is the response status of the document the page shows; nil
+	// when it had no response (data: URLs, about:blank).
 	HTTPStatus *int `json:"httpStatus,omitempty"`
 	// ContentType is the response's media type, without parameters; set by
 	// fetch only, and omitted when the response did not declare one.
@@ -215,8 +216,28 @@ func contentHash(content string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])[:16]
 }
 
+// shownStatus returns the HTTP status of the document page shows, from the
+// session's record of it, or nil when the shown document had no response. The
+// record follows a script redirect that resp, page.Goto's response, does not,
+// including one to about:blank, which clears it. resp's status is used only
+// for a page the session keeps no record for, as in unit tests.
+func shownStatus(sess *session.BrowserSession, page playwright.Page, resp playwright.Response) *int {
+	code, known, tracked := sess.ShownDocumentStatus(page)
+	if tracked {
+		if !known {
+			return nil
+		}
+		return &code
+	}
+	if resp != nil {
+		code := resp.Status()
+		return &code
+	}
+	return nil
+}
+
 // newSourceBlock describes the source of content, the full extraction read from
-// page. status is the navigation response status, or nil when there is none;
+// page. status is the shown document's response status, or nil when there is none;
 // suspected is the suspected-block reason, or empty. A title that cannot be read
 // is omitted; it never fails the read.
 func newSourceBlock(page playwright.Page, content string, status *int, suspected string) sourceBlock {
@@ -249,6 +270,49 @@ type listPageMeta struct {
 	Offset   int  `json:"offset"`
 	Returned int  `json:"returned"`
 	HasMore  bool `json:"hasMore"`
+}
+
+// linksPageMeta is get_links's second block: the pagination fields, then which
+// page the links came from.
+type linksPageMeta struct {
+	listPageMeta
+	// URL is the page's URL, after any redirects.
+	URL string `json:"url"`
+	// Title is the page title; nil when it could not be read.
+	Title *string `json:"title,omitempty"`
+	// HTTPStatus is the response status of the document the page shows; nil
+	// when it had no response.
+	HTTPStatus *int `json:"httpStatus,omitempty"`
+	// SuspectedBlock is a short reason when the page looks like a bot challenge
+	// or block page; empty otherwise.
+	SuspectedBlock string `json:"suspectedBlock,omitempty"`
+}
+
+// withLinksPageMeta replaces the pagination block of get_links's result, as
+// paginateItems built it, with one that also says which page the links came
+// from. It decodes the block rather than changing paginateItems, which the
+// other list tools share. A title that cannot be read is omitted; it never
+// fails the read.
+func withLinksPageMeta(result *mcp.CallToolResult, page playwright.Page, status *int, suspected string) (*mcp.CallToolResult, error) {
+	block, ok := mcp.AsTextContent(result.Content[1])
+	if !ok {
+		return nil, fmt.Errorf("pagination block is not text")
+	}
+	meta := linksPageMeta{URL: page.URL(), HTTPStatus: status, SuspectedBlock: suspected}
+	if err := json.Unmarshal([]byte(block.Text), &meta.listPageMeta); err != nil {
+		return nil, err
+	}
+	if title, err := page.Title(); err == nil {
+		meta.Title = &title
+	} else {
+		slog.Debug("could not read page title for list block", "error", err)
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return nil, err
+	}
+	result.Content[1] = mcp.NewTextContent(string(raw))
+	return result, nil
 }
 
 // paginateItems returns the page of items starting at offset, at most limit items,

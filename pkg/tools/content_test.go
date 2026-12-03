@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1297,7 +1299,16 @@ func testGetLinksPagination(t *testing.T) {
 	for i := range links {
 		links[i] = map[string]any{"href": fmt.Sprintf("http://host/%d", i), "label": fmt.Sprintf("Link %d", i)}
 	}
-	page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return links, nil }}
+	page := &mockContentPage{
+		url:   "http://host/links",
+		title: "Links",
+		evaluateFunc: func(expression string, _ ...any) (any, error) {
+			if expression == detectSuspectedBlockJS {
+				return map[string]any{"reason": "element #px-captcha"}, nil
+			}
+			return links, nil
+		},
+	}
 	handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 
 	result := callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test"})
@@ -1306,16 +1317,19 @@ func testGetLinksPagination(t *testing.T) {
 	if err := json.Unmarshal([]byte(blocks[0]), &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 50 || blocks[1] != `{"total":120,"offset":0,"returned":50,"hasMore":true}` {
-		t.Errorf("got %d links, meta %s", len(got), blocks[1])
+	// The session has no shown-document record, so httpStatus is left out.
+	want := `{"total":120,"offset":0,"returned":50,"hasMore":true,"url":"http://host/links","title":"Links","suspectedBlock":"element #px-captcha"}`
+	if len(got) != 50 || blocks[1] != want {
+		t.Errorf("got %d links, meta %s, want %s", len(got), blocks[1], want)
 	}
+	evaluated := page.evaluated
 
 	result = callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "limit": float64(0)})
 	if !result.IsError || !strings.Contains(extractTextContent(result.Content), "(parameter: limit)") {
 		t.Errorf("limit 0 = %q, want invalid params", extractTextContent(result.Content))
 	}
-	if page.evaluated != 1 {
-		t.Errorf("page evaluated %d times, want 1 (invalid call must not touch it)", page.evaluated)
+	if page.evaluated != evaluated {
+		t.Errorf("page evaluated %d more times, want none (invalid call must not touch it)", page.evaluated-evaluated)
 	}
 }
 
@@ -1329,12 +1343,44 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			gotArg, _ = arg[0].(map[string]any)
 			return map[string]any{"reason": `title "Just a moment..."`}, nil
 		}}
-		if got := detectSuspectedBlock(context.Background(), page); got != `title "Just a moment..."` {
+		status := http.StatusAccepted
+		if got := detectSuspectedBlock(context.Background(), page, &status); got != `title "Just a moment..."` {
 			t.Errorf("reason = %q", got)
 		}
 		markers, _ := gotArg["markers"].([]any)
-		if len(markers) != len(suspectedBlockMarkers) || gotArg["maxBodyChars"] != suspectedBlockMaxBodyChars {
-			t.Errorf("evaluate arg = %v, want all %d markers and the body limit", gotArg, len(suspectedBlockMarkers))
+		if len(markers) != len(suspectedBlockMarkers) || gotArg["maxBodyChars"] != suspectedBlockMaxBodyChars ||
+			gotArg["maxStatusBodyChars"] != suspectedBlockStatusMaxBodyChars {
+			t.Errorf("evaluate arg = %v, want all %d markers and the body limits", gotArg, len(suspectedBlockMarkers))
+		}
+		if got := gotArg["status"]; got != http.StatusAccepted {
+			t.Errorf("evaluate arg status = %v, want 202", gotArg["status"])
+		}
+	})
+
+	t.Run("markers keep their order with new ones after the existing ones", func(t *testing.T) {
+		var got []string
+		for _, m := range suspectedBlockMarkers {
+			got = append(got, string(m.kind)+" "+m.value)
+		}
+		want := []string{
+			"title Just a moment...",
+			"titlePrefix Attention Required!",
+			"selector #challenge-form",
+			"selector #cf-challenge-running",
+			"selector #px-captcha",
+			`shortPageSelector iframe[src*="captcha"]`,
+			"shortPageTitle Access Denied",
+			"shortPageTitle Client Challenge",
+			"shortPageTitle Are you not a robot?",
+			"shortPageTitle Access to this page has been denied",
+			"shortPageTitle Robot or human?",
+			"shortPageTitleContains Undeclared Automated Tool",
+			"shortPagePath /showcaptcha",
+			"shortPagePath /sorry/",
+			"status 202",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("markers = %q, want %q", got, want)
 		}
 	})
 
@@ -1344,7 +1390,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			"failure":    func(string, ...any) (any, error) { return nil, fmt.Errorf("execution context was destroyed") },
 			"unexpected": func(string, ...any) (any, error) { return "a string", nil },
 		} {
-			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}); got != "" {
+			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil); got != "" {
 				t.Errorf("%s: reason = %q, want none", name, got)
 			}
 		}
@@ -1356,7 +1402,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
 			return map[string]any{"reason": "element #px-captcha"}, nil
 		}}
-		if got := detectSuspectedBlock(ctx, page); got != "" || page.evaluated != 0 {
+		if got := detectSuspectedBlock(ctx, page, nil); got != "" || page.evaluated != 0 {
 			t.Errorf("reason = %q after %d evaluations, want none and no evaluation", got, page.evaluated)
 		}
 	})
@@ -1370,7 +1416,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			<-release
 			return map[string]any{"reason": "element #px-captcha"}, nil
 		}}
-		if got := detectSuspectedBlock(ctx, page); got != "" {
+		if got := detectSuspectedBlock(ctx, page, nil); got != "" {
 			t.Errorf("reason = %q, want none once the context ends", got)
 		}
 	})

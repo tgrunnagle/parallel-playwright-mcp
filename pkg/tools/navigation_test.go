@@ -78,6 +78,12 @@ func (m *mockPage) Reload(opts ...playwright.PageReloadOptions) (playwright.Resp
 	return nil, nil
 }
 
+// Evaluate answers the suspected-block check the navigation tools run: no
+// marker matched.
+func (m *mockPage) Evaluate(expression string, arg ...any) (any, error) {
+	return map[string]any{"reason": ""}, nil
+}
+
 func (m *mockPage) URL() string {
 	if m.urlFunc != nil {
 		return m.urlFunc()

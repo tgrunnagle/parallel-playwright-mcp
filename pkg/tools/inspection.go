@@ -290,7 +290,7 @@ func parseClipRegion(vp map[string]any) *playwright.Rect {
 }
 
 // sourceBlockDescription describes the source block in the text tools' descriptions.
-const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (navigate_and_extract_text only), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."
+const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."
 
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
@@ -354,7 +354,8 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		}
 
 		// Check the whole page for block-page markers before extracting
-		suspected := detectSuspectedBlock(ctx, page)
+		status := shownStatus(sess, page, nil)
+		suspected := detectSuspectedBlock(ctx, page, status)
 
 		// Extract from the selector's first match, or from the body
 		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
@@ -363,7 +364,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		}
 
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, nil, suspected)), nil
+		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, status, suspected)), nil
 	}
 }
 
@@ -389,6 +390,10 @@ func extractMarkdown(page playwright.Page, selector string, timeout *float64) (s
 }
 
 // blockMarkerKind says how a suspected-block marker is matched against a page.
+// The short-page kinds match only a page whose body has fewer than
+// suspectedBlockMaxBodyChars characters of text, since an ordinary page can
+// carry the same sign, such as a sign-in widget's captcha iframe, beside its
+// content.
 type blockMarkerKind string
 
 const (
@@ -398,19 +403,34 @@ const (
 	markerTitlePrefix blockMarkerKind = "titlePrefix"
 	// markerSelector matches a page with an element matching the CSS selector value.
 	markerSelector blockMarkerKind = "selector"
-	// markerShortPageTitle matches a page whose title equals the value and whose
-	// body has fewer than suspectedBlockMaxBodyChars characters of text.
+	// markerShortPageSelector matches a short page with an element matching
+	// the CSS selector value.
+	markerShortPageSelector blockMarkerKind = "shortPageSelector"
+	// markerShortPageTitle matches a short page whose title equals the value.
 	markerShortPageTitle blockMarkerKind = "shortPageTitle"
+	// markerShortPageTitleContains matches a short page whose title contains the value.
+	markerShortPageTitleContains blockMarkerKind = "shortPageTitleContains"
+	// markerShortPagePath matches a short page whose URL path starts with the value.
+	markerShortPagePath blockMarkerKind = "shortPagePath"
+	// markerStatus matches a page whose shown document answered the status in
+	// the value and whose body has fewer than suspectedBlockStatusMaxBodyChars
+	// characters of text.
+	markerStatus blockMarkerKind = "status"
 )
 
-// suspectedBlockMaxBodyChars is the body text length under which a
-// markerShortPageTitle page is taken for a block page.
+// suspectedBlockMaxBodyChars is the body text length under which a page
+// matches the short-page markers.
 const suspectedBlockMaxBodyChars = 2000
+
+// suspectedBlockStatusMaxBodyChars is the body text length under which a page
+// matches a markerStatus marker.
+const suspectedBlockStatusMaxBodyChars = 200
 
 // suspectedBlockMarkers are the signs that a page is a bot challenge or block
 // page rather than the content asked for. Such pages often answer 200, so the
 // HTTP status alone does not catch them. The first marker that matches gives the
-// source block's suspectedBlock reason.
+// suspectedBlock reason. Challenge pages change their titles, so a new marker
+// is one more line here.
 var suspectedBlockMarkers = []struct {
 	kind  blockMarkerKind
 	value string
@@ -420,15 +440,32 @@ var suspectedBlockMarkers = []struct {
 	{markerSelector, "#challenge-form"},
 	{markerSelector, "#cf-challenge-running"},
 	{markerSelector, "#px-captcha"},
-	{markerSelector, `iframe[src*="captcha"]`},
+	{markerShortPageSelector, `iframe[src*="captcha"]`},
 	{markerShortPageTitle, "Access Denied"},
+	{markerShortPageTitle, "Client Challenge"},
+	{markerShortPageTitle, "Are you not a robot?"},
+	{markerShortPageTitle, "Access to this page has been denied"},
+	{markerShortPageTitle, "Robot or human?"},
+	{markerShortPageTitleContains, "Undeclared Automated Tool"},
+	{markerShortPagePath, "/showcaptcha"},
+	{markerShortPagePath, "/sorry/"},
+	{markerStatus, "202"},
 }
 
 // detectSuspectedBlockJS checks the page against the markers it receives and
 // returns {reason}, where reason names the first marker that matched, or is
-// empty when none did.
-const detectSuspectedBlockJS = `({markers, maxBodyChars}) => {
+// empty when none did. status is the shown document's HTTP status, or null.
+// The body text is counted in code points, once, and only when a marker needs it.
+const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, status}) => {
 	const title = document.title || '';
+	const path = location.pathname || '';
+	let n = -1;
+	const bodyChars = () => {
+		if (n < 0) n = document.body ? Array.from(document.body.innerText || '').length : 0;
+		return n;
+	};
+	const short = () => bodyChars() < maxBodyChars;
+	const withBody = (reason) => reason + ' with ' + bodyChars() + ' characters of body text';
 	for (const m of markers) {
 		switch (m.kind) {
 		case 'title':
@@ -440,11 +477,20 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars}) => {
 		case 'selector':
 			if (document.querySelector(m.value)) return {reason: 'element ' + m.value};
 			break;
+		case 'shortPageSelector':
+			if (document.querySelector(m.value) && short()) return {reason: 'element ' + m.value};
+			break;
 		case 'shortPageTitle':
-			if (title === m.value) {
-				const n = document.body ? Array.from(document.body.innerText || '').length : 0;
-				if (n < maxBodyChars) return {reason: 'title "' + m.value + '" with ' + n + ' characters of body text'};
-			}
+			if (title === m.value && short()) return {reason: withBody('title "' + m.value + '"')};
+			break;
+		case 'shortPageTitleContains':
+			if (title.includes(m.value) && short()) return {reason: withBody('title contains "' + m.value + '"')};
+			break;
+		case 'shortPagePath':
+			if (path.startsWith(m.value) && short()) return {reason: withBody('path starts with "' + m.value + '"')};
+			break;
+		case 'status':
+			if (status === Number(m.value) && bodyChars() < maxStatusBodyChars) return {reason: withBody('HTTP ' + m.value)};
 			break;
 		}
 	}
@@ -473,10 +519,11 @@ func evaluateWithContext(ctx context.Context, page playwright.Page, expression s
 }
 
 // detectSuspectedBlock returns a short reason when page looks like a bot
-// challenge or block page, and the empty string otherwise. A check that fails,
-// or that ctx ends before it finishes, is logged and treated as no match; it
-// never fails the read.
-func detectSuspectedBlock(ctx context.Context, page playwright.Page) string {
+// challenge or block page, and the empty string otherwise. status is the shown
+// document's HTTP status, or nil when it has none. A check that fails, or that
+// ctx ends before it finishes, is logged and treated as no match; it never
+// fails the read.
+func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int) string {
 	if ctx.Err() != nil {
 		slog.Debug("suspected-block check skipped", "error", ctx.Err())
 		return ""
@@ -484,6 +531,11 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page) string {
 	markers := make([]any, 0, len(suspectedBlockMarkers))
 	for _, m := range suspectedBlockMarkers {
 		markers = append(markers, map[string]any{"kind": string(m.kind), "value": m.value})
+	}
+	// Evaluate serializes plain values only, so the status goes as an int or null.
+	var statusArg any
+	if status != nil {
+		statusArg = *status
 	}
 
 	// page.Evaluate takes no timeout, so it runs in a goroutine bounded by ctx,
@@ -496,8 +548,10 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page) string {
 	ch := make(chan evalResult, 1)
 	go func() {
 		v, err := page.Evaluate(detectSuspectedBlockJS, map[string]any{
-			"markers":      markers,
-			"maxBodyChars": suspectedBlockMaxBodyChars,
+			"markers":            markers,
+			"maxBodyChars":       suspectedBlockMaxBodyChars,
+			"maxStatusBodyChars": suspectedBlockStatusMaxBodyChars,
+			"status":             statusArg,
 		})
 		ch <- evalResult{v, err}
 	}()
@@ -1660,7 +1714,8 @@ func GetLinksTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Return the page's hyperlinks as a JSON array of href, label, and id, optionally navigating to url first. "+
 			"Use it to choose where to go next; extract_text shows the same links in the context of the surrounding text. "+
-			"Passing url navigates the session's active page, as navigate does, under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]."),
+			"Passing url navigates the session's active page, as navigate does, under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
+			"The second content block holds the pagination fields and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1731,13 +1786,15 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return noActivePageResult(), nil
 		}
 
-		// If url param provided, navigate first
+		// If url param provided, navigate first. An error page is not refused:
+		// its status goes in the second block and its links are listed.
+		var resp playwright.Response
 		if url != "" {
 			if opts.Timeout == nil {
 				opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 			}
 			sess.TakeRefusedNavigation(page)
-			if _, err := page.Goto(url, opts); err != nil {
+			if resp, err = page.Goto(url, opts); err != nil {
 				if result, ok := navigationRefusedResult(sess, page, url); ok {
 					return result, nil
 				}
@@ -1765,6 +1822,11 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		if err != nil {
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}
+		status := shownStatus(sess, page, resp)
+		linksPage, err = withLinksPageMeta(linksPage, page, status, detectSuspectedBlock(ctx, page, status))
+		if err != nil {
+			return internalErrorResult("Failed to serialize links: %v", err), nil
+		}
 		return linksPage, nil
 	}
 }
@@ -1785,7 +1847,7 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session. "+
 			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
-			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created, and a page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text. "+
+			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created, and a page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
 			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
@@ -1896,22 +1958,27 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 				errors.WrapNavigationError(url, "", err))), nil
 		}
 
-		// A nil response (data: URLs, about:blank, same-document navigation) has
-		// no status to report. An HTTP error page is refused rather than returned
-		// as content, so a block or error page is never read as the page asked for.
-		var status *int
-		if resp != nil {
-			code := resp.Status()
-			status = &code
-			if code >= 400 {
-				finalURL := page.URL()
-				slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", code)
-				return errorResult(errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", code))), nil
+		// The status is the shown document's, which a script redirect during
+		// the load may have replaced; a document with no response (data: URLs,
+		// about:blank) has none. An HTTP error page is refused rather than
+		// returned as content, so a block or error page is never read as the
+		// page asked for. The refusal says when the page is a bot challenge,
+		// and its hint is the status's, not the default one about the URL.
+		status := shownStatus(sess, page, resp)
+		if status != nil && *status >= 400 {
+			finalURL := page.URL()
+			reason := fmt.Sprintf("HTTP %d", *status)
+			if suspected := detectSuspectedBlock(ctx, page, status); suspected != "" {
+				reason += "; the page looks like a bot challenge (" + suspected + ")"
 			}
+			slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", *status, "reason", reason)
+			navErr := errors.NewNavigationError(finalURL, reason)
+			navErr.Hint = errors.HTTPStatusHint(*status)
+			return errorResult(navErr), nil
 		}
 
 		// Check the whole page for block-page markers before extracting
-		suspected := detectSuspectedBlock(ctx, page)
+		suspected := detectSuspectedBlock(ctx, page, status)
 
 		// Extract from the selector's first match, or from the body
 		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))

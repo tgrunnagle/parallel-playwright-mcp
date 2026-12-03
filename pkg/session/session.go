@@ -69,8 +69,11 @@ type BrowserSession struct {
 	// titleRead is the activePageInfo title read in flight, or nil when none
 	// is. Later reads wait on it rather than starting another.
 	titleRead *titleRead
+	// shownDocs holds each page's shown-document record, from the page's
+	// first navigation response until it closes or leaves the session.
+	shownDocs map[playwright.Page]*shownDocument
 	// mu protects concurrent access to Pages, ActiveTabID, LastAccess,
-	// titleRead, and the tab tracking fields.
+	// titleRead, shownDocs, and the tab tracking fields.
 	mu sync.RWMutex
 }
 
@@ -138,10 +141,11 @@ func (s *BrowserSession) trackTabs(initialTabID string, initial playwright.Page)
 	// reaches the browser after the tab has started loading, so its first
 	// messages and requests would be lost. Subscribing the context covers
 	// every tab from its creation. playwright-go hands each event to the
-	// page's own handlers as well, so these listeners do nothing themselves.
+	// page's own handlers as well, so these listeners do nothing themselves,
+	// except the response listener, which records each tab's shown document.
 	s.Context.OnConsole(func(playwright.ConsoleMessage) {})
 	s.Context.OnRequest(func(playwright.Request) {})
-	s.Context.OnResponse(func(playwright.Response) {})
+	s.Context.OnResponse(s.responseReceived)
 	s.Context.OnRequestFailed(func(playwright.Request) {})
 
 	s.Context.OnPage(s.pageOpened)
@@ -428,6 +432,7 @@ func (s *BrowserSession) removePageLocked(tabID string) playwright.Page {
 			cleanup()
 			delete(s.networkCleanups, tabID)
 		}
+		delete(s.shownDocs, page)
 		slog.Debug("page removed from session", "sessionID", LogID(s.ID), "tabID", tabID)
 	}
 	s.tabOrder = slices.DeleteFunc(s.tabOrder, func(id string) bool { return id == tabID })

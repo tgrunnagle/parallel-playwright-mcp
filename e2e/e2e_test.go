@@ -550,6 +550,59 @@ func TestNavigateAndExtractTextSourceBlock(t *testing.T) {
 	}
 }
 
+// TestGetLinksPageBlock verifies over the real HTTP server that get_links's
+// second block names the page the links came from: its url, title, and status.
+func TestGetLinksPageBlock(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	fixture := helpers.NewInlineFixtureServer(`<!DOCTYPE html><html><head><title>Link Page</title></head><body><a href="/one">One</a> <a href="/two">Two</a></body></html>`)
+	defer fixture.Close()
+
+	sessionID, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
+	defer client.CallTool(ctx, "session_close", map[string]any{"sessionId": sessionID})
+
+	result, err := client.CallTool(ctx, "get_links", map[string]any{"sessionId": sessionID, "url": fixture.URL() + "/links"})
+	if err != nil {
+		t.Fatalf("get_links call failed: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("get_links returned error: %v", result.Content)
+	}
+	if len(result.Content) != 2 {
+		t.Fatalf("got %d content blocks, want the links and the page block", len(result.Content))
+	}
+	var meta struct {
+		Total      int    `json:"total"`
+		URL        string `json:"url"`
+		Title      string `json:"title"`
+		HTTPStatus int    `json:"httpStatus"`
+	}
+	if err := json.Unmarshal([]byte(result.Content[1].Text), &meta); err != nil {
+		t.Fatalf("second block is not JSON: %v: %q", err, result.Content[1].Text)
+	}
+	if meta.Total != 2 || meta.URL != fixture.URL()+"/links" || meta.Title != "Link Page" || meta.HTTPStatus != http.StatusOK {
+		t.Errorf("second block = %+v, want 2 links, the fixture URL, its title, and status 200", meta)
+	}
+}
+
 // TestIdleSessionsAreClosed verifies that the idle sweeper closes a session
 // left untouched past idleTimeout, so session_close then reports it not found,
 // and leaves a session in use open.

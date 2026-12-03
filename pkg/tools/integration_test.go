@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -524,6 +525,11 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><h1>Checking your browser before accessing the site.</h1></body></html>`)
 	})
+	mux.HandleFunc("/challenge-403", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><h1>Checking your browser before accessing the site.</h1></body></html>`)
+	})
 	mux.HandleFunc("/challenge-form", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Example</title></head><body><form id="challenge-form"><p>Verify you are human</p></form></body></html>`)
@@ -548,6 +554,33 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html")
 			fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Example</title></head><body>%s</body></html>`, markup)
+		})
+	}
+	// The block-marker pages carry a short body, or with long=1 (and at
+	// /sorry/about) 5000 characters of body text, past every short-page limit.
+	blockMarkerPage := func(w http.ResponseWriter, title, extra string, long bool) {
+		body := "Please verify that you are a person."
+		if long {
+			body = strings.Repeat("An ordinary article paragraph. ", 200)[:5000]
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>%s</title></head><body><p>%s</p>%s</body></html>`, html.EscapeString(title), body, extra)
+	}
+	mux.HandleFunc("/captcha-iframe-long", func(w http.ResponseWriter, r *http.Request) {
+		blockMarkerPage(w, "Example", `<iframe src="/captcha-widget"></iframe>`, true)
+	})
+	mux.HandleFunc("/block-title", func(w http.ResponseWriter, r *http.Request) {
+		blockMarkerPage(w, r.URL.Query().Get("title"), "", r.URL.Query().Get("long") == "1")
+	})
+	mux.HandleFunc("/showcaptcha", func(w http.ResponseWriter, r *http.Request) {
+		blockMarkerPage(w, "Example", "", false)
+	})
+	mux.HandleFunc("/sorry/", func(w http.ResponseWriter, r *http.Request) {
+		blockMarkerPage(w, "Example", "", r.URL.Path == "/sorry/about")
+	})
+	for path, status := range map[string]int{"/empty-202": http.StatusAccepted, "/empty-200": http.StatusOK} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
 		})
 	}
 	// The boundary pages carry exactly n code points of body text, four of them
@@ -1001,6 +1034,35 @@ func TestNavigateToolIntegration(t *testing.T) {
 		text := extractTextContent(result.Content)
 		if !strings.Contains(text, "[-32001]") {
 			t.Errorf("Expected session not found error code, got: %s", text)
+		}
+	})
+
+	t.Run("suspected block in summary", func(t *testing.T) {
+		ts := startTestHTTPServer(t)
+		// summaryJSON returns the raw state summary JSON navigate returns for path.
+		summaryJSON := func(t *testing.T, path string) string {
+			t.Helper()
+			result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + path})
+			if result.IsError {
+				t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+			}
+			_, raw, ok := strings.Cut(extractTextContent(result.Content), "\n")
+			if !ok {
+				t.Fatalf("no state summary in %q", extractTextContent(result.Content))
+			}
+			return raw
+		}
+
+		raw := summaryJSON(t, "/challenge")
+		if !strings.Contains(raw, `"suspectedBlock":"title \"Just a moment...\""`) {
+			t.Errorf("summary = %s, want the challenge title as suspectedBlock", raw)
+		}
+		raw = summaryJSON(t, "/titled")
+		if strings.Contains(raw, `"suspectedBlock"`) {
+			t.Errorf("summary of an ordinary page has suspectedBlock: %s", raw)
+		}
+		if !strings.Contains(raw, `"httpStatus":200`) {
+			t.Errorf("summary = %s, want httpStatus 200", raw)
 		}
 	})
 }
@@ -1713,12 +1775,24 @@ func TestExtractTextToolIntegration(t *testing.T) {
 				t.Errorf("source block lacks %s: %s", key, blocks[1])
 			}
 		}
-		for _, key := range []string{"httpStatus", "suspectedBlock"} {
-			if _, ok := fields[key]; ok {
-				t.Errorf("source block has %s on a normal extract_text page: %s", key, blocks[1])
-			}
+		if _, ok := fields["suspectedBlock"]; ok {
+			t.Errorf("source block has suspectedBlock on a normal extract_text page: %s", blocks[1])
 		}
 		src := decodeSourceBlock(t, blocks[1])
+		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusOK {
+			t.Errorf("httpStatus = %v, want 200: %s", src.HTTPStatus, blocks[1])
+		}
+
+		deniedID := openSessionAt(t, mgr, ts.URL+"/denied")
+		denied := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": deniedID})
+		if denied.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(denied.Content))
+		}
+		deniedBlocks := integrationTextBlocks(t, denied)
+		deniedSrc := decodeSourceBlock(t, deniedBlocks[len(deniedBlocks)-1])
+		if deniedSrc.HTTPStatus == nil || *deniedSrc.HTTPStatus != http.StatusForbidden {
+			t.Errorf("httpStatus = %v, want 403: %s", deniedSrc.HTTPStatus, deniedBlocks[len(deniedBlocks)-1])
+		}
 		if src.URL != ts.URL+"/titled" || src.Title == nil || *src.Title != "Quarterly Report" {
 			t.Errorf("url/title = %q/%v", src.URL, src.Title)
 		}
@@ -1734,22 +1808,41 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		ts := startTestHTTPServer(t)
 		for _, tc := range []struct {
 			path       string
+			selector   string // empty means no selector argument
 			wantReason string // empty means no suspectedBlock field
 		}{
-			{"/challenge", `title "Just a moment..."`},
-			{"/attention-required", `title starts with "Attention Required!"`},
-			{"/challenge-form", "element #challenge-form"},
-			{"/cf-challenge-running", "element #cf-challenge-running"},
-			{"/px-captcha", "element #px-captcha"},
-			{"/captcha-iframe", `element iframe[src*="captcha"]`},
-			{"/access-denied-short", `title "Access Denied" with`},
-			{"/access-denied-1999", `title "Access Denied" with 1999 characters`},
-			{"/access-denied-2000", ""},
-			{"/access-denied-long", ""},
+			{"/challenge", "", `title "Just a moment..."`},
+			{"/attention-required", "", `title starts with "Attention Required!"`},
+			{"/challenge-form", "", "element #challenge-form"},
+			{"/cf-challenge-running", "", "element #cf-challenge-running"},
+			{"/px-captcha", "", "element #px-captcha"},
+			{"/captcha-iframe", "", `element iframe[src*="captcha"]`},
+			{"/access-denied-short", "", `title "Access Denied" with`},
+			{"/access-denied-1999", "", `title "Access Denied" with 1999 characters`},
+			{"/access-denied-2000", "", ""},
+			{"/access-denied-long", "", ""},
+			{"/captcha-iframe-long", "", ""},
+			{"/captcha-iframe-long", "p", ""},
+			{"/block-title?title=Client+Challenge", "", `title "Client Challenge" with`},
+			{"/block-title?title=Client+Challenge&long=1", "", ""},
+			{"/block-title?title=Are+you+not+a+robot%3F", "", `title "Are you not a robot?" with`},
+			{"/block-title?title=Are+you+not+a+robot%3F&long=1", "", ""},
+			{"/block-title?title=Access+to+this+page+has+been+denied", "", `title "Access to this page has been denied" with`},
+			{"/block-title?title=Access+to+this+page+has+been+denied&long=1", "", ""},
+			{"/block-title?title=Robot+or+human%3F", "", `title "Robot or human?" with`},
+			{"/block-title?title=Robot+or+human%3F&long=1", "", ""},
+			{"/block-title?title=Blocked%3A+Undeclared+Automated+Tool+detected", "", `title contains "Undeclared Automated Tool" with`},
+			{"/block-title?title=Blocked%3A+Undeclared+Automated+Tool+detected&long=1", "", ""},
+			{"/showcaptcha?x=1", "", `path starts with "/showcaptcha" with`},
+			{"/sorry/about", "", ""},
 		} {
-			t.Run(tc.path, func(t *testing.T) {
+			t.Run(tc.path+" "+tc.selector, func(t *testing.T) {
 				id := openSessionAt(t, mgr, ts.URL+tc.path)
-				result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": id})
+				args := map[string]any{"sessionId": id}
+				if tc.selector != "" {
+					args["selector"] = tc.selector
+				}
+				result := callIntegrationTool(t, extractTextHandler, "extract_text", args)
 				if result.IsError {
 					t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
 				}
@@ -4093,6 +4186,21 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("empty 202 flagged", func(t *testing.T) {
+		_, raw := sourceOf(t, ts.URL+"/empty-202")
+		src := decodeSourceBlock(t, raw)
+		if src.SuspectedBlock != "HTTP 202 with 0 characters of body text" {
+			t.Errorf("suspectedBlock = %q, want the 202 reason", src.SuspectedBlock)
+		}
+		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusAccepted {
+			t.Errorf("httpStatus = %v, want 202", src.HTTPStatus)
+		}
+		_, raw = sourceOf(t, ts.URL+"/empty-200")
+		if src := decodeSourceBlock(t, raw); src.SuspectedBlock != "" {
+			t.Errorf("empty 200 page: suspectedBlock = %q, want none", src.SuspectedBlock)
+		}
+	})
+
 	t.Run("data url has no status", func(t *testing.T) {
 		text, raw := sourceOf(t, "data:text/html,<html><body><p>Inline data</p></body></html>")
 		if text != "Inline data" {
@@ -4801,15 +4909,31 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 		if strings.Contains(text, "permission to access") {
 			t.Errorf("error = %q, should not carry the block page's text", text)
 		}
+		if !strings.Contains(text, "bot challenge") || !strings.Contains(text, `title "Access Denied"`) {
+			t.Errorf("error = %q, want it to name the bot-challenge reason", text)
+		}
+	})
+
+	t.Run("challenge named in the error", func(t *testing.T) {
+		text := refused(t, ts.URL+"/challenge-403")
+		if !strings.Contains(text, "HTTP 403") || !strings.Contains(text, "bot challenge") || !strings.Contains(text, "Just a moment...") {
+			t.Errorf("error = %q, want it to name 403 and the challenge title", text)
+		}
+		if strings.Contains(text, "correctly formatted") {
+			t.Errorf("error = %q, want the 403 hint, not the default one about the URL's format", text)
+		}
 	})
 
 	t.Run("redirect to 404", func(t *testing.T) {
 		text := refused(t, ts.URL+"/redirect-to-missing")
-		if !strings.Contains(text, "404") || !strings.Contains(text, ts.URL+"/missing") {
+		if !strings.Contains(text, "HTTP 404") || !strings.Contains(text, ts.URL+"/missing") {
 			t.Errorf("error = %q, want it to name 404 and the redirect target %s", text, ts.URL+"/missing")
 		}
 		if strings.Contains(text, "/redirect-to-missing") {
 			t.Errorf("error = %q names the original URL, want only the redirect target", text)
+		}
+		if !strings.Contains(text, "Check the URL") || strings.Contains(text, "challenge") {
+			t.Errorf("error = %q, want the 404 hint and no mention of a challenge", text)
 		}
 	})
 
@@ -4821,9 +4945,11 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 	})
 
 	t.Run("no temporary session is left open", func(t *testing.T) {
-		refused(t, ts.URL+"/denied")
-		if n := openContexts(pool); n != 0 {
-			t.Errorf("open browser contexts after an HTTP error = %d, want none", n)
+		for _, path := range []string{"/denied", "/challenge-403", "/redirect-to-missing"} {
+			refused(t, ts.URL+path)
+			if n := openContexts(pool); n != 0 {
+				t.Errorf("open browser contexts after the HTTP error at %s = %d, want none", path, n)
+			}
 		}
 	})
 }
