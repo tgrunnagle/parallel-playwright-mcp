@@ -817,22 +817,38 @@ const extractTextAsMarkdownJS = `(el) => {
 	// newline. A descendant laid out as a block (PRE_LINE_DISPLAYS) starts and ends
 	// a line, adding a newline only when the text does not already end with one, so
 	// highlighters that put each line in its own block element keep their lines.
+	// The break after a block is held until more text comes: a text node that
+	// starts with a newline, as in markup with a newline between line elements,
+	// supplies it, so the lines are not doubled. Spaces and tabs alone on the line
+	// before a block, left by indented markup, are dropped.
 	// Buttons (copy buttons), script and style, hidden elements, and secret content
 	// contribute nothing. Trailing newlines are dropped.
 	function preText(node) {
 		let out = '';
-		const endLine = () => { if (out && !out.endsWith('\n')) out += '\n'; };
+		let pendingBreak = false;
+		const write = s => {
+			if (pendingBreak) {
+				pendingBreak = false;
+				if (!s.startsWith('\n')) out += '\n';
+			}
+			out += s;
+		};
+		const startLine = () => {
+			if (pendingBreak) { pendingBreak = false; out += '\n'; return; }
+			out = out.replace(/(^|\n)[ \t]+$/, '$1');
+			if (out && !out.endsWith('\n')) out += '\n';
+		};
 		const walk = n => {
 			for (const k of n.childNodes) {
-				if (k.nodeType === Node.TEXT_NODE) { out += k.textContent; continue; }
+				if (k.nodeType === Node.TEXT_NODE) { if (k.textContent) write(k.textContent); continue; }
 				if (k.nodeType !== Node.ELEMENT_NODE) continue;
 				if (PRE_SKIP.has(k.tagName) || isHidden(k) || isSecretContent(k)) continue;
-				if (k.tagName === 'BR') { out += '\n'; continue; }
+				if (k.tagName === 'BR') { write('\n'); continue; }
 				let block = false;
 				try { block = PRE_LINE_DISPLAYS.has(window.getComputedStyle(k).display); } catch(e) {}
-				if (block) endLine();
+				if (block) startLine();
 				walk(k);
-				if (block) endLine();
+				if (block && out && !out.endsWith('\n')) pendingBreak = true;
 			}
 		};
 		walk(node);

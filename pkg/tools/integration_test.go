@@ -498,6 +498,8 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><style>.line { display: block; }</style></head><body>`+
 			`<pre id="spans"><code><span class="line">cd my-website</span><span class="line">  npm run start</span><span class="line">    <span>echo</span> done</span></code></pre>`+
+			"<pre id=\"grid\"><code style=\"display:grid\"><span>a</span>\n<span>  b</span>\n<span>c</span>\n</code></pre>"+
+			"<pre id=\"divs\"><code>  <div>one</div>\n  <div>  two</div>\n</code></pre>"+
 			`<pre id="br">first<br>  second<br>third</pre>`+
 			`<pre id="chrome"><button>Copy</button><code>let x = 1;<span style="display:none">hidden-code</span></code></pre>`+
 			`<pre id="go" class="language-go">package main</pre>`+
@@ -4988,6 +4990,16 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": "#spans"})
 		if want := "```\ncd my-website\n  npm run start\n    echo done\n```"; text != want {
 			t.Errorf("text = %q, want %q", text, want)
+		}
+		// A newline text node between block lines, as highlighters emit, ends
+		// the line once rather than adding a blank line.
+		for _, tc := range []struct{ selector, want string }{
+			{"#grid", "```\na\n  b\nc\n```"},
+			{"#divs", "```\none\n  two\n```"},
+		} {
+			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": tc.selector}); text != tc.want {
+				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
+			}
 		}
 	})
 
