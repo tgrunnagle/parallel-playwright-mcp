@@ -75,6 +75,12 @@ func withoutFragment(url string) string {
 	return before
 }
 
+// eventSource is the event method a Frame's implementation has but the Frame
+// interface does not list.
+type eventSource interface {
+	On(name string, handler any)
+}
+
 // responseReceived is the context's response listener. It records each
 // main-frame navigation response against its page. playwright-go calls it on
 // its event dispatch goroutine, so it reads only what the response already
@@ -109,8 +115,7 @@ func (s *BrowserSession) shownDocumentFor(page playwright.Page) *shownDocument {
 	if doc, ok := s.shownDocs[page]; ok {
 		return doc
 	}
-	// The Frame interface does not list the event methods its implementation has.
-	frame, ok := page.MainFrame().(interface{ On(name string, handler any) })
+	frame, ok := page.MainFrame().(eventSource)
 	if !ok {
 		return nil
 	}
