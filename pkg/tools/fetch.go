@@ -197,7 +197,7 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			return errorResult(err), nil
 		}
 
-		kind := fetchedKind(resp.mediaType, resp.body)
+		kind := fetchedKind(resp.mediaType, resp.charset, resp.body)
 		if kind == kindPDF && sessionID == "" {
 			tmp, closeTmp, errResult := createTemporarySession(ctx, mgr, "fetch", browser.BrowserChromium)
 			if errResult != nil {
@@ -525,7 +525,9 @@ func httpStatusError(finalURL string, resp *http.Response) *errors.NavigationErr
 // most fetchErrorBodyBytes read within fetchErrorBodyWait, decoded from its
 // character set and cleaned with cleanRemoteText. It returns "" when the body
 // still has a Content-Encoding (the transport removes gzip's once it has
-// decoded it), or when what was read is not text by looksLikeText.
+// decoded it), or when the body is not text: its media type is neither one
+// isTextMediaType nor isJSONMediaType names, and what was read fails
+// looksLikeText.
 func errorExcerpt(resp *http.Response) string {
 	if enc := contentEncoding(resp.Header); enc != "" && enc != "identity" {
 		return ""
@@ -538,10 +540,10 @@ func errorExcerpt(resp *http.Response) string {
 	if len(head) == fetchErrorBodyBytes {
 		head = trimCutRune(head)
 	}
-	if !looksLikeText(head) {
+	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
+	if !isTextMediaType(mediaType) && !isJSONMediaType(mediaType) && !looksLikeText(head, charsetLabel) {
 		return ""
 	}
-	mediaType, charsetLabel := parseContentType(resp.Header.Get("Content-Type"))
 	return cleanRemoteText(string(decodeText(head, mediaType, charsetLabel)), fetchErrorExcerptChars)
 }
 
@@ -679,22 +681,35 @@ var pdfMagic = []byte("%PDF-")
 // fetchedKind classifies a body by its media type. A body served as
 // application/octet-stream, or with no type, is a PDF when it starts with the
 // PDF header. A body of any other type that is not PDF, JSON, XML, or text/*
-// is text when it passes looksLikeText, so CSV, NDJSON, JavaScript, YAML, and
-// text served as application/octet-stream are read.
-func fetchedKind(mediaType string, body []byte) bodyKind {
+// is text when it passes looksLikeText in the declared charsetLabel, so CSV,
+// NDJSON, JavaScript, YAML, and text served as application/octet-stream are
+// read.
+func fetchedKind(mediaType, charsetLabel string, body []byte) bodyKind {
 	switch {
 	case mediaType == "application/pdf" || mediaType == "application/x-pdf":
 		return kindPDF
-	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
+	case isJSONMediaType(mediaType):
 		return kindJSON
-	case strings.HasPrefix(mediaType, "text/"), mediaType == "application/xml", strings.HasSuffix(mediaType, "+xml"):
+	case isTextMediaType(mediaType):
 		return kindText
 	case (mediaType == "application/octet-stream" || mediaType == "") && bytes.HasPrefix(body, pdfMagic):
 		return kindPDF
-	case looksLikeText(body):
+	case looksLikeText(body, charsetLabel):
 		return kindText
 	}
 	return kindUnsupported
+}
+
+// isJSONMediaType reports whether mediaType is application/json or a +json
+// type.
+func isJSONMediaType(mediaType string) bool {
+	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+}
+
+// isTextMediaType reports whether mediaType is read as text by its type
+// alone: text/*, application/xml, or a +xml type.
+func isTextMediaType(mediaType string) bool {
+	return strings.HasPrefix(mediaType, "text/") || mediaType == "application/xml" || strings.HasSuffix(mediaType, "+xml")
 }
 
 // deflateReader decodes a body served with Content-Encoding deflate: a zlib

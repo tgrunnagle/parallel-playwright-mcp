@@ -33,11 +33,15 @@ var byteOrderMarks = []struct {
 }
 
 // decodeText returns body as valid UTF-8, without a byte order mark. The
-// character set is chosen as golang.org/x/net/html/charset chooses it: a byte
-// order mark; then charsetLabel, the Content-Type's charset parameter; then,
-// for a body served as text/html, a <meta> declaration in its first 1024
-// bytes; then UTF-8 when body is valid UTF-8; otherwise windows-1252. An
-// unknown label is ignored. A valid UTF-8 body is returned without a copy.
+// character set is chosen in the order golang.org/x/net/html/charset's
+// DetermineEncoding uses: a byte order mark; then charsetLabel, the
+// Content-Type's charset parameter; then a <meta> declaration in the first
+// 1024 bytes; then UTF-8 when body is valid UTF-8; otherwise windows-1252.
+// It differs from DetermineEncoding in three ways: UTF-32 byte order marks
+// are read (that package reads FF FE 00 00 as UTF-16LE), <meta> is read only
+// for a body served as text/html, and the whole body, not its first 1024
+// bytes, must be valid UTF-8. An unknown label is ignored. A valid UTF-8 body
+// is returned without a copy.
 func decodeText(body []byte, mediaType, charsetLabel string) []byte {
 	enc, rest := textEncoding(body, mediaType, charsetLabel)
 	if enc != nil {
@@ -149,35 +153,48 @@ func contentTypeCharset(contentType string) string {
 const textSniffBytes = 8192
 
 // looksLikeText reports whether a body with no text media type is text: it
-// starts with a UTF-8, UTF-16, or UTF-32 byte order mark, or it is valid
-// UTF-8 and its first textSniffBytes bytes hold no control character other
-// than tab, line feed, form feed, and carriage return.
-func looksLikeText(body []byte) bool {
+// starts with a UTF-8, UTF-16, or UTF-32 byte order mark, or its first
+// textSniffBytes bytes hold no control character other than tab, line feed,
+// form feed, and carriage return. Those bytes are decoded from charsetLabel
+// when it names a known character set other than UTF-8; otherwise the whole
+// body must be valid UTF-8 and the bytes are checked as they are.
+func looksLikeText(body []byte, charsetLabel string) bool {
 	for _, m := range byteOrderMarks {
 		if bytes.HasPrefix(body, m.bom) {
 			return true
 		}
 	}
-	if !utf8.Valid(body) {
-		return false
-	}
 	head := body[:min(len(body), textSniffBytes)]
-	for len(head) > 0 {
-		r, size := utf8.DecodeRune(head)
+	if enc, _, ok := lookupCharset(charsetLabel); ok && enc != nil {
+		decoded, err := enc.NewDecoder().Bytes(head)
+		if err != nil {
+			return false
+		}
+		return !hasControl(decoded)
+	}
+	return utf8.Valid(body) && !hasControl(head)
+}
+
+// hasControl reports whether text, UTF-8 that may end in a cut character,
+// holds a control character other than tab, line feed, form feed, and
+// carriage return: C0, DEL, or C1.
+func hasControl(text []byte) bool {
+	for len(text) > 0 {
+		r, size := utf8.DecodeRune(text)
 		if r == utf8.RuneError && size == 1 {
-			// A character cut by the end of head; the body is valid UTF-8.
-			break
+			// A character cut by the end of text.
+			return false
 		}
 		switch r {
 		case '\t', '\n', '\f', '\r':
 		default:
 			if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
-				return false
+				return true
 			}
 		}
-		head = head[size:]
+		text = text[size:]
 	}
-	return true
+	return false
 }
 
 // fetchMaxHeaderChars is the most characters of a response header value, such
@@ -186,7 +203,8 @@ const fetchMaxHeaderChars = 40
 
 // cleanRemoteText returns s, text from a remote server, made safe to quote in
 // an error on one line: runs of whitespace collapsed to one space and trimmed
-// from the ends, other control characters removed, and backslashes and double
+// from the ends, other control characters and format characters (such as
+// bidirectional overrides and zero-width characters) removed, and backslashes and double
 // quotes escaped as \\ and \", so the text cannot close the quotes it is put
 // in. It is cut at maxChars characters, counting the escapes, without
 // splitting one.
@@ -199,7 +217,7 @@ func cleanRemoteText(s string, maxChars int) string {
 			space = b.Len() > 0
 			continue
 		}
-		if gounicode.IsControl(r) {
+		if gounicode.IsControl(r) || gounicode.Is(gounicode.Cf, r) {
 			continue
 		}
 		width := 1

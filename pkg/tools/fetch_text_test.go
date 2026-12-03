@@ -43,6 +43,7 @@ func TestCleanRemoteText(t *testing.T) {
 		{"plain", "Not Found", 40, "Not Found"},
 		{"whitespace collapsed and trimmed", "  a\r\n\t b  ", 40, "a b"},
 		{"controls removed", "a\x00b\x1bc\u0080d\x7fe", 40, "abcde"},
+		{"format characters removed", "a\u202eb\u200bc\u2066d\ufeffe", 40, "abcde"},
 		{"line separators are whitespace", "a\u0085b c", 40, "a b c"},
 		{"quote escaped", `say "hi"`, 40, `say \"hi\"`},
 		{"trailing backslash escaped", `abc\`, 40, `abc\\`},

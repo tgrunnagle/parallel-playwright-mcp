@@ -203,6 +203,17 @@ func TestFetchHandler(t *testing.T) {
 		fmt.Fprint(zw, "not found")
 		zw.Close()
 	})
+	mux.HandleFunc("/missing-shift-jis", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=shift_jis")
+		w.WriteHeader(http.StatusNotFound)
+		body, _ := japanese.ShiftJIS.NewEncoder().String("<p>ページが見つかりません</p>")
+		fmt.Fprint(w, body)
+	})
+	mux.HandleFunc("/csv-shift-jis", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/csv; charset=shift_jis")
+		body, _ := japanese.ShiftJIS.NewEncoder().String("日付,値\r\n")
+		fmt.Fprint(w, body)
+	})
 	mux.HandleFunc("/forbidden-png", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 		w.WriteHeader(http.StatusForbidden)
@@ -653,6 +664,14 @@ func TestFetchHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("error body in a declared charset", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/missing-shift-jis", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !strings.Contains(text, `HTTP 404, response began: "<p>ページが見つかりません</p>"`) {
+			t.Errorf("want the decoded Shift_JIS excerpt, got %q", text)
+		}
+	})
+
 	t.Run("stalled error body", func(t *testing.T) {
 		start := time.Now()
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/stalled-error", "sessionId": "sess-fetch", "timeout": float64(30000)})
@@ -728,6 +747,16 @@ func TestFetchHandler(t *testing.T) {
 		var src sourceBlock
 		if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil || src.ContentType != "application/csv" {
 			t.Errorf("source block %q: want contentType application/csv (%v)", texts[len(texts)-1], err)
+		}
+	})
+
+	t.Run("csv in a declared charset", func(t *testing.T) {
+		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/csv-shift-jis", "sessionId": "sess-fetch"})
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		if got := resultTexts(result)[0]; got != "日付,値\r\n" {
+			t.Errorf("content = %q, want the decoded CSV", got)
 		}
 	})
 
@@ -1266,42 +1295,50 @@ func TestFetchedKind(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		mediaType string
+		charset   string
 		body      string
 		want      bodyKind
 	}{
-		{"json", "application/json", "{}", kindJSON},
-		{"json suffix", "application/ld+json", "{}", kindJSON},
-		{"text/csv", "text/csv", "a,b", kindText},
-		{"text/html", "text/html", "<p>", kindText},
-		{"application/xml", "application/xml", "<a/>", kindText},
-		{"xml suffix", "application/atom+xml", "<a/>", kindText},
-		{"application/csv is text", "application/csv", "date,value\n2024-01-01,1.5\r\n", kindText},
-		{"ndjson is text", "application/x-ndjson", "{\"a\":1}\n{\"a\":2}\n", kindText},
-		{"javascript is text", "application/javascript", "let a = 1;\f\n", kindText},
-		{"yaml is text", "application/x-yaml", "a: 1\n\tb: é\n", kindText},
-		{"octet-stream ascii", "application/octet-stream", "binary", kindText},
-		{"octet-stream text", "application/octet-stream", "line one\nline two\n", kindText},
-		{"octet-stream empty", "application/octet-stream", "", kindText},
-		{"octet-stream utf-16 byte order mark", "application/octet-stream", "\xff\xfeh\x00i\x00", kindText},
-		{"octet-stream utf-32 byte order mark", "application/octet-stream", "\x00\x00\xfe\xff\x00\x00\x00h", kindText},
-		{"octet-stream pdf", "application/octet-stream", "%PDF-1.4\n", kindPDF},
-		{"no type pdf", "", "%PDF-1.4\n", kindPDF},
-		{"no type text", "", "plain text", kindText},
-		{"no type with NUL", "", "bin\x00ary", kindUnsupported},
-		{"octet-stream png signature", "application/octet-stream", "\x89PNG\r\n\x1a\n", kindUnsupported},
-		{"octet-stream with NUL", "application/octet-stream", "bin\x00ary", kindUnsupported},
-		{"octet-stream with escape", "application/octet-stream", "a\x1bb", kindUnsupported},
-		{"octet-stream with DEL", "application/octet-stream", "a\x7fb", kindUnsupported},
-		{"octet-stream with C1 control", "application/octet-stream", "a\u0085b", kindUnsupported},
-		{"octet-stream invalid utf-8", "application/octet-stream", "caf\xe9", kindUnsupported},
-		{"png", "image/png", "\x89PNG\r\n\x1a\n", kindUnsupported},
-		{"pdf header with another type is not sniffed", "application/zip", "%PDF-1.4\n\x00", kindUnsupported},
-		{"control past the sniffed bytes", "application/octet-stream", strings.Repeat("a", textSniffBytes) + "\x00", kindText},
-		{"character cut at the sniffed bytes", "application/octet-stream", strings.Repeat("a", textSniffBytes-1) + "é", kindText},
+		{"json", "application/json", "", "{}", kindJSON},
+		{"json suffix", "application/ld+json", "", "{}", kindJSON},
+		{"text/csv", "text/csv", "", "a,b", kindText},
+		{"text/html", "text/html", "", "<p>", kindText},
+		{"application/xml", "application/xml", "", "<a/>", kindText},
+		{"xml suffix", "application/atom+xml", "", "<a/>", kindText},
+		{"application/csv is text", "application/csv", "", "date,value\n2024-01-01,1.5\r\n", kindText},
+		{"ndjson is text", "application/x-ndjson", "", "{\"a\":1}\n{\"a\":2}\n", kindText},
+		{"javascript is text", "application/javascript", "", "let a = 1;\f\n", kindText},
+		{"yaml is text", "application/x-yaml", "", "a: 1\n\tb: é\n", kindText},
+		{"octet-stream ascii", "application/octet-stream", "", "binary", kindText},
+		{"octet-stream text", "application/octet-stream", "", "line one\nline two\n", kindText},
+		{"octet-stream empty", "application/octet-stream", "", "", kindText},
+		{"octet-stream utf-16 byte order mark", "application/octet-stream", "", "\xff\xfeh\x00i\x00", kindText},
+		{"octet-stream utf-32 byte order mark", "application/octet-stream", "", "\x00\x00\xfe\xff\x00\x00\x00h", kindText},
+		{"octet-stream pdf", "application/octet-stream", "", "%PDF-1.4\n", kindPDF},
+		{"no type pdf", "", "", "%PDF-1.4\n", kindPDF},
+		{"no type text", "", "", "plain text", kindText},
+		{"no type with NUL", "", "", "bin\x00ary", kindUnsupported},
+		{"octet-stream png signature", "application/octet-stream", "", "\x89PNG\r\n\x1a\n", kindUnsupported},
+		{"octet-stream with NUL", "application/octet-stream", "", "bin\x00ary", kindUnsupported},
+		{"octet-stream with escape", "application/octet-stream", "", "a\x1bb", kindUnsupported},
+		{"octet-stream with DEL", "application/octet-stream", "", "a\x7fb", kindUnsupported},
+		{"octet-stream with C1 control", "application/octet-stream", "", "a\u0085b", kindUnsupported},
+		{"octet-stream invalid utf-8", "application/octet-stream", "", "caf\xe9", kindUnsupported},
+		{"png", "image/png", "", "\x89PNG\r\n\x1a\n", kindUnsupported},
+		{"pdf header with another type is not sniffed", "application/zip", "", "%PDF-1.4\n\x00", kindUnsupported},
+		{"control past the sniffed bytes", "application/octet-stream", "", strings.Repeat("a", textSniffBytes) + "\x00", kindText},
+		{"character cut at the sniffed bytes", "application/octet-stream", "", strings.Repeat("a", textSniffBytes-1) + "é", kindText},
+		{"declared shift_jis", "application/csv", "shift_jis", "\x93\xfa\x96{,1\r\n", kindText},
+		{"declared windows-1252", "application/javascript", "windows-1252", "let s = \"caf\xe9\";\n", kindText},
+		{"declared charset with NUL", "application/octet-stream", "windows-1252", "bin\x00ary", kindUnsupported},
+		{"declared charset with escape", "application/octet-stream", "iso-8859-2", "a\x1bb", kindUnsupported},
+		{"declared utf-8 invalid", "application/octet-stream", "utf-8", "caf\xe9", kindUnsupported},
+		{"unknown charset invalid utf-8", "application/octet-stream", "no-such-charset", "caf\xe9", kindUnsupported},
+		{"shift_jis character cut at the sniffed bytes", "application/octet-stream", "shift_jis", strings.Repeat("a", textSniffBytes-1) + "\x93\xfa", kindText},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := fetchedKind(tc.mediaType, []byte(tc.body)); got != tc.want {
-				t.Errorf("fetchedKind(%q, %q) = %v, want %v", tc.mediaType, tc.body, got, tc.want)
+			if got := fetchedKind(tc.mediaType, tc.charset, []byte(tc.body)); got != tc.want {
+				t.Errorf("fetchedKind(%q, %q, %q) = %v, want %v", tc.mediaType, tc.charset, tc.body, got, tc.want)
 			}
 		})
 	}
