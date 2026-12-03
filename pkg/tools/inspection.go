@@ -1823,7 +1823,7 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}
 		status := shownStatus(sess, page, resp)
-		linksPage, err = withPageMeta(linksPage, page, status, detectSuspectedBlock(ctx, page, status))
+		linksPage, err = withLinksPageMeta(linksPage, page, status, detectSuspectedBlock(ctx, page, status))
 		if err != nil {
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}

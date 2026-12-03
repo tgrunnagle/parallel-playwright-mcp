@@ -136,16 +136,20 @@ func (s *BrowserSession) shownDocumentFor(page playwright.Page) *shownDocument {
 }
 
 // ShownDocumentStatus returns the HTTP status of the response that produced
-// the document page now shows, and false when there is none: before the page's
-// first navigation response, after a navigation to a document with no response
-// (about:blank, a data: URL), and once the page has closed. It follows the
-// script redirects that page.Goto's response does not.
-func (s *BrowserSession) ShownDocumentStatus(page playwright.Page) (int, bool) {
+// the document page now shows. It follows the script redirects that page.Goto's
+// response does not. known is false when the shown document had no response
+// (about:blank, a data: URL). tracked is false when the session keeps no record
+// for page: before the page's first navigation response, once the page has
+// closed, and for a page whose main frame cannot report navigations, as in unit
+// tests. A tracked page with no known status had no response; only an untracked
+// page leaves its status to the caller.
+func (s *BrowserSession) ShownDocumentStatus(page playwright.Page) (status int, known, tracked bool) {
 	s.mu.RLock()
 	doc := s.shownDocs[page]
 	s.mu.RUnlock()
 	if doc == nil {
-		return 0, false
+		return 0, false, false
 	}
-	return doc.current()
+	status, known = doc.current()
+	return status, known, true
 }

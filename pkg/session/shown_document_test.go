@@ -119,7 +119,7 @@ func TestShownDocument(t *testing.T) {
 
 func TestShownDocumentStatusWithoutRecord(t *testing.T) {
 	sess := &BrowserSession{Pages: map[string]playwright.Page{}}
-	if code, ok := sess.ShownDocumentStatus(&mockPage{}); ok {
-		t.Errorf("ShownDocumentStatus = %d, true; want none for a page with no record", code)
+	if code, known, tracked := sess.ShownDocumentStatus(&mockPage{}); known || tracked {
+		t.Errorf("ShownDocumentStatus = %d, %t, %t; want an untracked page with no status", code, known, tracked)
 	}
 }

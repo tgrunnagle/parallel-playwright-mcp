@@ -217,11 +217,16 @@ func contentHash(content string) string {
 }
 
 // shownStatus returns the HTTP status of the document page shows, from the
-// session's record of it, or else resp's status, or nil when there is neither.
-// The record follows a script redirect that resp, page.Goto's response, does
-// not; resp covers sessions with no record, as in unit tests.
+// session's record of it, or nil when the shown document had no response. The
+// record follows a script redirect that resp, page.Goto's response, does not,
+// including one to about:blank, which clears it. resp's status is used only
+// for a page the session keeps no record for, as in unit tests.
 func shownStatus(sess *session.BrowserSession, page playwright.Page, resp playwright.Response) *int {
-	if code, ok := sess.ShownDocumentStatus(page); ok {
+	code, known, tracked := sess.ShownDocumentStatus(page)
+	if tracked {
+		if !known {
+			return nil
+		}
 		return &code
 	}
 	if resp != nil {
@@ -267,9 +272,9 @@ type listPageMeta struct {
 	HasMore  bool `json:"hasMore"`
 }
 
-// pageListMeta is the second block of a list tool that reads a page, such as
-// get_links: the pagination fields, then which page the list came from.
-type pageListMeta struct {
+// linksPageMeta is get_links's second block: the pagination fields, then which
+// page the links came from.
+type linksPageMeta struct {
 	listPageMeta
 	// URL is the page's URL, after any redirects.
 	URL string `json:"url"`
@@ -283,15 +288,17 @@ type pageListMeta struct {
 	SuspectedBlock string `json:"suspectedBlock,omitempty"`
 }
 
-// withPageMeta replaces the pagination block of result, as paginateItems built
-// it, with one that also says which page the list came from. A title that
-// cannot be read is omitted; it never fails the read.
-func withPageMeta(result *mcp.CallToolResult, page playwright.Page, status *int, suspected string) (*mcp.CallToolResult, error) {
+// withLinksPageMeta replaces the pagination block of get_links's result, as
+// paginateItems built it, with one that also says which page the links came
+// from. It decodes the block rather than changing paginateItems, which the
+// other list tools share. A title that cannot be read is omitted; it never
+// fails the read.
+func withLinksPageMeta(result *mcp.CallToolResult, page playwright.Page, status *int, suspected string) (*mcp.CallToolResult, error) {
 	block, ok := mcp.AsTextContent(result.Content[1])
 	if !ok {
 		return nil, fmt.Errorf("pagination block is not text")
 	}
-	meta := pageListMeta{URL: page.URL(), HTTPStatus: status, SuspectedBlock: suspected}
+	meta := linksPageMeta{URL: page.URL(), HTTPStatus: status, SuspectedBlock: suspected}
 	if err := json.Unmarshal([]byte(block.Text), &meta.listPageMeta); err != nil {
 		return nil, err
 	}

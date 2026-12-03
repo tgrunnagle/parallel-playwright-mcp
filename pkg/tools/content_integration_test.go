@@ -226,7 +226,7 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 	sessionID := openSessionAt(t, mgr, ts.URL+"/links")
 	handler := GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 
-	decode := func(t *testing.T, result *mcp.CallToolResult) ([]LinkInfo, pageListMeta) {
+	decode := func(t *testing.T, result *mcp.CallToolResult) ([]LinkInfo, linksPageMeta) {
 		t.Helper()
 		if result.IsError {
 			t.Fatalf("get_links failed: %s", extractTextContent(result.Content))
@@ -239,7 +239,7 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 		if err := json.Unmarshal([]byte(blocks[0]), &links); err != nil {
 			t.Fatalf("first block is not a bare JSON array: %v", err)
 		}
-		var meta pageListMeta
+		var meta linksPageMeta
 		if err := json.Unmarshal([]byte(blocks[1]), &meta); err != nil {
 			t.Fatalf("second block is not pagination metadata: %v", err)
 		}

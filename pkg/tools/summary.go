@@ -54,11 +54,14 @@ type stateSummary struct {
 	OpenedTab string `json:"openedTab,omitempty"`
 	// Navigated reports whether the action moved the page to another document or URL.
 	Navigated bool `json:"navigated"`
-	// HTTPStatus is the response status of the document the page shows, for
-	// navigation tools only; omitted when it had no response.
+	// HTTPStatus is the response status of the document the navigated page
+	// shows, for navigation tools only; omitted when it had no response. Like
+	// SuspectedBlock, it describes the page the navigation ran on, not a tab
+	// it opened, which URL and Title then describe.
 	HTTPStatus *int `json:"httpStatus,omitempty"`
-	// SuspectedBlock is a short reason when the page looks like a bot
-	// challenge or block page, for navigation tools only; omitted otherwise.
+	// SuspectedBlock is a short reason when the navigated page looks like a
+	// bot challenge or block page, for navigation tools only; omitted
+	// otherwise.
 	SuspectedBlock string `json:"suspectedBlock,omitempty"`
 	// NewConsoleErrors lists console errors logged since the action started.
 	NewConsoleErrors []string `json:"newConsoleErrors"`

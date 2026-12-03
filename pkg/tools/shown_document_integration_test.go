@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
@@ -34,6 +35,12 @@ func startShownDocumentServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/rate-limited", html(http.StatusTooManyRequests, "<p>Too many requests</p>"))
 	// The redirect waits so navigate returns on the 200 document first.
 	mux.HandleFunc("/script-redirect", html(http.StatusOK, `<p>Redirecting</p><script>setTimeout(() => { location.href = "/rate-limited"; }, 300);</script>`))
+	mux.HandleFunc("/blank-redirect", html(http.StatusOK, `<p>Leaving</p><script>setTimeout(() => { location.href = "about:blank"; }, 300);</script>`))
+	mux.HandleFunc("/challenge", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><p>Checking your browser</p></body></html>")
+	})
 	mux.HandleFunc("/pixel.gif", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/gif")
 		_, _ = w.Write(onePixelGIF)
@@ -119,6 +126,72 @@ func TestShownDocumentStatusIntegration(t *testing.T) {
 			t.Fatalf("navigate failed: %s", extractTextContent(nav.Content))
 		}
 		wantStatus(t, source(t, id), 0)
+	})
+
+	t.Run("script redirect to about:blank", func(t *testing.T) {
+		id := openSessionAt(t, mgr, ts.URL+"/ok")
+		sess, ok := mgr.GetSession(context.Background(), id)
+		if !ok {
+			t.Fatalf("session %s not found", session.LogID(id))
+		}
+		page := sess.ActivePage()
+		resp, err := page.Goto(ts.URL + "/blank-redirect")
+		if err != nil || resp == nil || resp.Status() != http.StatusOK {
+			t.Fatalf("Goto = %v, %v; want a 200 response", resp, err)
+		}
+		if err := page.WaitForURL("about:blank"); err != nil {
+			t.Fatalf("page did not redirect to about:blank: %v", err)
+		}
+		// The Goto response is still 200, but the shown document had none.
+		if status := shownStatus(sess, page, resp); status != nil {
+			t.Errorf("shownStatus = %d, want none after the redirect to about:blank", *status)
+		}
+		wantStatus(t, source(t, id), 0)
+	})
+
+	t.Run("history tools", func(t *testing.T) {
+		// summary returns the state summary a navigation tool returned.
+		summary := func(t *testing.T, result *mcp.CallToolResult) map[string]any {
+			t.Helper()
+			text := extractTextContent(result.Content)
+			if result.IsError {
+				t.Fatalf("navigation tool failed: %s", text)
+			}
+			_, raw, ok := strings.Cut(text, "\n")
+			if !ok {
+				t.Fatalf("no state summary in %q", text)
+			}
+			var fields map[string]any
+			if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+				t.Fatalf("state summary is not JSON: %v\n%s", err, raw)
+			}
+			return fields
+		}
+		goBack := GoBackHandler(mgr, DefaultTimeoutConfig(), nil)
+		goForward := GoForwardHandler(mgr, DefaultTimeoutConfig(), nil)
+		reload := ReloadHandler(mgr, DefaultTimeoutConfig(), nil)
+
+		id := openSessionAt(t, mgr, ts.URL+"/challenge")
+		summary(t, callIntegrationTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/ok"}))
+
+		back := summary(t, callIntegrationTool(t, goBack, "go_back", map[string]any{"sessionId": id}))
+		wantStatus(t, back, http.StatusForbidden)
+		if back["suspectedBlock"] != `title "Just a moment..."` {
+			t.Errorf("go_back suspectedBlock = %v, want the challenge title", back["suspectedBlock"])
+		}
+
+		forward := summary(t, callIntegrationTool(t, goForward, "go_forward", map[string]any{"sessionId": id}))
+		wantStatus(t, forward, http.StatusOK)
+		if got, ok := forward["suspectedBlock"]; ok {
+			t.Errorf("go_forward suspectedBlock = %v, want none", got)
+		}
+
+		reloaded := summary(t, callIntegrationTool(t, reload, "reload", map[string]any{"sessionId": id}))
+		wantStatus(t, reloaded, http.StatusOK)
+
+		id = openSessionAt(t, mgr, ts.URL+"/forbidden")
+		reloaded = summary(t, callIntegrationTool(t, reload, "reload", map[string]any{"sessionId": id}))
+		wantStatus(t, reloaded, http.StatusForbidden)
 	})
 
 	t.Run("record unchanged", func(t *testing.T) {
