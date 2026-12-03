@@ -257,9 +257,11 @@ func TestUpBindFailure(t *testing.T) {
 	messages := []string{
 		"driver failed programming external connectivity on endpoint x: Bind for 127.0.0.1:%s failed: port is already allocated",
 		"ports are not available: exposing port TCP 127.0.0.1:%s -> 127.0.0.1:0: listen tcp 127.0.0.1:%[1]s: bind: Ports are not available",
+		"driver failed programming external connectivity on endpoint x: Error starting userland proxy: listen tcp4 127.0.0.1:%s: bind: address already in use",
 	}
 	for _, msg := range messages {
-		t.Run("pinned: "+msg[:30], func(t *testing.T) {
+		label := msg[strings.LastIndex(msg, ": ")+2:]
+		t.Run("pinned: "+label, func(t *testing.T) {
 			f := newFakeDocker(t)
 			e, _, _ := testEnv(f, "windows")
 			f.failRun = errors.New("docker run: Error response from daemon: " + strings.ReplaceAll(msg, "%[1]s", "4000"))
@@ -274,9 +276,12 @@ func TestUpBindFailure(t *testing.T) {
 			if got := f.lastCall("rm"); !slices.Equal(got, []string{"rm", "-f", name}) {
 				t.Errorf("rm = %q, want rm -f %s", got, name)
 			}
+			if runs := runCalls(f); len(runs) != 1 {
+				t.Errorf("issued %d docker run, want 1: a pinned port has no fallback", len(runs))
+			}
 		})
 
-		t.Run("reused falls back once: "+msg[:30], func(t *testing.T) {
+		t.Run("reused falls back once: "+label, func(t *testing.T) {
 			f := newFakeDocker(t)
 			f.bindError = msg
 			e, stdout, stderr := testEnv(f, "windows")
@@ -303,6 +308,233 @@ func TestUpBindFailure(t *testing.T) {
 			}
 			if f.find("squatter") == nil {
 				t.Error("the container holding the port was removed")
+			}
+		})
+	}
+}
+
+// runCalls returns the docker run calls f received.
+func runCalls(f *fakeDocker) [][]string {
+	var runs [][]string
+	for _, c := range f.calls {
+		if c[0] == "run" {
+			runs = append(runs, c)
+		}
+	}
+	return runs
+}
+
+func TestUpRunFailures(t *testing.T) {
+	t.Run("the fallback failing to bind too leaves nothing behind", func(t *testing.T) {
+		f := newFakeDocker(t)
+		e, _, _ := testEnv(f, "windows")
+		own := f.addDeployment(winRoot, "windows", "49250", e.now())
+		own.Running = false
+		own.Pinned = true
+		f.add(&fakeContainer{Name: "squatter", Image: "nginx", HostPort: "49250", Running: true})
+		runs := 0
+		f.fail = func(args []string) error {
+			if args[0] == "run" {
+				runs++
+				if runs == 2 {
+					f.failRun = errors.New("docker run: Error response from daemon: listen tcp4 127.0.0.1:49200: bind: address already in use")
+				}
+			}
+			return nil
+		}
+
+		if code := run(context.Background(), upArgs(winRoot), e); code != 1 {
+			t.Fatalf("up exit = %d, want 1", code)
+		}
+		if got := len(runCalls(f)); got != 2 {
+			t.Errorf("issued %d docker run, want 2", got)
+		}
+		if f.find(own.Name) != nil {
+			t.Error("a container still holds the name after the fallback failed")
+		}
+		if f.find("squatter") == nil {
+			t.Error("the container holding the port was removed")
+		}
+	})
+
+	t.Run("a failure that is not a bind failure is reported without a retry", func(t *testing.T) {
+		f := newFakeDocker(t)
+		e, _, stderr := testEnv(f, "windows")
+		own := f.addDeployment(winRoot, "windows", "49250", e.now())
+		f.failRun = errors.New("docker run: Error response from daemon: invalid mount config")
+
+		if code := run(context.Background(), upArgs(winRoot), e); code != 1 {
+			t.Fatalf("up exit = %d, want 1", code)
+		}
+		if got := len(runCalls(f)); got != 1 {
+			t.Errorf("issued %d docker run, want 1", got)
+		}
+		if !strings.Contains(stderr.String(), "invalid mount config") {
+			t.Errorf("stderr = %q, want the docker run error", stderr)
+		}
+		var rms []string
+		for _, c := range f.calls {
+			if c[0] == "rm" {
+				rms = append(rms, strings.Join(c, " "))
+			}
+		}
+		if want := []string{"rm -f " + own.Name}; !slices.Equal(rms, want) {
+			t.Errorf("rm calls = %q, want only the replacement %q", rms, want)
+		}
+	})
+
+	t.Run("a server that exits at startup has its logs printed", func(t *testing.T) {
+		f := newFakeDocker(t)
+		e, _, stderr := testEnv(f, "windows")
+		name := DeploymentName(winRoot, "windows")
+		f.fail = func(args []string) error {
+			if args[0] == "port" {
+				return errors.New("docker port: no public port '3000/tcp' published for " + name)
+			}
+			return nil
+		}
+
+		if code := run(context.Background(), upArgs(winRoot), e); code != 1 {
+			t.Fatalf("up exit = %d, want 1", code)
+		}
+		if got, want := f.lastCall("logs"), []string{"logs", "--tail", "50", name}; !slices.Equal(got, want) {
+			t.Errorf("logs call = %q, want %q", got, want)
+		}
+		for _, want := range []string{"server log line", "kept for inspection"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr = %q, want %q", stderr, want)
+			}
+		}
+		if f.find(name) == nil {
+			t.Error("the container was removed; up must keep it")
+		}
+	})
+}
+
+func TestUpConfigErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config func(dir string) string
+	}{
+		{"a missing file", func(dir string) string { return filepath.Join(dir, "missing.yaml") }},
+		{"a directory", func(dir string) string { return dir }},
+	} {
+		t.Run(tc.name+" fails before the build", func(t *testing.T) {
+			f := newFakeDocker(t)
+			e, _, stderr := testEnv(f, runtime.GOOS)
+			e.stat = os.Stat
+			args := []string{"up", "--root", t.TempDir(), "--config", tc.config(t.TempDir())}
+
+			if code := run(context.Background(), args, e); code != 1 {
+				t.Fatalf("up exit = %d, want 1", code)
+			}
+			if !strings.Contains(stderr.String(), "config") {
+				t.Errorf("stderr = %q, want a config error", stderr)
+			}
+			for _, c := range f.calls {
+				if c[0] == "build" || c[0] == "run" || c[0] == "rm" {
+					t.Errorf("up issued %q after a bad --config", strings.Join(c, " "))
+				}
+			}
+		})
+	}
+
+	t.Run("a relative path is mounted as an absolute one", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		cwd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile("custom.yaml", []byte("server: {}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f := newFakeDocker(t)
+		e, _, stderr := testEnv(f, runtime.GOOS)
+		e.stat = os.Stat
+
+		if code := run(context.Background(), []string{"up", "--root", t.TempDir(), "--config", "custom.yaml"}, e); code != 0 {
+			t.Fatalf("up exit = %d, want 0; stderr: %s", code, stderr)
+		}
+		if got, want := flagValue(f.lastCall("run"), "-v"), filepath.Join(cwd, "custom.yaml")+":"+containerConfigPath+":ro"; got != want {
+			t.Errorf("-v = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestUpPreviousImage(t *testing.T) {
+	rmis := func(f *fakeDocker) [][]string {
+		var out [][]string
+		for _, c := range f.calls {
+			if c[0] == "rmi" {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+
+	t.Run("is removed when the new deployment fails", func(t *testing.T) {
+		f := newFakeDocker(t)
+		e, _, _ := testEnv(f, "windows")
+		e.probe = func(context.Context, string) (int, error) { return 0, errors.New("connection refused") }
+		own := f.addDeployment(winRoot, "windows", "49250", e.now())
+
+		if code := run(context.Background(), upArgs(winRoot), e); code != 1 {
+			t.Fatalf("up exit = %d, want 1", code)
+		}
+		if f.imageIDs[own.ImageID] {
+			t.Errorf("the previous image %s was kept", own.ImageID)
+		}
+	})
+
+	t.Run("is kept while another container uses it", func(t *testing.T) {
+		f := newFakeDocker(t)
+		e, _, stderr := testEnv(f, "windows")
+		own := f.addDeployment(winRoot, "windows", "49250", e.now())
+		f.add(&fakeContainer{Name: "copy", Image: own.ImageID, ImageID: own.ImageID})
+
+		if code := run(context.Background(), upArgs(winRoot), e); code != 0 {
+			t.Fatalf("up exit = %d, want 0; stderr: %s", code, stderr)
+		}
+		if got := rmis(f); len(got) != 0 {
+			t.Errorf("up issued %q, want no rmi", got)
+		}
+	})
+
+	t.Run("is kept after an unchanged rebuild that failed to start", func(t *testing.T) {
+		f := newFakeDocker(t)
+		e, _, _ := testEnv(f, "windows")
+		own := f.addDeployment(winRoot, "windows", "49250", e.now())
+		f.buildID = own.ImageID
+		f.failRun = errors.New("docker run: Error response from daemon: Bind for 127.0.0.1:4000 failed: port is already allocated")
+
+		if code := run(context.Background(), upArgs(winRoot, "--port", "4000"), e); code != 1 {
+			t.Fatalf("up exit = %d, want 1", code)
+		}
+		if got := rmis(f); len(got) != 0 {
+			t.Errorf("up issued %q, want no rmi: the tag still names the image", got)
+		}
+	})
+
+	for _, tc := range []struct{ name, cmd, want string }{
+		{"a failed in-use check is only a warning", "ps", "could not check whether the previous image is in use"},
+		{"a failed removal is only a warning", "rmi", "could not remove the previous image"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeDocker(t)
+			e, _, stderr := testEnv(f, "windows")
+			own := f.addDeployment(winRoot, "windows", "49250", e.now())
+			f.fail = func(args []string) error {
+				if args[0] == tc.cmd && slices.Contains(args, "ancestor="+own.ImageID) || args[0] == tc.cmd && tc.cmd == "rmi" {
+					return errors.New("docker " + tc.cmd + ": Error response from daemon: boom")
+				}
+				return nil
+			}
+
+			if code := run(context.Background(), upArgs(winRoot), e); code != 0 {
+				t.Fatalf("up exit = %d, want 0; stderr: %s", code, stderr)
+			}
+			if !strings.Contains(stderr.String(), tc.want) {
+				t.Errorf("stderr = %q, want %q", stderr, tc.want)
 			}
 		})
 	}

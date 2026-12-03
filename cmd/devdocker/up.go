@@ -86,20 +86,9 @@ func up(ctx context.Context, e *env, o upOptions) error {
 		}
 	}
 
-	var configPath string
-	if o.Config != "" {
-		abs, err := filepath.Abs(o.Config)
-		if err != nil {
-			return fmt.Errorf("config %s: %w", o.Config, err)
-		}
-		info, err := e.stat(abs)
-		if err != nil {
-			return fmt.Errorf("config: %w", err)
-		}
-		if info.IsDir() {
-			return fmt.Errorf("config %s is a directory, not a file", abs)
-		}
-		configPath = abs
+	configPath, err := resolveConfig(e, o.Config)
+	if err != nil {
+		return err
 	}
 
 	fmt.Fprintf(e.stdout, "building %s\n", image)
@@ -122,6 +111,9 @@ func up(ctx context.Context, e *env, o upOptions) error {
 		if _, err := d.Output(ctx, "rm", "-f", name); err != nil {
 			return fmt.Errorf("removing previous container %s: %w", name, err)
 		}
+		// The build moved the tag, so once the old container is gone its image
+		// is unused whether or not the new deployment comes up.
+		defer removeUnusedImage(ctx, e, own.ImageID, image)
 	}
 
 	runArgs := func(hostPort string) []string {
@@ -145,50 +137,79 @@ func up(ctx context.Context, e *env, o upOptions) error {
 		return append(args, image)
 	}
 
-	_, err = d.Output(ctx, runArgs(hostPort)...)
-	if err != nil && isBindError(err) {
-		// docker run created the container before the bind failed; remove
-		// it so nothing is left holding the name.
-		if _, rmErr := d.Output(ctx, "rm", "-f", name); rmErr != nil {
-			fmt.Fprintf(e.stderr, "warning: could not remove %s after the bind failure: %v\n", name, rmErr)
-		}
-		if reused {
-			fmt.Fprintf(e.stdout, "port %s is no longer free; publishing on an assigned port\n", hostPort)
-			_, err = d.Output(ctx, runArgs("")...)
-			if err != nil && isBindError(err) {
-				if _, rmErr := d.Output(ctx, "rm", "-f", name); rmErr != nil {
-					fmt.Fprintf(e.stderr, "warning: could not remove %s after the bind failure: %v\n", name, rmErr)
-				}
-			}
-		}
-	}
-	if err != nil {
+	if err := startContainer(ctx, e, name, runArgs, hostPort, reused); err != nil {
 		return fmt.Errorf("starting %s: %w", name, err)
 	}
 
 	port, err := publishedPort(ctx, d, name)
 	if err != nil {
-		return err
+		// The server most likely exited at startup; its logs say why.
+		printLogs(ctx, e, name)
+		return fmt.Errorf("%w; container %s is kept for inspection (task docker:down removes it)", err, name)
 	}
 
 	healthURL := "http://127.0.0.1:" + port + "/health"
 	fmt.Fprintf(e.stdout, "waiting for %s\n", healthURL)
 	if err := waitHealthy(ctx, e, healthURL); err != nil {
-		logs, logErr := d.Output(ctx, "logs", "--tail", strconv.Itoa(logTail), name)
-		if logErr != nil {
-			fmt.Fprintf(e.stderr, "could not read the logs of %s: %v\n", name, logErr)
-		} else {
-			fmt.Fprintf(e.stderr, "last %d log lines of %s:\n%s", logTail, name, logs)
-		}
+		printLogs(ctx, e, name)
 		return fmt.Errorf("%w; container %s is kept for inspection (task docker:down removes it)", err, name)
-	}
-
-	if own != nil {
-		removeUnusedImage(ctx, e, own.ImageID)
 	}
 
 	fmt.Fprintf(e.stdout, "deployment %s is up\nMCP endpoint: http://127.0.0.1:%s/mcp\n", name, port)
 	return nil
+}
+
+// resolveConfig returns the absolute path of the file --config names, or ""
+// when it names none. A missing file or a directory is an error.
+func resolveConfig(e *env, config string) (string, error) {
+	if config == "" {
+		return "", nil
+	}
+	abs, err := filepath.Abs(config)
+	if err != nil {
+		return "", fmt.Errorf("config %s: %w", config, err)
+	}
+	info, err := e.stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("config: %w", err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("config %s is a directory, not a file", abs)
+	}
+	return abs, nil
+}
+
+// startContainer runs the container name with runArgs(hostPort). When the
+// port cannot be bound it removes the container docker run created, and when
+// hostPort was reused rather than pinned it tries once more on an assigned
+// port.
+func startContainer(ctx context.Context, e *env, name string, runArgs func(hostPort string) []string, hostPort string, reused bool) error {
+	for {
+		_, err := e.docker.Output(ctx, runArgs(hostPort)...)
+		if err == nil || !isBindError(err) {
+			return err
+		}
+		// docker run created the container before the bind failed; remove it
+		// so nothing is left holding the name.
+		if _, rmErr := e.docker.Output(ctx, "rm", "-f", name); rmErr != nil {
+			fmt.Fprintf(e.stderr, "warning: could not remove %s after the bind failure: %v\n", name, rmErr)
+		}
+		if !reused || hostPort == "" {
+			return err
+		}
+		fmt.Fprintf(e.stdout, "port %s is no longer free; publishing on an assigned port\n", hostPort)
+		hostPort = ""
+	}
+}
+
+// printLogs prints the last logTail log lines of the container name.
+func printLogs(ctx context.Context, e *env, name string) {
+	logs, err := e.docker.Output(ctx, "logs", "--tail", strconv.Itoa(logTail), name)
+	if err != nil {
+		fmt.Fprintf(e.stderr, "could not read the logs of %s: %v\n", name, err)
+		return
+	}
+	fmt.Fprintf(e.stderr, "last %d log lines of %s:\n%s", logTail, name, logs)
 }
 
 // findOwn returns this checkout's deployment from deps, or nil for none. A
@@ -224,12 +245,20 @@ func portHolders(ctx context.Context, d Docker, port int, name string) ([]string
 	return holders, nil
 }
 
-// isBindError reports whether err is docker run failing to publish a port:
-// "port is already allocated" from the Docker engine, or Docker Desktop's
-// "Ports are not available".
+// bindErrors are the messages docker run fails with when it cannot publish a
+// port: another container holds it, a host process holds it (Linux and WSL
+// engines), or Docker Desktop cannot expose it.
+var bindErrors = []string{"port is already allocated", "address already in use", "Ports are not available"}
+
+// isBindError reports whether err is docker run failing to publish a port.
 func isBindError(err error) bool {
 	msg := err.Error()
-	return strings.Contains(msg, "port is already allocated") || strings.Contains(msg, "Ports are not available")
+	for _, m := range bindErrors {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // publishedPort returns the host port the container name publishes for the
@@ -278,10 +307,14 @@ func waitHealthy(ctx context.Context, e *env, url string) error {
 	}
 }
 
-// removeUnusedImage removes the image a replaced container ran when no
-// container uses it any more. A failure is only reported.
-func removeUnusedImage(ctx context.Context, e *env, imageID string) {
+// removeUnusedImage removes imageID, the image a replaced container ran,
+// unless tag still names it (an unchanged rebuild) or a container still uses
+// it. A failure is only reported.
+func removeUnusedImage(ctx context.Context, e *env, imageID, tag string) {
 	if imageID == "" {
+		return
+	}
+	if current, err := e.docker.Output(ctx, "image", "inspect", "--format", "{{.Id}}", tag); err == nil && strings.TrimSpace(current) == imageID {
 		return
 	}
 	out, err := e.docker.Output(ctx, "ps", "-a", "-q", "--filter", "ancestor="+imageID)

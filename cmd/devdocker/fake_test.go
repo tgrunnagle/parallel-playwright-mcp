@@ -31,11 +31,18 @@ type fakeDocker struct {
 	t          *testing.T
 	containers []*fakeContainer
 	images     map[string]string // tag -> image ID
+	imageIDs   map[string]bool   // every image ID the daemon holds
 	calls      [][]string
 	nextID     int
 	nextPort   int
 	// failAll, when set, fails every command with it.
 	failAll error
+	// fail, when set, is asked about every command before it runs; a non-nil
+	// result fails that command without effect.
+	fail func(args []string) error
+	// buildID, when set, is the image ID every build produces, as an
+	// unchanged rebuild does.
+	buildID string
 	// bindError, when set, is the message docker run fails with whenever it
 	// publishes a host port another running container holds.
 	bindError string
@@ -48,6 +55,7 @@ func newFakeDocker(t *testing.T) *fakeDocker {
 	return &fakeDocker{
 		t:         t,
 		images:    map[string]string{},
+		imageIDs:  map[string]bool{},
 		nextPort:  49199,
 		bindError: "Bind for 127.0.0.1:%s failed: port is already allocated",
 	}
@@ -62,6 +70,7 @@ func (f *fakeDocker) add(c *fakeContainer) *fakeContainer {
 	if c.ImageID == "" {
 		c.ImageID = "sha256:pre" + strconv.Itoa(f.nextID)
 	}
+	f.imageIDs[c.ImageID] = true
 	if c.Labels == nil {
 		c.Labels = map[string]string{}
 	}
@@ -129,15 +138,33 @@ func (f *fakeDocker) Output(_ context.Context, args ...string) (string, error) {
 	if f.failAll != nil {
 		return "", f.failAll
 	}
+	if f.fail != nil {
+		if err := f.fail(args); err != nil {
+			return "", err
+		}
+	}
 	switch args[0] {
 	case "ps":
 		return f.ps(args[1:])
 	case "inspect":
 		return f.inspect(args[1:])
+	case "image":
+		if args[1] == "inspect" {
+			ref := args[len(args)-1]
+			if id, ok := f.images[ref]; ok {
+				return id + "\n", nil
+			}
+			return "", fmt.Errorf("docker image inspect: Error response from daemon: No such image: %s", ref)
+		}
 	case "build":
 		tag := flagValue(args, "-t")
 		f.nextID++
-		f.images[tag] = "sha256:built" + strconv.Itoa(f.nextID)
+		id := f.buildID
+		if id == "" {
+			id = "sha256:built" + strconv.Itoa(f.nextID)
+		}
+		f.images[tag] = id
+		f.imageIDs[id] = true
 		return "", nil
 	case "run":
 		return f.run(args[1:])
@@ -152,15 +179,25 @@ func (f *fakeDocker) Output(_ context.Context, args ...string) (string, error) {
 		return "", fmt.Errorf("docker rm: Error response from daemon: No such container: %s", name)
 	case "rmi":
 		ref := args[1]
-		if _, ok := f.images[ref]; ok {
+		if id, ok := f.images[ref]; ok {
 			delete(f.images, ref)
-			return "Untagged: " + ref + "\n", nil
+			for _, other := range f.images {
+				if other == id {
+					return "Untagged: " + ref + "\n", nil
+				}
+			}
+			delete(f.imageIDs, id)
+			return "Untagged: " + ref + "\nDeleted: " + id + "\n", nil
+		}
+		if !f.imageIDs[ref] {
+			return "", fmt.Errorf("docker rmi: Error response from daemon: No such image: %s", ref)
 		}
 		for tag, id := range f.images {
 			if id == ref {
 				delete(f.images, tag)
 			}
 		}
+		delete(f.imageIDs, ref)
 		return "Deleted: " + ref + "\n", nil
 	case "port":
 		c := f.find(args[1])

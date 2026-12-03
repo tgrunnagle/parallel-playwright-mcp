@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -174,6 +175,72 @@ func TestIsServerImage(t *testing.T) {
 	} {
 		if got := isServerImage(image); got != want {
 			t.Errorf("isServerImage(%q) = %v, want %v", image, got, want)
+		}
+	}
+}
+
+func TestGCEdgeCases(t *testing.T) {
+	t.Run("a live deployment without a created label is kept under --older-than", func(t *testing.T) {
+		f := newFakeDocker(t)
+		e, stdout, _ := testEnv(f, runtime.GOOS)
+		e.stat = os.Stat
+		dep := f.addDeployment(t.TempDir(), runtime.GOOS, "49201", e.now().Add(-1000*time.Hour))
+		delete(dep.Labels, LabelCreated)
+
+		if code := run(context.Background(), []string{"gc", "--yes", "--older-than", "1"}, e); code != 0 {
+			t.Fatalf("gc exit = %d, want 0", code)
+		}
+		if m := f.mutating(); len(m) != 0 {
+			t.Errorf("gc issued %q, want nothing", m)
+		}
+		if !strings.Contains(stdout.String(), dep.Name) {
+			t.Errorf("stdout = %q, want the deployment listed", stdout)
+		}
+	})
+
+	t.Run("a failed removal does not stop the others and fails gc", func(t *testing.T) {
+		f := newFakeDocker(t)
+		e, stdout, stderr := testEnv(f, runtime.GOOS)
+		e.stat = os.Stat
+		base := t.TempDir()
+		stuck := f.addDeployment(filepath.Join(base, "a-gone"), runtime.GOOS, "49201", e.now())
+		other := f.addDeployment(filepath.Join(base, "b-gone"), runtime.GOOS, "49202", e.now())
+		f.fail = func(args []string) error {
+			if args[0] == "rm" && args[len(args)-1] == stuck.Name {
+				return errors.New("docker rm: Error response from daemon: removal already in progress")
+			}
+			return nil
+		}
+
+		if code := run(context.Background(), []string{"gc", "--yes"}, e); code != 1 {
+			t.Fatalf("gc exit = %d, want 1", code)
+		}
+		if f.find(other.Name) != nil {
+			t.Errorf("orphan %s was not removed after the other removal failed", other.Name)
+		}
+		if f.find(stuck.Name) == nil {
+			t.Fatalf("fake removed %s despite the injected failure", stuck.Name)
+		}
+		if !strings.Contains(stderr.String(), "removal already in progress") {
+			t.Errorf("stderr = %q, want the failed removal", stderr)
+		}
+		if !strings.Contains(stdout.String(), "removed "+other.Name) {
+			t.Errorf("stdout = %q, want %s reported removed", stdout, other.Name)
+		}
+	})
+}
+
+func TestFormatAge(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		30 * time.Second:            "<1m",
+		45 * time.Minute:            "45m",
+		time.Hour:                   "1h0m",
+		3*time.Hour + 7*time.Minute: "3h7m",
+		24 * time.Hour:              "1d0h",
+		2*24*time.Hour + 3*time.Hour + time.Minute: "2d3h",
+	} {
+		if got := formatAge(d); got != want {
+			t.Errorf("formatAge(%v) = %q, want %q", d, got, want)
 		}
 	}
 }

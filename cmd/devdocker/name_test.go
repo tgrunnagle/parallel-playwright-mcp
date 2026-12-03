@@ -49,6 +49,24 @@ func TestDeploymentName(t *testing.T) {
 			want: "playwright-mcp-a-b-c-" + crc("/w/__a..b  c__"),
 		},
 		{
+			name: "UNC path keeps its prefix",
+			root: `\\Server\Share\Repo`,
+			goos: "windows",
+			want: "playwright-mcp-repo-" + crc(`\\server\share\repo`),
+		},
+		{
+			name: "drive root has no dir part",
+			root: `C:\`,
+			goos: "windows",
+			want: "playwright-mcp-" + crc(`c:\`),
+		},
+		{
+			name: "bare drive cleans to the drive root",
+			root: `C:`,
+			goos: "windows",
+			want: "playwright-mcp-" + crc(`c:\`),
+		},
+		{
 			name: "a base name with nothing left drops the dir part",
 			root: "/w/!!!",
 			goos: "linux",

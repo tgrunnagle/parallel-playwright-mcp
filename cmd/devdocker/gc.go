@@ -116,7 +116,7 @@ func deploymentState(e *env, dep deployment) string {
 }
 
 // unmanagedContainer is a container from a playwright-mcp image without the
-// checkout label, such as one docker:run started.
+// checkout label.
 type unmanagedContainer struct {
 	name, image string
 }
