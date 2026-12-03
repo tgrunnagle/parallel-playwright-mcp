@@ -20,7 +20,7 @@ func NavigateTool() mcp.Tool {
 	return mcp.NewTool("navigate",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, including the HTTP status; any other scheme, or a private network address the server refuses, returns [-32602]. "+
+		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, including the HTTP status of the document the tab shows and, when the page looks like a bot challenge or block page, a suspectedBlock reason; any other scheme, or a private network address the server refuses, returns [-32602]. "+
 			"Use go_back, go_forward, or reload to move through history instead, or navigate_and_extract_text for a one-off read with no session. "+
 			"Set includeSnapshot to get element refs for the next action without another call."+
 			" "+openedTabDescription),

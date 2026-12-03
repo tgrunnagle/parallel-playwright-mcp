@@ -1714,7 +1714,8 @@ func GetLinksTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Return the page's hyperlinks as a JSON array of href, label, and id, optionally navigating to url first. "+
 			"Use it to choose where to go next; extract_text shows the same links in the context of the surrounding text. "+
-			"Passing url navigates the session's active page, as navigate does, under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]."),
+			"Passing url navigates the session's active page, as navigate does, under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
+			"The second content block holds the pagination fields and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
