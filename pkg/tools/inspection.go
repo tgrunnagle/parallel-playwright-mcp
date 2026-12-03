@@ -1846,7 +1846,7 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session. "+
 			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
-			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created, and a page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text. "+
+			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created, and a page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
 			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
@@ -1961,12 +1961,19 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// the load may have replaced; a document with no response (data: URLs,
 		// about:blank) has none. An HTTP error page is refused rather than
 		// returned as content, so a block or error page is never read as the
-		// page asked for.
+		// page asked for. The refusal says when the page is a bot challenge,
+		// and its hint is the status's, not the default one about the URL.
 		status := shownStatus(sess, page, resp)
 		if status != nil && *status >= 400 {
 			finalURL := page.URL()
-			slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", *status)
-			return errorResult(errors.NewNavigationError(finalURL, fmt.Sprintf("HTTP %d", *status))), nil
+			reason := fmt.Sprintf("HTTP %d", *status)
+			if suspected := detectSuspectedBlock(ctx, page, status); suspected != "" {
+				reason += "; the page looks like a bot challenge (" + suspected + ")"
+			}
+			slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", *status, "reason", reason)
+			navErr := errors.NewNavigationError(finalURL, reason)
+			navErr.Hint = errors.HTTPStatusHint(*status)
+			return errorResult(navErr), nil
 		}
 
 		// Check the whole page for block-page markers before extracting

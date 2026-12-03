@@ -525,6 +525,11 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><h1>Checking your browser before accessing the site.</h1></body></html>`)
 	})
+	mux.HandleFunc("/challenge-403", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><h1>Checking your browser before accessing the site.</h1></body></html>`)
+	})
 	mux.HandleFunc("/challenge-form", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Example</title></head><body><form id="challenge-form"><p>Verify you are human</p></form></body></html>`)
@@ -4904,15 +4909,31 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 		if strings.Contains(text, "permission to access") {
 			t.Errorf("error = %q, should not carry the block page's text", text)
 		}
+		if !strings.Contains(text, "bot challenge") || !strings.Contains(text, `title "Access Denied"`) {
+			t.Errorf("error = %q, want it to name the bot-challenge reason", text)
+		}
+	})
+
+	t.Run("challenge named in the error", func(t *testing.T) {
+		text := refused(t, ts.URL+"/challenge-403")
+		if !strings.Contains(text, "HTTP 403") || !strings.Contains(text, "bot challenge") || !strings.Contains(text, "Just a moment...") {
+			t.Errorf("error = %q, want it to name 403 and the challenge title", text)
+		}
+		if strings.Contains(text, "correctly formatted") {
+			t.Errorf("error = %q, want the 403 hint, not the default one about the URL's format", text)
+		}
 	})
 
 	t.Run("redirect to 404", func(t *testing.T) {
 		text := refused(t, ts.URL+"/redirect-to-missing")
-		if !strings.Contains(text, "404") || !strings.Contains(text, ts.URL+"/missing") {
+		if !strings.Contains(text, "HTTP 404") || !strings.Contains(text, ts.URL+"/missing") {
 			t.Errorf("error = %q, want it to name 404 and the redirect target %s", text, ts.URL+"/missing")
 		}
 		if strings.Contains(text, "/redirect-to-missing") {
 			t.Errorf("error = %q names the original URL, want only the redirect target", text)
+		}
+		if !strings.Contains(text, "Check the URL") || strings.Contains(text, "challenge") {
+			t.Errorf("error = %q, want the 404 hint and no mention of a challenge", text)
 		}
 	})
 
@@ -4924,9 +4945,11 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 	})
 
 	t.Run("no temporary session is left open", func(t *testing.T) {
-		refused(t, ts.URL+"/denied")
-		if n := openContexts(pool); n != 0 {
-			t.Errorf("open browser contexts after an HTTP error = %d, want none", n)
+		for _, path := range []string{"/denied", "/challenge-403", "/redirect-to-missing"} {
+			refused(t, ts.URL+path)
+			if n := openContexts(pool); n != 0 {
+				t.Errorf("open browser contexts after the HTTP error at %s = %d, want none", path, n)
+			}
 		}
 	})
 }
