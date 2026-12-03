@@ -523,6 +523,14 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			</script>
 		</body></html>`)
 	})
+	mux.HandleFunc("/md-matches", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p class="m"></p><p class="m">Two</p><p class="m">Three</p><p class="m">Four</p><p class="m">Five</p>
+			<p class="n">First full</p><p class="n">Second full</p><p class="n">Third full</p>
+			<p id="lone"></p>
+		</body></html>`)
+	})
 	mux.HandleFunc("/md-blockquote", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
@@ -1819,6 +1827,27 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("empty first match", func(t *testing.T) {
+		id := openSessionAt(t, mgr, partsServer.URL+"/md-matches")
+		result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": id, "selector": "p.m"})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		blocks := integrationTextBlocks(t, result)
+		want := "The element matched by the selector has no visible text. The selector matched 5 elements; only the first is read."
+		if len(blocks) != 2 || blocks[0] != want {
+			t.Fatalf("blocks = %q, want the selector message and the source block", blocks)
+		}
+		if !strings.Contains(blocks[1], `"matchedElements":5`) {
+			t.Errorf("source block lacks matchedElements 5: %s", blocks[1])
+		}
+
+		lone := integrationTextBlocks(t, callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": id, "selector": "#lone"}))
+		if lone[0] != "The element matched by the selector has no visible text." {
+			t.Errorf("single empty match: text = %q", lone[0])
+		}
+	})
+
 	t.Run("stray table row", func(t *testing.T) {
 		if text := partsText(t, "#stray"); text != "Before stray" {
 			t.Errorf("text = %q, want only the paragraph; a tr below the root renders nothing", text)
@@ -1850,6 +1879,13 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		}
 		if _, ok := fields["suspectedBlock"]; ok {
 			t.Errorf("source block has suspectedBlock on a normal extract_text page: %s", blocks[1])
+		}
+		if _, ok := fields["matchedElements"]; ok {
+			t.Errorf("source block has matchedElements with no selector: %s", blocks[1])
+		}
+		single := integrationTextBlocks(t, callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": titledID, "selector": "h1"}))
+		if strings.Contains(single[len(single)-1], "matchedElements") {
+			t.Errorf("source block has matchedElements for a selector matching one element: %s", single[len(single)-1])
 		}
 		src := decodeSourceBlock(t, blocks[1])
 		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusOK {
@@ -4909,6 +4945,20 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if !strings.Contains(text, "```") {
 			t.Errorf("Expected fenced code block markers, got:\n%s", text)
+		}
+	})
+
+	t.Run("matched elements", func(t *testing.T) {
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": ts.URL + "/md-matches", "selector": "p.n"})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		blocks := integrationTextBlocks(t, result)
+		if len(blocks) != 2 || blocks[0] != "First full" {
+			t.Fatalf("blocks = %q, want the first match's text and the source block", blocks)
+		}
+		if src := decodeSourceBlock(t, blocks[1]); src.MatchedElements != 3 || !strings.Contains(blocks[1], `"matchedElements":3`) {
+			t.Errorf("source block = %s, want matchedElements 3", blocks[1])
 		}
 	})
 

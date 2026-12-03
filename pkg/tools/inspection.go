@@ -290,7 +290,7 @@ func parseClipRegion(vp map[string]any) *playwright.Rect {
 }
 
 // sourceBlockDescription describes the source block in the text tools' descriptions.
-const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."
+const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and matchedElements, given only when a supplied selector matched more than one element, of which only the first is read."
 
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
@@ -358,35 +358,60 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		suspected := detectSuspectedBlock(ctx, page, status)
 
 		// Extract from the selector's first match, or from the body
-		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
+		ext, errResult := extractMarkdown(page, req, PlaywrightTimeoutFromContext(ctx))
 		if errResult != nil {
 			return errResult, nil
 		}
 
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, status, suspected)), nil
+		return withSourceBlock(textToolResult(ext, offset, maxChars), ext.sourceBlock(page, status, suspected)), nil
 	}
 }
 
-// extractMarkdown renders the first element selector matches as markdown, with
-// surrounding whitespace trimmed. A selector matching nothing fails at once with
-// [-32002]; any failure comes back as an error result.
-func extractMarkdown(page playwright.Page, selector string, timeout *float64) (string, *mcp.CallToolResult) {
-	element, err := firstMatch(page, selector, timeout)
+// extraction is what a browser text tool read from the page.
+type extraction struct {
+	// text is the markdown, with surrounding whitespace trimmed.
+	text string
+	// selectorGiven reports whether the caller supplied the selector, rather
+	// than leaving it to default to body.
+	selectorGiven bool
+	// matched is how many elements the selector matched; only the first is read.
+	matched int
+}
+
+// extractMarkdown renders the first element matching the call's selector, or
+// body when it gives none, as markdown. A selector matching nothing fails at
+// once with [-32002]; any failure comes back as an error result.
+func extractMarkdown(page playwright.Page, req mcp.CallToolRequest, timeout *float64) (extraction, *mcp.CallToolResult) {
+	_, given := req.GetArguments()["selector"].(string)
+	ext := extraction{selectorGiven: given}
+	element, matched, err := firstMatchCounted(page, req.GetString("selector", "body"), timeout)
 	if err != nil {
-		return "", errorResult(err)
+		return ext, errorResult(err)
 	}
 	defer element.Dispose()
+	ext.matched = matched
 
 	result, err := element.Evaluate(extractTextAsMarkdownJS, nil)
 	if err != nil {
-		return "", internalErrorResult("Failed to extract text: %v", err)
+		return ext, internalErrorResult("Failed to extract text: %v", err)
 	}
 	text, ok := result.(string)
 	if !ok {
-		return "", internalErrorResult("Failed to extract text: unexpected result type")
+		return ext, internalErrorResult("Failed to extract text: unexpected result type")
 	}
-	return strings.TrimSpace(text), nil
+	ext.text = strings.TrimSpace(text)
+	return ext, nil
+}
+
+// sourceBlock describes where ext came from on page. It names the match count
+// when a supplied selector matched more than one element.
+func (ext extraction) sourceBlock(page playwright.Page, status *int, suspected string) sourceBlock {
+	src := newSourceBlock(page, ext.text, status, suspected)
+	if ext.selectorGiven && ext.matched > 1 {
+		src.MatchedElements = ext.matched
+	}
+	return src
 }
 
 // blockMarkerKind says how a suspected-block marker is matched against a page.
@@ -578,13 +603,21 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int
 }
 
 // textToolResult builds the paged result of a text tool from its full extraction.
-// An empty page reports itself only on the first call; at a non-zero offset it
-// falls through so the caller gets the usual end-of-content notice.
-func textToolResult(text string, offset, maxChars int) *mcp.CallToolResult {
-	if text == "" && offset == 0 {
-		return mcp.NewToolResultText("No visible text found on the page.")
+// An empty extraction reports itself only on the first call, naming the element
+// rather than the page when the caller chose it with a selector; at a non-zero
+// offset it falls through so the caller gets the usual end-of-content notice.
+func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
+	if ext.text == "" && offset == 0 {
+		if !ext.selectorGiven {
+			return mcp.NewToolResultText("No visible text found on the page.")
+		}
+		msg := "The element matched by the selector has no visible text."
+		if ext.matched > 1 {
+			msg += fmt.Sprintf(" The selector matched %d elements; only the first is read.", ext.matched)
+		}
+		return mcp.NewToolResultText(msg)
 	}
-	return textPageResult(text, offset, maxChars)
+	return textPageResult(ext.text, offset, maxChars)
 }
 
 // extractTextAsMarkdownJS is the JavaScript code that extracts visible text from the DOM
@@ -2048,12 +2081,12 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		suspected := detectSuspectedBlock(ctx, page, status)
 
 		// Extract from the selector's first match, or from the body
-		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
+		ext, errResult := extractMarkdown(page, req, PlaywrightTimeoutFromContext(ctx))
 		if errResult != nil {
 			return errResult, nil
 		}
 
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, status, suspected)), nil
+		return withSourceBlock(textToolResult(ext, offset, maxChars), ext.sourceBlock(page, status, suspected)), nil
 	}
 }

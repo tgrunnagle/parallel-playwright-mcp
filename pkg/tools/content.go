@@ -207,6 +207,10 @@ type sourceBlock struct {
 	// SuspectedBlock is a short reason when the page looks like a bot challenge
 	// or block page rather than the content asked for; empty otherwise.
 	SuspectedBlock string `json:"suspectedBlock,omitempty"`
+	// MatchedElements is how many elements a caller-supplied selector matched,
+	// set by the browser text tools only when it matched more than one, since
+	// they read the first match only.
+	MatchedElements int `json:"matchedElements,omitempty"`
 }
 
 // contentHash returns "sha256:" plus the first 16 hex characters of the SHA-256
