@@ -646,6 +646,14 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // is masked with -webkit-text-security. Open shadow roots are walked in
 // place of the host's light DOM, with each slot rendering its assigned nodes.
 // Iframes render as an [iframe "<title or src>"] placeholder without their content.
+//
+// A pre's code is read from its live descendants (preText): a br or a block-level
+// descendant ends a line, and buttons, hidden elements, and secret content are left
+// out. Its fence names a language-<x> or lang-<x> class. A selector on a table cell,
+// row, or section renders that part (renderRoot); met below the root, such a part
+// is a stray and renders nothing. A * in text inside emphasis is escaped, sup and
+// sub render as ^x and _x, and MathML renders as $<tex>$ from its TeX annotation
+// or alttext.
 const extractTextAsMarkdownJS = `(el) => {
 	const BT = String.fromCharCode(96);
 	const SKIP = new Set(['script','style','noscript','svg','template','meta','link']);
@@ -679,6 +687,11 @@ const extractTextAsMarkdownJS = `(el) => {
 	// A code fence names its language from a language-<x> or lang-<x> class.
 	const FENCE_LANGUAGE = /^(?:language|lang)-([A-Za-z0-9+#-]{1,20})$/;
 	let cellDepth = 0;
+	// emDepth counts the emphasis elements being rendered, so a literal * in
+	// their text is escaped and cannot close the markers early.
+	let emDepth = 0;
+	// A TeX annotation inside a math element carries this encoding.
+	const TEX_ENCODING = 'application/x-tex';
 
 	function isHidden(node) {
 		if (node.getAttribute('aria-hidden') === 'true') return true;
@@ -1131,9 +1144,36 @@ const extractTextAsMarkdownJS = `(el) => {
 		return renderHTMLTable(tag === 'tr' ? [node] : Array.from(node.rows));
 	}
 
+	// emphasis renders an em, i, strong, or b element between marker pairs. Its
+	// text nodes escape * while it renders. Content with no letter or digit, such
+	// as a lone * in a Python signature, is emitted without markers, and outside
+	// any other emphasis without the escapes either.
+	function emphasis(node, marker) {
+		let t;
+		emDepth++;
+		try {
+			t = kids(node).map(md).join('').trim();
+		} finally {
+			emDepth--;
+		}
+		if (!t) return '';
+		if (!/[\p{L}\p{N}]/u.test(t)) return emDepth ? t : t.replace(/\\\*/g, '*');
+		return marker + t + marker;
+	}
+
+	// texOf returns a math element's TeX on one line: the text of a descendant
+	// TeX annotation, or else its alttext; '' when it has neither.
+	function texOf(node) {
+		const ann = Array.from(node.getElementsByTagName('annotation')).find(a => a.getAttribute('encoding') === TEX_ENCODING);
+		let tex = ann ? ann.textContent : '';
+		if (!tex.trim()) tex = node.getAttribute('alttext') || '';
+		return clean(tex).replace(/\s*[\r\n]+\s*/g, ' ').trim();
+	}
+
 	function md(node) {
 		if (node.nodeType === Node.TEXT_NODE) {
-			return clean(node.textContent).replace(/[ \t]+/g, ' ');
+			const t = clean(node.textContent).replace(/[ \t]+/g, ' ');
+			return emDepth ? t.replace(/\*/g, '\\*') : t;
 		}
 		if (node.nodeType !== Node.ELEMENT_NODE) return '';
 
@@ -1157,6 +1197,18 @@ const extractTextAsMarkdownJS = `(el) => {
 		}
 
 		const inner = () => kids(node).map(md).join('');
+		// generic renders an element with no case of its own: its content, on lines
+		// of its own when it is laid out as a block.
+		const generic = () => {
+			const content = inner();
+			try {
+				const display = window.getComputedStyle(node).display;
+				if (display === 'block' || display === 'flex' || display === 'grid') {
+					return '\n' + content + '\n';
+				}
+			} catch(e) {}
+			return content;
+		};
 
 		switch(tag) {
 		case 'input': return renderInput(node);
@@ -1178,13 +1230,19 @@ const extractTextAsMarkdownJS = `(el) => {
 		}
 		case 'br': return '\n';
 		case 'hr': return '\n\n---\n\n';
-		case 'strong': case 'b': {
-			const t = inner().trim();
-			return t ? '**' + t + '**' : '';
+		case 'strong': case 'b': return emphasis(node, '**');
+		case 'em': case 'i': return emphasis(node, '*');
+		case 'sup': case 'sub': {
+			// A citation marker is a linked sup; it renders as plain content.
+			if (node.querySelector('a')) return generic();
+			const t = oneLine(inner());
+			if (!t) return '';
+			return (tag === 'sup' ? '^' : '_') + (/\s/.test(t) ? '(' + t + ')' : t);
 		}
-		case 'em': case 'i': {
-			const t = inner().trim();
-			return t ? '*' + t + '*' : '';
+		case 'math': {
+			const tex = texOf(node);
+			if (!tex) return generic();
+			return node.getAttribute('display') === 'block' ? '\n$' + tex + '$\n' : '$' + tex + '$';
 		}
 		case 'a': {
 			const t = inner().trim();
@@ -1238,16 +1296,8 @@ const extractTextAsMarkdownJS = `(el) => {
 			// Table parts render through their table; one met on its own below the
 			// extraction root is a stray and renders nothing.
 			return '';
-		default: {
-			const content = inner();
-			try {
-				const display = window.getComputedStyle(node).display;
-				if (display === 'block' || display === 'flex' || display === 'grid') {
-					return '\n' + content + '\n';
-				}
-			} catch(e) {}
-			return content;
-		}
+		default:
+			return generic();
 		}
 	}
 

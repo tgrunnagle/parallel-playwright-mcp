@@ -531,6 +531,19 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			<p id="lone"></p>
 		</body></html>`)
 	})
+	mux.HandleFunc("/md-inline-marks", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p id="em-stars"><em>obj</em>, <em>*</em>, <em>**kw</em></p>
+			<p id="em-nested"><em>see <strong>this</strong> and <a href="/a*b">that</a></em></p>
+			<p id="supsub">x<sup>2</sup> H<sub>2</sub>O x<sup>n + 1</sup></p>
+			<p id="cite">Claim<sup><a href="/other">[1]</a></sup></p>
+			<p id="math-annotation">Ratio <math><semantics><mfrac><mi>a</mi><mi>b</mi></mfrac><annotation encoding="application/x-tex">\frac{a}{b}</annotation></semantics></math> end</p>
+			<p id="math-alttext">Root <math alttext="\sqrt{x}"><msqrt><mi>x</mi></msqrt></math></p>
+			<p id="math-hidden">Shown <span style="display:none"><math alttext="hidden-tex"><mi>h</mi></math></span> after</p>
+			<p id="math-block">Block <math display="block" alttext="E=mc^2"><mi>E</mi></math></p>
+		</body></html>`)
+	})
 	mux.HandleFunc("/md-blockquote", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
@@ -4993,6 +5006,51 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": tc.selector}); text != tc.want {
 				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
 			}
+		}
+	})
+
+	// marks reads one element of the /md-inline-marks page.
+	marks := func(t *testing.T, selector string) string {
+		t.Helper()
+		return extractMarkdown(t, map[string]any{"url": ts.URL + "/md-inline-marks", "selector": selector})
+	}
+
+	t.Run("emphasis with asterisks", func(t *testing.T) {
+		if text, want := marks(t, "#em-stars"), `*obj*, *, *\*\*kw*`; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		if text, want := marks(t, "#em-nested"), "*see **this** and [that]("+ts.URL+"/a*b)*"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("superscript and subscript", func(t *testing.T) {
+		if text, want := marks(t, "#supsub"), "x^2 H_2O x^(n + 1)"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("citation marker unchanged", func(t *testing.T) {
+		if text, want := marks(t, "#cite"), "Claim[[1]]("+ts.URL+"/other)"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("math from annotation", func(t *testing.T) {
+		if text, want := marks(t, "#math-annotation"), `Ratio $\frac{a}{b}$ end`; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("math from alttext", func(t *testing.T) {
+		if text, want := marks(t, "#math-alttext"), `Root $\sqrt{x}$`; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		if text := marks(t, "#math-hidden"); text != "Shown after" {
+			t.Errorf("text = %q, want the hidden math left out", text)
+		}
+		if text, want := marks(t, "#math-block"), "Block\n$E=mc^2$"; text != want {
+			t.Errorf("text = %q, want display math on its own line %q", text, want)
 		}
 	})
 
