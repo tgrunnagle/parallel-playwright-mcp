@@ -1031,6 +1031,35 @@ func TestNavigateToolIntegration(t *testing.T) {
 			t.Errorf("Expected session not found error code, got: %s", text)
 		}
 	})
+
+	t.Run("suspected block in summary", func(t *testing.T) {
+		ts := startTestHTTPServer(t)
+		// summaryJSON returns the raw state summary JSON navigate returns for path.
+		summaryJSON := func(t *testing.T, path string) string {
+			t.Helper()
+			result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + path})
+			if result.IsError {
+				t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+			}
+			_, raw, ok := strings.Cut(extractTextContent(result.Content), "\n")
+			if !ok {
+				t.Fatalf("no state summary in %q", extractTextContent(result.Content))
+			}
+			return raw
+		}
+
+		raw := summaryJSON(t, "/challenge")
+		if !strings.Contains(raw, `"suspectedBlock":"title \"Just a moment...\""`) {
+			t.Errorf("summary = %s, want the challenge title as suspectedBlock", raw)
+		}
+		raw = summaryJSON(t, "/titled")
+		if strings.Contains(raw, `"suspectedBlock"`) {
+			t.Errorf("summary of an ordinary page has suspectedBlock: %s", raw)
+		}
+		if !strings.Contains(raw, `"httpStatus":200`) {
+			t.Errorf("summary = %s, want httpStatus 200", raw)
+		}
+	})
 }
 
 // TestGoBackToolIntegration tests the go_back tool with real browser instances.

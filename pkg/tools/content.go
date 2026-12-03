@@ -267,6 +267,47 @@ type listPageMeta struct {
 	HasMore  bool `json:"hasMore"`
 }
 
+// pageListMeta is the second block of a list tool that reads a page, such as
+// get_links: the pagination fields, then which page the list came from.
+type pageListMeta struct {
+	listPageMeta
+	// URL is the page's URL, after any redirects.
+	URL string `json:"url"`
+	// Title is the page title; nil when it could not be read.
+	Title *string `json:"title,omitempty"`
+	// HTTPStatus is the response status of the document the page shows; nil
+	// when it had no response.
+	HTTPStatus *int `json:"httpStatus,omitempty"`
+	// SuspectedBlock is a short reason when the page looks like a bot challenge
+	// or block page; empty otherwise.
+	SuspectedBlock string `json:"suspectedBlock,omitempty"`
+}
+
+// withPageMeta replaces the pagination block of result, as paginateItems built
+// it, with one that also says which page the list came from. A title that
+// cannot be read is omitted; it never fails the read.
+func withPageMeta(result *mcp.CallToolResult, page playwright.Page, status *int, suspected string) (*mcp.CallToolResult, error) {
+	block, ok := mcp.AsTextContent(result.Content[1])
+	if !ok {
+		return nil, fmt.Errorf("pagination block is not text")
+	}
+	meta := pageListMeta{URL: page.URL(), HTTPStatus: status, SuspectedBlock: suspected}
+	if err := json.Unmarshal([]byte(block.Text), &meta.listPageMeta); err != nil {
+		return nil, err
+	}
+	if title, err := page.Title(); err == nil {
+		meta.Title = &title
+	} else {
+		slog.Debug("could not read page title for list block", "error", err)
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return nil, err
+	}
+	result.Content[1] = mcp.NewTextContent(string(raw))
+	return result, nil
+}
+
 // paginateItems returns the page of items starting at offset, at most limit items,
 // whose serialized JSON array fits in budget runes. items is in selection order:
 // offset k skips the first k items. Trailing items that do not fit are dropped; a

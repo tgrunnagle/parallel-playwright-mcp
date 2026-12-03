@@ -1785,13 +1785,15 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return noActivePageResult(), nil
 		}
 
-		// If url param provided, navigate first
+		// If url param provided, navigate first. An error page is not refused:
+		// its status goes in the second block and its links are listed.
+		var resp playwright.Response
 		if url != "" {
 			if opts.Timeout == nil {
 				opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 			}
 			sess.TakeRefusedNavigation(page)
-			if _, err := page.Goto(url, opts); err != nil {
+			if resp, err = page.Goto(url, opts); err != nil {
 				if result, ok := navigationRefusedResult(sess, page, url); ok {
 					return result, nil
 				}
@@ -1816,6 +1818,11 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		}
 
 		linksPage, err := paginateItems(links, offset, limit, responseConfig.budget(), false)
+		if err != nil {
+			return internalErrorResult("Failed to serialize links: %v", err), nil
+		}
+		status := shownStatus(sess, page, resp)
+		linksPage, err = withPageMeta(linksPage, page, status, detectSuspectedBlock(ctx, page, status))
 		if err != nil {
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}

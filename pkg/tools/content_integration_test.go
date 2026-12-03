@@ -47,6 +47,14 @@ func startContentTestServer(t *testing.T) *httptest.Server {
 		b.WriteString("</body></html>")
 		fmt.Fprint(w, b.String())
 	})
+	mux.HandleFunc("/forbidden-links", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Forbidden</title></head><body><a href="/a">A</a> <a href="/b">B</a> <a href="/c">C</a> <a href="/d">D</a></body></html>`)
+	})
+	mux.HandleFunc("/to-forbidden-links", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/forbidden-links", http.StatusFound)
+	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return ts
@@ -218,7 +226,7 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 	sessionID := openSessionAt(t, mgr, ts.URL+"/links")
 	handler := GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 
-	decode := func(t *testing.T, result *mcp.CallToolResult) ([]LinkInfo, listPageMeta) {
+	decode := func(t *testing.T, result *mcp.CallToolResult) ([]LinkInfo, pageListMeta) {
 		t.Helper()
 		if result.IsError {
 			t.Fatalf("get_links failed: %s", extractTextContent(result.Content))
@@ -231,7 +239,7 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 		if err := json.Unmarshal([]byte(blocks[0]), &links); err != nil {
 			t.Fatalf("first block is not a bare JSON array: %v", err)
 		}
-		var meta listPageMeta
+		var meta pageListMeta
 		if err := json.Unmarshal([]byte(blocks[1]), &meta); err != nil {
 			t.Fatalf("second block is not pagination metadata: %v", err)
 		}
@@ -256,4 +264,27 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 	if links[0].Label != "Link 100" || links[19].Label != "Link 119" {
 		t.Errorf("offset 100 returned %q..%q", links[0].Label, links[19].Label)
 	}
+	if meta.URL != ts.URL+"/links" || meta.HTTPStatus == nil || *meta.HTTPStatus != http.StatusOK || meta.SuspectedBlock != "" {
+		t.Errorf("meta = %+v, want the page's url and httpStatus 200, and no suspectedBlock", meta)
+	}
+
+	t.Run("status in the meta block", func(t *testing.T) {
+		// The URL redirects, so the block's url must be the final one.
+		links, meta := decode(t, callIntegrationTool(t, handler, "get_links", map[string]any{
+			"sessionId": sessionID,
+			"url":       ts.URL + "/to-forbidden-links",
+		}))
+		if len(links) != 4 {
+			t.Errorf("got %d links, want the 403 page's 4", len(links))
+		}
+		if meta.HTTPStatus == nil || *meta.HTTPStatus != http.StatusForbidden {
+			t.Errorf("httpStatus = %v, want 403", meta.HTTPStatus)
+		}
+		if meta.URL != ts.URL+"/forbidden-links" {
+			t.Errorf("url = %q, want the final URL %s", meta.URL, ts.URL+"/forbidden-links")
+		}
+		if meta.Title == nil || *meta.Title != "Forbidden" {
+			t.Errorf("title = %v, want Forbidden", meta.Title)
+		}
+	})
 }
