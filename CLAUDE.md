@@ -16,6 +16,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | [cmd/server/main.go](cmd/server/main.go) | Server entry point - initializes browser pool, session manager, and MCP tools; serves `/health` |
 | [cmd/server/unresponsive.go](cmd/server/unresponsive.go) | `browser.exitWhenUnresponsive`: exits with status 1 once an engine has been unresponsive for 60s, so a supervisor restarts the server |
 | [pkg/config/config.go](pkg/config/config.go) | Configuration loading from file/environment |
+| [cmd/devdocker/](cmd/devdocker/) | `task docker:up`, `docker:down`, `docker:gc`: one Docker deployment (container, image tag, 127.0.0.1 port) per checkout, found by its labels; Docker calls go through the `Docker` interface, faked in tests |
 
 ## Key Components
 

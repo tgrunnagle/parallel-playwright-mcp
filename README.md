@@ -31,15 +31,39 @@ The Playwright driver and browsers must match the pinned `playwright-go` version
 
 ### Docker
 
+Each checkout of this repository, the main clone or a git worktree, runs its own **deployment**: one container and its image tag, managed by `task docker:up` in that checkout. Several worktrees can run the server at once without touching each other.
+
 ```bash
-# Build image and run container
-task docker:run
+# Build and run this checkout's deployment; prints the name and the MCP URL
+task docker:up
 
-# Run with a minimal tool set
-task docker:run:min-tools
+# Run with a minimal tool set (override the list with MIN_TOOLS=...)
+task docker:up:min-tools
 
-# Run with custom config
-task docker:run MCP_CONFIG_PATH=./custom.yaml
+# Run with a custom config file, mounted as MCP_CONFIG_PATH
+task docker:up MCP_CONFIG_PATH=./custom.yaml
+
+# Remove this checkout's deployment (container and image tag)
+task docker:down
+
+# List every checkout's deployment; remove the orphans
+task docker:gc
+task docker:gc -- --yes
+```
+
+- **Deployment name.** The container is named `playwright-mcp-<dir>-<crc>` and its image is tagged `playwright-mcp:<name>`. `<dir>` is the checkout directory's name, lowercased, with each run of other characters than `a-z0-9` replaced by one `-`, and cut to 20 characters; `<crc>` is 8 hex digits of the CRC-32 of the checkout's absolute path (lowercased on Windows). `C:\work\repo\worktrees\My Feature!` gives `playwright-mcp-my-feature-<crc>`.
+- **Port.** The deployment publishes on `127.0.0.1` only. The first `docker:up` lets Docker assign a free port, and later runs in the checkout keep it. Pin one with `task docker:up MCP_PORT=3000`; when another container already publishes it, `docker:up` names that container and starts nothing.
+- **Replacing.** `docker:up` rebuilds the image and replaces only this checkout's container, recognised by its labels (`io.github.tgrunnagle.parallel-playwright-mcp.checkout`, `.os`, `.created`), never any other container. It waits up to 90 seconds for `/health`; if the server does not answer, it prints the last 50 log lines and keeps the container for inspection. The container runs with `--restart unless-stopped`, so it comes back with Docker.
+- **Host check.** `docker:up` sets `MCP_ALLOWED_HOSTS=localhost` (override with `MCP_ALLOWED_HOSTS=...`), so `/mcp` refuses a request whose `Host` is not `localhost` or a loopback IP; see [Host header check](#host-header-check).
+- **Orphan.** A deployment whose checkout path no longer exists, such as one left by `git worktree remove`. `task docker:gc` lists every deployment with its URL, age, and checkout, marked `live`, `ORPHAN`, or `foreign`; `task docker:gc -- --yes` removes the orphans, and `--older-than <hours>` also removes live deployments created longer ago than that.
+- **Foreign.** A deployment created from another operating system's view of the same Docker daemon (Windows and WSL share Docker Desktop's), recognised by its `os` label or a path that is not absolute here. `docker:gc` lists it but never removes it; run `docker:gc` from that side.
+- **Unmanaged.** A container from a `playwright-mcp` image without the labels, such as one started by the former `task docker:run`. `docker:gc` lists it with the command to remove it by hand and never removes it.
+
+A long-lived instance that an MCP client points at should pin its port. To move one started by the former `task docker:run` to a deployment on the same port, remove it and pin the port from the main checkout:
+
+```bash
+docker rm -f playwright-mcp
+task docker:up MCP_PORT=3000
 ```
 
 #### Health and restarts
@@ -52,7 +76,7 @@ The image's `HEALTHCHECK` requests `/health`, so `docker ps` shows the container
 docker run -d --restart on-failure -p 3000:3000 -e MCP_EXIT_WHEN_UNRESPONSIVE=true playwright-mcp
 ```
 
-The server then shuts down and exits with status 1 once an engine has been unresponsive for 60 seconds. The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
+A deployment from `task docker:up` already runs with `--restart unless-stopped`; set `browser.exitWhenUnresponsive: true` in the file you pass as `MCP_CONFIG_PATH`. The server then shuts down and exits with status 1 once an engine has been unresponsive for 60 seconds. The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
 
 ### Manual Setup
 
@@ -235,8 +259,11 @@ Content tools return at most `tools.maxResponseChars` characters (default 40000)
 | `task test:e2e` | Run E2E tests (requires Playwright browsers) |
 | `task lint` | Run `go vet` and `go fmt` |
 | `task check` | Run lint + test + build |
-| `task docker:build` | Build the Docker image |
-| `task docker:run` | Build and run in Docker |
+| `task docker:build` | Build the `playwright-mcp` Docker image |
+| `task docker:up` | Build and run this checkout's deployment (see [Docker](#docker)) |
+| `task docker:up:min-tools` | Run this checkout's deployment with a minimal tool set |
+| `task docker:down` | Remove this checkout's deployment |
+| `task docker:gc` | List every checkout's deployment; `-- --yes` removes orphans |
 | `task clean` | Remove build artifacts |
 
 Run `task --list` for the complete list.
@@ -249,6 +276,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 |----------|---------|---------|
 | `MCP_HOST` | Server bind address | `127.0.0.1` |
 | `MCP_PORT` | Server port | `3000` |
+| `MCP_ALLOWED_HOSTS` | Comma-separated `Host` header values (host or `host:port`) `/mcp` accepts besides the loopback names, checked on every connection (`server.allowedHosts`; an empty entry is refused); see [Host header check](#host-header-check) | empty (checked on loopback connections only) |
 | `MCP_BROWSER_HEADLESS` | Headless mode | `true` |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has been unresponsive for 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |
@@ -261,7 +289,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_ALLOW_PRIVATE_NETWORK` | Let tools and pages reach private network addresses (`tools.allowPrivateNetwork`); see [URL policy](#url-policy) | `false` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); see [Profiles](#profiles) | empty (profiles disabled) |
 
-Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.script`, or its `MCP_TIMEOUT_*` variable) must be from 1 to 600000 ms, or the server refuses to start. The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins).
+Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.script`, or its `MCP_TIMEOUT_*` variable) must be from 1 to 600000 ms, or the server refuses to start. The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins). The `Host` headers accepted on every connection are set under `server.allowedHosts`; see [Host header check](#host-header-check).
 
 See [config.yaml](config.yaml) for the full configuration reference.
 
@@ -315,7 +343,14 @@ server:
 
 ### Host header check
 
-When a request reaches the server over a loopback connection, the server answers 403 to any `/mcp` request whose `Host` header is not `localhost` or a loopback IP address (such as `127.0.0.1` or `[::1]`), with or without a port. This guards against DNS rebinding. The check follows the connection, not the bind address: it covers the default `127.0.0.1` bind and also a server bound to `0.0.0.0` that is reached through `127.0.0.1`. A reverse proxy on the same host must therefore forward `Host: localhost` (in nginx, `proxy_set_header Host localhost;`) rather than the original `Host`. Traffic that arrives on a non-loopback address, such as the Docker image reached through its published port, is not checked.
+When a request reaches the server over a loopback connection, the server answers 403 to any `/mcp` request whose `Host` header is not `localhost` or a loopback IP address (such as `127.0.0.1` or `[::1]`), with or without a port. This guards against DNS rebinding. The check follows the connection, not the bind address: it covers the default `127.0.0.1` bind and also a server bound to `0.0.0.0` that is reached through `127.0.0.1`. A reverse proxy on the same host must therefore forward `Host: localhost` (in nginx, `proxy_set_header Host localhost;`) rather than the original `Host`.
+
+By default, traffic that arrives on a non-loopback address, such as a container reached through its published port, is not checked. `server.allowedHosts` (or `MCP_ALLOWED_HOSTS`) turns the check on for every connection: `/mcp` then answers 403 to any `Host` that is neither a loopback name nor listed, whatever address the request arrived on. An entry without a port matches that host on any port. `task docker:up` sets it to `localhost`, so a deployment's published port is checked. `/health` is never checked.
+
+```yaml
+server:
+  allowedHosts: ["localhost", "mcp.internal"]   # also accept Host: mcp.internal
+```
 
 ## Third-party notices
 
