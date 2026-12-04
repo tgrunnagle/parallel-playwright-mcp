@@ -106,7 +106,8 @@ func TabNewHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 func newTabErrorResult(ctx context.Context, sessionID string, err error) *mcp.CallToolResult {
 	if stderrors.Is(err, session.ErrTabLimit) {
 		slog.Warn("tab limit reached", "tool", "tab_new", "sessionID", session.LogID(sessionID))
-		return internalErrorResult("Tab limit reached: %v. Open the page in a new session with session_create instead.", err)
+		return internalErrorResult("Tab limit reached: %v.%s", err,
+			errors.ToolClause("session_create", " Open the page in a new session with session_create instead."))
 	}
 	if ctxErr := HandleContextError(ctx, openTabOperation); ctxErr != nil {
 		slog.Error("opening tab timed out", "tool", "tab_new", "sessionID", session.LogID(sessionID), "error", err)

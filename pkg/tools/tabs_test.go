@@ -13,6 +13,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
+	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -396,6 +397,18 @@ func TestTabNewHandlerTabLimit(t *testing.T) {
 	}
 	if bctx.calls != 0 {
 		t.Errorf("NewPage called %d times at the limit, want 0", bctx.calls)
+	}
+	if !strings.Contains(text, "session_create") {
+		t.Errorf("result = %q, want it to suggest session_create", text)
+	}
+
+	// A server that does not serve session_create does not name it.
+	pkgerrors.SetEnabledTools([]string{"tab_new"})
+	t.Cleanup(func() { pkgerrors.SetEnabledTools(nil) })
+	result = callTabNew(t, mgr, map[string]any{"sessionId": "sess-123"})
+	text = extractTextContent(result.Content)
+	if !strings.HasPrefix(text, "[-32603]") || strings.Contains(text, "session_create") {
+		t.Errorf("result = %q, want a [-32603] tab limit error that does not name session_create", text)
 	}
 }
 

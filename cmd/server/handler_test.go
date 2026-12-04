@@ -15,6 +15,7 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth/authtest"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
+	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/shutdown"
 )
@@ -332,4 +333,35 @@ func TestSessionListRegistration(t *testing.T) {
 			t.Error("tools/list with auth disabled includes session_list")
 		}
 	})
+}
+
+// TestNewMCPServerSetsEnabledTools checks that error hints learn which tools
+// the server registered: the configured list, without the auth-only tools when
+// auth is off.
+func TestNewMCPServerSetsEnabledTools(t *testing.T) {
+	t.Cleanup(func() { mcperrors.SetEnabledTools(nil) })
+
+	cfg := config.LoadWithDefaults()
+	cfg.EnabledTools = []string{"session_create", "session_close", "navigate", "click", "session_list"}
+	newMCPServer(cfg, session.NewManager(nil), nil)
+	for name, want := range map[string]bool{
+		"click":                  true,
+		"session_create":         true,
+		"get_accessibility_tree": false,
+		"fetch":                  false,
+		"session_list":           false, // auth-only, and auth is off
+	} {
+		if got := mcperrors.ToolEnabled(name); got != want {
+			t.Errorf("ToolEnabled(%q) = %v, want %v", name, got, want)
+		}
+	}
+	if s := mcperrors.MultipleMatchSuggestion(); s != "Use a more specific selector" {
+		t.Errorf("MultipleMatchSuggestion() = %q, want the base sentence", s)
+	}
+
+	cfg.EnabledTools = nil
+	newMCPServer(cfg, session.NewManager(nil), nil)
+	if !mcperrors.ToolEnabled("get_accessibility_tree") || mcperrors.ToolEnabled("session_list") {
+		t.Error("with every tool enabled and auth off, hints should name every tool but session_list")
+	}
 }

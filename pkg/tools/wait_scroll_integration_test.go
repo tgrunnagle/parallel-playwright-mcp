@@ -243,6 +243,15 @@ func TestWaitForIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("malformed selector", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/delayed"})
+		result := h.call("wait_for", map[string]any{"selector": "div[[", "timeout": float64(5000)})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: selector)") {
+			t.Errorf("wait_for = %q, want a [-32602] error naming selector, not [-32005]", text)
+		}
+	})
+
 	t.Run("hidden first match", func(t *testing.T) {
 		h.mustCall("navigate", map[string]any{"url": ts.URL + "/hidden-first"})
 		result := h.call("wait_for", map[string]any{"text": "Revenue", "timeout": float64(2000)})

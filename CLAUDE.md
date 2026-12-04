@@ -49,7 +49,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 |---------|---------|
 | [pkg/shutdown/](pkg/shutdown/) | Graceful shutdown coordination, request draining, idle session sweeper (`sweeper.go`) |
 | [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist (`cors.go`), bearer-token auth on `/mcp` when `auth.enabled` (`auth.go`) |
-| [pkg/errors/](pkg/errors/) | Standardized MCP error formatting |
+| [pkg/errors/](pkg/errors/) | Standardized MCP error formatting. A hint that names a tool is a base sentence that reads on its own plus `errors.ToolClause(tool, clause)`, so it names only tools the server serves ([hints.go](pkg/errors/hints.go)); `main.go` sets the enabled set with `SetEnabledTools` |
 
 ## Validation Commands
 

@@ -50,13 +50,11 @@ func sessionLimitResult(err error) (*mcp.CallToolResult, bool) {
 	var text string
 	switch limitErr.Limit {
 	case session.LimitMaxPerPrincipal:
-		text = fmt.Sprintf("[%d] Session limit reached: you hold your limit of %s (%d) browser sessions, temporary ones included. "+
-			"Close one of your sessions with session_close; session_list lists them.",
-			errors.CodeInternalError, limitErr.Limit, limitErr.Value)
+		text = fmt.Sprintf("[%d] Session limit reached: you hold your limit of %s (%d) browser sessions, temporary ones included. %s",
+			errors.CodeInternalError, limitErr.Limit, limitErr.Value, errors.SessionLimitSuggestion(true))
 	default:
-		text = fmt.Sprintf("[%d] Session limit reached: the server-wide limit of %s (%d) browser sessions is in use. "+
-			"Close a session you no longer need with session_close, or retry later; the sessions may belong to other clients.",
-			errors.CodeInternalError, limitErr.Limit, limitErr.Value)
+		text = fmt.Sprintf("[%d] Session limit reached: the server-wide limit of %s (%d) browser sessions is in use. %s",
+			errors.CodeInternalError, limitErr.Limit, limitErr.Value, errors.SessionLimitSuggestion(false))
 	}
 	return mcp.NewToolResultError(text), true
 }

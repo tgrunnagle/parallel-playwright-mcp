@@ -134,11 +134,15 @@ func firstMatchCounted(page playwright.Page, selector string, timeout *float64) 
 
 // firstMatchLocator returns a locator for the first element selector matches,
 // and how many elements it matched when counted. A selector that matches
-// nothing fails at once with [-32002].
+// nothing fails at once with [-32002], and one Playwright cannot parse with
+// [-32602].
 func firstMatchLocator(page playwright.Page, selector string) (playwright.Locator, int, error) {
 	loc := page.Locator(selector)
 	count, err := loc.Count()
 	if err != nil {
+		if paramErr := selectorSyntaxError(err, selector); paramErr != nil {
+			return nil, 0, paramErr
+		}
 		return nil, 0, errors.WrapElementNotFoundError("", 0, err)
 	}
 	if count == 0 {
@@ -196,4 +200,50 @@ func beginElementAction(ctx context.Context, mgr session.BrowserSessionManager, 
 	}
 	act.locator = locator
 	return act, nil
+}
+
+// selectorParseMarkers are in the message of the error a locator call returns
+// when Playwright cannot parse its selector: its selector parser's messages,
+// and Chromium's message for an XPath expression that does not compile.
+var selectorParseMarkers = []string{
+	"while parsing selector",
+	"while parsing css selector",
+	"Malformed selector",
+	"Unknown engine",
+	"is not a valid XPath expression",
+}
+
+// selectorSyntaxError returns the [-32602] error naming selector, with the
+// parser's message as the reason, when err says Playwright could not parse
+// selector, and nil otherwise. Pass it only errors returned by locator calls:
+// an error from a script evaluated in the page carries the script's message,
+// which may mention a selector the script built.
+//
+// Playwright's messages echo the selector, so a well-formed selector whose text
+// contains a marker, such as text=Unknown engine, must not count: only the
+// first line is read (the call log follows it), a strict mode violation or a
+// timeout is never a parse error, and the selector's own text is removed
+// before the markers are matched. The strict mode check reads the message's
+// start, after Playwright's "playwright: " and "Error: " prefixes, since the
+// echoed selector may be escaped and so survive the removal.
+func selectorSyntaxError(err error, selector string) *errors.InvalidParamsError {
+	if stderrors.Is(err, playwright.ErrTimeout) {
+		return nil
+	}
+	reason, _, _ := strings.Cut(err.Error(), "\n")
+	reason = strings.TrimSpace(strings.TrimPrefix(reason, "playwright: "))
+	head := strings.ToLower(strings.TrimPrefix(reason, "Error: "))
+	if strings.HasPrefix(head, "strict mode violation") || strings.HasPrefix(head, "timeout") {
+		return nil
+	}
+	scan := reason
+	if selector != "" {
+		scan = strings.ReplaceAll(scan, selector, "")
+	}
+	for _, marker := range selectorParseMarkers {
+		if strings.Contains(scan, marker) {
+			return errors.NewInvalidParamsError("selector", reason)
+		}
+	}
+	return nil
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
+	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/middleware"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/shutdown"
@@ -336,6 +337,9 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 		server.WithToolCapabilities(true),
 	)
 
+	// registered must stay non-nil: SetEnabledTools(nil) counts every tool as
+	// enabled, and the list is empty when the config names only auth-only tools.
+	registered := []string{}
 	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool)) {
 		// ToolEnabled also leaves out the auth-only tools, such as
 		// session_list, when auth is off.
@@ -344,7 +348,11 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 			continue
 		}
 		mcpServer.AddTool(st.Tool, st.Handler)
+		registered = append(registered, st.Tool.Name)
 	}
+	// Error hints name only the tools registered here. This runs before the
+	// server accepts requests.
+	mcperrors.SetEnabledTools(registered)
 	return mcpServer
 }
 

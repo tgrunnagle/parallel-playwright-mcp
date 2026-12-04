@@ -56,21 +56,18 @@ const (
 	msgInvalidParams    = "Invalid parameters"
 )
 
-// Suggestion messages for each error type.
+// Suggestion messages for each error type that names no tool. A suggestion
+// that names a tool is built in hints.go, so it names only enabled tools.
 // These are exported so they can be used consistently in ErrorData() methods.
 const (
-	SuggestSessionNotFound   = "Verify the session ID or create a new session with session_create"
-	SuggestElementNotFound   = "Verify the selector is correct, ensure the element exists, or increase timeout"
-	SuggestTimeout           = "Increase the timeout value or check if the page/element is responsive"
-	SuggestNavigationFailed  = "Verify the URL is accessible and correctly formatted"
-	SuggestInternalError     = "An unexpected error occurred. Check server logs for details."
-	SuggestParseError        = "Check that the request body is valid JSON"
-	SuggestInvalidRequest    = "Verify the request follows JSON-RPC 2.0 format"
-	SuggestMethodNotFound    = "Check the method name is correct and the tool is registered"
-	SuggestInvalidParams     = "Verify all required parameters are provided with correct types"
-	SuggestStaleRef          = "Take a new snapshot with get_accessibility_tree"
-	SuggestMultipleMatch     = "Use a more specific selector, or take a snapshot with get_accessibility_tree and target the element by ref"
-	SuggestInteractionFailed = "Check that the element is in a state that accepts this action, or take a new snapshot with get_accessibility_tree"
+	SuggestElementNotFound  = "Verify the selector is correct, ensure the element exists, or increase timeout"
+	SuggestTimeout          = "Increase the timeout value or check if the page/element is responsive"
+	SuggestNavigationFailed = "Verify the URL is accessible and correctly formatted"
+	SuggestInternalError    = "An unexpected error occurred. Check server logs for details."
+	SuggestParseError       = "Check that the request body is valid JSON"
+	SuggestInvalidRequest   = "Verify the request follows JSON-RPC 2.0 format"
+	SuggestMethodNotFound   = "Check the method name is correct and the tool is registered"
+	SuggestInvalidParams    = "Verify all required parameters are provided with correct types"
 )
 
 // Suggestions HTTPStatusHint returns for an HTTP error status.
@@ -139,7 +136,7 @@ func FormatError(err error) *ErrorResponse {
 // formatSessionNotFoundError formats a SessionNotFoundError into an ErrorResponse.
 func formatSessionNotFoundError(e *SessionNotFoundError) *ErrorResponse {
 	data := &ErrorData{
-		Suggestion: SuggestSessionNotFound,
+		Suggestion: SessionNotFoundSuggestion(),
 	}
 
 	if e.SessionID != "" {
@@ -187,7 +184,7 @@ func formatInteractionError(e *InteractionError) *ErrorResponse {
 			Operation:  e.Operation,
 			Selector:   e.Target,
 			Cause:      unwrapMessage(e.Err),
-			Suggestion: SuggestInteractionFailed,
+			Suggestion: InteractionFailedSuggestion(),
 		},
 	}
 }
