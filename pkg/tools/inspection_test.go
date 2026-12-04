@@ -1627,19 +1627,20 @@ func TestGetLinksTool(t *testing.T) {
 	if _, ok := props["timeout"]; !ok {
 		t.Error("Expected 'timeout' property in input schema")
 	}
-	for _, name := range []string{"selector", "filter"} {
+	description := func(name string) string {
 		prop, ok := props[name].(map[string]any)
 		if !ok {
 			t.Errorf("Expected '%s' property in input schema", name)
-			continue
+			return ""
 		}
 		desc, _ := prop["description"].(string)
-		if name == "selector" && (!strings.Contains(desc, selectorSyntaxDescription) || !strings.Contains(desc, "#results")) {
-			t.Errorf("selector description = %q, want the selector syntax and a results-container example", desc)
-		}
-		if name == "filter" && !strings.Contains(desc, ".pdf") {
-			t.Errorf("filter description = %q, want the .pdf example", desc)
-		}
+		return desc
+	}
+	if desc := description("selector"); !strings.Contains(desc, selectorSyntaxDescription) || !strings.Contains(desc, "#results") {
+		t.Errorf("selector description = %q, want the selector syntax and a results-container example", desc)
+	}
+	if desc := description("filter"); !strings.Contains(desc, ".pdf") {
+		t.Errorf("filter description = %q, want the .pdf example", desc)
 	}
 }
 
@@ -1762,6 +1763,42 @@ func TestGetLinksHandler(t *testing.T) {
 		}
 		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Errorf("call took %v, want it to return at the 50ms deadline", elapsed)
+		}
+	})
+
+	t.Run("element evaluation times out", func(t *testing.T) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			<-release
+			return []any{}, nil
+		}}
+		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		result := callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "selector": "#results", "timeout": float64(50)})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Errorf("result = %q, want [-32003]", text)
+		}
+	})
+
+	t.Run("evaluation fails", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			result any
+			err    error
+			want   string
+		}{
+			{"script error", nil, fmt.Errorf("boom"), "Failed to extract links: boom"},
+			{"not a list", "links", nil, "unexpected result type string"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return tc.result, tc.err }}
+				handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+				result := callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test"})
+				text := extractTextContent(result.Content)
+				if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, tc.want) {
+					t.Errorf("result = %q, want [-32603] containing %q", text, tc.want)
+				}
+			})
 		}
 	})
 

@@ -87,7 +87,9 @@ var linkFixtures = map[string]string{
 <div id="results"><a href="/res/1.pdf">R1</a> <a href="/res/2.pdf">R2</a> <a href="/res/page">Page</a>
 <a href="/res/3.pdf">R3</a> <a href="/res/4.pdf">R4</a> <a href="/res/other">Other</a> <a href="/res/5.pdf">R5</a></div>
 <footer><a href="/foot/terms.pdf">Terms</a></footer>`,
-	"hidden": `<nav style="display: none"><ul><li><a href="/menu/item">Menu item</a></li></ul></nav>
+	// hidden's menu holds two links, so the second reuses the first's cached
+	// display: none ancestor.
+	"hidden": `<nav style="display: none"><ul><li><a href="/menu/item">Menu item</a></li><li><a href="/menu/other">Other item</a></li></ul></nav>
 <a href="/invisible" style="visibility: hidden">Invisible</a>
 <div style="visibility: collapse"><a href="/collapsed">Collapsed</a></div>
 <a href="/shown">Shown</a>`,
@@ -95,7 +97,9 @@ var linkFixtures = map[string]string{
 <a href="/contents" style="display: contents">Contents</a>
 <div style="height: 5000px"></div>
 <a href="/below">Below</a>`,
-	"script": `<a href="javascript:void(0)">Menu</a> <a href=" JavaScript:open()">Open</a> <a href="">Empty</a> <a href="/real">Real</a>`,
+	"script":      `<a href="javascript:void(0)">Menu</a> <a href=" JavaScript:open()">Open</a> <a href="">Empty</a> <a href="/real">Real</a>`,
+	"unparseable": `<a href="http://[bad">Bad</a> <a href="/good">Good</a>`,
+	"long-label":  `<a href="/long">` + strings.Repeat("x", 300) + `</a>`,
 	// svg has an SVG link, whose href property is not a string.
 	"svg": `<svg width="40" height="40"><a href="/svg-logo"><rect width="40" height="40"/></a></svg> <a href="/plain">Plain</a>
 <svg width="80" height="20"><a href="/svg-text"><text x="0" y="15">Home</text></a></svg>`,
@@ -363,6 +367,27 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 		want := "/res/1.pdf /res/2.pdf /res/page /res/3.pdf /res/4.pdf /res/other /res/5.pdf"
 		if got := strings.Join(hrefs(links), " "); got != want || meta.Total != 7 {
 			t.Errorf("links = %s (total %d), want %s", got, meta.Total, want)
+		}
+	})
+
+	t.Run("selector match that is itself a link", func(t *testing.T) {
+		links, meta := linksAt(t, "docs", map[string]any{"selector": `a[href="/about"]`})
+		if got := strings.Join(hrefs(links), " "); got != "/about" || meta.Total != 1 {
+			t.Errorf("links = %s (total %d), want only /about", got, meta.Total)
+		}
+	})
+
+	t.Run("unparseable href left out", func(t *testing.T) {
+		links, meta := linksAt(t, "unparseable", nil)
+		if got := strings.Join(hrefs(links), " "); got != "/good" || meta.Total != 1 {
+			t.Errorf("links = %s (total %d), want only /good", got, meta.Total)
+		}
+	})
+
+	t.Run("label cut at 200 characters", func(t *testing.T) {
+		links, _ := linksAt(t, "long-label", nil)
+		if got := labelOf(t, links, "/long"); got != strings.Repeat("x", 200) {
+			t.Errorf("label is %d characters, want 200", len(got))
 		}
 	})
 
