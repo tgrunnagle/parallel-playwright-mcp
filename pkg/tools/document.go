@@ -130,10 +130,12 @@ const markDocumentJS = `() => { document.__playwrightMcpEarlierDocument = true; 
 // has a body element.
 const documentArrivedJS = `() => !document.__playwrightMcpEarlierDocument && !!document.body`
 
-// arrivalCheckTimeout bounds navigate's check, after its navigation timed out,
-// of whether the new document arrived. navigate keeps no reserve, so the check
-// runs past the call's deadline by at most this.
-const arrivalCheckTimeout = time.Second
+// documentCheckTimeout bounds each of navigate's document checks: the mark
+// before its navigation, so a page that does not answer delays the navigation
+// by at most this, and the check after a timeout of whether the new document
+// arrived, which navigate keeps no reserve for, so it runs past the call's
+// deadline by at most this.
+const documentCheckTimeout = time.Second
 
 // markShownDocument marks the document page shows before a navigation, so
 // that documentArrived can tell it from the document the navigation brings. It
@@ -164,12 +166,12 @@ func documentArrived(ctx context.Context, page playwright.Page) bool {
 // withReadableHint sets the hint of timeoutErr, navigate's navigation
 // timeout, to say the page can be read as it is when marked is set and the
 // new document arrived, and returns timeoutErr. The check runs for at most
-// arrivalCheckTimeout, even when ctx has ended.
+// documentCheckTimeout, even when ctx has ended.
 func withReadableHint(ctx context.Context, page playwright.Page, marked bool, timeoutErr *errors.TimeoutError) *errors.TimeoutError {
 	if !marked {
 		return timeoutErr
 	}
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), arrivalCheckTimeout)
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), documentCheckTimeout)
 	defer cancel()
 	if documentArrived(checkCtx, page) {
 		timeoutErr.Hint = errors.LoadTimedOutReadableSuggestion()

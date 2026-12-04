@@ -258,3 +258,35 @@ func TestNavigationLoadTimeout(t *testing.T) {
 		})
 	}
 }
+
+// TestNavigateMarkDoesNotBlock checks that navigate still navigates when the
+// shown page does not answer the document mark, giving up on the mark after
+// documentCheckTimeout.
+func TestNavigateMarkDoesNotBlock(t *testing.T) {
+	hung := make(chan struct{})
+	t.Cleanup(func() { close(hung) })
+	navigated := false
+	page := &documentNavPage{
+		mockPage: mockPage{gotoFunc: func(string, playwright.PageGotoOptions) (playwright.Response, error) {
+			navigated = true
+			return nil, nil
+		}},
+		eval: func(expression string, arg ...any) (any, error) {
+			if expression == markDocumentJS {
+				<-hung
+				return nil, nil
+			}
+			return map[string]any{"reason": ""}, nil
+		},
+	}
+	handler := NavigateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+	start := time.Now()
+	result := callTool(t, handler, "navigate", map[string]any{"sessionId": "sess-test", "url": "https://example.com", "timeout": float64(10000)})
+	elapsed := time.Since(start)
+	if result.IsError || !navigated {
+		t.Fatalf("result = %q (navigated %v), want a navigation", extractTextContent(result.Content), navigated)
+	}
+	if elapsed > documentCheckTimeout+2*time.Second {
+		t.Errorf("navigate took %v, want the mark abandoned after about %v", elapsed, documentCheckTimeout)
+	}
+}
