@@ -318,7 +318,7 @@ func TestTabTrackingIntegration(t *testing.T) {
 			t.Fatalf("GetPage(ActiveTabID) = %v, %v; want the active page", page, ok)
 		}
 		want := []TabInfo{{TabID: session.ActiveTabID, URL: "about:blank", IsActive: true}}
-		if got := session.ListPages(); !slices.Equal(got, want) {
+		if got := session.ListPages(context.Background(), testTitleWait); !slices.Equal(got, want) {
 			t.Errorf("ListPages() = %+v, want %+v", got, want)
 		}
 	})
@@ -327,7 +327,7 @@ func TestTabTrackingIntegration(t *testing.T) {
 		session, pages := openSecondTab(t)
 		defer mgr.CloseSession(ctx, session.ID)
 
-		tabs := session.ListPages()
+		tabs := session.ListPages(context.Background(), testTitleWait)
 		if len(tabs) != 2 || !tabs[0].IsActive || tabs[1].IsActive {
 			t.Fatalf("ListPages() = %+v, want the initial tab active and the new tab after it", tabs)
 		}

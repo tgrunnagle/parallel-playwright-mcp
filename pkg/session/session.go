@@ -526,8 +526,14 @@ func (s *BrowserSession) TabIDs() []string {
 // place in the tab order, as by setting Pages directly, follows the rest in
 // tab ID order. The tabs are copied under the read lock and read after it is
 // released: Title waits on the page, and the browser's event goroutine needs
-// the write lock to deliver the reply. A title that cannot be read is empty.
-func (s *BrowserSession) ListPages() []TabInfo {
+// the write lock to deliver the reply.
+//
+// The URL is read locally and never blocks. Titles are evaluated in the pages,
+// which wait for each page's main thread, so they are read at once, each in its
+// own goroutine, and a title not read when ctx ends or wait passes is left
+// empty, as is one that cannot be read. A read left behind finishes in the
+// background.
+func (s *BrowserSession) ListPages(ctx context.Context, wait time.Duration) []TabInfo {
 	type tab struct {
 		id   string
 		page playwright.Page
@@ -555,14 +561,44 @@ func (s *BrowserSession) ListPages() []TabInfo {
 	s.mu.RUnlock()
 
 	infos := make([]TabInfo, len(tabs))
+	titles := make([]chan string, len(tabs))
 	for i, t := range tabs {
 		infos[i] = TabInfo{TabID: t.id, IsActive: t.id == activeTabID}
 		if t.page == nil {
 			continue
 		}
 		infos[i].URL = t.page.URL()
-		if title, err := t.page.Title(); err == nil {
-			infos[i].Title = title
+		// Buffered, so a read finishing after ListPages returns does not block.
+		titles[i] = make(chan string, 1)
+		go func(page playwright.Page, out chan<- string) {
+			title, err := page.Title()
+			if err != nil {
+				title = ""
+			}
+			out <- title
+		}(t.page, titles[i])
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	expired := false
+	for i, out := range titles {
+		if out == nil {
+			continue
+		}
+		if !expired {
+			select {
+			case infos[i].Title = <-out:
+				continue
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			expired = true
+		}
+		// Past the bound, take only a title already read.
+		select {
+		case infos[i].Title = <-out:
+		default:
 		}
 	}
 	return infos

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -42,14 +43,14 @@ func TestCreateSessionTracksInitialTab(t *testing.T) {
 	if got, ok := sess.GetPage(sess.ActiveTabID); !ok || got != first {
 		t.Errorf("GetPage(ActiveTabID) = %v, %v; want the initial page", got, ok)
 	}
-	tabs := sess.ListPages()
+	tabs := sess.ListPages(context.Background(), testTitleWait)
 	if len(tabs) != 1 || tabs[0].TabID != sess.ActiveTabID || !tabs[0].IsActive {
 		t.Errorf("ListPages() = %+v, want the initial tab, active", tabs)
 	}
 
 	// A tab the page opens later gets a generated ID too.
 	ctx.openPage(&mockPage{url: "http://h/popup", opener: first})
-	tabs = sess.ListPages()
+	tabs = sess.ListPages(context.Background(), testTitleWait)
 	if len(tabs) != 2 {
 		t.Fatalf("ListPages() returned %d tabs, want 2", len(tabs))
 	}
@@ -60,7 +61,7 @@ func TestCreateSessionTracksInitialTab(t *testing.T) {
 
 func TestListPages(t *testing.T) {
 	t.Run("empty session lists no tabs", func(t *testing.T) {
-		tabs := (&BrowserSession{}).ListPages()
+		tabs := (&BrowserSession{}).ListPages(context.Background(), testTitleWait)
 		if tabs == nil || len(tabs) != 0 {
 			t.Errorf("ListPages() = %#v, want an empty, non-nil slice", tabs)
 		}
@@ -78,7 +79,7 @@ func TestListPages(t *testing.T) {
 			{TabID: "tab-a", URL: "http://h/a", Title: "A", IsActive: true},
 			{TabID: "tab-b", URL: "http://h/b", Title: "B"},
 		}
-		if got := sess.ListPages(); !slices.Equal(got, want) {
+		if got := sess.ListPages(context.Background(), testTitleWait); !slices.Equal(got, want) {
 			t.Errorf("ListPages() = %+v, want %+v", got, want)
 		}
 	})
@@ -87,7 +88,7 @@ func TestListPages(t *testing.T) {
 		sess := &BrowserSession{}
 		sess.AddPage("tab-1", &mockPage{url: "http://h/1", title: "ignored", titleErr: errors.New("page closed")})
 
-		got := sess.ListPages()
+		got := sess.ListPages(context.Background(), testTitleWait)
 		if len(got) != 1 || got[0].URL != "http://h/1" || got[0].Title != "" {
 			t.Errorf("ListPages() = %+v, want one tab with its URL and an empty title", got)
 		}
@@ -103,7 +104,7 @@ func TestListPages(t *testing.T) {
 		sess.AddPage("tab-x", &mockPage{})
 
 		var ids []string
-		for _, tab := range sess.ListPages() {
+		for _, tab := range sess.ListPages(context.Background(), testTitleWait) {
 			ids = append(ids, tab.TabID)
 		}
 		if want := []string{"tab-x", "tab-y", "tab-z"}; !slices.Equal(ids, want) {
@@ -117,7 +118,7 @@ func TestListPages(t *testing.T) {
 		sess.AddPage("tab-busy", busy)
 
 		listed := make(chan []TabInfo, 1)
-		go func() { listed <- sess.ListPages() }()
+		go func() { listed <- sess.ListPages(context.Background(), testTitleWait) }()
 		waitFor(t, func() bool { return busy.titleCalls.Load() == 1 })
 
 		// A new tab is tracked under the write lock while the title read waits.
@@ -137,7 +138,51 @@ func TestListPages(t *testing.T) {
 			t.Errorf("ListPages() = %+v, want the one tab it copied, with its title", got)
 		}
 	})
+
+	t.Run("a busy tab's title is left empty once wait passes", func(t *testing.T) {
+		busy := &mockPage{url: "http://h/busy", title: "busy", titleBlock: make(chan struct{})}
+		defer close(busy.titleBlock)
+		sess := &BrowserSession{}
+		sess.AddPage("tab-1", &mockPage{url: "http://h/1", title: "One"})
+		sess.AddPage("tab-busy", busy)
+		sess.AddPage("tab-3", &mockPage{url: "http://h/3", title: "Three"})
+
+		start := time.Now()
+		got := sess.ListPages(context.Background(), 50*time.Millisecond)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("ListPages took %v with a 50ms wait", elapsed)
+		}
+		want := []TabInfo{
+			{TabID: "tab-1", URL: "http://h/1", Title: "One"},
+			{TabID: "tab-busy", URL: "http://h/busy"},
+			{TabID: "tab-3", URL: "http://h/3", Title: "Three"},
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("ListPages() = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("a busy tab's title is left empty once ctx ends", func(t *testing.T) {
+		busy := &mockPage{title: "busy", titleBlock: make(chan struct{})}
+		defer close(busy.titleBlock)
+		sess := &BrowserSession{}
+		sess.AddPage("tab-busy", busy)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		got := sess.ListPages(ctx, time.Minute)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("ListPages took %v after a 50ms ctx", elapsed)
+		}
+		if len(got) != 1 || got[0].Title != "" {
+			t.Errorf("ListPages() = %+v, want one tab with an empty title", got)
+		}
+	})
 }
+
+// testTitleWait bounds title reads in tests whose pages answer at once.
+const testTitleWait = 5 * time.Second
 
 // waitFor polls cond until it holds or two seconds pass.
 func waitFor(t *testing.T, cond func() bool) {
@@ -209,7 +254,7 @@ func TestTabHelpersConcurrentAccess(t *testing.T) {
 		wg.Go(func() {
 			sess.AddPage(id, &mockPage{url: "http://h/" + id})
 			sess.SetActiveTab(id)
-			_ = sess.ListPages()
+			_ = sess.ListPages(context.Background(), testTitleWait)
 			_ = sess.ActivePage()
 			if i%2 == 0 {
 				sess.RemovePage(id)
@@ -218,7 +263,7 @@ func TestTabHelpersConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 
-	if n := len(sess.ListPages()); n != 10 {
+	if n := len(sess.ListPages(context.Background(), testTitleWait)); n != 10 {
 		t.Errorf("ListPages() returned %d tabs after concurrent adds and removes, want 10", n)
 	}
 }
