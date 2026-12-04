@@ -366,4 +366,22 @@ func TestAmbiguousSelectorIntegration(t *testing.T) {
 	if elapsed > 3*time.Second {
 		t.Errorf("Expected the strict mode violation to fail fast, took %v", elapsed)
 	}
+
+	t.Run("malformed selector", func(t *testing.T) {
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"scroll", map[string]any{}},
+			{"click", map[string]any{"timeout": float64(5000)}},
+			{"query_selector", map[string]any{"all": true}},
+			{"get_accessibility_tree", map[string]any{}},
+		} {
+			tc.args["selector"] = "div[[[bad"
+			text := extractTextContent(h.call(tc.tool, tc.args).Content)
+			if !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: selector)") {
+				t.Errorf("%s = %q, want a [-32602] error naming selector", tc.tool, text)
+			}
+		}
+	})
 }

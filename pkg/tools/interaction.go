@@ -674,6 +674,9 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 				return errorResult(errors.WrapTimeoutError("waiting for "+condition, timeoutMs, err)), nil
 			}
 			slog.Error("wait_for failed", "tool", "wait_for", "sessionID", session.LogID(sessionID), "condition", condition, "error", err)
+			if paramErr := selectorSyntaxError(err); paramErr != nil {
+				return errorResult(paramErr), nil
+			}
 			return errorResult(errors.WrapInteractionError("wait_for", label, err)), nil
 		}
 
@@ -1137,6 +1140,16 @@ func newInteractionSessionNotFoundError(sessionID string) *mcp.CallToolResult {
 // target; locator is the target's locator, or nil for page-level actions.
 func handleInteractionError(err error, tool, target string, locator playwright.Locator) *mcp.CallToolResult {
 	errMsg := strings.ToLower(err.Error())
+
+	// A selector Playwright cannot parse is an invalid parameter. Only an error
+	// from a locator call can say so; without a locator the error came from
+	// elsewhere, such as the keyboard.
+	if locator != nil {
+		if paramErr := selectorSyntaxError(err); paramErr != nil {
+			slog.Error("malformed selector", "tool", tool, "target", target, "error", err)
+			return errorResult(paramErr)
+		}
+	}
 
 	// A selector that matched several elements gets its own -32002 message,
 	// describing the first matches so the caller can narrow the selector.

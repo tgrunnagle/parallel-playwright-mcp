@@ -293,9 +293,22 @@ func TestFirstMatch(t *testing.T) {
 	})
 
 	t.Run("count failure is element not found", func(t *testing.T) {
-		page := pageWith(&mockLocator{countFunc: func() (int, error) { return 0, errors.New("bad selector") }})
-		if _, err := firstMatch(page, "!!", nil); err == nil || !strings.HasPrefix(errText(err), "[-32002]") {
+		page := pageWith(&mockLocator{countFunc: func() (int, error) {
+			return 0, errors.New("playwright: Target page, context or browser has been closed")
+		}})
+		if _, err := firstMatch(page, "#go", nil); err == nil || !strings.HasPrefix(errText(err), "[-32002]") {
 			t.Fatalf("err = %v, want [-32002]", err)
+		}
+	})
+
+	t.Run("malformed selector", func(t *testing.T) {
+		page := pageWith(&mockLocator{countFunc: func() (int, error) {
+			return 0, errors.New("playwright: Unexpected token \"\" while parsing css selector \"div[[\". Did you mean to CSS.escape it?\nCall log:\n  - waiting for div[[")
+		}})
+		_, err := firstMatch(page, "div[[", nil)
+		want := `[-32602] Invalid parameters (parameter: selector) (reason: Unexpected token "" while parsing css selector "div[[". Did you mean to CSS.escape it?)`
+		if err == nil || !strings.HasPrefix(errText(err), want) {
+			t.Fatalf("err = %q, want prefix %q", errText(err), want)
 		}
 	})
 

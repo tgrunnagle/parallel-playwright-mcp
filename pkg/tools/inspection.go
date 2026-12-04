@@ -1756,6 +1756,9 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			// Query all matching elements
 			elements, err := page.Locator(selector).ElementHandles()
 			if err != nil {
+				if paramErr := selectorSyntaxError(err); paramErr != nil {
+					return errorResult(paramErr), nil
+				}
 				return internalErrorResult("Failed to query elements: %v", err), nil
 			}
 			defer func() {

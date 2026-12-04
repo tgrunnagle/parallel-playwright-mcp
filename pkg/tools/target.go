@@ -134,11 +134,15 @@ func firstMatchCounted(page playwright.Page, selector string, timeout *float64) 
 
 // firstMatchLocator returns a locator for the first element selector matches,
 // and how many elements it matched when counted. A selector that matches
-// nothing fails at once with [-32002].
+// nothing fails at once with [-32002], and one Playwright cannot parse with
+// [-32602].
 func firstMatchLocator(page playwright.Page, selector string) (playwright.Locator, int, error) {
 	loc := page.Locator(selector)
 	count, err := loc.Count()
 	if err != nil {
+		if paramErr := selectorSyntaxError(err); paramErr != nil {
+			return nil, 0, paramErr
+		}
 		return nil, 0, errors.WrapElementNotFoundError("", 0, err)
 	}
 	if count == 0 {
@@ -196,4 +200,31 @@ func beginElementAction(ctx context.Context, mgr session.BrowserSessionManager, 
 	}
 	act.locator = locator
 	return act, nil
+}
+
+// selectorParseMarkers are in the message of the error a locator call returns
+// when Playwright cannot parse its selector: its selector parser's messages,
+// and Chromium's message for an XPath expression that does not compile.
+var selectorParseMarkers = []string{
+	"while parsing selector",
+	"while parsing css selector",
+	"Malformed selector",
+	"Unknown engine",
+	"is not a valid XPath expression",
+}
+
+// selectorSyntaxError returns the [-32602] error naming selector, with the
+// parser's message as the reason, when err says Playwright could not parse the
+// selector, and nil otherwise. Pass it only errors returned by locator calls:
+// an error from a script evaluated in the page carries the script's message,
+// which may mention a selector the script built.
+func selectorSyntaxError(err error) *errors.InvalidParamsError {
+	msg := err.Error()
+	for _, marker := range selectorParseMarkers {
+		if strings.Contains(msg, marker) {
+			reason, _, _ := strings.Cut(msg, "\n")
+			return errors.NewInvalidParamsError("selector", strings.TrimSpace(strings.TrimPrefix(reason, "playwright: ")))
+		}
+	}
+	return nil
 }
