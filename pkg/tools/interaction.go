@@ -674,6 +674,8 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 				return errorResult(errors.WrapTimeoutError("waiting for "+condition, timeoutMs, err)), nil
 			}
 			slog.Error("wait_for failed", "tool", "wait_for", "sessionID", session.LogID(sessionID), "condition", condition, "error", err)
+			// A text condition is not a selector, and its text may contain a
+			// parse marker, so only a selector or ref wait is checked.
 			if text == "" {
 				if paramErr := selectorSyntaxError(err, target.Selector); paramErr != nil {
 					return errorResult(paramErr), nil

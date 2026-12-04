@@ -337,6 +337,8 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 		server.WithToolCapabilities(true),
 	)
 
+	// registered must stay non-nil: SetEnabledTools(nil) counts every tool as
+	// enabled, and the list is empty when the config names only auth-only tools.
 	registered := []string{}
 	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool)) {
 		// ToolEnabled also leaves out the auth-only tools, such as

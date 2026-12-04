@@ -508,7 +508,7 @@ A navigation that starts a download instead of loading a page (Playwright's `Dow
 - Each list holds at most 5 entries of at most 200 characters; entries left out are counted under `"more": {"newConsoleErrors": <n>, "failedRequests": <m>}`, omitted when nothing was cut.
 - The result's structured content is the summary. Its text is the tool's one-line message, a newline, then the summary JSON, so hosts that pass only `content` still see it. Console messages or requests that arrive after the settle window appear in the next summary.
 
-With `includeSnapshot: true`, the result appends a second content block holding the snapshot (§5.4) taken after the settle window, cut to the response budget; a cut snapshot adds a third block, `[truncated: <n> more characters; call get_accessibility_tree with offset=<k>]`. If the snapshot fails after a successful action, the second block reports the error and the result stays a success.
+With `includeSnapshot: true`, the result appends a second content block holding the snapshot (§5.4) taken after the settle window, cut to the response budget; a cut snapshot adds a third block, `[truncated: <n> more characters; call get_accessibility_tree with offset=<k>]`, or `[truncated: <n> more characters]` on a server that does not serve `get_accessibility_tree` (§6.1). If the snapshot fails after a successful action, the second block reports the error and the result stays a success.
 
 ### 5.4 Inspection Tools
 
