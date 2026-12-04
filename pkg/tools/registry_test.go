@@ -75,6 +75,7 @@ func TestToolAnnotations(t *testing.T) {
 		"hover":                     pageChange,
 		"scroll":                    pageChange,
 		"tab_new":                   pageChange,
+		"tab_switch":                {idempotent: true},
 		"click":                     pageAction,
 		"type":                      pageAction,
 		"fill":                      pageAction,

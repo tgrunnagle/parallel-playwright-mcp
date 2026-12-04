@@ -36,6 +36,10 @@ var (
 	// sessionCreateHints is for session_create: it adds a session each call, so
 	// it is not idempotent, but it removes nothing and loads no page.
 	sessionCreateHints = toolHints{}
+	// tabSwitchHints is for tab_switch: it changes which tab the session's
+	// tools act on, and switching to the same tab again changes nothing
+	// further. It loads no page.
+	tabSwitchHints = toolHints{idempotent: true}
 	// sessionCloseHints is for session_close: it discards the session's state for
 	// good, and closing a closed session changes nothing further.
 	sessionCloseHints = toolHints{destructive: true, idempotent: true}
