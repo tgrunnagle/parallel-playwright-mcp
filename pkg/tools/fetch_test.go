@@ -1625,3 +1625,66 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		}
 	})
 }
+
+func TestFetchPagesParam(t *testing.T) {
+	t.Run("invalid pages", func(t *testing.T) {
+		for _, pages := range []any{"abc", "0", "5-2", "0-3", "1-", "-1", "1,3", "", float64(2)} {
+			t.Run(fmt.Sprint(pages), func(t *testing.T) {
+				ts, hits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/pdf")
+					fmt.Fprint(w, "%PDF-1.4\n")
+				})
+				result := callFetch(t, &mockSessionManager{}, map[string]any{"url": ts.URL + "/doc.pdf", "pages": pages})
+				text := extractTextContent(result.Content)
+				if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "pages") {
+					t.Fatalf("result = %q (error %v), want [-32602] naming pages", text, result.IsError)
+				}
+				if n := hits.Load(); n != 0 {
+					t.Errorf("server received %d requests, want none", n)
+				}
+			})
+		}
+	})
+
+	t.Run("pages on a non-pdf", func(t *testing.T) {
+		ts, _ := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"a":1}`)
+		})
+		result := callFetch(t, &mockSessionManager{}, map[string]any{"url": ts.URL + "/data.json", "pages": "1"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "pages applies to PDF documents") {
+			t.Fatalf("result = %q (error %v), want [-32602] saying pages applies to PDF documents", text, result.IsError)
+		}
+	})
+}
+
+func TestPDFPagesParam(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  pdfPageRange
+	}{
+		{nil, pdfPageRange{}},
+		{"57", pdfPageRange{57, 57}},
+		{" 57-60 ", pdfPageRange{57, 60}},
+		{"57 - 60", pdfPageRange{57, 60}},
+		{"3-3", pdfPageRange{3, 3}},
+		{"1-999999", pdfPageRange{1, 999999}},
+	} {
+		args := map[string]any{}
+		if tc.value != nil {
+			args["pages"] = tc.value
+		}
+		got, err := pdfPagesParam(args)
+		if err != nil || got != tc.want {
+			t.Errorf("pdfPagesParam(%q) = %+v, %v; want %+v", tc.value, got, err, tc.want)
+		}
+	}
+	for _, value := range []string{"abc", "0", "5-2", "99999999999999999999", "1-99999999999999999999", "1.5"} {
+		if _, err := pdfPagesParam(map[string]any{"pages": value}); err == nil {
+			t.Errorf("pdfPagesParam(%q) returned no error", value)
+		} else if !strings.HasPrefix(errorResultText(err), "[-32602]") {
+			t.Errorf("pdfPagesParam(%q) = %q, want [-32602]", value, errorResultText(err))
+		}
+	}
+}

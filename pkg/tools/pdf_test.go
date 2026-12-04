@@ -188,7 +188,11 @@ func TestFormatPDFText(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		pages []string
-		// partial is set when not every page was read.
+		// first is the first page's number and total the document's page
+		// count; zero means 1 and len(pages).
+		first, total int
+		// partial is set when not every page was read: some were not
+		// selected, or extraction stopped at the text limit.
 		partial bool
 		want    string
 	}{
@@ -198,9 +202,15 @@ func TestFormatPDFText(t *testing.T) {
 		{name: "no text layer in one page", pages: []string{""}, want: "[no text layer: 1 page; this PDF may be scanned images]"},
 		// A truncated read gets the truncation notice instead.
 		{name: "no text in the pages read", pages: []string{"", ""}, partial: true, want: "--- page 1 of 2 ---\n\n--- page 2 of 2 ---"},
+		{name: "selected pages", pages: []string{"Fifty-seven", "Fifty-eight"}, first: 57, total: 126, partial: true, want: "--- page 57 of 126 ---\nFifty-seven\n\n--- page 58 of 126 ---\nFifty-eight"},
+		{name: "selected empty page", pages: []string{""}, first: 2, total: 2, partial: true, want: "--- page 2 of 2 ---"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := formatPDFText(tc.pages, len(tc.pages), !tc.partial); got != tc.want {
+			first, total := tc.first, tc.total
+			if first == 0 {
+				first, total = 1, len(tc.pages)
+			}
+			if got := formatPDFText(tc.pages, first, total, !tc.partial); got != tc.want {
 				t.Errorf("formatPDFText = %q, want %q", got, tc.want)
 			}
 		})
@@ -395,6 +405,8 @@ func TestExtractPDFTextErrors(t *testing.T) {
 		// want are substrings of the formatted error; notWant must be absent.
 		want    []string
 		notWant string
+		// sel is the pages to read; zero reads the whole document.
+		sel pdfPageRange
 	}{
 		{
 			name:    "password-protected",
@@ -407,6 +419,12 @@ func TestExtractPDFTextErrors(t *testing.T) {
 			result:  map[string]any{"openError": map[string]any{"name": "InvalidPDFException", "message": "Invalid PDF structure."}},
 			want:    []string{"[-32004]", "the PDF could not be parsed: Invalid PDF structure.", "The file may be damaged or not a PDF"},
 			notWant: "correctly formatted",
+		},
+		{
+			name:   "pages past the last page",
+			result: map[string]any{"total": float64(2), "beyond": true},
+			sel:    pdfPageRange{first: 3, last: 3},
+			want:   []string{"[-32602]", "pages", "page 3 is past the last page: the document has 2 pages"},
 		},
 		{
 			name:   "unreadable without a message",
@@ -428,7 +446,7 @@ func TestExtractPDFTextErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			page := &pdfMockPage{result: tc.result, err: tc.err}
-			_, err := extractPDFText(context.Background(), pdfMockContext{page: page}, []byte("%PDF-1.4"), docURL, 1<<20)
+			_, _, err := extractPDFText(context.Background(), pdfMockContext{page: page}, []byte("%PDF-1.4"), docURL, 1<<20, tc.sel)
 			if err == nil {
 				t.Fatal("extractPDFText returned no error")
 			}

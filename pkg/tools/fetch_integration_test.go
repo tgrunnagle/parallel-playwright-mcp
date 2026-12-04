@@ -269,6 +269,59 @@ func TestFetchIntegration(t *testing.T) {
 		assertExtractionPageClosed(t, mgr, sessionID)
 	})
 
+	// fetchPDF fetches the two-page fixture with args added and returns the
+	// content and the source block.
+	fetchPDF := func(t *testing.T, args map[string]any) (string, sourceBlock) {
+		t.Helper()
+		full := map[string]any{"url": ts.URL + "/report.pdf", "sessionId": sessionID}
+		for k, v := range args {
+			full[k] = v
+		}
+		result := call(t, full)
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		texts := resultTexts(result)
+		var src sourceBlock
+		if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil {
+			t.Fatalf("source block %q is not JSON: %v", texts[len(texts)-1], err)
+		}
+		return texts[0], src
+	}
+
+	t.Run("pdf pages", func(t *testing.T) {
+		text, src := fetchPDF(t, map[string]any{"pages": "2"})
+		if want := "--- page 2 of 2 ---\nOutlook\nGuidance for the full year is unchanged."; text != want {
+			t.Errorf("content = %q, want %q", text, want)
+		}
+		if src.PageCount != 2 || src.TotalChars != utf8.RuneCountInString(text) || src.ContentHash != contentHash(text) {
+			t.Errorf("source block = %+v, want pageCount 2 and totalChars and contentHash of the page", src)
+		}
+
+		// The full range is the whole document.
+		wholeText, whole := fetchPDF(t, nil)
+		rangeText, ranged := fetchPDF(t, map[string]any{"pages": "1-2"})
+		if rangeText != wholeText || ranged.ContentHash != whole.ContentHash || ranged.PageCount != 2 || whole.PageCount != 2 {
+			t.Errorf("pages 1-2 gave %q (%+v), want the whole document %q (%+v)", rangeText, ranged, wholeText, whole)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
+	t.Run("pdf pages out of range", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/report.pdf", "sessionId": sessionID, "pages": "3"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "2 pages") {
+			t.Fatalf("want [-32602] naming 2 pages, got %q", text)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+
+		// A range ending past the last page is cut to it.
+		got, src := fetchPDF(t, map[string]any{"pages": "2-9"})
+		if want := "--- page 2 of 2 ---\nOutlook\nGuidance for the full year is unchanged."; got != want || src.PageCount != 2 {
+			t.Errorf("pages 2-9 = %q (pageCount %d), want %q and pageCount 2", got, src.PageCount, want)
+		}
+	})
+
 	t.Run("pdf text truncated at the limit", func(t *testing.T) {
 		twoPage, err := os.ReadFile(filepath.Join("testdata", "two-page.pdf"))
 		if err != nil {
@@ -282,7 +335,7 @@ func TestFetchIntegration(t *testing.T) {
 			t.Helper()
 			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			text, err := extractPDFText(callCtx, sess.Context, twoPage, "", maxBytes)
+			text, _, err := extractPDFText(callCtx, sess.Context, twoPage, "", maxBytes, pdfPageRange{})
 			if err != nil {
 				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
 			}
@@ -348,7 +401,7 @@ func TestFetchIntegration(t *testing.T) {
 			t.Helper()
 			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			text, err := extractPDFText(callCtx, sess.Context, data, "", maxBytes)
+			text, _, err := extractPDFText(callCtx, sess.Context, data, "", maxBytes, pdfPageRange{})
 			if err != nil {
 				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
 			}

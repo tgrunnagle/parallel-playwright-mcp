@@ -58,11 +58,11 @@ func FetchTool() mcp.Tool {
 	return mcp.NewTool("fetch",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+byteSizeDescription(fetchMaxTextBytes)+" of text with a truncation notice), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset); "+
+		mcp.WithDescription("Download a URL with an HTTP GET and return its text: a PDF as extracted text with a --- page <n> of <total> --- line before each page (stopping at "+byteSizeDescription(fetchMaxTextBytes)+" of text with a truncation notice, and as one [no text layer: ...] line when no page has text), JSON re-indented, and XML, CSV, HTML, and other text bodies as served, cut at the response budget (read the rest with offset); "+
 			"text is decoded to UTF-8 from its byte order mark, Content-Type charset, or HTML <meta> declaration, else read as UTF-8 when valid and as windows-1252 otherwise; a body of any media type, application/octet-stream included, is read as text when it is valid UTF-8 without control characters or starts with a byte order mark. "+
 			"With sessionId the request carries that session's cookies, user agent, and extra headers, and the response's Set-Cookie headers are not saved to the session; without it the request carries no cookies, sends the user agent a new Chromium session would, and opens a temporary browser session only to read a PDF. "+
-			"Use it for PDFs, JSON APIs, and other documents a browser downloads instead of rendering; use navigate and extract_text to read a rendered web page. "+
-			"Only http and https URLs are fetched, ports Chromium refuses are refused too, and a host that resolves to a private network address (loopback, localhost, RFC 1918, link-local) is refused when the connection is made while the server's tools.allowPrivateNetwork setting is off; up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked by the same rules, with a refused URL or redirect returning [-32602]; a status of 400 or above returns a [-32004] error naming the status and final URL, with the response's Retry-After value and the start of its body when that is text, and a hint for the status; a body over "+fetchMaxBodyDescription+", a content encoding other than gzip or deflate, a body that is not text, or a PDF that cannot be opened (password-protected, damaged, or not a PDF) returns a [-32004] error; and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
+			"Use it for PDFs, JSON APIs, and other documents a browser downloads instead of rendering; use navigate and extract_text to read a rendered web page; to read part of a long PDF, read pageCount from the source block, then call again with pages, such as \"57\" or \"57-60\": only those pages are extracted, and totalChars, contentHash, offset, and maxChars apply to their text, while pages on a body that is not a PDF, or starting past the last page, returns [-32602]. "+
+			"Only http and https URLs are fetched, ports Chromium refuses are refused too, and a host that resolves to a private network address (loopback, localhost, RFC 1918, link-local) is refused when the connection is made while the server's tools.allowPrivateNetwork setting is off; up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked by the same rules, with a refused URL or redirect returning [-32602]; a status of 400 or above returns a [-32004] error naming the status and final URL, with the response's Retry-After value and the start of its body when that is text, and a hint for the status; a body over "+fetchMaxBodyDescription+", a content encoding other than gzip or deflate, a body that is not text, or a PDF that cannot be opened (password-protected, damaged, or not a PDF) returns a [-32004] error; and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, contentHash, and for a PDF pageCount."),
 		mcp.WithString("url",
 			mcp.Required(),
 			mcp.Description("http or https URL to download"),
@@ -75,6 +75,9 @@ func FetchTool() mcp.Tool {
 		),
 		mcp.WithNumber("offset",
 			mcp.Description("Character offset to start from, for reading the next slice of truncated output (default: 0)"),
+		),
+		mcp.WithString("pages",
+			mcp.Description("PDF pages to extract, counted from 1: one page, such as \"57\", or one inclusive range, such as \"57-60\"; a range ending past the last page is cut to it (default: every page). Read the page count from pageCount in the source block"),
 		),
 	)
 }
@@ -161,6 +164,10 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		if err != nil {
 			return errorResult(err), nil
 		}
+		pages, err := pdfPagesParam(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
 
 		fr := fetchRequest{url: target, transport: transport}
 		// bctx is the browser context a PDF's text is extracted in: the
@@ -195,6 +202,9 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		}
 
 		kind := fetchedKind(resp.mediaType, resp.charset, resp.body)
+		if kind != kindPDF && !pages.all() {
+			return paramErrorResult("pages", "pages applies to PDF documents"), nil
+		}
 		if kind == kindPDF && sessionID == "" {
 			tmp, closeTmp, errResult := createTemporarySession(ctx, mgr, "fetch", browser.BrowserChromium)
 			if errResult != nil {
@@ -204,7 +214,7 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			bctx = tmp.Context
 		}
 
-		text, err := fetchedText(ctx, bctx, kind, resp)
+		text, pageCount, err := fetchedText(ctx, bctx, kind, resp, pages)
 		if err != nil {
 			return errorResult(err), nil
 		}
@@ -223,6 +233,7 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			FetchedAt:   time.Now().UTC().Format(time.RFC3339),
 			TotalChars:  utf8.RuneCountInString(text),
 			ContentHash: contentHash(text),
+			PageCount:   pageCount,
 		}), nil
 	}
 }
@@ -581,23 +592,24 @@ func fetchRequestError(ctx context.Context, target string, err error) error {
 }
 
 // fetchedText returns the text of a fetched body of the given kind: PDF text
-// extracted in a page of bctx, JSON re-indented, and other text as served.
-// JSON and text are first decoded to UTF-8 from their character set (see
-// decodeText). Any other kind is refused with [-32004].
-func fetchedText(ctx context.Context, bctx playwright.BrowserContext, kind bodyKind, resp *fetchResponse) (string, error) {
+// of the pages selected by pages extracted in a page of bctx, JSON
+// re-indented, and other text as served, and, for a PDF, the document's page
+// count (0 otherwise). JSON and text are first decoded to UTF-8 from their
+// character set (see decodeText). Any other kind is refused with [-32004].
+func fetchedText(ctx context.Context, bctx playwright.BrowserContext, kind bodyKind, resp *fetchResponse, pages pdfPageRange) (string, int, error) {
 	switch kind {
 	case kindPDF:
-		return extractPDFText(ctx, bctx, resp.body, resp.finalURL, fetchMaxTextBytes)
+		return extractPDFText(ctx, bctx, resp.body, resp.finalURL, fetchMaxTextBytes, pages)
 	case kindJSON:
-		return indentedJSON(decodeText(resp.body, resp.mediaType, resp.charset)), nil
+		return indentedJSON(decodeText(resp.body, resp.mediaType, resp.charset)), 0, nil
 	case kindText:
-		return string(decodeText(resp.body, resp.mediaType, resp.charset)), nil
+		return string(decodeText(resp.body, resp.mediaType, resp.charset)), 0, nil
 	default:
 		contentType := resp.mediaType
 		if contentType == "" {
 			contentType = "unknown"
 		}
-		return "", errors.NewNavigationError(resp.finalURL, fmt.Sprintf("unsupported content type %s; fetch reads PDF, JSON, and text", contentType))
+		return "", 0, errors.NewNavigationError(resp.finalURL, fmt.Sprintf("unsupported content type %s; fetch reads PDF, JSON, and text", contentType))
 	}
 }
 
