@@ -416,7 +416,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 | Tools | readOnly | destructive | idempotent | openWorld |
 |---|---|---|---|---|
-| `get_console_logs`, `get_network_logs` | true | false | false | false |
+| `get_console_logs`, `get_network_logs`, `session_list`, `tab_list` | true | false | false | false |
 | `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `wait_for`, `fetch` | true | false | false | true |
 | `session_create` | false | false | false | false |
 | `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover`, `scroll`, `tab_new` | false | false | false | true |
@@ -592,11 +592,13 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
 | `tab_new` | Open a new tab in the session, optionally loading `url`; returns `{tabId, url}`. The tab does not become the active tab | `sessionId`*, `url`, `timeout` |
-| `tab_list` | List tabs in session | `sessionId`* |
+| `tab_list` | List the session's tabs, oldest first, as a JSON array of `{tabId, url, title, isActive}` | `sessionId`*, `timeout` |
 | `tab_switch` | Switch active tab | `sessionId`*, `tabId`* |
 | `tab_close` | Close a tab | `sessionId`*, `tabId`* |
 
 `tab_new` checks `url` against the URL policy (§ 5.4) before it opens the tab, so a refused URL returns `[-32602]` and opens nothing. A `url` that fails to load returns `[-32004]` (or `[-32003]` when it runs out of time) and the new tab is closed. A session already holding its limit of 20 tabs returns `[-32603]`. A tab opened while another tool's action runs on the session does not become the active tab, nor that action's opened tab.
+
+`tab_list` returns a bare JSON array, `[]` for a session with no tabs. `isActive` is `true` for the session's active tab only. URLs are read without waiting; titles are read in all pages at once and one not read within 2 seconds, or before the call's `timeout`, is left empty, as is one that cannot be read. It changes neither the tabs nor the active tab. An unknown `sessionId` returns `[-32001]`.
 
 ### 5.6 Example Tool Schemas
 
