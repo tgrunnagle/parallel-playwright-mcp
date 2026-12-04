@@ -126,6 +126,57 @@ func waitScrollTestPages(t *testing.T) *httptest.Server {
 			}
 		}
 		</script>`)
+	// An app shell overflows by one pixel around the real list, as subpixel
+	// rounding makes it do; scroll moves the list, not the larger shell.
+	page("/one-pixel", "One pixel", `<style>html, body { margin: 0; height: 100vh; overflow: hidden; }
+		#app { height: 100vh; overflow: auto; } #inner { height: calc(100vh + 1px); }
+		main { height: 100vh; overflow-y: auto; } main div { height: 100px; }</style>
+		<div id="app"><div id="inner"><main id="list"></main></div></div>
+		<script>
+		const list = document.getElementById('list');
+		for (let i = 1; i <= 30; i++) {
+			const row = document.createElement('div');
+			row.textContent = 'Row ' + i;
+			list.appendChild(row);
+		}
+		</script>`)
+	// A modal scroll lock: html hides only x overflow, so its y overflow computes
+	// to auto and the viewport scrolls; body's hidden stays on body. The page
+	// also has a small scrollable aside, which must not be chosen.
+	page("/scroll-lock", "Scroll lock", `<style>html { overflow-x: hidden; } body { margin: 0; overflow: hidden; }
+		#side { height: 200px; overflow: auto; } #side div { height: 100px; }</style>
+		<aside id="side"></aside><div style="height: 3000px">Spacer</div>
+		<script>
+		const side = document.getElementById('side');
+		for (let i = 1; i <= 30; i++) {
+			const row = document.createElement('div');
+			row.textContent = 'Row ' + i;
+			side.appendChild(row);
+		}
+		</script>`)
+	// The list swaps itself for a new pane 200ms after it scrolls, as an SPA
+	// replaces a pane with its next view.
+	page("/swap", "Swap", `<style>html, body { margin: 0; height: 100vh; overflow: hidden; }
+		main { height: 100vh; overflow-y: auto; } main div { height: 100px; }</style>
+		<main id="list"></main>
+		<script>
+		function fill(pane) {
+			for (let i = 1; i <= 30; i++) {
+				const row = document.createElement('div');
+				row.textContent = 'Row ' + i;
+				pane.appendChild(row);
+			}
+		}
+		const list = document.getElementById('list');
+		fill(list);
+		list.addEventListener('scroll', () => setTimeout(() => {
+			if (!list.isConnected) return;
+			const next = document.createElement('main');
+			next.id = 'next';
+			fill(next);
+			list.replaceWith(next);
+		}, 200), {once: true});
+		</script>`)
 	page("/short", "Short", `<p>Nothing more to load.</p>`)
 	page("/far", "Far", `<div style="height: 4000px">Spacer</div><button>Far away</button>`)
 	page("/footers", "Footers", `<div style="height: 3000px">Spacer</div><footer id="first">First footer</footer>
@@ -352,6 +403,33 @@ func TestScrollIntegration(t *testing.T) {
 			if top := toFloat(h.eval(`document.getElementById('` + id + `').scrollTop`)); top != 0 {
 				t.Errorf("#%s scrollTop = %v after scroll, want 0", id, top)
 			}
+		}
+	})
+
+	t.Run("one-pixel wrapper", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/one-pixel"})
+		got := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		if got.Container != "main#list" || got.ScrollY == 0 {
+			t.Errorf("scroll to bottom inside a one-pixel-overflowing shell = %+v, want container main#list moved", got)
+		}
+	})
+
+	t.Run("scroll lock on body only", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/scroll-lock"})
+		got, text := scrollCall(t, h, map[string]any{"to": "down"})
+		if strings.Contains(text, `"container"`) || got.ScrollY == 0 {
+			t.Errorf("scroll down with body overflow hidden under a scrolling html = %s, want the document scrolled and no container", text)
+		}
+		if top := toFloat(h.eval(`document.getElementById('side').scrollTop`)); top != 0 {
+			t.Errorf("#side scrollTop = %v after scroll, want 0", top)
+		}
+	})
+
+	t.Run("container replaced during the wait", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/swap"})
+		got := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		if got.Container != "main#next" || got.HeightGrew || got.AtBottom || got.ScrollHeight == 0 {
+			t.Errorf("scroll whose container is replaced = %+v, want the new pane main#next measured, heightGrew false, atBottom false", got)
 		}
 	})
 

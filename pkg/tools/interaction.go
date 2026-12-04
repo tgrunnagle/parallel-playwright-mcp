@@ -7,6 +7,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -725,21 +726,29 @@ const scrollHeightScript = `() => (document.scrollingElement || document.documen
 // scrollContainerJS defines scrollContainer(), which returns the element a page
 // scroll moves, or null for the document. The document is the scroll container
 // unless it cannot scroll: its scrolling element overflows by at most one pixel,
-// or html or body clips its overflow. Then the container is the visible element
-// with the largest client area whose overflow-y is auto or scroll and whose
-// content overflows it, or the document when there is none.
+// or the viewport clips its overflow, because html's overflow-y is hidden or
+// clip, or html's is visible and body's, which then applies to the viewport, is
+// hidden or clip. Then the container is the visible element, other than html
+// and the scrolling element, with the largest client area whose overflow-y is
+// auto or scroll and whose content overflows it by more than one pixel, or the
+// document when there is none. The search does not enter shadow roots or
+// frames.
 const scrollContainerJS = `const scrollContainer = () => {
-	const doc = document.scrollingElement || document.documentElement;
-	const clipped = (e) => !!e && ['hidden', 'clip'].includes(getComputedStyle(e).overflowY);
-	if (doc.scrollHeight - doc.clientHeight > 1 && !clipped(document.documentElement) && !clipped(document.body)) {
+	const html = document.documentElement;
+	const doc = document.scrollingElement || html;
+	const overflowY = (e) => (e ? getComputedStyle(e).overflowY : 'visible');
+	const clips = (value) => value === 'hidden' || value === 'clip';
+	const viewportClipped = clips(overflowY(html)) || (overflowY(html) === 'visible' && clips(overflowY(document.body)));
+	if (doc.scrollHeight - doc.clientHeight > 1 && !viewportClipped) {
 		return null;
 	}
 	let best = null;
 	let bestArea = 0;
 	for (const e of document.querySelectorAll('*')) {
-		if (e.scrollHeight <= e.clientHeight) continue;
-		const overflowY = getComputedStyle(e).overflowY;
-		if (overflowY !== 'auto' && overflowY !== 'scroll') continue;
+		if (e === html || e === doc) continue;
+		if (e.scrollHeight - e.clientHeight <= 1) continue;
+		const own = overflowY(e);
+		if (own !== 'auto' && own !== 'scroll') continue;
 		if (e.checkVisibility && !e.checkVisibility({visibilityProperty: true})) continue;
 		const area = e.clientWidth * e.clientHeight;
 		if (area > bestArea) {
@@ -751,16 +760,22 @@ const scrollContainerJS = `const scrollContainer = () => {
 };
 `
 
-// scrollSettleJS defines settle(el, before, wait), which waits up to wait ms
-// for the scroll height of el, or of the document when el is null, to change
-// from before, then measures el's scroll position. A result for an element
+// scrollSettleJS defines settle(el, before, wait, rechoose), which waits up to
+// wait ms for the scroll height of el, or of the document when el is null, to
+// change from before, then measures el's scroll position. When el is detached
+// or hidden during the wait, it measures the container rechoose returns instead
+// (the document without rechoose), and heightGrew is false: that result names a
+// different container, so the stop rule keeps going. A result for an element
 // names it in container.
-const scrollSettleJS = `const settle = async (el, before, wait) => {
+const scrollSettleJS = `const settle = async (el, before, wait, rechoose) => {
 	const box = () => el || document.scrollingElement || document.documentElement;
+	const gone = () => !!el && (!el.isConnected || el.clientHeight === 0);
 	const end = Date.now() + wait;
-	while (box().scrollHeight === before && Date.now() < end) {
+	while (box().scrollHeight === before && !gone() && Date.now() < end) {
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
+	const replaced = gone();
+	if (replaced) el = rechoose ? rechoose() : null;
 	const scrollHeight = box().scrollHeight;
 	const scrollY = Math.round(el ? el.scrollTop : window.scrollY);
 	const viewportHeight = el ? el.clientHeight : window.innerHeight;
@@ -769,7 +784,7 @@ const scrollSettleJS = `const settle = async (el, before, wait) => {
 		scrollHeight,
 		viewportHeight,
 		atBottom: scrollY + viewportHeight >= scrollHeight - 1,
-		heightGrew: scrollHeight > before,
+		heightGrew: !replaced && scrollHeight > before,
 	};
 	if (el) result.container = el.tagName.toLowerCase() + (el.id ? '#' + el.id : '');
 	return result;
@@ -790,12 +805,12 @@ const scrollPageScript = `async ({to, wait}) => {
 	case 'up': target.scrollBy(0, -step); break;
 	default: target.scrollBy(0, step);
 	}
-	return settle(el, before, wait);
+	return settle(el, before, wait, scrollContainer);
 }`
 
 // scrollSettleScript waits up to wait ms for the document's scroll height to
 // change from before, then reads the page's scroll position. It follows an
-// element scrolled into view, so it measures the document, as before.
+// element scrolled into view, so it measures the document.
 const scrollSettleScript = `async ({before, wait}) => {
 ` + scrollSettleJS + `	return settle(null, before, wait);
 }`
@@ -953,16 +968,18 @@ func scrollToElement(ctx context.Context, page playwright.Page, target elementTa
 }
 
 // evaluateScroll runs script, a scroll script that waits for growth and
-// measures, with args and the growth wait: scrollGrowthWait, cut short by the
-// call's deadline. step names the script in logs.
+// measures, with a copy of args that adds wait, the growth wait:
+// scrollGrowthWait, cut short by the call's deadline. step names the script in
+// logs.
 func evaluateScroll(ctx context.Context, page playwright.Page, script string, args map[string]any, sessionID, label, step string) (scrollResult, *mcp.CallToolResult) {
 	var result scrollResult
 	wait := scrollGrowthWait
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = max(0, min(wait, time.Until(deadline)-100*time.Millisecond))
 	}
-	args["wait"] = wait.Milliseconds()
-	raw, err := page.Evaluate(script, args)
+	arg := maps.Clone(args)
+	arg["wait"] = wait.Milliseconds()
+	raw, err := page.Evaluate(script, arg)
 	if err != nil {
 		return result, scrollError(ctx, sessionID, label, step, err, nil)
 	}
