@@ -2210,7 +2210,8 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session. "+
 			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
-			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created, and a page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
+			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created; "+
+			"a page answering HTTP 400 or above, checked after any waitForSelector wait so that a challenge page that clears itself is read as the page it becomes, returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
 			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
@@ -2222,6 +2223,11 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		),
 		mcp.WithString("selector",
 			mcp.Description("Element to extract from (default: body); the first match is used. "+selectorSyntaxDescription),
+		),
+		mcp.WithString("waitForSelector",
+			mcp.Description("Element to wait for before reading, for pages that fill in their data after loading, such as search results, quotes, and feeds: "+
+				"the call waits until a match is visible (any match counts), and returns [-32003] naming it when the timeout runs out first. "+
+				"Wait for text with text=..., such as text=Results. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("browserType",
 			mcp.Description("Browser to use: chromium, firefox, webkit"),
@@ -2268,6 +2274,10 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		if err != nil {
 			return errorResult(err), nil
 		}
+		waitSelector, given := args["waitForSelector"].(string)
+		if raw, present := args["waitForSelector"]; present && raw != nil && (!given || waitSelector == "") {
+			return paramErrorResult("waitForSelector", "must be a non-empty selector"), nil
+		}
 
 		// Parse browserType with default
 		browserType := browser.BrowserChromium
@@ -2284,6 +2294,11 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			}
 		}
 
+		// Navigation and the wait for content end before the call's deadline,
+		// keeping the rest of the timeout for reading the page.
+		navCtx, navCancel := withReadReserve(ctx)
+		defer navCancel()
+
 		slog.Debug("navigating in a temporary session", "tool", "navigate_and_extract_text", "url", url, "browserType", browserType)
 		sess, closeSession, errResult := createTemporarySession(ctx, mgr, "navigate_and_extract_text", browserType)
 		if errResult != nil {
@@ -2297,9 +2312,9 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			return internalErrorResult("no active page in temporary session"), nil
 		}
 
-		// Build navigation options. The navigation gets what is left of the call's
-		// timeout after the temporary session was created.
-		gotoOpts := playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(ctx), WaitUntil: waitUntil}
+		// Build navigation options. The navigation gets what is left of its
+		// share of the call's timeout after the temporary session was created.
+		gotoOpts := playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(navCtx), WaitUntil: waitUntil}
 
 		// Navigate to URL. The session is new, so it has no earlier refused
 		// navigation to clear with TakeRefusedNavigation first.
@@ -2321,8 +2336,17 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 				errors.WrapNavigationError(url, "", err))), nil
 		}
 
+		// Wait for the content before the status is checked, so a challenge
+		// page that clears itself during the wait is read as the page it
+		// becomes.
+		if waitSelector != "" {
+			if errResult := waitForContent(navCtx, ctx, sess, page, resp, waitSelector); errResult != nil {
+				return errResult, nil
+			}
+		}
+
 		// The status is the shown document's, which a script redirect during
-		// the load may have replaced; a document with no response (data: URLs,
+		// the load or the wait may have replaced; a document with no response (data: URLs,
 		// about:blank) has none. An HTTP error page is refused rather than
 		// returned as content, so a block or error page is never read as the
 		// page asked for. The refusal says when the page is a bot challenge,
