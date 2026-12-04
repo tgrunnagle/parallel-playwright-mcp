@@ -55,9 +55,28 @@ func startContentTestServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/to-forbidden-links", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/forbidden-links", http.StatusFound)
 	})
+	mux.HandleFunc("/link-fixture/", func(w http.ResponseWriter, r *http.Request) {
+		body, ok := linkFixtures[strings.TrimPrefix(r.URL.Path, "/link-fixture/")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, "<!DOCTYPE html><html><body>%s</body></html>", body)
+	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return ts
+}
+
+// linkFixtures are the get_links fixture pages served at /link-fixture/<name>.
+var linkFixtures = map[string]string{
+	"labels": `<a href="/blocks"><div>speedtest.net</div><div>https://www.speedtest.net</div></a>
+<a href="/home"><img alt="Python logo" src="/l.png"></a>
+<a href="/text" aria-label="Aria name">Visible   text</a>
+<a href="/aria" aria-label="Aria only"></a>
+<a href="/title" title="Title only"></a>
+<a href="/empty"></a>`,
 }
 
 // openSessionAt creates a browser session and navigates it to url.
@@ -267,6 +286,61 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 	if meta.URL != ts.URL+"/links" || meta.HTTPStatus == nil || *meta.HTTPStatus != http.StatusOK || meta.SuspectedBlock != "" {
 		t.Errorf("meta = %+v, want the page's url and httpStatus 200, and no suspectedBlock", meta)
 	}
+
+	// linksAt lists the links of the fixture page name, with args added.
+	linksAt := func(t *testing.T, name string, args map[string]any) ([]LinkInfo, linksPageMeta) {
+		t.Helper()
+		call := map[string]any{"sessionId": sessionID, "url": ts.URL + "/link-fixture/" + name}
+		for k, v := range args {
+			call[k] = v
+		}
+		return decode(t, callIntegrationTool(t, handler, "get_links", call))
+	}
+	// labelOf returns the label of the link to path, failing when it is not listed.
+	labelOf := func(t *testing.T, links []LinkInfo, path string) string {
+		t.Helper()
+		for _, l := range links {
+			if l.Href == ts.URL+path {
+				return l.Label
+			}
+		}
+		t.Fatalf("no link to %s in %+v", path, links)
+		return ""
+	}
+
+	t.Run("label from blocks", func(t *testing.T) {
+		links, _ := linksAt(t, "labels", nil)
+		if got, want := labelOf(t, links, "/blocks"), "speedtest.net https://www.speedtest.net"; got != want {
+			t.Errorf("label = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("label from image alt", func(t *testing.T) {
+		links, _ := linksAt(t, "labels", nil)
+		if got := labelOf(t, links, "/home"); got != "Python logo" {
+			t.Errorf("label = %q, want the image's alt text", got)
+		}
+	})
+
+	t.Run("label prefers text", func(t *testing.T) {
+		links, _ := linksAt(t, "labels", nil)
+		if got := labelOf(t, links, "/text"); got != "Visible text" {
+			t.Errorf("label = %q, want the link's text with whitespace collapsed", got)
+		}
+		if got := labelOf(t, links, "/aria"); got != "Aria only" {
+			t.Errorf("label = %q, want the aria-label of a link with no text", got)
+		}
+		if got := labelOf(t, links, "/title"); got != "Title only" {
+			t.Errorf("label = %q, want the title of a link with no text or aria-label", got)
+		}
+	})
+
+	t.Run("unlabelled link kept", func(t *testing.T) {
+		links, _ := linksAt(t, "labels", nil)
+		if got := labelOf(t, links, "/empty"); got != "" {
+			t.Errorf("label = %q, want empty", got)
+		}
+	})
 
 	t.Run("status in the meta block", func(t *testing.T) {
 		// The URL redirects, so the block's url must be the final one.

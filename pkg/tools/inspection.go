@@ -2039,11 +2039,27 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 }
 
 // getLinksJS is the JavaScript code that extracts hyperlink information from the DOM.
+//
+// A link's label is its rendered text (innerText, so text in separate blocks is
+// separated) with runs of whitespace collapsed to one space. When that is empty
+// it is the aria-label, then the title, then the alt text of the first image
+// inside the link. Labels are cut at 200 characters.
 const getLinksJS = `() => {
+	const squash = (s) => (s || '').replace(/\s+/g, ' ').trim();
+	const label = (a) => {
+		let text = squash(a.innerText);
+		if (!text) text = squash(a.getAttribute('aria-label'));
+		if (!text) text = squash(a.getAttribute('title'));
+		if (!text) {
+			const img = a.querySelector('img');
+			text = squash(img && img.getAttribute('alt'));
+		}
+		return text.substring(0, 200);
+	};
 	return Array.from(document.querySelectorAll('a[href]')).map(a => ({
 		id: a.id || undefined,
 		href: a.href,
-		label: (a.textContent || a.getAttribute('aria-label') || '').trim().substring(0, 200)
+		label: label(a)
 	})).filter(link => link.href);
 }`
 
