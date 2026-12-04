@@ -42,6 +42,10 @@ var (
 	// sessionSaveProfileHints is for session_save_profile: it replaces an earlier
 	// saved sign-in, and saving the same session again changes nothing further.
 	sessionSaveProfileHints = toolHints{destructive: true, idempotent: true}
+	// tabSwitchHints is for tab_switch: it changes which tab the session's
+	// tools act on, and switching to the same tab again changes nothing
+	// further. It loads no page.
+	tabSwitchHints = toolHints{idempotent: true}
 )
 
 // option returns the tool option that sets all four hints.

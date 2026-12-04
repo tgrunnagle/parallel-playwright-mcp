@@ -23,6 +23,8 @@ var AllToolNames = []string{
 
 	// Tabs
 	"tab_new",
+	"tab_list",
+	"tab_switch",
 
 	// Interaction
 	"click",
@@ -89,6 +91,8 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 
 		// Tabs
 		{Tool: TabNewTool(), Handler: TabNewHandler(mgr, timeoutConfig, urlPolicy)},
+		{Tool: TabListTool(), Handler: TabListHandler(mgr, timeoutConfig)},
+		{Tool: TabSwitchTool(), Handler: TabSwitchHandler(mgr, timeoutConfig)},
 
 		// Interaction
 		{Tool: ClickTool(), Handler: ClickHandler(mgr, timeoutConfig, responseConfig)},

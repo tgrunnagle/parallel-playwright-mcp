@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -149,4 +150,166 @@ func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string,
 		}
 	}()
 	return result
+}
+
+// tabTitleWait caps how long tab_list and tab_switch wait for a tab's title;
+// tab_list reads its tabs' titles at once. A page busy running script answers
+// late, and its title is then left out rather than holding up the call. Both
+// tools' descriptions derive their wait from this value; the README and the
+// design doc state it too.
+const tabTitleWait = 2 * time.Second
+
+// TabListTool returns the tab_list MCP tool definition.
+func TabListTool() mcp.Tool {
+	return mcp.NewTool("tab_list",
+		readOnlyLocalHints.option(),
+		timeoutParam(TimeoutDefault),
+		mcp.WithDescription("List the tabs open in a browser session, oldest first, as a JSON array: each tab's tabId, url, title, and isActive, which is true for the one tab the session's other tools act on. "+
+			fmt.Sprintf("A title the page does not give within %d seconds, or before the call's timeout, is left empty. ", int(tabTitleWait.Seconds()))+
+			"Listing does not change the tabs or the active tab. An unknown sessionId returns [-32001]."),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID whose tabs to list"),
+		),
+	)
+}
+
+// TabListHandler returns the handler function for tab_list.
+func TabListHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "tab_list")
+
+		ctx, cancel := ApplyTimeout(ctx, req.GetArguments(), TimeoutDefault, timeoutConfig)
+		defer cancel()
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			slog.Error("missing required sessionId", "tool", "tab_list")
+			return requiredParamResult("sessionId"), nil
+		}
+
+		sess, ok := mgr.GetSession(ctx, sessionID)
+		if !ok {
+			slog.Error("session not found", "tool", "tab_list", "sessionID", session.LogID(sessionID))
+			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+		}
+
+		tabs := sess.ListPages(ctx, tabTitleWait)
+		if tabs == nil {
+			tabs = []session.TabInfo{}
+		}
+		data, err := json.Marshal(tabs)
+		if err != nil {
+			slog.Error("failed to serialize result", "tool", "tab_list", "sessionID", session.LogID(sessionID), "error", err)
+			return internalErrorResult("failed to serialize tab_list result: %v", err), nil
+		}
+		slog.Debug("tabs listed", "tool", "tab_list", "sessionID", session.LogID(sessionID), "count", len(tabs))
+		return mcp.NewToolResultText(string(data)), nil
+	}
+}
+
+// switchTabOperation names bringing a tab to the front in a timeout error.
+const switchTabOperation = "switching tabs"
+
+// TabSwitchResult is the result of tab_switch.
+type TabSwitchResult struct {
+	// TabID identifies the tab that is now the session's active tab.
+	TabID string `json:"tabId"`
+	// URL is the tab's URL.
+	URL string `json:"url"`
+	// Title is the tab's title, omitted when the page does not give it in
+	// time or has none.
+	Title string `json:"title,omitempty"`
+}
+
+// TabSwitchTool returns the tab_switch MCP tool definition.
+func TabSwitchTool() mcp.Tool {
+	return mcp.NewTool("tab_switch",
+		tabSwitchHints.option(),
+		timeoutParam(TimeoutDefault),
+		mcp.WithDescription("Make a tab the active tab of a browser session, the tab the session's other tools act on, bring it to the front, and return its tabId, url, and title. "+
+			fmt.Sprintf("A title the page does not give within %d seconds, or before the call's timeout, is omitted. ", int(tabTitleWait.Seconds()))+
+			"Switching to the tab that is already active succeeds and changes nothing. "+
+			"An unknown sessionId returns [-32001]; a tabId the session does not have open returns [-32602]; running out of time returns [-32003] and any other browser failure [-32603], each leaving the active tab unchanged."),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID whose active tab to change"),
+		),
+		mcp.WithString("tabId",
+			mcp.Required(),
+			mcp.Description("ID of the tab to switch to, as tab_new or tab_list returns it"),
+		),
+	)
+}
+
+// TabSwitchHandler returns the handler function for tab_switch.
+func TabSwitchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "tab_switch")
+
+		ctx, cancel := ApplyTimeout(ctx, req.GetArguments(), TimeoutDefault, timeoutConfig)
+		defer cancel()
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			slog.Error("missing required sessionId", "tool", "tab_switch")
+			return requiredParamResult("sessionId"), nil
+		}
+		tabID := req.GetString("tabId", "")
+		if tabID == "" {
+			slog.Error("missing required tabId", "tool", "tab_switch", "sessionID", session.LogID(sessionID))
+			return requiredParamResult("tabId"), nil
+		}
+
+		sess, ok := mgr.GetSession(ctx, sessionID)
+		if !ok {
+			slog.Error("session not found", "tool", "tab_switch", "sessionID", session.LogID(sessionID))
+			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+		}
+
+		page, ok := sess.GetPage(tabID)
+		if !ok {
+			return tabNotFoundResult("tab_switch", sessionID, tabID), nil
+		}
+
+		// Making the tab active is the last step: the tab is brought to the
+		// front and its URL and title read first, so any failure leaves the
+		// session acting on the tab it acted on before. BringToFront takes no
+		// timeout, so the call's deadline bounds it.
+		if _, err := callWithContext(ctx, func() (any, error) { return nil, page.BringToFront() }); err != nil {
+			if _, open := sess.GetPage(tabID); !open {
+				return tabNotFoundResult("tab_switch", sessionID, tabID), nil
+			}
+			if ctxErr := HandleContextError(ctx, switchTabOperation); ctxErr != nil {
+				slog.Error("bringing tab to front timed out", "tool", "tab_switch", "sessionID", session.LogID(sessionID), "tabID", tabID, "error", err)
+				return errorResult(ctxErr), nil
+			}
+			slog.Error("failed to bring tab to front", "tool", "tab_switch", "sessionID", session.LogID(sessionID), "tabID", tabID, "error", err)
+			return internalErrorResult("failed to bring tab %s to the front: %v", tabID, err), nil
+		}
+		url, title, ok := sess.TabPageInfo(ctx, tabID, tabTitleWait)
+		if !ok {
+			return tabNotFoundResult("tab_switch", sessionID, tabID), nil
+		}
+		if !sess.SetActiveTab(tabID) {
+			return tabNotFoundResult("tab_switch", sessionID, tabID), nil
+		}
+
+		result := TabSwitchResult{TabID: tabID, URL: url, Title: title}
+		data, err := json.Marshal(result)
+		if err != nil {
+			slog.Error("failed to serialize result", "tool", "tab_switch", "sessionID", session.LogID(sessionID), "error", err)
+			return internalErrorResult("failed to serialize tab_switch result: %v", err), nil
+		}
+		slog.Info("tab switched", "tool", "tab_switch", "sessionID", session.LogID(sessionID), "tabID", tabID)
+		return mcp.NewToolResultStructured(result, fmt.Sprintf("Switched to tab %s\n%s", tabID, data)), nil
+	}
+}
+
+// tabNotFoundResult is tool's [-32602] error for a tabId the session does not
+// have open.
+func tabNotFoundResult(tool, sessionID, tabID string) *mcp.CallToolResult {
+	slog.Debug("tab not found", "tool", tool, "sessionID", session.LogID(sessionID), "tabID", tabID)
+	return paramErrorResult("tabId", fmt.Sprintf("tab %q is not open in this session", tabID)+
+		errors.ToolClause("tab_list", "; list the session's open tabs with tab_list"))
 }
