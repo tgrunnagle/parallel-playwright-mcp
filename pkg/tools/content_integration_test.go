@@ -87,6 +87,17 @@ var linkFixtures = map[string]string{
 <div id="results"><a href="/res/1.pdf">R1</a> <a href="/res/2.pdf">R2</a> <a href="/res/page">Page</a>
 <a href="/res/3.pdf">R3</a> <a href="/res/4.pdf">R4</a> <a href="/res/other">Other</a> <a href="/res/5.pdf">R5</a></div>
 <footer><a href="/foot/terms.pdf">Terms</a></footer>`,
+	"hidden": `<nav style="display: none"><ul><li><a href="/menu/item">Menu item</a></li></ul></nav>
+<a href="/invisible" style="visibility: hidden">Invisible</a>
+<div style="visibility: collapse"><a href="/collapsed">Collapsed</a></div>
+<a href="/shown">Shown</a>`,
+	"rendered": `<div style="position: fixed; top: 0"><a href="/fixed">Fixed</a></div>
+<a href="/contents" style="display: contents">Contents</a>
+<div style="height: 5000px"></div>
+<a href="/below">Below</a>`,
+	"script": `<a href="javascript:void(0)">Menu</a> <a href=" JavaScript:open()">Open</a> <a href="">Empty</a> <a href="/real">Real</a>`,
+	"duplicates": `<a href="/dup">Same</a> <a href="/other">Other</a> <a href="/dup">Same</a>
+<a href="/dup">Different label</a> <a href="/dup"> Same </a>`,
 }
 
 // openSessionAt creates a browser session and navigates it to url.
@@ -364,6 +375,39 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 		}
 		if meta.Total != 5 || meta.Offset != 2 || meta.Returned != 2 || !meta.HasMore {
 			t.Errorf("meta = %+v, want total 5, offset 2, returned 2, more", meta)
+		}
+	})
+
+	t.Run("hidden links left out", func(t *testing.T) {
+		links, meta := linksAt(t, "hidden", nil)
+		if got := strings.Join(hrefs(links), " "); got != "/shown" || meta.Total != 1 {
+			t.Errorf("links = %s (total %d), want only /shown", got, meta.Total)
+		}
+	})
+
+	t.Run("rendered links kept", func(t *testing.T) {
+		links, meta := linksAt(t, "rendered", nil)
+		if got, want := strings.Join(hrefs(links), " "), "/fixed /contents /below"; got != want || meta.Total != 3 {
+			t.Errorf("links = %s (total %d), want %s", got, meta.Total, want)
+		}
+	})
+
+	t.Run("script links left out", func(t *testing.T) {
+		links, meta := linksAt(t, "script", nil)
+		if got := strings.Join(hrefs(links), " "); got != "/real" || meta.Total != 1 {
+			t.Errorf("links = %s (total %d), want only /real", got, meta.Total)
+		}
+	})
+
+	t.Run("duplicates collapsed", func(t *testing.T) {
+		links, meta := linksAt(t, "duplicates", nil)
+		var got []string
+		for _, l := range links {
+			got = append(got, strings.TrimPrefix(l.Href, ts.URL)+"="+l.Label)
+		}
+		want := "/dup=Same /other=Other /dup=Different label"
+		if strings.Join(got, " ") != want || meta.Total != 3 {
+			t.Errorf("links = %v (total %d), want %s", got, meta.Total, want)
 		}
 	})
 

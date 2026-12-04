@@ -230,7 +230,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 | `evaluate` | Execute a JavaScript expression in the page context |
 | `query_selector` | Query element info (tag, attributes, text, bounding box) by selector |
 | `get_accessibility_tree` | Get an ARIA snapshot of the page, or of one element by `selector`, with element refs for the interaction tools |
-| `get_links` | Get the page's hyperlinks with IDs and labels, optionally only those inside `selector` (such as `#results`) or whose address or label contains `filter` (such as `.pdf`, ignoring case); the second block adds the page's `url`, `title`, `httpStatus`, and `suspectedBlock` |
+| `get_links` | Get the page's visible hyperlinks with IDs and labels, leaving out hidden, `javascript:`, and repeated links, optionally only those inside `selector` (such as `#results`) or whose address or label contains `filter` (such as `.pdf`, ignoring case); the second block adds the page's `url`, `title`, `httpStatus`, and `suspectedBlock` |
 | `get_console_logs` | Retrieve browser console log messages |
 | `get_network_logs` | Retrieve captured network request/response logs |
 | `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session); a page answering HTTP 400 or above returns a `[-32004]` error naming the status and final URL, saying when the page looks like a bot challenge, with a hint for the status |

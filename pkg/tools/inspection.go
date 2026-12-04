@@ -1928,6 +1928,8 @@ func GetLinksTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Return the page's hyperlinks as a JSON array of href, label, and id, optionally navigating to url first. "+
 			"Use it to choose where to go next; extract_text shows the same links in the context of the surrounding text. "+
+			"Only links a reader can see are listed, once each: links under display: none or with visibility: hidden, javascript: links, links with an empty href, and repeats of an earlier link's href and label are left out. "+
+			"A label is the link's visible text, else its aria-label, title, or image alt text. "+
 			"selector narrows the list to one part of the page and filter to links whose address or label contains a string; total, offset, and hasMore describe the narrowed list. "+
 			"Passing url navigates the session's active page, as navigate does, under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
 			"The second content block holds the pagination fields and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
@@ -2086,6 +2088,14 @@ const getLinksJS = `(filter) => (` + collectLinksJS + `)(document, filter)`
 // link, keeping those whose href or label contains filter, ignoring case; an
 // empty filter keeps every link.
 //
+// Only links a reader can see are listed, once each. A link is left out when
+// it or an ancestor has computed display: none, when its own computed
+// visibility is hidden or collapse, when its href attribute is empty or its
+// address uses the javascript: scheme, or when an earlier link has the same
+// href and label. A link that is off screen, fixed in place, or laid out with
+// display: contents is kept. Whether an element is under display: none is
+// cached, so each ancestor's style is read once.
+//
 // A link's label is its rendered text (innerText, so text in separate blocks is
 // separated) with runs of whitespace collapsed to one space. When that is empty
 // it is the aria-label, then the title, then the alt text of the first image
@@ -2102,15 +2112,47 @@ const collectLinksJS = `(root, filter) => {
 		}
 		return text.substring(0, 200);
 	};
+	const undisplayed = new Map();
+	const inDisplayNone = (el) => {
+		const walked = [];
+		let none = false;
+		for (let e = el; e; e = e.parentElement) {
+			if (undisplayed.has(e)) {
+				none = undisplayed.get(e);
+				break;
+			}
+			walked.push(e);
+			if (getComputedStyle(e).display === 'none') {
+				none = true;
+				break;
+			}
+		}
+		for (const e of walked) undisplayed.set(e, none);
+		return none;
+	};
+	const shown = (a) => {
+		if ((a.getAttribute('href') || '').trim() === '' || a.protocol === 'javascript:') return false;
+		const visibility = getComputedStyle(a).visibility;
+		if (visibility === 'hidden' || visibility === 'collapse') return false;
+		return !inDisplayNone(a);
+	};
 	const anchors = Array.from(root.querySelectorAll('a[href]'));
 	if (root.matches && root.matches('a[href]')) anchors.unshift(root);
 	const needle = (filter || '').toLowerCase();
-	return anchors.map(a => ({
-		id: a.id || undefined,
-		href: a.href,
-		label: label(a)
-	})).filter(link => link.href &&
-		(!needle || link.href.toLowerCase().includes(needle) || link.label.toLowerCase().includes(needle)));
+	const seen = new Set();
+	const links = [];
+	for (const a of anchors) {
+		if (!shown(a)) continue;
+		const link = {id: a.id || undefined, href: a.href, label: label(a)};
+		if (!link.href) continue;
+		if (needle && !link.href.toLowerCase().includes(needle) && !link.label.toLowerCase().includes(needle)) continue;
+		// A serialized URL holds no spaces, so the key is unambiguous.
+		const key = link.href + ' ' + link.label;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		links.push(link);
+	}
+	return links;
 }`
 
 // NavigateAndExtractTextTool returns the navigate_and_extract_text MCP tool definition.
