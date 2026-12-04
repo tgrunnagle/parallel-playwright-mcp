@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/mxschmitt/playwright-go"
@@ -32,18 +34,28 @@ const pdfDocumentPath = "/document.pdf"
 // pdfExtractJS does the work.
 const pdfExtractPage = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>pdf</title></head><body></body></html>`
 
-// pdfExtractJS extracts each page's text with pdf.js and returns
-// {total, pages, stoppedAt, inPage}, pages holding one string per page read.
-// It counts what it collects in bytes, as UTF-8 and with control characters
-// at the length of their protocol escape, plus each page marker, and stops
-// before passing maxBytes: stoppedAt is then the page it stopped in (inPage
-// true, that page's text cut) or before (inPage false), and 0 when every page
-// was read. So a PDF never sends more than about maxBytes back. pdf.js runs its parser in
-// a module worker built from the worker script's text, because the page's
-// routes do not reliably cover worker requests in every engine. Character maps
-// are fetched by the main thread (useWorkerFetch false) for the same reason.
-// A PDF pdf.js cannot open rejects with its error.
-const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
+// pdfExtractJS extracts the text of pages firstPage to lastPage with pdf.js:
+// all pages when firstPage is 0, and to the last page when lastPage is 0 or
+// past it. It returns one of three shapes:
+//   - {total, first, pages, stoppedAt, inPage}: pages holds one string per
+//     page read, from page first; stoppedAt and inPage say where it stopped.
+//   - {total, beyond: true}: firstPage is past the last page; nothing is read.
+//   - {openError: {name, message}}: pdf.js could not open the document, with
+//     its exception's name and message.
+//
+// Between two text items it adds a newline or a space where their positions
+// show a line break or a gap and the items carry none (see separator). It
+// counts what it collects in bytes, separators and page markers included, as
+// UTF-8 and with control characters at the length of their protocol escape,
+// and stops before passing maxBytes: stoppedAt is then the page it stopped in
+// (inPage true, that page's text cut) or before (inPage false), and 0 when
+// every page was read. So a PDF never sends more than about maxBytes back.
+//
+// pdf.js runs its parser in a module worker built from the worker script's
+// text, because the page's routes do not reliably cover worker requests in
+// every engine. Character maps are fetched by the main thread (useWorkerFetch
+// false) for the same reason.
+const pdfExtractJS = `async ({origin, documentPath, maxBytes, firstPage, lastPage}) => {
 	const pdfjs = await import(origin + '/pdf.min.mjs');
 	const workerSource = await (await fetch(origin + '/pdf.worker.min.mjs')).text();
 	const workerURL = URL.createObjectURL(new Blob([workerSource], {type: 'text/javascript'}));
@@ -64,9 +76,9 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 		doc = await task.promise;
 	} catch (e) {
 		await task.destroy();
-		// Rethrow with the message: Playwright reports some pdf.js exceptions
-		// by name only.
-		throw new Error([e && e.name, e && e.message].filter(Boolean).join(': ') || String(e));
+		// Returned, not thrown, so a document pdf.js cannot open is told
+		// apart from a failure of the extraction itself.
+		return {openError: {name: String((e && e.name) || ''), message: String((e && e.message) || e)}};
 	}
 	// The bytes a UTF-16 code unit outside a surrogate pair costs once sent:
 	// its UTF-8 length, and 6, the length of its \uXXXX escape in the
@@ -75,12 +87,33 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 	const unitCost = (c) => c < 0x20 ? 6 : c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xe000 ? 6 : 3;
 	const isHigh = (c) => c >= 0xd800 && c < 0xdc00;
 	const isLow = (c) => c >= 0xdc00 && c < 0xe000;
+	// What goes between the page's text so far and an item of the given
+	// height drawn at transform t, after prev: a newline when its baseline
+	// is more than half the taller item's height away (so a small raised
+	// run, such as a footnote marker, stays on its line), a space when it is
+	// on prev's line more than 0.2 of prev's height after prev's end, and
+	// nothing when the text or the item already separates them. pdf.js
+	// separates most runs itself but not, for one, runs in different form
+	// XObjects.
+	const separator = (prev, t, height, text, str) => {
+		if (!prev || text === '') return '';
+		if (Math.abs(t[5] - prev.y) > Math.max(prev.height, height) / 2) {
+			return text.endsWith('\n') ? '' : '\n';
+		}
+		if (t[4] - prev.end > prev.height * 0.2 && !/\s$/.test(text) && !/^\s/.test(str)) return ' ';
+		return '';
+	};
 	try {
 		const pages = [];
 		let used = 0;
 		let stoppedAt = 0;
 		let inPage = false;
-		for (let n = 1; n <= doc.numPages && !stoppedAt; n++) {
+		const first = firstPage || 1;
+		// Only a page that was asked for: a document whose page tree counts
+		// no pages, read whole, reads nothing.
+		if (firstPage && first > doc.numPages) return {total: doc.numPages, beyond: true};
+		const last = lastPage && lastPage < doc.numPages ? lastPage : doc.numPages;
+		for (let n = first; n <= last && !stoppedAt; n++) {
 			// The page marker and the blank line before it.
 			const marker = 20 + String(n).length + String(doc.numPages).length;
 			if (used + marker > maxBytes) {
@@ -93,12 +126,18 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 			// the limit.
 			const reader = page.streamTextContent().getReader();
 			let text = '';
+			// The last item with text and a size: its baseline, where it
+			// ends, and its height.
+			let prev = null;
 			while (!stoppedAt) {
 				const {value, done} = await reader.read();
 				if (done) break;
 				for (const item of value.items) {
 					if (typeof item.str !== 'string') continue;
-					const s = item.hasEOL ? item.str + '\n' : item.str;
+					const t = item.transform;
+					const placed = item.str !== '' && item.height > 0 && Array.isArray(t);
+					const s = (placed ? separator(prev, t, item.height, text, item.str) : '') + (item.hasEOL ? item.str + '\n' : item.str);
+					if (placed) prev = {y: t[5], end: t[4] + item.width, height: item.height};
 					// A pair is counted and kept whole, so the cut never falls
 					// inside one.
 					let end = 0;
@@ -124,28 +163,90 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 			pages.push(text);
 			page.cleanup();
 		}
-		return {total: doc.numPages, pages, stoppedAt, inPage};
+		return {total: doc.numPages, first, pages, stoppedAt, inPage};
 	} finally {
 		await task.destroy();
 	}
 }`
 
-// extractPDFText returns the text of the PDF in data, each page's text after a
-// "--- page <n> of <total> ---" line. It runs pdf.js in a new page of bctx, so
-// a hostile PDF that exhausts memory or loops while parsing takes down a
-// sandboxed renderer rather than the server, and ctx's deadline stops it.
-// Extraction stops at about maxBytes of text, so what the renderer sends
-// back, and the string built from it, is bounded too; cut text ends with a
-// truncation notice naming where it stopped. The page is closed on every path. A PDF with no text
-// gets the page markers and noTextLayerNotice. Errors: [-32003] when ctx
-// ends, [-32603] when the PDF cannot be parsed or the page cannot be set up.
-func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []byte, maxBytes int) (string, error) {
+// pdfPageRange is the pages of a PDF to read, first to last inclusive and
+// counted from 1. The zero value reads the whole document.
+type pdfPageRange struct {
+	first, last int
+}
+
+// all reports whether r reads the whole document.
+func (r pdfPageRange) all() bool { return r.first == 0 }
+
+// pdfPagesPattern is a pages value: one page, or one range of pages.
+var pdfPagesPattern = regexp.MustCompile(`^(\d+)(?:\s*-\s*(\d+))?$`)
+
+// pdfPagesParam parses fetch's pages argument: one page ("57") or one
+// inclusive range ("57-60"), counted from 1. An absent argument reads the
+// whole document. A value that is not such a string, a page below 1, or a
+// start above the end returns [-32602] naming pages.
+func pdfPagesParam(args map[string]any) (pdfPageRange, error) {
+	raw, ok := args["pages"]
+	if !ok || raw == nil {
+		return pdfPageRange{}, nil
+	}
+	const form = `pages must be one page, such as "57", or one range of pages, such as "57-60"`
+	s, ok := raw.(string)
+	if !ok {
+		return pdfPageRange{}, errors.NewInvalidParamsError("pages", form)
+	}
+	m := pdfPagesPattern.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return pdfPageRange{}, errors.NewInvalidParamsError("pages", form)
+	}
+	first, err := strconv.Atoi(m[1])
+	if err != nil {
+		return pdfPageRange{}, errors.NewInvalidParamsError("pages", form)
+	}
+	last := first
+	if m[2] != "" {
+		if last, err = strconv.Atoi(m[2]); err != nil {
+			return pdfPageRange{}, errors.NewInvalidParamsError("pages", form)
+		}
+	}
+	if first < 1 {
+		return pdfPageRange{}, errors.NewInvalidParamsError("pages", "pages are counted from 1")
+	}
+	if first > last {
+		return pdfPageRange{}, errors.NewInvalidParamsError("pages", fmt.Sprintf("the range %d-%d starts after it ends", first, last))
+	}
+	return pdfPageRange{first: first, last: last}, nil
+}
+
+// pageCountDescription names a number of pages: "1 page" or "<n> pages".
+func pageCountDescription(n int) string {
+	if n == 1 {
+		return "1 page"
+	}
+	return fmt.Sprintf("%d pages", n)
+}
+
+// extractPDFText returns the text of the pages sel selects from the PDF in
+// data, each page's text after a "--- page <n> of <total> ---" line, and the
+// document's page count. It runs pdf.js in a new page of bctx, so a hostile
+// PDF that exhausts memory or loops while parsing takes down a sandboxed
+// renderer rather than the server, and ctx's deadline stops it. Extraction
+// stops at about maxBytes of text, so what the renderer sends back, and the
+// string built from it, is bounded too; cut text ends with a truncation
+// notice naming where it stopped, and the page is closed on every path. The
+// text of a whole PDF with no text in any page is noTextLayerNotice alone; a
+// range ending past the last page is cut to it. Errors: [-32602] naming pages
+// when sel starts past the last page, [-32004] naming docURL when pdf.js
+// cannot open the document (see pdfOpenError), [-32003] when ctx ends, and
+// [-32603] when the page cannot be set up or extraction fails after the
+// document opened.
+func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []byte, docURL string, maxBytes int, sel pdfPageRange) (string, int, error) {
 	if bctx == nil {
-		return "", fmt.Errorf("PDF extraction needs a browser session")
+		return "", 0, fmt.Errorf("PDF extraction needs a browser session")
 	}
 	page, err := bctx.NewPage()
 	if err != nil {
-		return "", fmt.Errorf("could not open a page for PDF extraction: %w", err)
+		return "", 0, fmt.Errorf("could not open a page for PDF extraction: %w", err)
 	}
 	defer func() {
 		if err := page.Close(); err != nil {
@@ -154,52 +255,65 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 	}()
 
 	if err := page.Route("**/*", func(route playwright.Route) { servePDFRoute(route, data) }); err != nil {
-		return "", fmt.Errorf("could not set up PDF extraction: %w", err)
+		return "", 0, fmt.Errorf("could not set up PDF extraction: %w", err)
 	}
 	if _, err := page.Goto(pdfOrigin+"/", playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(ctx)}); err != nil {
 		if ctx.Err() != nil || isTimeoutError(err) {
-			return "", errors.WrapTimeoutError("PDF extraction", 0, err)
+			return "", 0, errors.WrapTimeoutError("PDF extraction", 0, err)
 		}
-		return "", fmt.Errorf("could not load the PDF extraction page: %w", err)
+		return "", 0, fmt.Errorf("could not load the PDF extraction page: %w", err)
 	}
 
 	// When ctx ends first, the deferred Close ends the evaluation.
-	result, err := evaluateWithContext(ctx, page, pdfExtractJS, map[string]any{"origin": pdfOrigin, "documentPath": pdfDocumentPath, "maxBytes": maxBytes})
+	result, err := evaluateWithContext(ctx, page, pdfExtractJS, map[string]any{
+		"origin": pdfOrigin, "documentPath": pdfDocumentPath, "maxBytes": maxBytes,
+		"firstPage": sel.first, "lastPage": sel.last,
+	})
 	if err != nil {
 		if ctx.Err() != nil {
 			slog.Error("PDF extraction timed out", "tool", "fetch", "error", ctx.Err())
-			return "", errors.WrapTimeoutError("PDF extraction", 0, ctx.Err())
+			return "", 0, errors.WrapTimeoutError("PDF extraction", 0, ctx.Err())
 		}
-		slog.Error("PDF could not be parsed", "tool", "fetch", "error", err)
-		return "", fmt.Errorf("PDF could not be parsed: %s", pdfErrorMessage(err))
+		slog.Error("PDF text extraction failed", "tool", "fetch", "error", err)
+		return "", 0, fmt.Errorf("PDF text extraction failed: %s", pdfErrorMessage(err))
 	}
 
 	obj, ok := result.(map[string]any)
 	if !ok {
-		return "", fmt.Errorf("PDF extraction returned an unexpected result type %T", result)
+		return "", 0, fmt.Errorf("PDF extraction returned an unexpected result type %T", result)
+	}
+	if openErr, ok := obj["openError"].(map[string]any); ok {
+		name, _ := openErr["name"].(string)
+		message, _ := openErr["message"].(string)
+		slog.Warn("PDF could not be opened", "tool", "fetch", "url", docURL, "exception", name, "error", message)
+		return "", 0, pdfOpenError(docURL, name, message)
 	}
 	total := jsInt(obj["total"])
+	if beyond, _ := obj["beyond"].(bool); beyond && !sel.all() {
+		return "", total, errors.NewInvalidParamsError("pages", fmt.Sprintf("page %d is past the last page: the document has %s", sel.first, pageCountDescription(total)))
+	}
 	rawPages, _ := obj["pages"].([]any)
 	pages := make([]string, 0, len(rawPages))
 	for _, p := range rawPages {
 		s, _ := p.(string)
 		pages = append(pages, s)
 	}
+	first := max(jsInt(obj["first"]), 1)
 	if total == 0 {
-		total = len(pages)
+		total = first - 1 + len(pages)
 	}
 	stoppedAt := jsInt(obj["stoppedAt"])
 	if stoppedAt == 0 {
-		return formatPDFText(pages, total), nil
+		return formatPDFText(pages, first, total, sel.all()), total, nil
 	}
 	inPage, _ := obj["inPage"].(bool)
 	slog.Warn("PDF text truncated", "tool", "fetch", "stoppedAt", stoppedAt, "inPage", inPage, "totalPages", total)
 	notice := pdfTruncatedNotice(stoppedAt, total, inPage, maxBytes)
 	if len(pages) == 0 {
 		// Nothing was read, which says nothing about a text layer.
-		return notice, nil
+		return notice, total, nil
 	}
-	return formatPDFText(pages, total) + "\n\n" + notice, nil
+	return formatPDFText(pages, first, total, false) + "\n\n" + notice, total, nil
 }
 
 // jsInt returns a number from an evaluation result, or 0.
@@ -232,29 +346,62 @@ func byteSizeDescription(n int) string {
 	return fmt.Sprintf("%d-byte", n)
 }
 
-// formatPDFText joins the pages' text, each after its page marker. When no
-// page has text it adds noTextLayerNotice after the markers.
-func formatPDFText(pages []string, total int) string {
+// formatPDFText joins the pages' text, pages[0] being page first, each after
+// its page marker, empty pages included. When wholeDocument is set, meaning
+// every page was read, and no page has text, it returns noTextLayerNotice
+// alone instead.
+func formatPDFText(pages []string, first, total int, wholeDocument bool) string {
 	var b strings.Builder
 	hasText := false
 	for i, text := range pages {
 		if i > 0 {
 			b.WriteString("\n\n")
 		}
-		fmt.Fprintf(&b, "--- page %d of %d ---", i+1, total)
+		fmt.Fprintf(&b, "--- page %d of %d ---", first+i, total)
 		if text = strings.TrimSpace(text); text != "" {
 			hasText = true
 			b.WriteString("\n")
 			b.WriteString(text)
 		}
 	}
-	if !hasText {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString(noTextLayerNotice)
+	if wholeDocument && !hasText {
+		return noTextLayerNotice(total)
 	}
 	return b.String()
+}
+
+// noTextLayerNotice is the whole text of a PDF of total pages none of which
+// has text, on one line, so a small maxChars still shows all of it.
+func noTextLayerNotice(total int) string {
+	return "[no text layer: " + pageCountDescription(total) + "; this PDF may be scanned images]"
+}
+
+// pdfPasswordException is the name pdf.js gives the exception for a
+// document it cannot open without a password.
+const pdfPasswordException = "PasswordException"
+
+// pdfOpenErrorChars is the most characters of pdf.js's message that an
+// unreadable PDF's error quotes.
+const pdfOpenErrorChars = 200
+
+// pdfOpenError returns the [-32004] error for a PDF at docURL that pdf.js
+// could not open, from the name and message of the exception it raised: the
+// reason "the PDF is password-protected" for pdfPasswordException, and "the
+// PDF could not be parsed: <message>" otherwise, each with a hint that
+// replaces the default suggestion about the URL's format.
+func pdfOpenError(docURL, name, message string) *errors.NavigationError {
+	if name == pdfPasswordException {
+		navErr := errors.NewNavigationError(docURL, "the PDF is password-protected")
+		navErr.Hint = "fetch cannot open password-protected PDFs"
+		return navErr
+	}
+	reason := "the PDF could not be parsed"
+	if msg := cleanRemoteText(message, pdfOpenErrorChars); msg != "" {
+		reason += ": " + msg
+	}
+	navErr := errors.NewNavigationError(docURL, reason)
+	navErr.Hint = "The file may be damaged or not a PDF"
+	return navErr
 }
 
 // pdfErrorMessage returns the first line of a failed evaluation's error, which

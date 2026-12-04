@@ -823,6 +823,37 @@ func TestFetchHandler(t *testing.T) {
 			t.Errorf("content = %q, want %q", got, emptyBodyNotice)
 		}
 	})
+
+	t.Run("invalid pages", func(t *testing.T) {
+		for _, pages := range []any{"abc", "0", "5-2", "0-3", "1-", "-1", "1,3", "", float64(2)} {
+			t.Run(fmt.Sprint(pages), func(t *testing.T) {
+				ts, hits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/pdf")
+					fmt.Fprint(w, "%PDF-1.4\n")
+				})
+				result := callFetch(t, &mockSessionManager{}, map[string]any{"url": ts.URL + "/doc.pdf", "pages": pages})
+				text := extractTextContent(result.Content)
+				if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "pages") {
+					t.Fatalf("result = %q (error %v), want [-32602] naming pages", text, result.IsError)
+				}
+				if n := hits.Load(); n != 0 {
+					t.Errorf("server received %d requests, want none", n)
+				}
+			})
+		}
+	})
+
+	t.Run("pages on a non-pdf", func(t *testing.T) {
+		ts, _ := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"a":1}`)
+		})
+		result := callFetch(t, &mockSessionManager{}, map[string]any{"url": ts.URL + "/data.json", "pages": "1"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "pages applies to PDF documents") {
+			t.Fatalf("result = %q (error %v), want [-32602] saying pages applies to PDF documents", text, result.IsError)
+		}
+	})
 }
 
 // countingTransport counts the bytes read from the bodies of the responses
@@ -1624,4 +1655,55 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 			t.Errorf("proxy received %d requests, want still 1", n)
 		}
 	})
+}
+
+func TestPDFPagesParam(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  pdfPageRange
+	}{
+		{nil, pdfPageRange{}},
+		{"57", pdfPageRange{57, 57}},
+		{" 57-60 ", pdfPageRange{57, 60}},
+		{"57 - 60", pdfPageRange{57, 60}},
+		{"3-3", pdfPageRange{3, 3}},
+		{"1-999999", pdfPageRange{1, 999999}},
+	} {
+		args := map[string]any{}
+		if tc.value != nil {
+			args["pages"] = tc.value
+		}
+		got, err := pdfPagesParam(args)
+		if err != nil || got != tc.want {
+			t.Errorf("pdfPagesParam(%q) = %+v, %v; want %+v", tc.value, got, err, tc.want)
+		}
+	}
+	const form = `pages must be one page, such as "57", or one range of pages, such as "57-60"`
+	for _, tc := range []struct {
+		value any
+		// reason is the error's reason.
+		reason string
+	}{
+		{"abc", form},
+		{"1.5", form},
+		{"99999999999999999999", form},
+		{"1-99999999999999999999", form},
+		{"0", "pages are counted from 1"},
+		{"5-2", "the range 5-2 starts after it ends"},
+		{"1-0", "the range 1-0 starts after it ends"},
+		// Values that are not strings.
+		{true, form},
+		{float64(2), form},
+		{[]any{"1"}, form},
+	} {
+		_, err := pdfPagesParam(map[string]any{"pages": tc.value})
+		if err == nil {
+			t.Errorf("pdfPagesParam(%#v) returned no error", tc.value)
+			continue
+		}
+		text := errorResultText(err)
+		if !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "pages") || !strings.Contains(text, tc.reason) {
+			t.Errorf("pdfPagesParam(%#v) = %q, want [-32602] naming pages with reason %q", tc.value, text, tc.reason)
+		}
+	}
 }

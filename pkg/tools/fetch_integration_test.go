@@ -71,7 +71,18 @@ func startFetchTestServer(t *testing.T) *httptest.Server {
 	servePDF("/download", "application/octet-stream", func() []byte { return twoPage })
 	// Cut inside the header, before any object: pdf.js finds no document.
 	servePDF("/corrupt.pdf", "application/pdf", func() []byte { return twoPage[:12] })
+	encrypted, err := os.ReadFile(filepath.Join("testdata", "encrypted.pdf"))
+	if err != nil {
+		t.Fatalf("reading encrypted PDF fixture: %v", err)
+	}
+	servePDF("/encrypted.pdf", "application/pdf", func() []byte { return encrypted })
+	separated, err := os.ReadFile(filepath.Join("testdata", "separated-items.pdf"))
+	if err != nil {
+		t.Fatalf("reading separated-items PDF fixture: %v", err)
+	}
+	servePDF("/separated.pdf", "application/pdf", func() []byte { return separated })
 	servePDF("/scanned.pdf", "application/pdf", func() []byte { return buildTestPDF([]string{"", ""}, 1) })
+	servePDF("/no-pages.pdf", "application/pdf", func() []byte { return buildStreamTestPDF(nil, "") })
 	// Ten thousand pages, so extraction outlasts a two-second timeout.
 	long := sync.OnceValue(func() []byte { return buildTestPDF([]string{"Page text"}, 10000) })
 	servePDF("/long.pdf", "application/pdf", long)
@@ -264,6 +275,86 @@ func TestFetchIntegration(t *testing.T) {
 		assertExtractionPageClosed(t, mgr, sessionID)
 	})
 
+	// fetchPDF fetches the two-page fixture with args added and returns the
+	// content and the source block.
+	fetchPDF := func(t *testing.T, args map[string]any) (string, sourceBlock) {
+		t.Helper()
+		full := map[string]any{"url": ts.URL + "/report.pdf", "sessionId": sessionID}
+		for k, v := range args {
+			full[k] = v
+		}
+		result := call(t, full)
+		if result.IsError {
+			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+		texts := resultTexts(result)
+		var src sourceBlock
+		if err := json.Unmarshal([]byte(texts[len(texts)-1]), &src); err != nil {
+			t.Fatalf("source block %q is not JSON: %v", texts[len(texts)-1], err)
+		}
+		return texts[0], src
+	}
+
+	t.Run("pdf pages", func(t *testing.T) {
+		text, src := fetchPDF(t, map[string]any{"pages": "2"})
+		if want := "--- page 2 of 2 ---\nOutlook\nGuidance for the full year is unchanged."; text != want {
+			t.Errorf("content = %q, want %q", text, want)
+		}
+		if src.PageCount != 2 || src.TotalChars != utf8.RuneCountInString(text) || src.ContentHash != contentHash(text) {
+			t.Errorf("source block = %+v, want pageCount 2 and totalChars and contentHash of the page", src)
+		}
+
+		// The full range is the whole document.
+		wholeText, whole := fetchPDF(t, nil)
+		rangeText, ranged := fetchPDF(t, map[string]any{"pages": "1-2"})
+		if rangeText != wholeText || ranged.ContentHash != whole.ContentHash || ranged.PageCount != 2 || whole.PageCount != 2 {
+			t.Errorf("pages 1-2 gave %q (%+v), want the whole document %q (%+v)", rangeText, ranged, wholeText, whole)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+	})
+
+	t.Run("pdf pages out of range", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/report.pdf", "sessionId": sessionID, "pages": "3"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "2 pages") {
+			t.Fatalf("want [-32602] naming 2 pages, got %q", text)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
+
+		// A range ending past the last page is cut to it.
+		got, src := fetchPDF(t, map[string]any{"pages": "2-9"})
+		if want := "--- page 2 of 2 ---\nOutlook\nGuidance for the full year is unchanged."; got != want || src.PageCount != 2 {
+			t.Errorf("pages 2-9 = %q (pageCount %d), want %q and pageCount 2", got, src.PageCount, want)
+		}
+	})
+
+	t.Run("pdf item separation", func(t *testing.T) {
+		for _, tc := range []struct{ name, pages, want string }{
+			// Runs on two lines with no end-of-line flag from pdf.js.
+			{"lines", "1", "--- page 1 of 8 ---\nwww.irs.gov\nFuture Developments"},
+			// Runs on one line, 30 points apart.
+			{"same line", "2", "--- page 2 of 8 ---\nprice stability. Page 1 of 17"},
+			{"single characters", "3", "--- page 3 of 8 ---\n" + separatedGridText},
+			// Runs that already carry a separator, or need none.
+			{"trailing space", "4", "--- page 4 of 8 ---\nprice stability. Page 1 of 17"},
+			{"leading space", "5", "--- page 5 of 8 ---\nprice stability. Page 1 of 17"},
+			{"end-of-line item", "6", "--- page 6 of 8 ---\nalpha\nbeta"},
+			// The marker stays on its line; pdf.js adds the space after it.
+			{"raised small run", "7", "--- page 7 of 8 ---\nprice1 stability"},
+			{"small gap and shift", "8", "--- page 8 of 8 ---\nabcd"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				result := call(t, map[string]any{"url": ts.URL + "/separated.pdf", "sessionId": sessionID, "pages": tc.pages})
+				if result.IsError {
+					t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+				}
+				if got := resultTexts(result)[0]; got != tc.want {
+					t.Errorf("content = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
 	t.Run("pdf text truncated at the limit", func(t *testing.T) {
 		twoPage, err := os.ReadFile(filepath.Join("testdata", "two-page.pdf"))
 		if err != nil {
@@ -277,7 +368,7 @@ func TestFetchIntegration(t *testing.T) {
 			t.Helper()
 			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			text, err := extractPDFText(callCtx, sess.Context, twoPage, maxBytes)
+			text, _, err := extractPDFText(callCtx, sess.Context, twoPage, "", maxBytes, pdfPageRange{})
 			if err != nil {
 				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
 			}
@@ -331,6 +422,56 @@ func TestFetchIntegration(t *testing.T) {
 		if !strings.Contains(pdfTruncatedNotice(2, 2, false, page2Marker-1), "before page 2 of 2") {
 			t.Error("between-pages notice does not say before page 2")
 		}
+
+		// Separators count toward the limit: every limit from 10 bytes to the
+		// whole text of a page of single-character items that each gain a
+		// space or a newline (which costs 6, its escape's length).
+		separated, err := os.ReadFile(filepath.Join("testdata", "separated-items.pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gridPage := pdfPageRange{first: 3, last: 3}
+		extractGrid := func(t *testing.T, maxBytes int) string {
+			t.Helper()
+			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			text, _, err := extractPDFText(callCtx, sess.Context, separated, "", maxBytes, gridPage)
+			if err != nil {
+				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
+			}
+			return text
+		}
+		fullGrid := "--- page 3 of 8 ---\n" + separatedGridText
+		if got := extractGrid(t, 1<<20); got != fullGrid {
+			t.Fatalf("text = %q, want %q", got, fullGrid)
+		}
+		for maxBytes := 10; maxBytes < len(fullGrid)+40; maxBytes++ {
+			text := extractGrid(t, maxBytes)
+			if text == fullGrid {
+				continue
+			}
+			before, inPage := "\n\n"+pdfTruncatedNotice(3, 8, false, maxBytes), "\n\n"+pdfTruncatedNotice(3, 8, true, maxBytes)
+			cut, found := strings.CutSuffix(text, inPage)
+			if !found {
+				// Stopped before the page's marker: the notice alone.
+				if text != strings.TrimPrefix(before, "\n\n") {
+					t.Errorf("maxBytes %d: text = %q, want it to end with %q", maxBytes, text, inPage)
+				}
+				continue
+			}
+			if !strings.HasPrefix(fullGrid, cut) {
+				t.Errorf("maxBytes %d: text before the notice %q is not a prefix of %q", maxBytes, cut, fullGrid)
+			}
+			// What the limit counts: the cut text, with each newline after
+			// the marker's at its escape's length, and the blank line before
+			// the marker.
+			if n := len(cut) + 5*(strings.Count(cut, "\n")-1) + 2; n > maxBytes {
+				t.Errorf("maxBytes %d: %d bytes counted before the notice", maxBytes, n)
+			}
+			if len(cut) > maxBytes {
+				t.Errorf("maxBytes %d: %d bytes before the notice", maxBytes, len(cut))
+			}
+		}
 		assertExtractionPageClosed(t, mgr, sessionID)
 	})
 
@@ -343,7 +484,7 @@ func TestFetchIntegration(t *testing.T) {
 			t.Helper()
 			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			text, err := extractPDFText(callCtx, sess.Context, data, maxBytes)
+			text, _, err := extractPDFText(callCtx, sess.Context, data, "", maxBytes, pdfPageRange{})
 			if err != nil {
 				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
 			}
@@ -449,18 +590,31 @@ func TestFetchIntegration(t *testing.T) {
 	})
 
 	t.Run("scanned pdf", func(t *testing.T) {
-		result := call(t, map[string]any{"url": ts.URL + "/scanned.pdf", "sessionId": sessionID})
-		want := "--- page 1 of 2 ---\n\n--- page 2 of 2 ---\n\n" + noTextLayerNotice
+		// The notice comes whole within a small maxChars.
+		result := call(t, map[string]any{"url": ts.URL + "/scanned.pdf", "sessionId": sessionID, "maxChars": float64(100)})
+		want := "[no text layer: 2 pages; this PDF may be scanned images]"
 		if got := resultTexts(result)[0]; got != want {
 			t.Errorf("content = %q, want %q", got, want)
+		}
+
+		// A selected page with no text gets its marker, not the notice.
+		result = call(t, map[string]any{"url": ts.URL + "/scanned.pdf", "sessionId": sessionID, "pages": "2"})
+		if got := resultTexts(result)[0]; got != "--- page 2 of 2 ---" {
+			t.Errorf("pages 2 content = %q, want the page marker alone", got)
+		}
+
+		// A page tree that counts no pages, read whole, is no pages error.
+		result = call(t, map[string]any{"url": ts.URL + "/no-pages.pdf", "sessionId": sessionID})
+		if got := resultTexts(result)[0]; result.IsError || got != noTextLayerNotice(0) {
+			t.Errorf("no-pages content = %q, want %q", got, noTextLayerNotice(0))
 		}
 	})
 
 	t.Run("corrupt pdf", func(t *testing.T) {
 		result := call(t, map[string]any{"url": ts.URL + "/corrupt.pdf", "sessionId": sessionID})
 		text := extractTextContent(result.Content)
-		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "PDF could not be parsed") {
-			t.Fatalf("want [-32603] naming the parse error, got %q", text)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "could not be parsed") || !strings.Contains(text, "damaged or not a PDF") {
+			t.Fatalf("want [-32004] naming the parse error, got %q", text)
 		}
 		assertExtractionPageClosed(t, mgr, sessionID)
 
@@ -469,6 +623,15 @@ func TestFetchIntegration(t *testing.T) {
 		if next.IsError {
 			t.Fatalf("next call failed: %s", extractTextContent(next.Content))
 		}
+	})
+
+	t.Run("encrypted pdf", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/encrypted.pdf", "sessionId": sessionID})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "password-protected") || strings.Contains(text, "correctly formatted") {
+			t.Fatalf("want [-32004] saying the PDF is password-protected, got %q", text)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
 	})
 
 	t.Run("pdf timeout", func(t *testing.T) {

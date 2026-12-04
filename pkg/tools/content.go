@@ -211,6 +211,9 @@ type sourceBlock struct {
 	// set by the browser text tools only when it matched more than one, since
 	// they read the first match only.
 	MatchedElements int `json:"matchedElements,omitempty"`
+	// PageCount is the number of pages in the document; set by fetch for a
+	// PDF only.
+	PageCount int `json:"pageCount,omitempty"`
 }
 
 // contentHash returns "sha256:" plus the first 16 hex characters of the SHA-256
