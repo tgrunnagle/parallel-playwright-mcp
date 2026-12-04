@@ -385,6 +385,14 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			</table>
 		</body></html>`)
 	})
+	mux.HandleFunc("/md-data-image", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p>A <img alt="Logo" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="> mark</p>
+			<p>B <img alt="Logo" src="DATA:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="> mark</p>
+			<p>C <img alt="" src="data:image/png;base64,AAAA"> mark</p>
+		</body></html>`)
+	})
 	mux.HandleFunc("/md-forms", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
@@ -4419,6 +4427,19 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 
 		if want := "![Logo](" + ts.URL + "/a.png)"; !strings.Contains(text, want) {
 			t.Errorf("Expected %q in output, got:\n%s", want, text)
+		}
+	})
+
+	t.Run("data image keeps only alt", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-data-image"})
+
+		for _, want := range []string{"A Logo mark", "B Logo mark", "C mark"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("Expected %q in output, got:\n%s", want, text)
+			}
+		}
+		if strings.Contains(strings.ToLower(text), "base64") || strings.Contains(text, "](") {
+			t.Errorf("Expected inline image data left out, got:\n%s", text)
 		}
 	})
 

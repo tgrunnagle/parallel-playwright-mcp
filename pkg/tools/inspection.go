@@ -626,7 +626,8 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // through extractMarkdown.
 //
 // Relative link and image URLs are resolved against the page, so they come out
-// absolute; absolute URLs are kept as written.
+// absolute; absolute URLs are kept as written. An image whose source is data: or
+// blob: renders as its alt text alone.
 // Heading and table cell content goes through the inline renderer, so links inside
 // them survive. Tables read table.rows, so a nested table renders once, flattened
 // into its cell. Subtrees under aria-hidden="true" are treated as hidden.
@@ -698,6 +699,8 @@ const extractTextAsMarkdownJS = `(el) => {
 	let plainEm = false;
 	// A TeX annotation inside a math element carries this encoding.
 	const TEX_ENCODING = 'application/x-tex';
+	// A URL with one of these schemes holds its content inline, not an address.
+	const INLINE_DATA = /^(?:data|blob):/i;
 
 	function isHidden(node) {
 		if (node.getAttribute('aria-hidden') === 'true') return true;
@@ -1312,7 +1315,8 @@ const extractTextAsMarkdownJS = `(el) => {
 			const alt = clean(node.alt || node.getAttribute('aria-label') || '');
 			if (!alt) return '';
 			const src = resolveURL(node.getAttribute('src'), node.currentSrc || node.src);
-			return src ? '![' + alt + '](' + src + ')' : alt;
+			// Inline image data carries no address an agent can use.
+			return src && !INLINE_DATA.test(src) ? '![' + alt + '](' + src + ')' : alt;
 		}
 		case 'code': {
 			if (node.parentElement && node.parentElement.tagName.toLowerCase() === 'pre') {
