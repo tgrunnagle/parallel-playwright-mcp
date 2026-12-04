@@ -375,6 +375,7 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
 			<p><a href="/about">About</a> and <a href="javascript:void(0)">Script link</a></p>
+			<p><a href="/other#s2">Other part</a> and <a href="/md-structure">This page</a></p>
 			<p><img src="/a.png" alt="Logo"></p>
 			<h2><a href="/x">Docs</a></h2>
 			<table id="outer">
@@ -383,6 +384,15 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				<tr><td>Linked</td><td><a href="/cell">Cell link</a></td></tr>
 				<tr><td>Piped</td><td><table><tr><td><table><tr><td>a|b</td></tr></table></td></tr></table></td></tr>
 			</table>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-same-page", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p>Short: <a href="#s2">Part 2</a></p>
+			<p>Full: <a href="/md-same-page#s2">Part 2</a></p>
+			<p>Back: <a href="#">Top</a></p>
+			<h2 id="s2">Second part</h2>
 		</body></html>`)
 	})
 	mux.HandleFunc("/md-data-image", func(w http.ResponseWriter, r *http.Request) {
@@ -4419,6 +4429,36 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if !strings.Contains(text, "Script link") || strings.Contains(text, "javascript:") {
 			t.Errorf("Expected javascript: link rendered as text only, got:\n%s", text)
+		}
+		// A link to another document keeps its fragment in the absolute URL, and a
+		// link to the page itself with no fragment keeps its absolute URL.
+		for _, want := range []string{
+			"[Other part](" + ts.URL + "/other#s2)",
+			"[This page](" + ts.URL + "/md-structure)",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("Expected %q in output, got:\n%s", want, text)
+			}
+		}
+	})
+
+	t.Run("same-page links", func(t *testing.T) {
+		for _, path := range []string{"/md-same-page", "/md-same-page#top"} {
+			text := extractMarkdown(t, map[string]any{"url": ts.URL + path})
+
+			for _, want := range []string{
+				"Short: [Part 2](#s2)",
+				"Full: [Part 2](#s2)",
+				// An empty fragment is still a same-page link.
+				"Back: [Top](#)",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("loaded as %s: expected %q in output, got:\n%s", path, want, text)
+				}
+			}
+			if strings.Contains(text, ts.URL) {
+				t.Errorf("loaded as %s: expected no page URL in same-page links, got:\n%s", path, text)
+			}
 		}
 	})
 

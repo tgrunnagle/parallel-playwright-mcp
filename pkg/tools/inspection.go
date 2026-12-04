@@ -297,7 +297,7 @@ func ExtractTextTool() mcp.Tool {
 	return mcp.NewTool("extract_text",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
+		mcp.WithDescription("Return the page's visible text as markdown, with headings, links (a link to another part of the same page as [text](#fragment)), lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
 			"Output over the response budget is cut; read the rest with offset. "+
 			sourceBlockDescription),
@@ -626,8 +626,9 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // through extractMarkdown.
 //
 // Relative link and image URLs are resolved against the page, so they come out
-// absolute; absolute URLs are kept as written. An image whose source is data: or
-// blob: renders as its alt text alone.
+// absolute; absolute URLs are kept as written. A link to another part of the same
+// page renders as its fragment alone, as [text](#id) or [text](#). An image whose
+// source is data: or blob: renders as its alt text alone.
 // Heading and table cell content goes through the inline renderer, so links inside
 // them survive. Tables read table.rows, so a nested table renders once, flattened
 // into its cell. Subtrees under aria-hidden="true" are treated as hidden.
@@ -716,6 +717,19 @@ const extractTextAsMarkdownJS = `(el) => {
 	function resolveURL(raw, resolved) {
 		if (!raw) return '';
 		return clean(/^[a-z][a-z0-9+.-]*:/i.test(raw.trim()) ? raw.trim() : (resolved || ''));
+	}
+
+	// samePageFragment returns the fragment, # included, of an anchor that links to
+	// another part of the document it is in, and '' for any other anchor. The
+	// anchor's resolved href and the document's URL are compared without their
+	// fragments; a link to the page with no fragment is not a same-page link.
+	function samePageFragment(node) {
+		const href = typeof node.href === 'string' && node.getAttribute('href') ? node.href : '';
+		const at = href.indexOf('#');
+		if (at < 0) return '';
+		const page = node.ownerDocument.URL;
+		const pageAt = page.indexOf('#');
+		return href.slice(0, at) === (pageAt < 0 ? page : page.slice(0, pageAt)) ? clean(href.slice(at)) : '';
 	}
 
 	// kids returns the nodes rendered in place of an element's children: an open
@@ -1308,6 +1322,8 @@ const extractTextAsMarkdownJS = `(el) => {
 			const t = inner().trim();
 			const href = resolveURL(node.getAttribute('href'), node.href);
 			if (!t) return '';
+			const fragment = samePageFragment(node);
+			if (fragment) return '[' + t + '](' + fragment + ')';
 			if (!href || /^javascript:/i.test(href)) return t;
 			return '[' + t + '](' + href + ')';
 		}
