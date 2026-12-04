@@ -34,24 +34,27 @@ const pdfDocumentPath = "/document.pdf"
 // pdfExtractJS does the work.
 const pdfExtractPage = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>pdf</title></head><body></body></html>`
 
-// pdfExtractJS extracts the text of pages firstPage to lastPage (all pages
-// when firstPage is 0; lastPage 0 or past the end means the last page) with
-// pdf.js and returns {total, first, pages, stoppedAt, inPage}, pages holding
-// one string per page read from page first. When firstPage is past the last
-// page it reads nothing and returns {total, beyond: true}.
+// pdfExtractJS extracts the text of pages firstPage to lastPage with pdf.js:
+// all pages when firstPage is 0, and to the last page when lastPage is 0 or
+// past it. It returns one of three shapes:
+//   - {total, first, pages, stoppedAt, inPage}: pages holds one string per
+//     page read, from page first; stoppedAt and inPage say where it stopped.
+//   - {total, beyond: true}: firstPage is past the last page; nothing is read.
+//   - {openError: {name, message}}: pdf.js could not open the document, with
+//     its exception's name and message.
+//
 // Between two text items it adds a newline or a space where their positions
 // show a line break or a gap and the items carry none (see separator). It
-// counts what it collects in bytes, separators included, as UTF-8 and with
-// control characters at the length of their protocol escape, plus each page
-// marker, and stops
-// before passing maxBytes: stoppedAt is then the page it stopped in (inPage
-// true, that page's text cut) or before (inPage false), and 0 when every page
-// was read. So a PDF never sends more than about maxBytes back. pdf.js runs its parser in
-// a module worker built from the worker script's text, because the page's
-// routes do not reliably cover worker requests in every engine. Character maps
-// are fetched by the main thread (useWorkerFetch false) for the same reason.
-// A PDF pdf.js cannot open returns {openError: {name, message}}, pdf.js's
-// exception, instead.
+// counts what it collects in bytes, separators and page markers included, as
+// UTF-8 and with control characters at the length of their protocol escape,
+// and stops before passing maxBytes: stoppedAt is then the page it stopped in
+// (inPage true, that page's text cut) or before (inPage false), and 0 when
+// every page was read. So a PDF never sends more than about maxBytes back.
+//
+// pdf.js runs its parser in a module worker built from the worker script's
+// text, because the page's routes do not reliably cover worker requests in
+// every engine. Character maps are fetched by the main thread (useWorkerFetch
+// false) for the same reason.
 const pdfExtractJS = `async ({origin, documentPath, maxBytes, firstPage, lastPage}) => {
 	const pdfjs = await import(origin + '/pdf.min.mjs');
 	const workerSource = await (await fetch(origin + '/pdf.worker.min.mjs')).text();
@@ -84,15 +87,17 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes, firstPage, lastPag
 	const unitCost = (c) => c < 0x20 ? 6 : c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xe000 ? 6 : 3;
 	const isHigh = (c) => c >= 0xd800 && c < 0xdc00;
 	const isLow = (c) => c >= 0xdc00 && c < 0xe000;
-	// What goes between the page's text so far and an item drawn at
-	// transform t, after prev: a newline when its baseline is more than
-	// half prev's height away, a space when it is on prev's line more than
-	// 0.2 of prev's height after prev's end, and nothing when the text or
-	// the item already separates them. pdf.js separates most runs itself
-	// but not, for one, runs in different form XObjects.
-	const separator = (prev, t, text, str) => {
+	// What goes between the page's text so far and an item of the given
+	// height drawn at transform t, after prev: a newline when its baseline
+	// is more than half the taller item's height away (so a small raised
+	// run, such as a footnote marker, stays on its line), a space when it is
+	// on prev's line more than 0.2 of prev's height after prev's end, and
+	// nothing when the text or the item already separates them. pdf.js
+	// separates most runs itself but not, for one, runs in different form
+	// XObjects.
+	const separator = (prev, t, height, text, str) => {
 		if (!prev || text === '') return '';
-		if (Math.abs(t[5] - prev.y) > prev.height / 2) {
+		if (Math.abs(t[5] - prev.y) > Math.max(prev.height, height) / 2) {
 			return text.endsWith('\n') ? '' : '\n';
 		}
 		if (t[4] - prev.end > prev.height * 0.2 && !/\s$/.test(text) && !/^\s/.test(str)) return ' ';
@@ -104,7 +109,9 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes, firstPage, lastPag
 		let stoppedAt = 0;
 		let inPage = false;
 		const first = firstPage || 1;
-		if (first > doc.numPages) return {total: doc.numPages, beyond: true};
+		// Only a page that was asked for: a document whose page tree counts
+		// no pages, read whole, reads nothing.
+		if (firstPage && first > doc.numPages) return {total: doc.numPages, beyond: true};
 		const last = lastPage && lastPage < doc.numPages ? lastPage : doc.numPages;
 		for (let n = first; n <= last && !stoppedAt; n++) {
 			// The page marker and the blank line before it.
@@ -129,7 +136,7 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes, firstPage, lastPag
 					if (typeof item.str !== 'string') continue;
 					const t = item.transform;
 					const placed = item.str !== '' && item.height > 0 && Array.isArray(t);
-					const s = (placed ? separator(prev, t, text, item.str) : '') + (item.hasEOL ? item.str + '\n' : item.str);
+					const s = (placed ? separator(prev, t, item.height, text, item.str) : '') + (item.hasEOL ? item.str + '\n' : item.str);
 					if (placed) prev = {y: t[5], end: t[4] + item.width, height: item.height};
 					// A pair is counted and kept whole, so the cut never falls
 					// inside one.
@@ -282,7 +289,7 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 		return "", 0, pdfOpenError(docURL, name, message)
 	}
 	total := jsInt(obj["total"])
-	if beyond, _ := obj["beyond"].(bool); beyond {
+	if beyond, _ := obj["beyond"].(bool); beyond && !sel.all() {
 		return "", total, errors.NewInvalidParamsError("pages", fmt.Sprintf("page %d is past the last page: the document has %s", sel.first, pageCountDescription(total)))
 	}
 	rawPages, _ := obj["pages"].([]any)

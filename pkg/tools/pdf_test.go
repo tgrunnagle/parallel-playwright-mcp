@@ -168,7 +168,13 @@ var pdfFixtures = map[string]func() []byte{
 // "Future Developments"), on page 2 two runs on one line 30 points apart
 // ("price stability." then "Page 1 of 17"; the first run is 72.684 points
 // wide), and on page 3 a grid of four by four "x", 30 points apart and 30
-// points between lines.
+// points between lines. Pages 4 to 8 draw runs that need no separator: page
+// 4 has the same runs as page 2 with a trailing space on the first, page 5
+// with a leading space on the second, page 6 two lines in one text object,
+// which pdf.js ends with an end-of-line item, page 7 a 7-point "1" raised 4
+// points between two 12-point words, like a footnote marker, and page 8 a
+// second run 2 points after the first (under 0.2 of 12) and 5 points lower
+// (under half of 12).
 func separatedItemsFixturePages() []string {
 	var grid strings.Builder
 	for row := range 4 {
@@ -180,6 +186,11 @@ func separatedItemsFixturePages() []string {
 		"BT /F1 12 Tf 72 700 Td (www.irs.gov) Tj ET\n/X1 Do" + pdfTestFormSeparator + "BT /F2 18 Tf 72 670 Td (Future Developments) Tj ET",
 		"BT /F1 12 Tf 72 700 Td (price stability.) Tj ET\n/X1 Do" + pdfTestFormSeparator + "BT /F1 12 Tf 174.684 700 Td (Page 1 of 17) Tj ET",
 		grid.String() + pdfTestFormSeparator + "BT /F1 12 Tf 72 700 Td (x) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (price stability. ) Tj ET\n/X1 Do" + pdfTestFormSeparator + "BT /F1 12 Tf 178.02 700 Td (Page 1 of 17) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (price stability.) Tj ET\n/X1 Do" + pdfTestFormSeparator + "BT /F1 12 Tf 174.684 700 Td ( Page 1 of 17) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (alpha) Tj 0 -20 Td (beta) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (price) Tj ET\n/X1 Do\nBT /F1 12 Tf 101.896 700 Td (stability) Tj ET" + pdfTestFormSeparator + "BT /F1 7 Tf 98.004 704 Td (1) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (ab) Tj ET\n/X1 Do" + pdfTestFormSeparator + "BT /F1 12 Tf 87.344 695 Td (cd) Tj ET",
 	}
 }
 
@@ -449,6 +460,19 @@ func TestExtractPDFTextErrors(t *testing.T) {
 			want:   []string{"[-32602]", "pages", "page 3 is past the last page: the document has 2 pages"},
 		},
 		{
+			// pdf.js's message is cut to pdfOpenErrorChars, on one line.
+			name:    "unreadable with a long message",
+			result:  map[string]any{"openError": map[string]any{"name": "UnknownErrorException", "message": strings.Repeat("y", 500)}},
+			want:    []string{"[-32004]", "the PDF could not be parsed: " + strings.Repeat("y", pdfOpenErrorChars) + ")"},
+			notWant: strings.Repeat("y", pdfOpenErrorChars+1),
+		},
+		{
+			name:    "unreadable with a multi-line message",
+			result:  map[string]any{"openError": map[string]any{"name": "UnknownErrorException", "message": "bad xref\n\tat offset 12\x07"}},
+			want:    []string{"the PDF could not be parsed: bad xref at offset 12)"},
+			notWant: "\x07",
+		},
+		{
 			name:   "unreadable without a message",
 			result: map[string]any{"openError": map[string]any{"name": "", "message": ""}},
 			want:   []string{"[-32004]", "(reason: the PDF could not be parsed)"},
@@ -485,6 +509,19 @@ func TestExtractPDFTextErrors(t *testing.T) {
 				t.Error("the extraction page was not closed")
 			}
 		})
+	}
+}
+
+// TestExtractPDFTextNoPages checks that a document whose page tree counts no
+// pages, read whole, gets the no-text notice and not a pages error.
+func TestExtractPDFTextNoPages(t *testing.T) {
+	page := &pdfMockPage{result: map[string]any{"total": float64(0), "beyond": true}}
+	text, total, err := extractPDFText(context.Background(), pdfMockContext{page: page}, []byte("%PDF-1.4"), "https://example.com/doc.pdf", 1<<20, pdfPageRange{})
+	if err != nil {
+		t.Fatalf("extractPDFText: %v", err)
+	}
+	if want := noTextLayerNotice(0); text != want || total != 0 {
+		t.Errorf("got %q, %d pages; want %q, 0 pages", text, total, want)
 	}
 }
 

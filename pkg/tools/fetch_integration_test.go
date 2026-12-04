@@ -82,6 +82,7 @@ func startFetchTestServer(t *testing.T) *httptest.Server {
 	}
 	servePDF("/separated.pdf", "application/pdf", func() []byte { return separated })
 	servePDF("/scanned.pdf", "application/pdf", func() []byte { return buildTestPDF([]string{"", ""}, 1) })
+	servePDF("/no-pages.pdf", "application/pdf", func() []byte { return buildStreamTestPDF(nil, "") })
 	// Ten thousand pages, so extraction outlasts a two-second timeout.
 	long := sync.OnceValue(func() []byte { return buildTestPDF([]string{"Page text"}, 10000) })
 	servePDF("/long.pdf", "application/pdf", long)
@@ -330,10 +331,17 @@ func TestFetchIntegration(t *testing.T) {
 	t.Run("pdf item separation", func(t *testing.T) {
 		for _, tc := range []struct{ name, pages, want string }{
 			// Runs on two lines with no end-of-line flag from pdf.js.
-			{"lines", "1", "--- page 1 of 3 ---\nwww.irs.gov\nFuture Developments"},
+			{"lines", "1", "--- page 1 of 8 ---\nwww.irs.gov\nFuture Developments"},
 			// Runs on one line, 30 points apart.
-			{"same line", "2", "--- page 2 of 3 ---\nprice stability. Page 1 of 17"},
-			{"single characters", "3", "--- page 3 of 3 ---\n" + separatedGridText},
+			{"same line", "2", "--- page 2 of 8 ---\nprice stability. Page 1 of 17"},
+			{"single characters", "3", "--- page 3 of 8 ---\n" + separatedGridText},
+			// Runs that already carry a separator, or need none.
+			{"trailing space", "4", "--- page 4 of 8 ---\nprice stability. Page 1 of 17"},
+			{"leading space", "5", "--- page 5 of 8 ---\nprice stability. Page 1 of 17"},
+			{"end-of-line item", "6", "--- page 6 of 8 ---\nalpha\nbeta"},
+			// The marker stays on its line; pdf.js adds the space after it.
+			{"raised small run", "7", "--- page 7 of 8 ---\nprice1 stability"},
+			{"small gap and shift", "8", "--- page 8 of 8 ---\nabcd"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				result := call(t, map[string]any{"url": ts.URL + "/separated.pdf", "sessionId": sessionID, "pages": tc.pages})
@@ -433,7 +441,7 @@ func TestFetchIntegration(t *testing.T) {
 			}
 			return text
 		}
-		fullGrid := "--- page 3 of 3 ---\n" + separatedGridText
+		fullGrid := "--- page 3 of 8 ---\n" + separatedGridText
 		if got := extractGrid(t, 1<<20); got != fullGrid {
 			t.Fatalf("text = %q, want %q", got, fullGrid)
 		}
@@ -442,7 +450,7 @@ func TestFetchIntegration(t *testing.T) {
 			if text == fullGrid {
 				continue
 			}
-			before, inPage := "\n\n"+pdfTruncatedNotice(3, 3, false, maxBytes), "\n\n"+pdfTruncatedNotice(3, 3, true, maxBytes)
+			before, inPage := "\n\n"+pdfTruncatedNotice(3, 8, false, maxBytes), "\n\n"+pdfTruncatedNotice(3, 8, true, maxBytes)
 			cut, found := strings.CutSuffix(text, inPage)
 			if !found {
 				// Stopped before the page's marker: the notice alone.
@@ -587,6 +595,18 @@ func TestFetchIntegration(t *testing.T) {
 		want := "[no text layer: 2 pages; this PDF may be scanned images]"
 		if got := resultTexts(result)[0]; got != want {
 			t.Errorf("content = %q, want %q", got, want)
+		}
+
+		// A selected page with no text gets its marker, not the notice.
+		result = call(t, map[string]any{"url": ts.URL + "/scanned.pdf", "sessionId": sessionID, "pages": "2"})
+		if got := resultTexts(result)[0]; got != "--- page 2 of 2 ---" {
+			t.Errorf("pages 2 content = %q, want the page marker alone", got)
+		}
+
+		// A page tree that counts no pages, read whole, is no pages error.
+		result = call(t, map[string]any{"url": ts.URL + "/no-pages.pdf", "sessionId": sessionID})
+		if got := resultTexts(result)[0]; result.IsError || got != noTextLayerNotice(0) {
+			t.Errorf("no-pages content = %q, want %q", got, noTextLayerNotice(0))
 		}
 	})
 
