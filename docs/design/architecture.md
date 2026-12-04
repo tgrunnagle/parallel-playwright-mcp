@@ -1,6 +1,8 @@
-# Playwright MCP Server Design Document
+# parallel-playwright-mcp Architecture
 
 ## Overview
+
+This document describes the server as built: its requirements, components, and the behavior they guarantee. The [README](../../README.md) is the user-facing reference; where both describe a tool, they must agree. Plans for work not yet built live in [docs/plan/](../plan/).
 
 A Model Context Protocol (MCP) server written in Go that provides browser automation capabilities through Playwright, supporting parallel browsing sessions and the streamable-http transport protocol.
 
@@ -23,8 +25,8 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 | **FR-1.4** | Take screenshots (full page, viewport, or element-specific) |
 | **FR-1.5** | Execute JavaScript in page context and return results |
 | **FR-1.6** | Extract page content (text, HTML, accessibility tree) |
-| **FR-1.7** | Handle form interactions (select dropdowns, checkboxes, file uploads) |
-| **FR-1.8** | Support keyboard and mouse events (hover, drag, key combinations) |
+| **FR-1.7** | Handle form interactions (select dropdowns, checkboxes, file uploads). *File uploads are not built.* |
+| **FR-1.8** | Support keyboard and mouse events (hover, drag, key combinations). *Drag is not built.* |
 
 ### 1.2 Session Management (Session Handles)
 
@@ -44,10 +46,10 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 |-------------|-------------|
 | **FR-3.1** | Create new tabs within a session |
 | **FR-3.2** | Switch between tabs in a session |
-| **FR-3.3** | Close specific tabs |
+| **FR-3.3** | Close specific tabs. *Not built: there is no `tab_close` tool.* |
 | **FR-3.4** | Execute operations targeting specific tabs |
 
-Tools act on the session's active tab. A tab the page opens (`target="_blank"`, `window.open`) is tracked with console and network logging attached, up to 20 tabs per session; a page opened past that is closed at once and not tracked, with one `warn` log line per session. A tab opened while an agent action runs (from the start of an action that returns a state summary, every §5.2 and §5.3 tool except `wait_for` and `scroll`, to that summary) becomes the active tab, and the summary reports it as `openedTab`; the tool descriptions say so. A tab opened during `wait_for` or `scroll` is tracked but not made active. When two actions run at once on one session, a tab belongs to the action running on the page that opened it, or to every running action when none runs on its opener, so an unrelated action's summary does not claim it. A tab opened at any other time, such as by a page timer, is tracked but leaves the active tab alone, so a page script cannot change what the next tool reads. When the active tab closes, the tab that opened it becomes active if still open, otherwise the most recently opened tab; with every tab closed, tools return the no-active-page error. Snapshot refs belong to the tab they came from: a ref taken before the active tab changed returns the stale-ref error. Listing, switching, and closing tabs (§5.5) are not built yet.
+Tools act on the session's active tab. A tab the page opens (`target="_blank"`, `window.open`) is tracked with console and network logging attached, up to 20 tabs per session; a page opened past that is closed at once and not tracked, with one `warn` log line per session. A tab opened while an agent action runs (from the start of an action that returns a state summary, every §5.2 and §5.3 tool except `wait_for` and `scroll`, to that summary) becomes the active tab, and the summary reports it as `openedTab`; the tool descriptions say so. A tab opened during `wait_for` or `scroll` is tracked but not made active. When two actions run at once on one session, a tab belongs to the action running on the page that opened it, or to every running action when none runs on its opener, so an unrelated action's summary does not claim it. A tab opened at any other time, such as by a page timer, is tracked but leaves the active tab alone, so a page script cannot change what the next tool reads. When the active tab closes, the tab that opened it becomes active if still open, otherwise the most recently opened tab; with every tab closed, tools return the no-active-page error. Snapshot refs belong to the tab they came from: a ref taken before the active tab changed returns the stale-ref error. `tab_new`, `tab_list`, and `tab_switch` (§5.5) open, list, and switch tabs; closing a tab is not built.
 
 ### 1.4 MCP Protocol Compliance
 
@@ -58,7 +60,7 @@ Tools act on the session's active tab. A tab the page opens (`target="_blank"`, 
 | **FR-4.3** | Support the streamable-http transport for both eras on one endpoint: sessionless 2026-07-28 requests (no `Mcp-Session-Id`; GET and DELETE answer 405) and legacy requests with `Mcp-Session-Id` |
 | **FR-4.4** | Handle JSON-RPC 2.0 requests, responses, and notifications |
 | **FR-4.5** | Support request cancellation via `notifications/cancellation` |
-| **FR-4.6** | Emit progress notifications for long-running operations |
+| **FR-4.6** | Emit progress notifications for long-running operations. *Not built.* |
 
 ### 1.5 Observability
 
@@ -143,8 +145,9 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
                           │
                           ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│                      Tool Registry                              │
-│   session_create │ navigate │ click │ screenshot │ evaluate     │
+│              Tools (pkg/tools Registry)                         │
+│  every tool + handler, wrapped by withTimeoutCheck; filtered    │
+│  by enabled_tools (and auth) before registration                │
 └─────────────────────────┬───────────────────────────────────────┘
                           │
                           ▼
@@ -186,83 +189,53 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
 
 ### 4.1 MCP Server (using mark3labs/mcp-go)
 
-Uses the `mcp-go` library for protocol handling, transport, and tool registration.
+Uses the `mcp-go` library for protocol handling, transport, and tool registration. `cmd/server/main.go` wires it in two functions:
 
-```go
-// cmd/server/main.go
-
-import (
-    "github.com/mark3labs/mcp-go/mcp"
-    "github.com/mark3labs/mcp-go/server"
-)
-
-func main() {
-    // Create MCP server
-    s := server.NewMCPServer(
-        "playwright-mcp",
-        "1.0.0",
-        server.WithToolCapabilities(true),
-    )
-
-    // Register tools
-    sessionMgr := session.NewManager(browserPool)
-
-    s.AddTool(tools.SessionCreate(sessionMgr))
-    s.AddTool(tools.SessionClose(sessionMgr))
-    s.AddTool(tools.SessionList(sessionMgr))
-    s.AddTool(tools.Navigate(sessionMgr))
-    s.AddTool(tools.Click(sessionMgr))
-    s.AddTool(tools.ExtractText(sessionMgr))
-    s.AddTool(tools.Screenshot(sessionMgr))
-    // ... register all tools
-
-    // Start with streamable HTTP transport
-    httpServer := server.NewStreamableHTTPServer(s,
-        server.WithAddress("127.0.0.1:3000"),
-    )
-    httpServer.Start(ctx)
-}
-```
+- **`newMCPServer`** creates `server.NewMCPServer("playwright-mcp", "0.1.0", server.WithToolCapabilities(true))`, then walks `tools.Registry(...)` and calls `AddTool` for each tool `cfg.ToolEnabled` accepts. `ToolEnabled` applies `enabled_tools` (`MCP_ENABLED_TOOLS`) and leaves out auth-only tools (`session_list`) when auth is off. The names it registered go to `errors.SetEnabledTools`, so error hints name only tools the server serves.
+- **`newHTTPHandler`** mounts `server.NewStreamableHTTPServer(mcpServer, server.WithAllowedHosts(...))` at `/mcp` on an `http.ServeMux`, with `/health` beside it, and with auth on wraps `/mcp` in `middleware.Auth` and mounts the protected resource metadata handler. The mux is wrapped as CORS → panic recovery → request tracking (§3.2). `main` serves the handler with its own `http.Server`.
 
 ### 4.2 Tool Registration Pattern
 
-Each tool is defined using mcp-go's tool builder pattern.
+Each tool is a pair of functions in `pkg/tools`: `XxxTool()` returns the `mcp.Tool` definition, and `XxxHandler(mgr, timeoutConfig, ...)` returns its `server.ToolHandlerFunc`, taking only the dependencies it needs (response budget, URL policy, profile config). `Registry` in `registry.go` pairs them and is the one list the server registers; `AllToolNames` lists the same names for config validation, and `TestAllToolNamesMatchesRegistry` checks the two agree.
 
 ```go
-// tools/navigation.go
-
-func Navigate(mgr *session.Manager) mcp.Tool {
-    return mcp.NewTool("navigate",
-        mcp.WithDescription("Navigate to a URL in the browser session"),
+// pkg/tools/navigation.go (abridged)
+func GoBackTool() mcp.Tool {
+    return mcp.NewTool("go_back",
+        pageChangeHints.option(),           // all four annotation hints (annotations.go)
+        timeoutParam(TimeoutNavigation),    // the shared timeout parameter (1..MaxTimeoutMs)
+        mcp.WithDescription("Go back one page in the session's history ..."),
         mcp.WithString("sessionId", mcp.Required(), mcp.Description("Browser session ID")),
-        mcp.WithString("url", mcp.Required(), mcp.Description("URL to navigate to")),
         mcp.WithString("waitUntil", mcp.Enum("load", "domcontentloaded", "networkidle")),
-        mcp.WithNumber("timeout", mcp.Description("Timeout in milliseconds")),
-    ).WithHandler(func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-        sessionID := req.Params.Arguments["sessionId"].(string)
-        url := req.Params.Arguments["url"].(string)
+        mcp.WithBoolean("includeSnapshot", mcp.Description(includeSnapshotDescription)),
+    )
+}
 
-        sess, ok := mgr.GetSession(ctx, sessionID)
+func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig) server.ToolHandlerFunc {
+    return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+        ctx, cancel := ApplyTimeout(ctx, req.GetArguments(), TimeoutNavigation, timeoutConfig)
+        defer cancel()
+        sessionID := req.GetString("sessionId", "")
+        if sessionID == "" {
+            return requiredParamResult("sessionId"), nil
+        }
+        sess, ok := mgr.GetSession(ctx, sessionID) // ctx carries the auth principal
         if !ok {
-            return mcp.NewToolResultError("Session not found"), nil
+            return newNavigationSessionNotFoundError(sessionID), nil
         }
-
-        page := sess.ActivePage()
-        if _, err := page.Goto(url); err != nil {
-            return mcp.NewToolResultError(err.Error()), nil
-        }
-
-        return mcp.NewToolResultText(fmt.Sprintf("Navigated to %s", url)), nil
-    })
+        // ... act on the active page; failures go through errorResult (§6.2)
+    }
 }
 ```
+
+`Registry` wraps every handler with `withTimeoutCheck`, which rejects a `timeout` outside 1 to `MaxTimeoutMs` (600000) with `[-32602]` before the handler runs.
 
 ### 4.3 Browser Session Manager
 
 Manages browser sessions by their handles (§3.1). No method takes an MCP session ID. Every lookup takes `ctx`, whose principal is the caller: with `ManagerOptions.EnforceOwnership` (auth on), a session is visible only to its owner, and `CreateSession` records the owner and enforces `MaxPerPrincipal` alongside `MaxTotal`.
 
 ```go
-// session/manager.go
+// pkg/session/manager.go
 
 type BrowserSessionManager interface {
     // CreateSession creates a new browser session; its ID is the handle and
@@ -296,10 +269,12 @@ type BrowserSession struct {
     Context       playwright.BrowserContext
     Pages         map[string]playwright.Page // tabID -> Page
     ActiveTabID   string
+    ConsoleLogs   *ConsoleLogBuffer          // Circular buffer of console messages (100 entries)
     NetworkLogs   *NetworkLogBuffer          // Circular buffer of recent requests
     CreatedAt     time.Time
     LastAccess    time.Time
     Metadata      map[string]any
+    ExtraHeaders  map[string]string          // Sent by the context; fetch with sessionId sends them too
 }
 
 type NetworkLogBuffer struct {
@@ -315,6 +290,8 @@ type NetworkLogEntry struct {
     Duration     time.Duration
     RequestSize  int64
     ResponseSize int64
+    ResourceType string // document, script, image, ...
+    Blocked      bool   // Aborted by the session's route (blockResources or host policy)
 }
 
 type BrowserType string
@@ -326,21 +303,25 @@ const (
 )
 
 type SessionOptions struct {
-    BrowserType  BrowserType
-    Headless     bool
-    Viewport     *Viewport
-    UserAgent    string
-    Locale       string
-    TimezoneID   string
-    ExtraHeaders map[string]string
-    Timeout      time.Duration
-    Temporary    bool // A single tool call's session; counted, never listed
+    BrowserType      BrowserType
+    Headless         bool // Ignored: headless is the pool's launch setting (browser.headless)
+    Viewport         *Viewport
+    UserAgent        string
+    Locale           string
+    TimezoneID       string
+    ExtraHeaders     map[string]string
+    StorageStatePath string   // Saved profile to load; empty starts a clean context
+    BlockResources   []string // Resource types the session aborts
+    Timeout          time.Duration
+    Temporary        bool // A single tool call's session; counted, never listed
 }
 
 type ManagerOptions struct {
     MaxTotal         int  // Sessions held at once, server-wide
     EnforceOwnership bool // Set from auth.enabled
     MaxPerPrincipal  int  // Sessions one principal holds; only with EnforceOwnership
+    HostPolicy       HostPolicy // Judges every request's host (URL policy, §5.4); nil adds no route
+    ProxiedBrowsers  map[browser.BrowserType]bool // Browser types launched with a proxy
 }
 ```
 
@@ -349,7 +330,7 @@ type ManagerOptions struct {
 Manages browser instances for all three browser types. Browsers are lazily started on first use.
 
 ```go
-// browser/pool.go
+// pkg/browser/pool.go
 
 type BrowserPool interface {
     // NewContext creates an isolated browser context for the specified browser type
@@ -360,6 +341,9 @@ type BrowserPool interface {
 
     // Stop closes all browsers and the Playwright runtime
     Stop(ctx context.Context) error
+
+    // CloseContext closes a browser context and updates pool statistics
+    CloseContext(ctx context.Context, browserContext playwright.BrowserContext) error
 
     // Stats returns pool statistics per browser type
     Stats() PoolStats
@@ -375,13 +359,14 @@ type BrowserPool interface {
 }
 
 type ContextOptions struct {
-    Headless     bool
-    Viewport     *Viewport
-    UserAgent    string
-    Locale       string
-    TimezoneID   string
-    Permissions  []string
-    ExtraHeaders map[string]string
+    Headless         bool // Ignored: set at browser launch
+    Viewport         *Viewport
+    UserAgent        string
+    Locale           string
+    TimezoneID       string
+    Permissions      []string
+    ExtraHeaders     map[string]string
+    StorageStatePath string // Saved profile loaded before any page opens
 }
 
 type PoolStats struct {
@@ -407,6 +392,8 @@ An **engine** is one launched browser of a browser type, shared by every session
 ---
 
 ## 5. Tool Definitions
+
+The [README](../../README.md#mcp-tools) is the user-facing tool reference; the per-tool behavior here must agree with it, and the tool definitions in `pkg/tools` (what `tools/list` returns) are authoritative for parameters and descriptions.
 
 > **Note:** All tools except `session_create`, `navigate_and_extract_text`, and `fetch` require the `sessionId` parameter. `navigate_and_extract_text` and `fetch` take it optionally. Without it, `navigate_and_extract_text` runs in a temporary session; `fetch` uses no browser unless the body is a PDF, whose text it reads in a temporary session, and at most `session.maxTotal` session-less fetches run at once (§ 7).
 
@@ -464,7 +451,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `go_forward` | Go forward in history | `sessionId`*, `includeSnapshot`, `timeout` |
 | `reload` | Reload current page | `sessionId`*, `waitUntil`, `includeSnapshot`, `timeout` |
 
-A navigation that starts a download instead of loading a page (Playwright's `Download is starting` error, as for a PDF in headless Chromium) returns `[-32004]` with the reason `URL starts a download; use fetch to read it`, from every navigation tool: `navigate`, `go_back`, `go_forward`, `reload`, and `get_links` through `handleNavigationError`, and `navigate_and_extract_text`'s own navigation, so the agent knows to read the URL with `fetch`. On a server that does not serve `fetch`, the reason is `URL starts a download` alone (§6.1). A PDF the browser shows in its viewer instead, as a full Chromium channel does, is not a download: after the load, `navigate` reads the shown document's `document.contentType` (`nonHTMLDocumentResult`) and, for `application/pdf`, returns `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`, the clause naming `fetch` left out when it is not served. `extract_text` and `navigate_and_extract_text`, when no `selector` is given, refuse a PDF and also any document with no `body` element, such as XML shown by Firefox (§5.4).
+A navigation that starts a download instead of loading a page (Playwright's `Download is starting` error, as for a PDF in headless Chromium) returns `[-32004]` with the reason `URL starts a download; use fetch to read it`, from every navigation tool: `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `tab_new` through `handleNavigationError`, and `navigate_and_extract_text`'s own navigation, so the agent knows to read the URL with `fetch`. On a server that does not serve `fetch`, the reason is `URL starts a download` alone (§6.1). A PDF the browser shows in its viewer instead, as a full Chromium channel does, is not a download: after the load, `navigate` reads the shown document's `document.contentType` (`nonHTMLDocumentResult`) and, for `application/pdf`, returns `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`, the clause naming `fetch` left out when it is not served. `extract_text` and `navigate_and_extract_text`, when no `selector` is given, refuse a PDF and also any document with no `body` element, such as XML shown by Firefox (§5.4).
 
 A `navigate` that times out waiting for its `waitUntil` event (by Playwright's timeout or the call's deadline) returns `[-32003]` as before. Before `page.Goto`, `navigate` marks the document the tab shows (`markShownDocument`), giving up after one second (`documentCheckTimeout`) on a page that does not answer, which is then left unmarked, and `page.Goto` gets what is left of the call's timeout, even when the caller set `timeout`; after the timeout it checks, for at most the same second, whether the tab shows a different, unmarked document with a `body` (`documentArrived`). When it does, the document has arrived and can be read, as on ad-heavy pages whose `load` never fires, and the error's suggestion (`TimeoutError.Hint`, which replaces the default `Increase the timeout value or check if the page/element is responsive` in the text and the error data) is `errors.LoadTimedOutReadableSuggestion()`: `The page loaded far enough to read; extract_text reads it as it is; waitUntil domcontentloaded avoids the wait`, without the `extract_text` clause when that tool is not served. A tab still on its earlier page, or on an empty new tab, keeps the default suggestion. The page load is not stopped.
 
@@ -545,7 +532,7 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 
 **URL policy.** One policy (`URLPolicy`, `pkg/tools/urlpolicy.go`) decides which URLs the tools, and the pages of browser sessions, may request. It is built from `tools.allowPrivateNetwork` (§7) and passed to `Registry` and, as its `session.HostPolicy`, to the session manager.
 
-- **Schemes.** `navigate`, `get_links` with `url`, and `navigate_and_extract_text` accept `http` and `https` URLs with a non-empty host, the exact URL `about:blank`, and `data:` URLs (an ordinary page with an opaque origin, whose requests are subject to the private-network rule). `fetch` accepts `http` and `https` only. Any other URL returns `[-32602]` naming the scheme, before `page.Goto` and before a temporary session is created; a URL with no scheme returns `URL has no scheme; start it with https://`, and an `http` form Go parses with an empty host, such as `http:127.0.0.1/`, returns `URL has no host`.
+- **Schemes.** `navigate`, `get_links` with `url`, `navigate_and_extract_text`, and `tab_new` with `url` accept `http` and `https` URLs with a non-empty host, the exact URL `about:blank`, and `data:` URLs (an ordinary page with an opaque origin, whose requests are subject to the private-network rule). `fetch` accepts `http` and `https` only. Any other URL returns `[-32602]` naming the scheme, before `page.Goto` and before a temporary session is created; a URL with no scheme returns `URL has no scheme; start it with https://`, and an `http` form Go parses with an empty host, such as `http:127.0.0.1/`, returns `URL has no host`.
 - **Private network addresses.** Loopback (`127.0.0.0/8`, `::1`), `0.0.0.0/8`, RFC 1918, link-local (`169.254.0.0/16`, `fe80::/10`), carrier-grade NAT (`100.64.0.0/10`), IETF protocol assignments (`192.0.0.0/24`, which holds the `192.0.0.192` metadata address), benchmarking (`198.18.0.0/15`), unique local (`fc00::/7`), deprecated site-local (`fec0::/10`), and the unspecified address. An IPv4-mapped, IPv4-compatible, NAT64 (`64:ff9b::/96`; the local-use block `64:ff9b:1::/48` is refused whole), or 6to4 (`2002::/16`) address is judged by the IPv4 address it embeds; `localhost` and names ending `.localhost` count as loopback without a lookup; and the IPv4 spellings browsers accept (`2130706433`, `0x7f.1`, `0177.0.0.1`) are read as the address they name. While `tools.allowPrivateNetwork` is off they are refused, with `[-32602]` and the reason `host resolves to a private network address; the server's tools.allowPrivateNetwork setting is off`. A handler built with no policy, as in tests that serve fixtures from `127.0.0.1`, allows them.
 - **Where `fetch` enforces it.** The fetch handler owns a transport whose dialer has a `Control` function that refuses a private address, so the first request, every redirect hop, and every address a name resolves to is judged as the connection is made, with no connection opened. When the environment configures a proxy for a request, the dialer sees only the proxy, so the request host is resolved and judged first, before the first request and before each hop. A host the server's resolver does not find is refused there too, with `[-32602]`, since the proxy may resolve it to a private address; a client with no DNS of its own behind a proxy needs `tools.allowPrivateNetwork` on. Any other lookup failure returns `[-32004]`. The proxy's own address is not judged.
 - **Where the browser enforces it.** The browser tools test the requested host before `page.Goto`, so the common case gets the `[-32602]` above. Then every session routes every request (`context.Route("**/*")`), with one handler that also does resource blocking: an `http` or `https` request whose host is private, as a literal, a `localhost` name, or by lookup, is aborted as `blockedbyclient`, recorded as blocked (so it appears in `get_network_logs` with `blocked: true` and stays out of a summary's `failedRequests`), and logged at `debug` with the host and session ID. Lookups are cached per session and host for 60 seconds; a name that does not exist continues, since the browser resolves it the same way and fails it, unless the engine was launched with a proxy (`--proxy-server` or `--proxy-pac-url` in `browser.<engine>.args`), whose resolver may find it, in which case it aborts. Any other lookup failure, or one over 2 seconds, aborts. A path, query, or fragment Go's URL parser rejects (a stray `%`, which the browser loads as is) does not matter: only the scheme and authority are read. When the route aborts the main-frame navigation a tool started, the tool returns `[-32004]` with `the page tried to load a private network address, which this server refuses`, or, when the host could not be judged, `the page tried to load a host that could not be resolved to check it against the URL policy`. This covers a page that sends itself to a private address by script or meta refresh, and its subresources.
@@ -597,7 +584,8 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 | `tab_new` | Open a new tab in the session, optionally loading `url`; returns `{tabId, url}`. The tab does not become the active tab | `sessionId`*, `url`, `timeout` |
 | `tab_list` | List the session's tabs, oldest first, as a JSON array of `{tabId, url, title, isActive}` | `sessionId`*, `timeout` |
 | `tab_switch` | Make a tab the active tab and bring it to the front; returns `{tabId, url, title}` | `sessionId`*, `tabId`*, `timeout` |
-| `tab_close` | Close a tab | `sessionId`*, `tabId`* |
+
+There is no tool to close a tab (FR-3.3 is not built); a tab closes when its page closes itself or the session ends.
 
 `tab_new` checks `url` against the URL policy (§ 5.4) before it opens the tab, so a refused URL returns `[-32602]` and opens nothing. A `url` that fails to load returns `[-32004]` (or `[-32003]` when it runs out of time) and the new tab is closed. A session already holding its limit of 20 tabs returns `[-32603]`. A tab opened while another tool's action runs on the session does not become the active tab, nor that action's opened tab.
 
@@ -605,127 +593,9 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 
 `tab_switch` brings the tab to the front, bounded by the call's `timeout`, reads its URL and title, and only then makes it the active tab, so the tools that follow act on it. A failure leaves the active tab unchanged: a `tabId` the session does not have open, including one that closes during the call, returns `[-32602]` naming it; running out of time returns `[-32003]`; any other browser failure returns `[-32603]`. Switching to the tab already active succeeds and changes nothing. `title` is read as `tab_list` reads it and omitted when empty. An unknown `sessionId` returns `[-32001]`.
 
-### 5.6 Example Tool Schemas
+### 5.6 Tool Schemas
 
-**session_create:**
-```json
-{
-  "name": "session_create",
-  "description": "Create a new isolated browser session",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "browserType": {
-        "type": "string",
-        "enum": ["chromium", "firefox", "webkit"],
-        "default": "chromium",
-        "description": "Browser engine to use"
-      },
-      "headless": {
-        "type": "boolean",
-        "description": "Leave unset: the server's browser.headless setting decides headless mode for every session, and a value that differs from it is rejected"
-      },
-      "viewport": {
-        "type": "object",
-        "description": "Viewport size in pixels, width and height each a whole number from 100 to 4096 (default: 1280x720)",
-        "properties": {
-          "width": { "type": "number", "minimum": 100, "maximum": 4096 },
-          "height": { "type": "number", "minimum": 100, "maximum": 4096 }
-        }
-      }
-    }
-  }
-}
-```
-
-All parameters are optional with sensible defaults:
-- `browserType`: "chromium"
-- `headless`: the server's `browser.headless` (a differing value is rejected)
-- `viewport`: 1280x720 (each dimension 100 to 4096)
-
-**navigate:**
-```json
-{
-  "name": "navigate",
-  "description": "Navigate to a URL in the browser session",
-  "inputSchema": {
-    "type": "object",
-    "required": ["sessionId", "url"],
-    "properties": {
-      "sessionId": {
-        "type": "string",
-        "description": "Browser session ID"
-      },
-      "url": {
-        "type": "string",
-        "description": "URL to navigate to"
-      },
-      "waitUntil": {
-        "type": "string",
-        "enum": ["load", "domcontentloaded", "networkidle"],
-        "default": "load"
-      },
-      "timeout": {
-        "type": "number",
-        "description": "Maximum time for the call in milliseconds, from 1 to 600000 (default: 30000, or the server's configured navigation timeout)"
-      }
-    }
-  }
-}
-```
-
-**extract_text:**
-```json
-{
-  "name": "extract_text",
-  "description": "Extract visible text from page as markdown",
-  "inputSchema": {
-    "type": "object",
-    "required": ["sessionId"],
-    "properties": {
-      "sessionId": {
-        "type": "string",
-        "description": "Browser session ID"
-      },
-      "selector": {
-        "type": "string",
-        "description": "CSS selector to extract from (defaults to body)"
-      },
-      "maxChars": {
-        "type": "number",
-        "description": "Maximum characters to return (default and upper bound: the server's response budget)"
-      },
-      "offset": {
-        "type": "number",
-        "description": "Character offset to start from, for reading the next slice of truncated output (default: 0)"
-      }
-    }
-  }
-}
-```
-
-**Example extract_text output** (called with `maxChars: 270` on a longer page; the last block is the source block):
-
-The page is rendered as markdown. Links and images carry absolute URLs, except that a link to another part of the same page is written as its fragment (`[Part 2](#s2)`, or `[Top](#)`), and an image whose source is a `data:` or `blob:` URL shows only its alt text. A link with no text to another document, such as an overlay over a headline card, takes its `aria-label`, or else its `title`, as its text. Form controls appear inline as `[<role> "<label>": <value>]`. Password fields show only `set` or `empty`, and an iframe renders as `[iframe "<title>": <url>]` with the frame's absolute URL and without its content; a frame whose source is empty or an `about:`, `data:`, `blob:`, or `javascript:` URL renders as `[iframe "<title>"]`. A code block keeps one line per line of the page, including lines that a syntax highlighter puts in their own block elements or separates with `<br>`, leaves out copy buttons and hidden text, and names its language in the fence (` ```go `) when the `pre` or its first `code` has a `language-<x>` or `lang-<x>` class. A `*` inside emphasis is written `\*`, and emphasis around content with no letter or digit, such as a lone `*`, keeps no markers. A superscript renders as `x^2` and a subscript as `H_2O`, in parentheses when they hold whitespace (`x^(n + 1)`); a superscript holding a link, such as a citation marker, renders as plain content. A MathML `math` element renders as `$<tex>$` from its TeX annotation or its `alttext`, on its own line when `display="block"`.
-
-```json
-{
-  "content": [
-    {
-      "type": "text",
-      "text": "# Welcome to Example\n\n[Home](https://example.com/) [About](https://example.com/about)\n\nSign in to continue.\n\nEmail [textbox \"Email\": a@b.c]\nPassword [password \"Password\": set]\n[checkbox \"Remember me\": unchecked] Remember me\n[button \"Sign in\"]\n\n## Recent posts\n\n- First i"
-    },
-    {
-      "type": "text",
-      "text": "[truncated: 1840 more characters; call again with offset=270]"
-    },
-    {
-      "type": "text",
-      "text": "{\"url\":\"https://example.com/\",\"title\":\"Example\",\"fetchedAt\":\"2026-11-28T15:04:05Z\",\"totalChars\":2110,\"contentHash\":\"sha256:3f2a9c1e7b4d8a60\"}"
-    }
-  ]
-}
-```
+The JSON schemas are not repeated here: each tool's `XxxTool()` definition in `pkg/tools` is the source, and a client sees it through `tools/list`.
 
 ---
 
@@ -735,7 +605,7 @@ The page is rendered as markdown. Links and images carry absolute URLs, except t
 
 | Code | Name | Description |
 |------|------|-------------|
-| -32700 | Parse Error | Invalid JSON |
+| -32700 | Parse Error | Invalid JSON (protocol error, returned by mcp-go) |
 | -32600 | Invalid Request | Invalid JSON-RPC |
 | -32601 | Method Not Found | Unknown method |
 | -32602 | Invalid Params | Invalid parameters |
@@ -766,33 +636,34 @@ Every tool error goes through `errors.FormatErrorForTool`, so its text starts wi
 
 Tool descriptions are not changed: a description is shown only for a registered tool.
 
-If retry is later wired to `retry.retryableErrors` (default `[-32002, -32003]`), the stale-ref and multi-match errors must be excluded: retrying them cannot succeed.
+The `retry` config section (§7) is loaded and validated but nothing uses it: no tool call is retried. If retry is later wired to `retry.retryableErrors` (default `[-32002, -32003]`), the stale-ref and multi-match errors must be excluded: retrying them cannot succeed.
 
 ### 6.2 Error Response Format
+
+A tool failure is not a JSON-RPC error. The handler returns `errorResult(err)` (`pkg/tools/results.go`), which is `mcp.NewToolResultError(errors.FormatErrorForTool(err))`: a successful JSON-RPC response whose result has `isError: true` and one text content block. Only protocol failures handled by mcp-go, such as -32700, -32600, and -32601, come back as a JSON-RPC `error` object.
 
 ```json
 {
   "jsonrpc": "2.0",
   "id": 1,
-  "error": {
-    "code": -32002,
-    "message": "Element not found",
-    "data": {
-      "selector": "#missing-button",
-      "timeout": 5000,
-      "suggestion": "Verify the selector or increase timeout"
-    }
+  "result": {
+    "isError": true,
+    "content": [
+      {"type": "text", "text": "[-32002] Element not found (selector: #missing). Verify the selector is correct, ensure the element exists, or increase timeout"}
+    ]
   }
 }
 ```
 
-The formatted text and `data.suggestion` carry the same string, so a hint that leaves out a disabled tool (§6.1) leaves it out of both. A selector Playwright cannot parse is formatted as an invalid parameter:
+`FormatErrorForTool` builds the text as `[<code>] <message>`, then each context field present as ` (sessionId: ...)`, ` (selector: ...)`, ` (parameter: ...)`, ` (url: ...)`, ` (operation: ...)`, ` (timeout: <n>ms)`, ` (reason: ...)`, then `: <cause>`, then `. <suggestion>`. The typed errors' `ErrorData()` maps feed these fields; they are not sent to the client as structured data.
+
+A hint that leaves out a disabled tool (§6.1) is left out of the text. A selector Playwright cannot parse is formatted as an invalid parameter:
 
 ```
 [-32602] Invalid parameters (parameter: selector) (reason: Unexpected token "" while parsing css selector "div[[". Did you mean to CSS.escape it?). Verify all required parameters are provided with correct types
 ```
 
-A navigation error's suggestion is `Verify the URL is accessible and correctly formatted` unless it carries a hint (`NavigationError.Hint`), which replaces it in both the formatted text and `data`. `fetch` sets the hint from `errors.HTTPStatusHint` for an HTTP error status:
+A navigation error's suggestion is `Verify the URL is accessible and correctly formatted` unless it carries a hint (`NavigationError.Hint`), which replaces it in the formatted text. `fetch` sets the hint from `errors.HTTPStatusHint` for an HTTP error status:
 
 ```
 [-32004] Navigation failed (url: https://api.example.com/v1/items) (reason: HTTP 429, retry after "30", response began: "{\"message\":\"API rate limit exceeded\"}"). The server is rate limiting; wait before retrying
@@ -811,14 +682,16 @@ server:
   allowedHosts: []        # Host values /mcp accepts besides loopback names, on every connection; empty = check Host on loopback connections only
 
 browser:
-  # Default browser if not specified in session_create
-  defaultType: "chromium"
+  defaultType: "chromium"  # Validated but unused: session_create's browserType defaults to chromium
   headless: true
-  slowMo: 0
+  slowMo: 0                # Milliseconds added to each browser operation (debugging)
   exitWhenUnresponsive: false  # Exit (status 1) once an engine has been unresponsive for 60s, so a supervisor restarts the server
-  # Per-browser launch options
+  # Per-browser launch options: args, channel, and userAgent (the default
+  # User-Agent for that browser's sessions; session_create's userAgent wins)
   chromium:
-    args: ["--disable-gpu"]
+    channel: "chromium"    # Full Chromium (new headless mode) instead of headless_shell
+    args: ["--no-sandbox", "--disable-dev-shm-usage"]  # Required in Docker/containers
+    # userAgent: "Mozilla/5.0 ..."
   firefox:
     args: []
   webkit:
@@ -827,7 +700,7 @@ browser:
 session:
   maxTotal: 50            # Max browser sessions held at once, across all clients (temporary sessions included); also the max session-less fetches at once
   maxPerPrincipal: 10     # With auth on only: max sessions one principal holds (temporary included); 1..maxTotal
-  defaultTimeout: 30s
+  defaultTimeout: 30s      # Validated (must be positive) but unused; see session.timeout
   idleTimeout: 15m        # Auto-close sessions idle this long
   profileDir: ""          # Directory for saved sign-ins (profiles); empty disables them
   timeout:                # Per-category tool call defaults, in ms; each 1..600000
@@ -837,8 +710,18 @@ session:
     script: 30000
 
 logging:
-  level: "info"
-  format: "json"
+  level: "info"           # The shipped config.yaml sets "debug"
+  format: "json"          # json or text
+
+retry:                    # Loaded and validated, but unused: no tool call is retried
+  maxAttempts: 3
+  initialBackoff: 100ms
+  maxBackoff: 5s
+  backoffFactor: 2.0
+  jitter: 0.1
+  retryableErrors: [-32002, -32003]
+
+enabled_tools: []         # Tools to serve; empty serves every tool (session_list only with auth on)
 
 tools:
   maxResponseChars: 40000  # Response budget for content tools, in characters
@@ -864,7 +747,7 @@ Session limits and lifecycle:
 
 Private network addresses (`tools`):
 
-- `allowPrivateNetwork` (default `false`). Off, the URL policy (§5.4) refuses private network addresses in `navigate`, `get_links`, `navigate_and_extract_text`, and `fetch`, and every browser session routes its requests to refuse them. Routing turns off the browser's HTTP cache for every session, and each new host costs one lookup per session (cached 60 seconds). On, nothing is refused for its address and no route is installed for the policy. A client that browses `localhost` sites needs it on; the refusal names the setting.
+- `allowPrivateNetwork` (default `false`). Off, the URL policy (§5.4) refuses private network addresses in `navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`, and `fetch`, and every browser session routes its requests to refuse them. Routing turns off the browser's HTTP cache for every session, and each new host costs one lookup per session (cached 60 seconds). On, nothing is refused for its address and no route is installed for the policy. A client that browses `localhost` sites needs it on; the refusal names the setting.
 
 Origins and logs:
 
@@ -893,6 +776,8 @@ Authentication (`auth`):
 | `MCP_BROWSER_HEADLESS` | Run browsers headless | `true` |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Shut down and exit with status 1 once a browser engine has been unresponsive for 60 seconds (`browser.exitWhenUnresponsive`) | `false` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |
+| `MCP_CONFIG_PATH` | Config file to load; without it, `config.yaml` in the working directory. A missing file logs a warning and uses the code defaults; a file that is present replaces the defaults only for the keys it sets | `config.yaml` |
+| `MCP_ENABLED_TOOLS` | Comma-separated tools to serve (`enabled_tools`); `session_list` is skipped with a warning when auth is off | all tools |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); empty disables profiles | empty |
 | `MCP_TIMEOUT_DEFAULT` | Default `timeout` for tools in the default category, in ms (`session.timeout.default`; 1 to 600000) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Default `timeout` for navigation tools, in ms (`session.timeout.navigation`; 1 to 600000) | `30000` |
@@ -905,93 +790,87 @@ Authentication (`auth`):
 
 ## 8. Project Structure
 
+Non-test Go files; each package also has `_test.go` unit tests, and `//go:build integration` tests beside them.
+
 ```
-playwright-mcp/
-├── cmd/
-│   └── server/
-│       └── main.go           # Entry point, mcp-go server setup
-├── internal/
-│   ├── browser/
-│   │   └── pool.go           # Browser instance pool (Chromium, Firefox, WebKit)
-│   ├── session/
-│   │   ├── manager.go        # Browser session manager (sessions by handle)
-│   │   ├── session.go        # BrowserSession struct and methods
-│   │   └── network.go        # Network log capture
-│   └── tools/
-│       ├── session.go        # session_create, session_close, session_save_profile
-│       ├── navigation.go     # navigate, go_back, go_forward, reload
-│       ├── interaction.go    # click, type, fill, select_option, hover, press_key, wait_for, scroll
-│       ├── inspection.go     # screenshot, extract_text, get_html, evaluate
-│       └── tabs.go           # tab_new, tab_list, tab_switch, tab_close
-├── config/
-│   └── config.go             # Configuration loading
-├── go.mod
-├── go.sum
-└── README.md
+cmd/
+├── server/
+│   ├── main.go            # Config, logging, pool, session manager, newMCPServer, newHTTPHandler, /health, signals
+│   └── unresponsive.go    # browser.exitWhenUnresponsive watcher
+└── devdocker/             # task docker:up / docker:down / docker:gc (§10)
+    ├── main.go  up.go  down.go  gc.go
+    ├── name.go            # Deployment name, image tag, labels
+    └── docker.go          # Docker interface (faked in tests)
+pkg/
+├── auth/                  # Bearer JWT verification
+│   ├── verifier.go  discovery.go  principal.go  url.go
+│   └── authtest/issuer.go # In-process OIDC issuer for tests
+├── browser/
+│   ├── pool.go            # BrowserPool: lazy engines, contexts, stats
+│   └── engine_health.go   # Lost and unresponsive engines (§4.4)
+├── config/config.go       # YAML + MCP_* overrides, validation
+├── errors/                # Error codes and formatting (§6)
+│   ├── errors.go  formatter.go
+│   ├── hints.go           # ToolClause, SetEnabledTools
+│   └── retry.go           # Retry helper (not wired to any tool)
+├── middleware/            # cors.go, recovery.go, auth.go
+├── session/
+│   ├── manager.go         # BrowserSessionManager, limits, ownership
+│   ├── session.go         # BrowserSession, tabs
+│   ├── console.go  network.go         # Log buffers
+│   ├── block.go           # blockResources route
+│   ├── guard.go  urlhost.go           # HostPolicy enforcement in the context route
+│   ├── shown_document.go  # Status of the document a tab shows
+│   └── logid.go           # LogID: truncated handle for logs
+├── shutdown/              # shutdown.go, drain.go, emergency.go, sweeper.go, config.go (§9)
+└── tools/
+    ├── registry.go        # Registry, AllToolNames
+    ├── annotations.go  timeout.go  results.go
+    ├── session.go  profiles.go
+    ├── navigation.go  document.go  tabs.go
+    ├── interaction.go  target.go  snapshot.go  summary.go
+    ├── inspection.go  content.go  network.go
+    ├── fetch.go  fetch_text.go  pdf.go
+    ├── urlpolicy.go       # URLPolicy (§5.4)
+    └── assets/pdfjs/      # Vendored pdf.js
+e2e/                       # End-to-end tests against the built binary (//go:build e2e)
 ```
 
-**Note:** No custom protocol or transport code needed - `mcp-go` handles all MCP protocol details.
+`mcp-go` handles all MCP protocol and transport details; the server has no protocol code of its own.
 
 ---
 
-## 9. Implementation Phases
+## 9. Shutdown
 
-### Phase 1: Foundation
-- [ ] Project setup (go.mod, directory structure)
-- [ ] Integrate `mcp-go` library with streamable-http transport
-- [ ] Initialize Playwright runtime and browser pool
-- [ ] Basic server startup with health check
+`main` cancels its root context on the first `SIGINT` or `SIGTERM` (only `SIGINT` on Windows); a second signal exits at once with status 1. The `shutdown.Coordinator` then runs three phases under a 90-second total deadline (`shutdown.DefaultConfig`):
 
-### Phase 2: Browser Infrastructure
-- [ ] Browser pool with lazy initialization (Chromium, Firefox, WebKit)
-- [ ] Browser session manager (1:N model)
-- [ ] Session lifecycle (create, get, close, cleanup)
-- [ ] Session tools: `session_create`, `session_list`, `session_close`
+1. **Drain.** `http.Server.Shutdown` stops accepting connections and waits up to 30 seconds for in-flight requests, tracked by the request-tracking middleware.
+2. **Sessions.** The idle sweeper is stopped, so no sweep runs beside or after this phase, then `CloseAll` closes every browser session, up to 30 seconds.
+3. **Pool.** `BrowserPool.Stop` closes every browser and the Playwright runtime, up to 30 seconds.
 
-### Phase 3: Core Automation Tools
-- [ ] Navigation: `navigate`, `go_back`, `go_forward`, `reload`
-- [ ] Interaction: `click`, `type`, `fill`, `select_option`, `hover`, `press_key`
-- [ ] Inspection: `screenshot`, `get_content`, `evaluate`, `query_selector`
-- [ ] Network logging: capture requests, `get_network_logs` tool
-
-### Phase 4: Advanced Features
-- [ ] Multi-tab support: `tab_new`, `tab_list`, `tab_switch`, `tab_close`
-- [ ] SSE streaming for progress notifications
-- [ ] Console log capture
-- [ ] Error recovery and retries
-
-### Phase 5: Production Readiness
-- [ ] Comprehensive error handling with actionable messages
-- [ ] Configuration file and environment variable support
-- [ ] Graceful shutdown and resource cleanup
-- [ ] Documentation and examples
+A failed phase is logged and the next one still runs. A panic in the main goroutine runs `EmergencyCleanup`, which runs the same coordinator sequence (or, without one, stops the pool directly) under a 10-second deadline. `browser.exitWhenUnresponsive` (§4.4) uses the graceful sequence too, then exits with status 1.
 
 ---
 
-## 10. Verification Plan
+## 10. Development Deployments (`cmd/devdocker`)
 
-### 10.1 Unit Tests
-- JSON-RPC message parsing
-- Session manager operations
-- Tool argument validation
-
-### 10.2 Integration Tests
-- MCP protocol compliance (initialize handshake, capability negotiation)
-- Session lifecycle (create → use → close)
-- Multi-browser session management
-
-### 10.3 E2E Tests
-- Full automation workflow (session → navigate → interact → screenshot → close)
-- Parallel sessions with different browsers
-- Error handling and recovery
-
-### 10.4 Manual Validation
-- **MCP Inspector**: Connect and test tools interactively
-- **Claude Desktop**: Configure as MCP server and test with Claude
+`task docker:up`, `docker:down`, and `docker:gc` call `cmd/devdocker` with the checkout root, so each checkout (the main clone or a git worktree) has its own deployment: one container and one image tag, named `playwright-mcp-<dir>-<crc>` from the checkout directory and a CRC-32 of its path. Deployments are found by their labels (`io.github.tgrunnagle.parallel-playwright-mcp.checkout`, `.os`, `.created`), never by name alone, so `docker:up` replaces only its own checkout's container and `docker:gc` removes only deployments whose checkout no longer exists (or, with `--older-than`, older live ones), never another operating system's or an unlabeled container. Every Docker call goes through the `Docker` interface in `docker.go`, which the tests fake. User-facing behavior (ports, health wait, orphans) is in the [README](../../README.md#docker).
 
 ---
 
-## 11. Dependencies
+## 11. Testing
+
+| Kind | Where | Run with |
+|------|-------|----------|
+| Unit | `_test.go` in each package; no browsers needed | `task test` (`task test:race` for the race detector) |
+| Integration | `//go:build integration` tests beside the code (mostly `pkg/tools`, also `pkg/session`, `pkg/browser`, `pkg/errors`, `cmd/server`); drive real browsers | `task test:integration` (after `task setup`) |
+| End-to-end | `e2e/` (`//go:build e2e`); start `bin/playwright-mcp-server` as a subprocess and speak MCP over HTTP, legacy and 2026-07-28 clients and auth included | `task test:e2e` (builds the binary first); see [e2e/README.md](../../e2e/README.md) |
+
+Manual checks: connect MCP Inspector (its loopback origin is allowed by default, §7) or an MCP client to `http://127.0.0.1:3000/mcp`.
+
+---
+
+## 12. Dependencies
 
 | Package | Purpose |
 |---------|---------|
@@ -1000,11 +879,15 @@ playwright-mcp/
 | `github.com/google/uuid` | Session ID generation |
 | `github.com/golang-jwt/jwt/v5` | Bearer JWT parsing and claim checks (algorithm list, leeway, `iss`, `aud`, `exp`, `nbf`) |
 | `github.com/MicahParks/keyfunc/v3` (with `github.com/MicahParks/jwkset`) | Issuer JWK set caching and timed refresh |
+| `golang.org/x/net` | `html` parsing and `html/charset` detection for `fetch` |
+| `golang.org/x/text` | Character-set decoding for `fetch` |
+| `golang.org/x/time` | Rate limiting of JWK set refreshes for unknown `kid`s (`pkg/auth`) |
+| `gopkg.in/yaml.v3` | Config file parsing |
 | pdf.js (legacy build, vendored in `pkg/tools/assets/pdfjs/`) | PDF text extraction for `fetch`, run in a browser page |
 
 ---
 
-## 12. Design Decisions Summary
+## 13. Design Decisions Summary
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|

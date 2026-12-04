@@ -18,7 +18,7 @@ server:
 
 # Browser Configuration
 browser:
-  defaultType: "chromium"  # Default browser: chromium, firefox, or webkit
+  defaultType: "chromium"  # Validated but not used yet: session_create defaults to chromium
   headless: true           # Run browsers in headless mode (no visible window)
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
   # Shut down and exit with status 1 once a browser engine has been
@@ -47,7 +47,7 @@ session:
   maxTotal: 50          # Maximum browser sessions the server holds at once, across all clients (temporary sessions included); also the most fetch calls without sessionId that run at once
   maxPerPrincipal: 10   # With auth on only: maximum sessions one principal (iss, sub) holds, temporary sessions included; 1..maxTotal
                         # (with auth on and maxTotal below 10, set this explicitly or startup fails)
-  defaultTimeout: 30s   # Default timeout for session operations
+  defaultTimeout: 30s   # Validated but not used; session.timeout.* below sets the timeouts
   idleTimeout: 15m      # Idle sessions are closed after this long without a tool call
   # Directory for saved sign-ins (profiles) written by session_save_profile and
   # loaded by session_create's profile parameter. Empty (the default) disables
@@ -55,7 +55,8 @@ session:
   # client can load or overwrite any profile, so use a directory only the server
   # can read. With auth on, each principal's profiles live in their own
   # subdirectory (<profileDir>/<hex sha256(iss NUL sub)>/) and are its alone.
-  # The server refuses a symlink or a directory group or others can write to.
+  # When a profile is loaded or saved, the server refuses a symlink or a
+  # directory group or others can write to (on Windows, only the symlink check).
   profileDir: ""
 
   # Fine-grained timeout settings (in milliseconds)
@@ -71,6 +72,7 @@ logging:
   format: "json"  # Log format: json (machine-readable) or text (human-readable)
 
 # Retry Configuration for Transient Failures
+# Loaded and validated, but no tool retries yet.
 retry:
   maxAttempts: 3              # Maximum number of retry attempts (1 = no retries, just initial attempt)
   initialBackoff: 100ms       # Initial backoff delay before first retry

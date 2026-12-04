@@ -7,8 +7,8 @@ Key capabilities:
 - **Parallel sessions** — a client can drive many independent browser sessions across Chromium, Firefox, and WebKit, each reached by the session ID `session_create` returns
 - **Full browser control** — navigate, click, type, screenshot, extract text, evaluate JavaScript, and more
 - **Streamable HTTP transport** — communicates over HTTP using the MCP Streamable HTTP protocol, no stdio piping required; see [Protocol versions](#protocol-versions)
-- **Configurable** — YAML config with environment variable overrides for host, port, timeouts, browser flags, and logging
-- **Docker-ready** — multi-stage Dockerfile bundles the server binary and all Playwright browser dependencies; release images are published for `linux/amd64` and `linux/arm64`
+- **Configurable** — YAML config with environment variable overrides for host, port, timeouts, headless mode, enabled tools, and log level
+- **Docker-ready** — multi-stage Dockerfile bundles the server binary and all Playwright browser dependencies; release images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/tgrunnagle/parallel-playwright-mcp` for each `vX.Y.Z` tag on `main`
 
 ## Prerequisites
 
@@ -40,7 +40,7 @@ task docker:up
 # Run with a minimal tool set (override the list with MIN_TOOLS=...)
 task docker:up:min-tools
 
-# Run with a custom config file, mounted as MCP_CONFIG_PATH
+# Run with a custom config file, mounted as MCP_CONFIG_PATH (start from a copy of config.yaml)
 task docker:up MCP_CONFIG_PATH=./custom.yaml
 
 # Remove this checkout's deployment (container and image tag)
@@ -51,11 +51,11 @@ task docker:gc
 task docker:gc -- --yes
 ```
 
-- **Deployment name.** The container is named `playwright-mcp-<dir>-<crc>` and its image is tagged `playwright-mcp:<name>`. `<dir>` is the checkout directory's name, lowercased, with each run of other characters than `a-z0-9` replaced by one `-`, and cut to 20 characters; `<crc>` is 8 hex digits of the CRC-32 of the checkout's absolute path (lowercased on Windows). `C:\work\repo\worktrees\My Feature!` gives `playwright-mcp-my-feature-<crc>`.
-- **Port.** The deployment publishes on `127.0.0.1` only. The first `docker:up` lets Docker assign a free port, and later runs in the checkout keep it. Pin one with `task docker:up MCP_PORT=3000`; when another container already publishes it, `docker:up` names that container and starts nothing.
+- **Deployment name.** The container is named `playwright-mcp-<dir>-<crc>` and its image is tagged `playwright-mcp:<name>`. `<dir>` is the checkout directory's name, lowercased, with each run of other characters than `a-z0-9` replaced by one `-`, and cut to 20 characters, with leading and trailing `-` trimmed (a name with nothing left gives `playwright-mcp-<crc>`); `<crc>` is 8 hex digits of the CRC-32 of the checkout's absolute path (lowercased on Windows). `C:\work\repo\worktrees\My Feature!` gives `playwright-mcp-my-feature-<crc>`.
+- **Port.** The deployment publishes on `127.0.0.1` only. The first `docker:up` lets Docker assign a free port, and later runs in the checkout keep it; if that port has since been taken, `docker:up` says so and lets Docker assign a new one. Pin one with `task docker:up MCP_PORT=3000`; when another running container already publishes it, `docker:up` names that container and starts nothing.
 - **Replacing.** `docker:up` rebuilds the image and replaces only this checkout's container, recognised by its labels (`io.github.tgrunnagle.parallel-playwright-mcp.checkout`, `.os`, `.created`), never any other container. It waits up to 90 seconds for `/health`; if the server does not answer, it prints the last 50 log lines and keeps the container for inspection. The container runs with `--restart unless-stopped`, so it comes back with Docker.
 - **Host check.** `docker:up` sets `MCP_ALLOWED_HOSTS=localhost` (override with `MCP_ALLOWED_HOSTS=...`), so `/mcp` refuses a request whose `Host` is not `localhost` or a loopback IP; see [Host header check](#host-header-check).
-- **Orphan.** A deployment whose checkout path no longer exists, such as one left by `git worktree remove`. `task docker:gc` lists every deployment with its URL, age, and checkout, marked `live`, `ORPHAN`, or `foreign`; `task docker:gc -- --yes` removes the orphans, and `--older-than <hours>` also removes live deployments created longer ago than that.
+- **Orphan.** A deployment whose checkout path no longer exists, such as one left by `git worktree remove`. `task docker:gc` lists every deployment with its URL, age, and checkout, marked `live`, `ORPHAN`, or `foreign`; `task docker:gc -- --yes` removes the orphans, and `task docker:gc -- --yes --older-than <hours>` also removes live deployments created longer ago than that. Without `--yes`, `docker:gc` only reports.
 - **Foreign.** A deployment created from another operating system's view of the same Docker daemon (Windows and WSL share Docker Desktop's), recognised by its `os` label or a path that is not absolute here. `docker:gc` lists it but never removes it; run `docker:gc` from that side.
 - **Unmanaged.** A container from a `playwright-mcp` image without the labels, such as one started by the former `task docker:run`. `docker:gc` lists it with the command to remove it by hand and never removes it.
 
@@ -68,24 +68,29 @@ task docker:up MCP_PORT=3000
 
 #### Health and restarts
 
-`GET /health` answers `200` with `{"status":"ok","version":"...","engines":{"chromium":"ok"}}`, one entry under `engines` per browser engine launched so far (none before the first session). When an engine stops answering, a session creation on it that times out starts a probe; if the probe fails, the engine is reported as `"unresponsive"` and `/health` answers `503` with `"status":"unhealthy"`. While it is unresponsive, `session_create` and the temporary-session tools on that browser type fail at once with `[-32003]` and `the <type> engine is not responding`. A later probe that succeeds clears it.
+`GET /health` answers `200` with `{"status":"ok","version":"...","engines":{"chromium":"ok"}}`, one entry under `engines` per browser engine launched so far (none before the first session). When an engine stops answering, a session creation on it that times out starts a probe; if the probe fails, the engine is reported as `"unresponsive"` and `/health` answers `503` with `"status":"unhealthy"`. While it is unresponsive, `session_create` and the temporary-session tools on that browser type fail at once with `[-32003]` and `the <type> engine is not responding`. Probes do not run on a timer: while the engine is unresponsive, a session creation on it starts a new probe at most every 30 seconds, and a probe or a session creation that succeeds clears the mark. With no traffic to that engine, `/health` keeps answering `503`.
 
-The image's `HEALTHCHECK` requests `/health`, so `docker ps` shows the container as unhealthy, but a plain `docker run` restarts a container only when its process exits, never because it is unhealthy. A hung engine is not replaced while the server runs, so to recover from one without an orchestrator that acts on the health check, set `MCP_EXIT_WHEN_UNRESPONSIVE=true` (`browser.exitWhenUnresponsive`) and run with a restart policy:
+The image's `HEALTHCHECK` requests `/health`, so `docker ps` shows the container as unhealthy, but a plain `docker run` restarts a container only when its process exits, never because it is unhealthy. A hung engine is not replaced while the server runs, so to recover from one without an orchestrator that acts on the health check, set `MCP_EXIT_WHEN_UNRESPONSIVE=true` (`browser.exitWhenUnresponsive`) and run with a restart policy. The image below is the one `task docker:build` tags; a release image from `ghcr.io` works the same way:
 
 ```bash
-docker run -d --restart on-failure -p 3000:3000 -e MCP_EXIT_WHEN_UNRESPONSIVE=true playwright-mcp
+task docker:build
+docker run -d --restart on-failure -p 127.0.0.1:3000:3000 -e MCP_EXIT_WHEN_UNRESPONSIVE=true playwright-mcp
 ```
 
-A deployment from `task docker:up` already runs with `--restart unless-stopped`; set `browser.exitWhenUnresponsive: true` in the file you pass as `MCP_CONFIG_PATH`. The server then shuts down and exits with status 1 once an engine has been unresponsive for 60 seconds. The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
+The image binds `0.0.0.0` inside the container, and a connection through Docker's port mapping is not a loopback connection, so the [Host header check](#host-header-check) does not apply to it. Publish on `127.0.0.1` as above, or set `MCP_ALLOWED_HOSTS` and [auth](#authentication) before publishing on other interfaces.
+
+A deployment from `task docker:up` already runs with `--restart unless-stopped`; set `browser.exitWhenUnresponsive: true` in the file you pass as `MCP_CONFIG_PATH`. That file replaces the image's `config.yaml` entirely, and any key it leaves out takes the built-in default, which lacks the Chromium `channel` and the `--no-sandbox` and `--disable-dev-shm-usage` arguments containers need, so start from a copy of [config.yaml](config.yaml). The server then shuts down and exits with status 1 about 60 seconds after an engine is found unresponsive (it checks every 5 seconds). The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
 
 ### Manual Setup
 
 ```bash
 go mod download
 go run github.com/mxschmitt/playwright-go/cmd/playwright install --with-deps
-go build -o bin/playwright-mcp-server ./cmd/server
+go build -o bin/playwright-mcp-server ./cmd/server   # add .exe to the name on Windows
 ./bin/playwright-mcp-server
 ```
+
+Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium `channel` or launch arguments, and log level `info`).
 
 ## MCP Tools
 
@@ -126,7 +131,7 @@ Two limits cap how many sessions are open at once:
 | `session.maxTotal` | `50` | Sessions across all clients, the temporary sessions of `navigate_and_extract_text` and of `fetch` reading a PDF included | `session_create`, `navigate_and_extract_text`, and a `fetch` of a PDF without `sessionId` return a `[-32603]` error naming `maxTotal`; close a session you no longer need, or retry later |
 | `session.maxPerPrincipal` | `10` | With auth on only: the sessions one principal holds, temporary ones included | The same tools return a `[-32603]` error naming `maxPerPrincipal`; close one of your sessions with `session_close` (`session_list` lists them) |
 
-`maxTotal` is the hard bound on browser resources. It also caps how many `fetch` calls without `sessionId` run at once, whatever their body; a call over that cap waits for a place within its `timeout`, then returns `[-32003]`. `maxPerPrincipal` keeps one caller from holding every slot; it limits one `sub`, so an issuer that mints subjects freely is still bounded only by `maxTotal`. With auth on, it must be at least 1 and at most `maxTotal`, so a server with `maxTotal` below 10 must set `maxPerPrincipal` explicitly before turning auth on, or it fails to start; with auth off it is not used or checked, and there is no per-client limit, since there is no client key to count by. `session.maxPerConnection` is removed, and a config file that still sets it logs a warning at startup and is otherwise ignored.
+`maxTotal` is the hard bound on browser resources. It also caps how many `fetch` calls without `sessionId` run at once, whatever their body; a call over that cap waits for a place within its `timeout`, then returns `[-32003]`. `maxPerPrincipal` keeps one caller from holding every slot; it limits one principal (`iss`, `sub`), so an issuer that mints subjects freely is still bounded only by `maxTotal`. With auth on, it must be at least 1 and at most `maxTotal`, so a server with `maxTotal` below 10 must set `maxPerPrincipal` explicitly before turning auth on, or it fails to start; with auth off it is not used or checked, and there is no per-client limit, since there is no client key to count by. `session.maxPerConnection` is removed, and a config file that still sets it logs a warning at startup and is otherwise ignored.
 
 `session_list` returns the caller's own sessions, oldest first, with each one's ID, browser type, active tab URL and title, and creation and last-use times. Temporary sessions are never listed, and listing does not reset a session's idle timer. It is served only with auth on: without an owner to scope it to, it would hand out every ID. With auth off, `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped. If `session_list` was the only tool listed, the server enables no tools. An empty list would enable every tool, which is more than was asked for.
 
@@ -141,12 +146,15 @@ A **profile** is a named, saved sign-in: the Playwright storage state (cookies, 
 
 Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage state, so a sign-in kept only there does not persist.
 
-> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: the server refuses a `profileDir` that is a symlink or that group or others can write to. With auth off, profiles are shared server-wide: **any client can load or overwrite any profile by name.** Enable them without auth only when every client of the server may use every saved sign-in.
+> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: when `session_create` with `profile` or `session_save_profile` runs, the server refuses, with a `[-32603]` error, a `profileDir` that is a symlink, is not a directory, or that group or others can write to. Windows permission bits cannot express the last check, so on Windows only the symlink and directory checks apply and the `0600` and `0700` modes below have no effect; protect the directory with its ACL. With auth off, profiles are shared server-wide: **any client can load or overwrite any profile by name.** Enable them without auth only when every client of the server may use every saved sign-in.
 
-With auth on, profiles are per principal. Each principal's profiles live in its own directory, `<profileDir>/<hex SHA-256 of iss, a NUL byte, and sub>/`, created with mode `0700` and held to the same symlink and permission checks as `profileDir`. Names are unchanged, but `shop` for one principal and `shop` for another are different files, and no principal can load or overwrite another's. Profiles saved flat in `profileDir` while auth was off are not visible to any principal. To keep one, move it into its owner's directory by hand, for example:
+With auth on, profiles are per principal. Each principal's profiles live in its own directory, `<profileDir>/<hex SHA-256 of iss, a NUL byte, and sub>/`, created with mode `0700` and held to the same symlink and permission checks as `profileDir`. Names are unchanged, but `shop` for one principal and `shop` for another are different files, and no principal can load or overwrite another's. Profiles saved flat in `profileDir` while auth was off are not visible to any principal. To keep one, move it into its owner's directory by hand, for example (use `shasum -a 256` where `sha256sum` is missing, as on macOS):
 
 ```bash
-dir="$profileDir/$(printf '%s\0%s' "$ISS" "$SUB" | shasum -a 256 | cut -d' ' -f1)"
+profileDir=/path/to/profiles                     # session.profileDir
+ISS="https://idp.example.com/realms/agents"      # the owner's token iss
+SUB="user-123"                                   # the owner's token sub
+dir="$profileDir/$(printf '%s\0%s' "$ISS" "$SUB" | sha256sum | cut -d' ' -f1)"
 mkdir -p -m 700 "$dir" && mv "$profileDir/shop.json" "$dir/"
 ```
 
@@ -167,7 +175,7 @@ A `navigate` that times out waiting for the page to load returns `[-32003]`. Whe
 
 | Tool | Description |
 |------|-------------|
-| `tab_new` | Open a new tab in a session, optionally loading `url` in it, and return `{"tabId": ..., "url": ...}`. The tab shares the session's cookies and storage and does not become the active tab, so the other tools keep acting on the tab they acted on before. A `url` that fails to load returns `[-32004]` (`[-32003]` when it runs out of time) and closes the tab; a session already holding 20 tabs returns `[-32603]` |
+| `tab_new` | Open a new tab in a session, optionally loading `url` in it, and return `{"tabId": ..., "url": ...}`. The tab shares the session's cookies and storage and does not become the active tab, so the other tools keep acting on the tab they acted on before. An unknown `sessionId` returns `[-32001]`; a `url` the [URL policy](#url-policy) refuses returns `[-32602]`; a `url` that fails to load returns `[-32004]` (`[-32003]` when it runs out of time) and closes the tab; a session already holding 20 tabs returns `[-32603]` |
 | `tab_list` | List a session's tabs, oldest first, as a JSON array of `{"tabId": ..., "url": ..., "title": ..., "isActive": ...}`; `isActive` is `true` for the one tab the other tools act on. A title the page does not give within 2 seconds, or before the call's `timeout`, is left empty. An unknown `sessionId` returns `[-32001]` |
 | `tab_switch` | Make a tab the session's active tab, the one the other tools act on, bring it to the front, and return `{"tabId": ..., "url": ..., "title": ...}`. `title` is omitted when the page does not give it within 2 seconds, or before the call's `timeout`. Switching to the tab already active succeeds and changes nothing. An unknown `sessionId` returns `[-32001]`; a `tabId` the session does not have open returns `[-32602]`, running out of time `[-32003]`, and any other browser failure `[-32603]`, each leaving the active tab unchanged |
 
@@ -184,7 +192,7 @@ A `navigate` that times out waiting for the page to load returns `[-32003]`. Whe
 | `wait_for` | Wait until an element, or text, appears or disappears |
 | `scroll` | Scroll the page or an element into view, reporting whether more content loaded. When the document itself cannot scroll, a page scroll moves the largest visible scrollable element, and the result's `container` names it (`main#list`). To load a whole feed, repeat `to: bottom` until two calls in a row return the same `scrollHeight` and `container`; `heightGrew: false` alone does not mean the feed has ended, since content can arrive after the one-second wait |
 
-Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one). `wait_for` takes exactly one of `selector`, `ref`, or `text`; `scroll` takes a `selector` or `ref`, or `to` (`down`, `up`, `bottom`, `top`).
+Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one). `wait_for` takes exactly one of `selector`, `ref`, or `text`; `scroll` takes a `selector` or `ref`, or `to` (`down`, `up`, `bottom`, `top`), and scrolls `down` when given none.
 
 A tab the page opens while an action runs, such as a `target="_blank"` link, becomes the active tab, and the action's summary reports it as `openedTab`; tabs a page script opens on its own are tracked but do not take over. A session tracks at most 20 tabs.
 
@@ -219,14 +227,14 @@ A ref picks out exactly one element, even between two identical "Go" buttons:
 {"name": "click", "arguments": {"sessionId": "sess-...", "ref": "e6", "includeSnapshot": true}}
 ```
 
-Every navigation and interaction tool returns its usual line followed by a summary of the page after the action, which is also the result's structured content:
+Every navigation and interaction tool except `wait_for` and `scroll` returns its usual line followed by a summary of the page after the action, which is also the result's structured content. (`wait_for` returns how long the wait took and the page URL; `scroll` returns its own JSON, described above; neither takes `includeSnapshot`.)
 
 ```text
 Clicked element: ref=e6
 {"action":"click","target":"ref=e6","url":"http://localhost:8080/checkout","title":"Checkout","navigated":false,"newConsoleErrors":[],"failedRequests":["POST http://localhost:8080/api/cart 500"]}
 ```
 
-The summary lists console errors and failed requests (status 400 or above, or no response, with query strings removed) that appeared since the action started, at most 5 of each; entries left out are counted under `more`. Navigation tools add `httpStatus`, the status of the document the tab shows, and `suspectedBlock` when the page looks like a bot challenge. With `includeSnapshot: true`, a second content block holds a fresh snapshot, so the next call can use its refs without another round trip.
+The summary lists console errors and failed requests (status 400 or above, or no response, with query strings removed) that appeared since the action started, at most 5 of each, each cut to 200 characters; entries left out are counted under `more`. Requests the session aborted itself (`blockResources`) are not listed as failed. Navigation tools add `httpStatus`, the status of the document the tab shows, and `suspectedBlock` when the page looks like a bot challenge. With `includeSnapshot: true`, a second content block holds a fresh snapshot, so the next call can use its refs without another round trip.
 
 Refs go stale when the page navigates: the new document's refs get a new prefix such as `f2e3`. A stale ref fails at once with `[-32002] Stale element ref`; take a new snapshot. A selector that matches several elements fails with `[-32002] Selector matched <n> elements`, describing the first three.
 
@@ -244,7 +252,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 | `get_console_logs` | Retrieve browser console log messages |
 | `get_network_logs` | Retrieve captured network request/response logs |
 | `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session); a page answering HTTP 400 or above returns a `[-32004]` error naming the status and final URL, saying when the page looks like a bot challenge, with a hint for the status. For a page that fills in its data after loading, `waitForSelector` (such as `#results` or `text=Results`) waits until a match is visible before the status is checked and the page is read, so a challenge page that clears itself is read as the page it becomes; running out of time returns `[-32003]` naming the selector, and saying when the page looks like a bot challenge. Without a `selector`, a document that is not an HTML page returns `[-32004]` pointing to `fetch`, as for `extract_text`. Up to 5 seconds of the timeout (a quarter of it when shorter) is kept for reading: when the page's `load` event has not fired by then but its document has arrived, the page is read as it is and the source block says `"loadTimedOut": true` |
-| `fetch` | Download a URL with an HTTP GET and return its text: PDFs as extracted text with a `--- page <n> of <total> ---` line before each page (stopping at 20 MB of text with a truncation notice), or only the pages `pages` names (`"57"` or `"57-60"`; the source block's `pageCount` gives the count), JSON re-indented (as served when not valid or too deeply nested), and XML, CSV, HTML, and other text as served, decoded to UTF-8 from its declared or detected character set; a body of any media type is read as text when it looks like text. With `sessionId` the request carries the session's cookies, user agent, and extra headers (response cookies are not saved to the session); without it the request carries no cookies and uses no browser, except a temporary one to read a PDF. Only `http` and `https` URLs on ports Chromium allows are fetched, following up to 10 redirects; a status of 400 or above returns `[-32004]` naming the status with the response's `Retry-After` and the start of its text body, and a hint for the status; a body over 20 MB, a content encoding other than gzip or deflate, an unsupported type (a body that is not text, such as an image), or a PDF that cannot be opened (password-protected or damaged) returns `[-32004]` |
+| `fetch` | Download a URL with an HTTP GET and return its text: PDFs as extracted text with a `--- page <n> of <total> ---` line before each page (stopping at 20 MB of text with a truncation notice, and as one `[no text layer: ...]` line when no page has text, as for scanned PDFs), or only the pages `pages` names (`"57"` or `"57-60"`; the source block's `pageCount` gives the count; `pages` on a body that is not a PDF, or starting past the last page, returns `[-32602]`), JSON re-indented (as served when not valid or too deeply nested), and XML, CSV, HTML, and other text as served, decoded to UTF-8 from its declared or detected character set; a body of any media type is read as text when it looks like text. With `sessionId` the request carries the session's cookies, user agent, and extra headers (response cookies are not saved to the session); without it the request carries no cookies and uses no browser, except a temporary one to read a PDF. Only `http` and `https` URLs on ports Chromium allows are fetched, following up to 10 redirects; a status of 400 or above returns `[-32004]` naming the status with the response's `Retry-After` and the start of its text body, and a hint for the status; a body over 20 MB, a content encoding other than gzip or deflate, an unsupported type (a body that is not text, such as an image), or a PDF that cannot be opened (password-protected or damaged) returns `[-32004]` |
 
 Tools can be restricted at startup with the `enabled_tools` config option or `MCP_ENABLED_TOOLS` environment variable. Every tool takes an optional `timeout` in milliseconds, from 1 to 600000; zero, a negative value, or anything larger returns `[-32602]` naming `timeout`. A `waitUntil` other than `load`, `domcontentloaded`, or `networkidle` returns `[-32602]` too. Every tool sets the MCP annotation hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`); the tools that can submit forms or run scripts are marked destructive.
 
@@ -263,11 +271,16 @@ Content tools return at most `tools.maxResponseChars` characters (default 40000)
 | Target | Description |
 |--------|-------------|
 | `task setup` | Install Go deps and Playwright browsers |
+| `task deps` | Download Go modules only |
+| `task playwright:install` | Install the Playwright driver and browsers (`playwright:install-chromium` for Chromium only) |
 | `task run` | Build and run the server |
 | `task build` | Build the server binary to `bin/` |
 | `task test` | Run unit tests |
-| `task test:e2e` | Run E2E tests (requires Playwright browsers) |
-| `task lint` | Run `go vet` and `go fmt` |
+| `task test:race` | Run the concurrency-sensitive unit tests under the race detector (requires cgo) |
+| `task test:coverage` | Run unit tests with a coverage report |
+| `task test:integration` | Run integration tests, tagged `integration` (requires Playwright browsers) |
+| `task test:e2e` | Build the server and run E2E tests in `e2e/`, tagged `e2e` (requires Playwright browsers); see [e2e/README.md](e2e/README.md) |
+| `task lint` | Run `go vet` and `go fmt` (`go fmt` rewrites files in place) |
 | `task check` | Run lint + test + build |
 | `task docker:build` | Build the `playwright-mcp` Docker image |
 | `task docker:up` | Build and run this checkout's deployment (see [Docker](#docker)) |
@@ -284,12 +297,13 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 
 | Variable | Override | Default |
 |----------|---------|---------|
-| `MCP_HOST` | Server bind address | `127.0.0.1` |
+| `MCP_CONFIG_PATH` | Path of the config file | `config.yaml` in the working directory |
+| `MCP_HOST` | Server bind address (the Docker image sets `0.0.0.0`) | `127.0.0.1` |
 | `MCP_PORT` | Server port | `3000` |
 | `MCP_ALLOWED_HOSTS` | Comma-separated `Host` header values (host or `host:port`) `/mcp` accepts besides the loopback names, checked on every connection (`server.allowedHosts`; an empty entry is refused); see [Host header check](#host-header-check) | empty (checked on loopback connections only) |
 | `MCP_BROWSER_HEADLESS` | Headless mode | `true` |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has been unresponsive for 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
-| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |
+| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
@@ -301,13 +315,15 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 
 Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.script`, or its `MCP_TIMEOUT_*` variable) must be from 1 to 600000 ms, or the server refuses to start. The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins). The `Host` headers accepted on every connection are set under `server.allowedHosts`; see [Host header check](#host-header-check).
 
-See [config.yaml](config.yaml) for the full configuration reference.
+Some settings have no environment variable and are set only in the config file: `logging.format` (`json` or `text`, default `json`), `browser.slowMo`, and each engine's `browser.<engine>.channel`, `args`, and `userAgent`. A few keys are accepted and validated but have no effect yet: `browser.defaultType` (`session_create` defaults to Chromium), `session.defaultTimeout` (the per-category `session.timeout.*` settings apply instead), and the `retry` section (tools do not retry).
+
+See [config.yaml](config.yaml) for the full configuration reference. A config file you supply replaces it rather than merging with it, so start from a copy.
 
 ### URL policy
 
 `navigate`, `get_links` with `url`, `navigate_and_extract_text`, and `tab_new` with `url` load `http` and `https` URLs, `data:` URLs, and `about:blank`; `fetch` downloads `http` and `https` URLs only. Any other scheme (`javascript:`, `file:`, `chrome:`, `view-source:`) returns `[-32602]` before the browser sees it.
 
-Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, and a few other reserved ranges (such as `192.0.0.0/24`); the full list is in the [design doc](docs/design/mvp_design.md). A tool asked for one returns `[-32602]` naming the setting; `fetch` checks every address at the moment it connects, redirects included, and through a proxy refuses a host the server itself cannot resolve; and every browser session aborts the requests its pages make to one, by script, meta refresh, or subresource. Server redirects within a browser session are not refused, because Playwright does not route redirect hops. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`. Refusing private addresses routes every browser request, which turns off the browser's HTTP cache, and costs one lookup per new host per session (cached for 60 seconds); allowing them removes both costs.
+Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, and a few other reserved ranges (such as `192.0.0.0/24`); the full list is in the [design doc](docs/design/architecture.md). A tool asked for one returns `[-32602]` naming the setting; `fetch` checks every address at the moment it connects, redirects included, and through a proxy refuses a host the server itself cannot resolve; and every browser session aborts the requests its pages make to one, by script, meta refresh, or subresource. Server redirects within a browser session are not refused, because Playwright does not route redirect hops. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`. Refusing private addresses routes every browser request, which turns off the browser's HTTP cache, and costs one lookup per new host per session (cached for 60 seconds); allowing them removes both costs.
 
 ### Authentication
 
@@ -355,7 +371,7 @@ server:
 
 When a request reaches the server over a loopback connection, the server answers 403 to any `/mcp` request whose `Host` header is not `localhost` or a loopback IP address (such as `127.0.0.1` or `[::1]`), with or without a port. This guards against DNS rebinding. The check follows the connection, not the bind address: it covers the default `127.0.0.1` bind and also a server bound to `0.0.0.0` that is reached through `127.0.0.1`. A reverse proxy on the same host must therefore forward `Host: localhost` (in nginx, `proxy_set_header Host localhost;`) rather than the original `Host`.
 
-By default, traffic that arrives on a non-loopback address, such as a container reached through its published port, is not checked. `server.allowedHosts` (or `MCP_ALLOWED_HOSTS`) turns the check on for every connection: `/mcp` then answers 403 to any `Host` that is neither a loopback name nor listed, whatever address the request arrived on. An entry without a port matches that host on any port. `task docker:up` sets it to `localhost`, so a deployment's published port is checked. `/health` is never checked.
+By default, traffic that arrives on a non-loopback address, such as a container reached through its published port, is not checked. `server.allowedHosts` (or `MCP_ALLOWED_HOSTS`) turns the check on for every connection: `/mcp` then answers 403 to any `Host` that is neither a loopback name nor listed, whatever address the request arrived on. An entry without a port matches that host on any port, and an entry with port 80 or 443 also matches that host sent with no port. `task docker:up` sets it to `localhost`, so a deployment's published port is checked. Only `/mcp` is checked: `/health` and the [auth](#authentication) metadata endpoint never are.
 
 ```yaml
 server:
