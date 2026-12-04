@@ -2415,11 +2415,10 @@ func TestScrollToolDescription(t *testing.T) {
 // TestScrollHandler tests scroll's validation, the scroll it performs, the
 // position it reports, and its failures.
 func TestScrollHandler(t *testing.T) {
-	position := map[string]any{"scrollY": 600, "scrollHeight": 3000, "viewportHeight": 600, "atBottom": false, "heightGrew": true}
-
 	tests := []struct {
 		name           string
 		args           map[string]any
+		container      string // the container the page script reports
 		failScript     string // a page script that fails
 		scrollIntoView error  // what ScrollIntoViewIfNeeded returns
 		wantError      bool
@@ -2439,16 +2438,18 @@ func TestScrollHandler(t *testing.T) {
 		{name: "to top", args: map[string]any{"to": "top"}, want: []string{`"scrollY":600`}, wantScroll: "top"},
 		{name: "to bottom", args: map[string]any{"to": "bottom"},
 			want: []string{`"atBottom":false`}, wantScroll: "bottom"},
+		{name: "inner container", args: map[string]any{"to": "bottom"}, container: "main#list",
+			want: []string{`"container":"main#list"`, `"scrollY":600`}, wantScroll: "bottom"},
 		{name: "selector scrolls into view", args: map[string]any{"selector": "#far"},
 			want: []string{`"viewportHeight":600`}, wantScroll: "into view"},
 		{name: "short deadline cuts the growth wait", args: map[string]any{"timeout": float64(300)},
 			want: []string{`"scrollY":600`}, wantScroll: "down", wantShortWait: true},
-		{name: "height read fails", args: map[string]any{}, failScript: scrollHeightScript,
-			wantError: true, want: []string{"[-32005]", "to=down"}},
+		{name: "height read fails", args: map[string]any{"selector": "#far"}, failScript: scrollHeightScript,
+			wantError: true, want: []string{"[-32005]", "#far"}},
 		{name: "page scroll fails", args: map[string]any{"to": "bottom"}, failScript: scrollPageScript,
 			wantError: true, want: []string{"[-32005]", "to=bottom"}},
-		{name: "position read fails", args: map[string]any{}, failScript: scrollSettleScript,
-			wantError: true, want: []string{"[-32005]", "to=down"}, wantScroll: "down"},
+		{name: "position read fails", args: map[string]any{"selector": "#far"}, failScript: scrollSettleScript,
+			wantError: true, want: []string{"[-32005]", "#far"}, wantScroll: "into view"},
 		{name: "scroll into view fails", args: map[string]any{"selector": "#far"},
 			scrollIntoView: errors.New("Element is not attached to the DOM"),
 			wantError:      true, want: []string{"[-32002]", "#far"}, wantScroll: "into view"},
@@ -2458,6 +2459,10 @@ func TestScrollHandler(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var scrolled string
 			var wait int64 = -1
+			position := map[string]any{"scrollY": 600, "scrollHeight": 3000, "viewportHeight": 600, "atBottom": false, "heightGrew": true}
+			if tt.container != "" {
+				position["container"] = tt.container
+			}
 			loc := &mockLocator{scrollIntoViewFunc: func(playwright.LocatorScrollIntoViewIfNeededOptions) error {
 				return tt.scrollIntoView
 			}}
@@ -2474,8 +2479,10 @@ func TestScrollHandler(t *testing.T) {
 					case scrollHeightScript:
 						return 2400, nil
 					case scrollPageScript:
-						scrolled = arg[0].(string)
-						return nil, nil
+						page := arg[0].(map[string]any)
+						scrolled = page["to"].(string)
+						wait = page["wait"].(int64)
+						return position, nil
 					case scrollSettleScript:
 						settle := arg[0].(map[string]any)
 						if before := settle["before"]; before != 2400 {
@@ -2518,6 +2525,9 @@ func TestScrollHandler(t *testing.T) {
 			var got scrollResult
 			if err := json.Unmarshal([]byte(text), &got); err != nil {
 				t.Errorf("result is not scroll JSON: %v", err)
+			}
+			if tt.container == "" && strings.Contains(text, "container") {
+				t.Errorf("result %q has a container key for a document scroll", text)
 			}
 			full := scrollGrowthWait.Milliseconds()
 			if tt.wantShortWait && (wait < 0 || wait >= full) {

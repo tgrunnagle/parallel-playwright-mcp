@@ -172,7 +172,7 @@ A URL the browser downloads instead of rendering, such as a PDF, makes every nav
 | `hover` | Hover over an element |
 | `press_key` | Press a keyboard key or key combination |
 | `wait_for` | Wait until an element, or text, appears or disappears |
-| `scroll` | Scroll the page or an element into view, reporting whether more content loaded. To load a whole feed, repeat `to: bottom` until two calls in a row return the same `scrollHeight`; `heightGrew: false` alone does not mean the feed has ended, since content can arrive after the one-second wait |
+| `scroll` | Scroll the page or an element into view, reporting whether more content loaded. When the document itself cannot scroll, a page scroll moves the largest visible scrollable element, and the result's `container` names it (`main#list`). To load a whole feed, repeat `to: bottom` until two calls in a row return the same `scrollHeight`; `heightGrew: false` alone does not mean the feed has ended, since content can arrive after the one-second wait |
 
 Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one). `wait_for` takes exactly one of `selector`, `ref`, or `text`; `scroll` takes a `selector` or `ref`, or `to` (`down`, `up`, `bottom`, `top`).
 

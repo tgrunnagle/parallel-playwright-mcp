@@ -72,6 +72,43 @@ func waitScrollTestPages(t *testing.T) *httptest.Server {
 			setTimeout(() => { add(30); pending = false; }, 2000);
 		});
 		</script>`)
+	// The inner pages scroll main#list, not the document: html and body fill
+	// the viewport and hide their overflow. The growing one appends 30 rows to
+	// the list, up to 90, whenever its end comes within 200px.
+	innerList := func(grows bool) string {
+		return fmt.Sprintf(`<style>html, body { margin: 0; height: 100vh; overflow: hidden; }
+		main { height: 100vh; overflow-y: auto; } main div { height: 100px; }</style>
+		<main id="list"></main>
+		<script>
+		let n = 0;
+		const list = document.getElementById('list');
+		function add(k) {
+			for (let i = 0; i < k; i++) {
+				const row = document.createElement('div');
+				row.textContent = 'Row ' + (++n);
+				list.appendChild(row);
+			}
+		}
+		add(30);
+		if (%t) list.addEventListener('scroll', () => {
+			if (n < 90 && list.scrollTop + list.clientHeight >= list.scrollHeight - 200) add(30);
+		});
+		</script>`, grows)
+	}
+	page("/inner", "Inner", innerList(false))
+	page("/inner-grows", "Inner grows", innerList(true))
+	// The body overflows but hides it, so only the pane inside it scrolls.
+	page("/hidden-overflow", "Hidden overflow", `<style>body { overflow: hidden; }
+		#pane { height: 300px; overflow: auto; } #pane div { height: 100px; }</style>
+		<div id="pane"></div><div style="height: 3000px">Spacer</div>
+		<script>
+		const pane = document.getElementById('pane');
+		for (let i = 1; i <= 30; i++) {
+			const row = document.createElement('div');
+			row.textContent = 'Row ' + i;
+			pane.appendChild(row);
+		}
+		</script>`)
 	page("/short", "Short", `<p>Nothing more to load.</p>`)
 	page("/far", "Far", `<div style="height: 4000px">Spacer</div><button>Far away</button>`)
 	return startPages(t, mux)
@@ -162,12 +199,32 @@ func TestWaitForIntegration(t *testing.T) {
 // scrollResultOf decodes a scroll result.
 func scrollResultOf(t *testing.T, h *refHarness, args map[string]any) scrollResult {
 	t.Helper()
+	got, _ := scrollCall(t, h, args)
+	return got
+}
+
+// scrollCall calls scroll and returns its decoded result and its JSON text.
+func scrollCall(t *testing.T, h *refHarness, args map[string]any) (scrollResult, string) {
+	t.Helper()
 	text := extractTextContent(h.mustCall("scroll", args).Content)
 	var got scrollResult
 	if err := json.Unmarshal([]byte(text), &got); err != nil {
 		t.Fatalf("scroll result %q is not JSON: %v", text, err)
 	}
-	return got
+	return got, text
+}
+
+// toFloat returns v, a number from evaluate, as a float64.
+func toFloat(v any) float64 {
+	switch n := v.(type) {
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	case float64:
+		return n
+	}
+	return 0
 }
 
 // TestScrollIntegration checks scroll against a lazy-loading feed, a short
@@ -182,9 +239,15 @@ func TestScrollIntegration(t *testing.T) {
 		if strings.Contains(before, "Row 31") {
 			t.Fatalf("feed already shows Row 31 before scrolling")
 		}
-		got := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		got, text := scrollCall(t, h, map[string]any{"to": "bottom"})
 		if !got.HeightGrew {
 			t.Errorf("scroll to bottom = %+v, want heightGrew true", got)
+		}
+		if strings.Contains(text, `"container"`) {
+			t.Errorf("scroll of a scrolling document = %s, want no container key", text)
+		}
+		if got.ScrollY == 0 || got.ScrollY != int(toFloat(h.eval(`Math.round(window.scrollY)`))) {
+			t.Errorf("scroll to bottom = %+v, want scrollY to be the window's non-zero scroll offset", got)
 		}
 		after := extractTextContent(h.mustCall("extract_text", map[string]any{}).Content)
 		if !strings.Contains(after, "Row 60") {
@@ -207,13 +270,56 @@ func TestScrollIntegration(t *testing.T) {
 
 	t.Run("short page", func(t *testing.T) {
 		h.mustCall("navigate", map[string]any{"url": ts.URL + "/short"})
-		first := scrollResultOf(t, h, map[string]any{})
+		first, text := scrollCall(t, h, map[string]any{})
 		if !first.AtBottom || first.HeightGrew {
 			t.Errorf("scroll on a short page = %+v, want atBottom true and heightGrew false", first)
+		}
+		if strings.Contains(text, `"container"`) {
+			t.Errorf("scroll on a short page = %s, want no container key", text)
 		}
 		second := scrollResultOf(t, h, map[string]any{})
 		if second.ScrollHeight != first.ScrollHeight || !second.AtBottom {
 			t.Errorf("second scroll on a short page = %+v, want atBottom true and the first call's scrollHeight %d", second, first.ScrollHeight)
+		}
+	})
+
+	t.Run("inner container", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/inner"})
+		got := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		if got.Container != "main#list" || got.ScrollY == 0 || !got.AtBottom {
+			t.Errorf("scroll to bottom of an inner list = %+v, want container main#list, a non-zero scrollY, and atBottom true", got)
+		}
+		if top := toFloat(h.eval(`document.getElementById('list').scrollTop`)); top == 0 {
+			t.Error("main#list scrollTop is 0 after scroll to bottom")
+		}
+		if y := toFloat(h.eval(`window.scrollY`)); y != 0 {
+			t.Errorf("window.scrollY = %v after scrolling an inner list, want 0", y)
+		}
+	})
+
+	t.Run("inner container grows", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/inner-grows"})
+		first := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		if first.Container != "main#list" || !first.HeightGrew {
+			t.Errorf("scroll to bottom of a growing inner list = %+v, want container main#list and heightGrew true", first)
+		}
+		second := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		if second.ScrollHeight <= first.ScrollHeight {
+			t.Errorf("second scroll height %d, want more than the first call's %d", second.ScrollHeight, first.ScrollHeight)
+		}
+	})
+
+	t.Run("hidden document overflow", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/hidden-overflow"})
+		got := scrollResultOf(t, h, map[string]any{"to": "down"})
+		if got.Container != "div#pane" || got.ScrollY != 300 || got.ViewportHeight != 300 {
+			t.Errorf("scroll down with a hidden document overflow = %+v, want container div#pane moved by its 300px height", got)
+		}
+		if top := toFloat(h.eval(`document.getElementById('pane').scrollTop`)); top == 0 {
+			t.Error("div#pane scrollTop is 0 after scroll down")
+		}
+		if y := toFloat(h.eval(`window.scrollY`)); y != 0 {
+			t.Errorf("window.scrollY = %v after scrolling the pane, want 0", y)
 		}
 	})
 

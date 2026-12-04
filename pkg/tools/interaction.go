@@ -722,36 +722,82 @@ const scrollGrowthWait = time.Second
 // scrollHeightScript reads the document's scroll height.
 const scrollHeightScript = `() => (document.scrollingElement || document.documentElement).scrollHeight`
 
-// scrollPageScript scrolls the page: to the bottom or top, or one viewport
-// height down or up.
-const scrollPageScript = `(to) => {
-	const height = (document.scrollingElement || document.documentElement).scrollHeight;
-	switch (to) {
-	case 'bottom': window.scrollTo(0, height); break;
-	case 'top': window.scrollTo(0, 0); break;
-	case 'up': window.scrollBy(0, -window.innerHeight); break;
-	default: window.scrollBy(0, window.innerHeight);
+// scrollContainerJS defines scrollContainer(), which returns the element a page
+// scroll moves, or null for the document. The document is the scroll container
+// unless it cannot scroll: its scrolling element overflows by at most one pixel,
+// or html or body clips its overflow. Then the container is the visible element
+// with the largest client area whose overflow-y is auto or scroll and whose
+// content overflows it, or the document when there is none.
+const scrollContainerJS = `const scrollContainer = () => {
+	const doc = document.scrollingElement || document.documentElement;
+	const clipped = (e) => !!e && ['hidden', 'clip'].includes(getComputedStyle(e).overflowY);
+	if (doc.scrollHeight - doc.clientHeight > 1 && !clipped(document.documentElement) && !clipped(document.body)) {
+		return null;
 	}
-}`
+	let best = null;
+	let bestArea = 0;
+	for (const e of document.querySelectorAll('*')) {
+		if (e.scrollHeight <= e.clientHeight) continue;
+		const overflowY = getComputedStyle(e).overflowY;
+		if (overflowY !== 'auto' && overflowY !== 'scroll') continue;
+		if (e.checkVisibility && !e.checkVisibility({visibilityProperty: true})) continue;
+		const area = e.clientWidth * e.clientHeight;
+		if (area > bestArea) {
+			best = e;
+			bestArea = area;
+		}
+	}
+	return best;
+};
+`
 
-// scrollSettleScript waits up to wait ms for the scroll height to change from
-// before, then reads the scroll position.
-const scrollSettleScript = `async ({before, wait}) => {
-	const doc = () => document.scrollingElement || document.documentElement;
+// scrollSettleJS defines settle(el, before, wait), which waits up to wait ms
+// for the scroll height of el, or of the document when el is null, to change
+// from before, then measures el's scroll position. A result for an element
+// names it in container.
+const scrollSettleJS = `const settle = async (el, before, wait) => {
+	const box = () => el || document.scrollingElement || document.documentElement;
 	const end = Date.now() + wait;
-	while (doc().scrollHeight === before && Date.now() < end) {
+	while (box().scrollHeight === before && Date.now() < end) {
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
-	const scrollHeight = doc().scrollHeight;
-	const scrollY = Math.round(window.scrollY);
-	const viewportHeight = window.innerHeight;
-	return {
+	const scrollHeight = box().scrollHeight;
+	const scrollY = Math.round(el ? el.scrollTop : window.scrollY);
+	const viewportHeight = el ? el.clientHeight : window.innerHeight;
+	const result = {
 		scrollY,
 		scrollHeight,
 		viewportHeight,
 		atBottom: scrollY + viewportHeight >= scrollHeight - 1,
 		heightGrew: scrollHeight > before,
 	};
+	if (el) result.container = el.tagName.toLowerCase() + (el.id ? '#' + el.id : '');
+	return result;
+};
+`
+
+// scrollPageScript chooses the scroll container once and, with that one
+// element, reads its height, scrolls it (to the bottom or top, or one client
+// height down or up), waits up to wait ms for it to grow, and measures it.
+const scrollPageScript = `async ({to, wait}) => {
+` + scrollContainerJS + scrollSettleJS + `	const el = scrollContainer();
+	const before = (el || document.scrollingElement || document.documentElement).scrollHeight;
+	const target = el || window;
+	const step = el ? el.clientHeight : window.innerHeight;
+	switch (to) {
+	case 'bottom': target.scrollTo(0, before); break;
+	case 'top': target.scrollTo(0, 0); break;
+	case 'up': target.scrollBy(0, -step); break;
+	default: target.scrollBy(0, step);
+	}
+	return settle(el, before, wait);
+}`
+
+// scrollSettleScript waits up to wait ms for the document's scroll height to
+// change from before, then reads the page's scroll position. It follows an
+// element scrolled into view, so it measures the document, as before.
+const scrollSettleScript = `async ({before, wait}) => {
+` + scrollSettleJS + `	return settle(null, before, wait);
 }`
 
 // scrollResult is scroll's result: the scroll position after the scroll and
@@ -768,6 +814,11 @@ type scrollResult struct {
 	// HeightGrew reports whether the scroll height increased, as when a feed
 	// loads more rows.
 	HeightGrew bool `json:"heightGrew"`
+	// Container names the element a page scroll moved, as its tag name and
+	// #id when it has one. It is empty when the document scrolled, and the
+	// other fields then describe the document; otherwise they describe the
+	// element.
+	Container string `json:"container,omitempty"`
 }
 
 // ScrollTool returns the scroll MCP tool definition, which moves the page, or
@@ -777,10 +828,12 @@ func ScrollTool() mcp.Tool {
 		pageChangeHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Scroll the page, or scroll an element into view, so content that loads on scroll appears. "+
-			"Give a selector or ref to bring that element into view, or to: down or up (one viewport height), bottom, or top; with neither, it scrolls down. "+
-			"It then waits up to 1 second for the page to grow and returns JSON with scrollY, scrollHeight, viewportHeight, atBottom, and heightGrew, not a state summary. "+
-			"heightGrew reports growth during this call only; content can arrive after the wait, so heightGrew false alone does not mean the feed has ended. "+
-			"To load a whole feed, repeat to: bottom until two calls in a row return the same scrollHeight."),
+			"Give a selector or ref to bring that element into view, or to: down or up (one viewport height), bottom, or top; with neither, it scrolls down, "+
+			"and when the document itself cannot scroll it moves the largest visible scrollable element instead. "+
+			"It then waits up to 1 second for the page to grow and returns JSON with scrollY, scrollHeight, viewportHeight, atBottom, and heightGrew, not a state summary, "+
+			"plus container (tag#id) when an inner element moved, which the other fields then describe. "+
+			"heightGrew covers this call only and content can arrive after the wait, so heightGrew false alone does not mean the feed has ended: "+
+			"to load a whole feed, repeat to: bottom until two calls in a row return the same scrollHeight."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -792,7 +845,7 @@ func ScrollTool() mcp.Tool {
 			mcp.Description("Element ref from get_accessibility_tree to scroll into view, such as e3 or f1e2. Use instead of selector"),
 		),
 		mcp.WithString("to",
-			mcp.Description("Where to scroll the page when no element is given: down (default) or up by one viewport height, bottom, or top"),
+			mcp.Description("Where to scroll the page, or its scrolling inner element, when no element is given: down (default) or up by one viewport height, bottom, or top"),
 			mcp.Enum(scrollDirections...),
 		),
 	)
@@ -845,19 +898,12 @@ func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return noActivePageResult(), nil
 		}
 
-		before, err := page.Evaluate(scrollHeightScript)
-		if err != nil {
-			return scrollError(ctx, sessionID, label, "read height", err, nil), nil
-		}
+		var result scrollResult
 		if target.isZero() {
-			if _, err := page.Evaluate(scrollPageScript, to); err != nil {
-				return scrollError(ctx, sessionID, label, "scroll page", err, nil), nil
-			}
-		} else if errResult := scrollToElement(ctx, page, target, sessionID); errResult != nil {
-			return errResult, nil
+			result, errResult = evaluateScroll(ctx, page, scrollPageScript, map[string]any{"to": to}, sessionID, label, "scroll page")
+		} else {
+			result, errResult = scrollElementIntoView(ctx, page, target, sessionID)
 		}
-
-		result, errResult := readScrollResult(ctx, page, before, sessionID, label)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -866,9 +912,22 @@ func ScrollHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			slog.Error("failed to serialize scroll result", "tool", "scroll", "sessionID", session.LogID(sessionID), "error", err)
 			return internalErrorResult("failed to serialize scroll result: %v", err), nil
 		}
-		slog.Debug("scrolled", "tool", "scroll", "sessionID", session.LogID(sessionID), "target", label, "scrollY", result.ScrollY, "heightGrew", result.HeightGrew)
+		slog.Debug("scrolled", "tool", "scroll", "sessionID", session.LogID(sessionID), "target", label, "container", result.Container, "scrollY", result.ScrollY, "heightGrew", result.HeightGrew)
 		return mcp.NewToolResultStructured(result, string(data)), nil
 	}
+}
+
+// scrollElementIntoView brings target into view, waits for the document to
+// grow, and measures the page.
+func scrollElementIntoView(ctx context.Context, page playwright.Page, target elementTarget, sessionID string) (scrollResult, *mcp.CallToolResult) {
+	before, err := page.Evaluate(scrollHeightScript)
+	if err != nil {
+		return scrollResult{}, scrollError(ctx, sessionID, target.Label, "read height", err, nil)
+	}
+	if errResult := scrollToElement(ctx, page, target, sessionID); errResult != nil {
+		return scrollResult{}, errResult
+	}
+	return evaluateScroll(ctx, page, scrollSettleScript, map[string]any{"before": before}, sessionID, target.Label, "read position")
 }
 
 // scrollToElement brings target into view.
@@ -885,18 +944,19 @@ func scrollToElement(ctx context.Context, page playwright.Page, target elementTa
 	return nil
 }
 
-// readScrollResult waits up to scrollGrowthWait, cut short by the call's
-// deadline, for the scroll height to change from before, and reads the scroll
-// position.
-func readScrollResult(ctx context.Context, page playwright.Page, before any, sessionID, label string) (scrollResult, *mcp.CallToolResult) {
+// evaluateScroll runs script, a scroll script that waits for growth and
+// measures, with args and the growth wait: scrollGrowthWait, cut short by the
+// call's deadline. step names the script in logs.
+func evaluateScroll(ctx context.Context, page playwright.Page, script string, args map[string]any, sessionID, label, step string) (scrollResult, *mcp.CallToolResult) {
 	var result scrollResult
 	wait := scrollGrowthWait
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = max(0, min(wait, time.Until(deadline)-100*time.Millisecond))
 	}
-	raw, err := page.Evaluate(scrollSettleScript, map[string]any{"before": before, "wait": wait.Milliseconds()})
+	args["wait"] = wait.Milliseconds()
+	raw, err := page.Evaluate(script, args)
 	if err != nil {
-		return result, scrollError(ctx, sessionID, label, "read position", err, nil)
+		return result, scrollError(ctx, sessionID, label, step, err, nil)
 	}
 	data, err := json.Marshal(raw)
 	if err == nil {
