@@ -285,7 +285,8 @@ func TestTabTrackingIntegration(t *testing.T) {
 	ctx := context.Background()
 
 	// openSecondTab creates a session, opens a second tab in its context, and
-	// waits for the session to track it.
+	// waits for the session to track it. The session is closed when the test
+	// ends, if the test has not closed it.
 	openSecondTab := func(t *testing.T) (*BrowserSession, []playwright.Page) {
 		t.Helper()
 		session, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserChromium})
@@ -293,6 +294,11 @@ func TestTabTrackingIntegration(t *testing.T) {
 			skipIfPlaywrightNotInstalled(t, err)
 			t.Fatalf("CreateSession failed: %v", err)
 		}
+		t.Cleanup(func() {
+			if _, open := mgr.GetSession(ctx, session.ID); open {
+				_ = mgr.CloseSession(ctx, session.ID)
+			}
+		})
 		first := session.ActivePage()
 		second, err := session.Context.NewPage()
 		if err != nil {
@@ -325,7 +331,6 @@ func TestTabTrackingIntegration(t *testing.T) {
 
 	t.Run("a second tab is listed and can become active", func(t *testing.T) {
 		session, pages := openSecondTab(t)
-		defer mgr.CloseSession(ctx, session.ID)
 
 		tabs := session.ListPages(context.Background(), testTitleWait)
 		if len(tabs) != 2 || !tabs[0].IsActive || tabs[1].IsActive {

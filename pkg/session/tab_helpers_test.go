@@ -16,8 +16,11 @@ import (
 // tabIDPattern is the form of every generated tab ID.
 var tabIDPattern = regexp.MustCompile(`^tab-[0-9a-f]{8}$`)
 
+// TestGenerateTabID checks the ID format, and that a session's worth of IDs
+// do not repeat. With 32 random bits, MaxTabs draws repeat with a chance near
+// 4e-8; newTabIDLocked handles a repeat in any case.
 func TestGenerateTabID(t *testing.T) {
-	const n = 1000
+	const n = MaxTabs
 	seen := make(map[string]bool, n)
 	for range n {
 		id := generateTabID()
