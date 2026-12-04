@@ -141,4 +141,26 @@ func TestNavigateAndExtractTextTimeoutClosesSession(t *testing.T) {
 	if _, ok := mgr.GetSession(context.Background(), warm.ID); ok {
 		t.Error("the closed warm-up session is still held")
 	}
+
+	// A page whose load never fires is read as it is, and its session closed too.
+	notReady := startNotReadyServer(t)
+	result, err = handler(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "navigate_and_extract_text", Arguments: map[string]any{
+			"url":     notReady.URL + "/never-loads",
+			"timeout": float64(2000),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("handler returned error: %v", err)
+	}
+	if blocks := integrationTextBlocks(t, result); result.IsError || !strings.Contains(blocks[len(blocks)-1], `"loadTimedOut":true`) {
+		t.Fatalf("result = %q (error %v), want the page read with loadTimedOut", blocks, result.IsError)
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for active() != before {
+		if time.Now().After(deadline) {
+			t.Fatalf("ActiveContexts = %d after the loadTimedOut call, want %d", active(), before)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

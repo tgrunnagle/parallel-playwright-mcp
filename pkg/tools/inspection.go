@@ -290,7 +290,7 @@ func parseClipRegion(vp map[string]any) *playwright.Rect {
 }
 
 // sourceBlockDescription describes the source block in the text tools' descriptions.
-const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and matchedElements, given only when a supplied selector matched more than one element, of which only the first is read."
+const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, matchedElements, given only when a supplied selector matched more than one element, of which only the first is read, and loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing."
 
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
@@ -299,7 +299,7 @@ func ExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the page's visible text as markdown, with headings, links (a link to another part of the same page as [text](#fragment)), lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), form controls as tokens such as [textbox \"Email\": a@b.c], and iframes as [iframe \"<title>\": <frame URL>] without their content; secret values such as passwords are never included. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
-			"Output over the response budget is cut; read the rest with offset. "+
+			"Output over the response budget is cut, and the rest is read with offset; without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch. "+
 			sourceBlockDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -357,8 +357,12 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		status := shownStatus(sess, page, nil)
 		suspected := detectSuspectedBlock(ctx, page, status)
 
+		if result, ok := nonHTMLBodyResult(ctx, page, args); ok {
+			return result, nil
+		}
+
 		// Extract from the selector's first match, or from the body
-		ext, errResult := extractMarkdown(page, req, PlaywrightTimeoutFromContext(ctx))
+		ext, errResult := extractMarkdown(ctx, page, req)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -380,20 +384,24 @@ type extraction struct {
 }
 
 // extractMarkdown renders the first element matching the call's selector, or
-// body when it gives none, as markdown. A selector matching nothing fails at
-// once with [-32002]; any failure comes back as an error result.
-func extractMarkdown(page playwright.Page, req mcp.CallToolRequest, timeout *float64) (extraction, *mcp.CallToolResult) {
+// body when it gives none, as markdown, within ctx. A selector matching nothing
+// fails at once with [-32002], and running out of time with [-32003]; any
+// failure comes back as an error result.
+func extractMarkdown(ctx context.Context, page playwright.Page, req mcp.CallToolRequest) (extraction, *mcp.CallToolResult) {
 	_, given := req.GetArguments()["selector"].(string)
 	ext := extraction{selectorGiven: given}
-	element, matched, err := firstMatchCounted(page, req.GetString("selector", "body"), timeout)
+	element, matched, err := firstMatchCounted(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
 	if err != nil {
 		return ext, errorResult(err)
 	}
 	defer element.Dispose()
 	ext.matched = matched
 
-	result, err := element.Evaluate(extractTextAsMarkdownJS, nil)
+	result, err := callWithContext(ctx, func() (any, error) { return element.Evaluate(extractTextAsMarkdownJS, nil) })
 	if err != nil {
+		if ctxErr := HandleContextError(ctx, "reading the page"); ctxErr != nil {
+			return ext, errorResult(ctxErr)
+		}
 		return ext, internalErrorResult("Failed to extract text: %v", err)
 	}
 	text, ok := result.(string)
@@ -2208,9 +2216,11 @@ func NavigateAndExtractTextTool() mcp.Tool {
 	return mcp.NewTool("navigate_and_extract_text",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session. "+
-			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
-			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created, and a page answering HTTP 400 or above returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
+		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session; "+
+			"use it for a one-off read with no session to manage, and session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
+			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created; "+
+			"a page answering HTTP 400 or above, checked after any waitForSelector wait so that a challenge page that clears itself is read as the page it becomes, returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
+			"Without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch. "+
 			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
@@ -2222,6 +2232,11 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		),
 		mcp.WithString("selector",
 			mcp.Description("Element to extract from (default: body); the first match is used. "+selectorSyntaxDescription),
+		),
+		mcp.WithString("waitForSelector",
+			mcp.Description("Element to wait for before reading, for pages that fill in their data after loading, such as search results, quotes, and feeds: "+
+				"the call waits until a match is visible (any match counts), and returns [-32003] naming it when the timeout runs out first. "+
+				"Wait for text with text=..., such as text=Results. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("browserType",
 			mcp.Description("Browser to use: chromium, firefox, webkit"),
@@ -2268,6 +2283,10 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		if err != nil {
 			return errorResult(err), nil
 		}
+		waitSelector, given := args["waitForSelector"].(string)
+		if raw, present := args["waitForSelector"]; present && raw != nil && (!given || waitSelector == "") {
+			return paramErrorResult("waitForSelector", "must be a non-empty selector"), nil
+		}
 
 		// Parse browserType with default
 		browserType := browser.BrowserChromium
@@ -2284,6 +2303,11 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			}
 		}
 
+		// Navigation and the wait for content end before the call's deadline,
+		// keeping the rest of the timeout for reading the page.
+		navCtx, navCancel := withReadReserve(ctx)
+		defer navCancel()
+
 		slog.Debug("navigating in a temporary session", "tool", "navigate_and_extract_text", "url", url, "browserType", browserType)
 		sess, closeSession, errResult := createTemporarySession(ctx, mgr, "navigate_and_extract_text", browserType)
 		if errResult != nil {
@@ -2297,13 +2321,19 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			return internalErrorResult("no active page in temporary session"), nil
 		}
 
-		// Build navigation options. The navigation gets what is left of the call's
-		// timeout after the temporary session was created.
-		gotoOpts := playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(ctx), WaitUntil: waitUntil}
+		// Mark the new tab's empty document, so a load that times out can tell
+		// whether the page's document arrived.
+		marked := markShownDocument(navCtx, page)
+
+		// Build navigation options. The navigation gets what is left of its
+		// share of the call's timeout after the session was created and the
+		// document marked.
+		gotoOpts := playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(navCtx), WaitUntil: waitUntil}
 
 		// Navigate to URL. The session is new, so it has no earlier refused
 		// navigation to clear with TakeRefusedNavigation first.
 		resp, err := page.Goto(url, gotoOpts)
+		loadTimedOut := false
 		if err != nil {
 			if result, ok := navigationRefusedResult(sess, page, url); ok {
 				return result, nil
@@ -2311,18 +2341,34 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			if result, ok := downloadStartedResult(err, url); ok {
 				return result, nil
 			}
-			if isTimeoutError(err) {
+			switch {
+			case isTimeoutError(err) && marked && documentArrived(ctx, page):
+				// The document arrived but its load event did not fire in
+				// time: read it as it is, within the time kept for reading.
+				slog.Warn("load timed out; reading the page as it is", "tool", "navigate_and_extract_text", "url", url, "error", err)
+				loadTimedOut = true
+			case isTimeoutError(err):
 				slog.Error("navigation timeout", "tool", "navigate_and_extract_text", "url", url, "error", err)
 				return mcp.NewToolResultError(errors.FormatErrorForTool(
 					errors.WrapTimeoutError(fmt.Sprintf("navigation to %s", url), 0, err))), nil
+			default:
+				slog.Error("navigation failed", "tool", "navigate_and_extract_text", "url", url, "error", err)
+				return mcp.NewToolResultError(errors.FormatErrorForTool(
+					errors.WrapNavigationError(url, "", err))), nil
 			}
-			slog.Error("navigation failed", "tool", "navigate_and_extract_text", "url", url, "error", err)
-			return mcp.NewToolResultError(errors.FormatErrorForTool(
-				errors.WrapNavigationError(url, "", err))), nil
+		}
+
+		// Wait for the content before the status is checked, so a challenge
+		// page that clears itself during the wait is read as the page it
+		// becomes.
+		if waitSelector != "" {
+			if errResult := waitForContent(navCtx, ctx, sess, page, resp, waitSelector); errResult != nil {
+				return errResult, nil
+			}
 		}
 
 		// The status is the shown document's, which a script redirect during
-		// the load may have replaced; a document with no response (data: URLs,
+		// the load or the wait may have replaced; a document with no response (data: URLs,
 		// about:blank) has none. An HTTP error page is refused rather than
 		// returned as content, so a block or error page is never read as the
 		// page asked for. The refusal says when the page is a bot challenge,
@@ -2343,13 +2389,19 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// Check the whole page for block-page markers before extracting
 		suspected := detectSuspectedBlock(ctx, page, status)
 
+		if result, ok := nonHTMLBodyResult(ctx, page, args); ok {
+			return result, nil
+		}
+
 		// Extract from the selector's first match, or from the body
-		ext, errResult := extractMarkdown(page, req, PlaywrightTimeoutFromContext(ctx))
+		ext, errResult := extractMarkdown(ctx, page, req)
 		if errResult != nil {
 			return errResult, nil
 		}
 
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(textToolResult(ext, offset, maxChars), ext.sourceBlock(page, status, suspected)), nil
+		src := ext.sourceBlock(page, status, suspected)
+		src.LoadTimedOut = loadTimedOut
+		return withSourceBlock(textToolResult(ext, offset, maxChars), src), nil
 	}
 }

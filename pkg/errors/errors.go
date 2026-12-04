@@ -218,6 +218,17 @@ type TimeoutError struct {
 	Timeout int
 	// Err is the optional underlying error for error wrapping.
 	Err error
+	// Hint replaces SuggestTimeout as the suggestion when set, for example
+	// with LoadTimedOutReadableSuggestion when the page can be read anyway.
+	Hint string
+}
+
+// suggestion returns the advice for e: its Hint, or SuggestTimeout.
+func (e *TimeoutError) suggestion() string {
+	if e.Hint != "" {
+		return e.Hint
+	}
+	return SuggestTimeout
 }
 
 // Error implements the error interface.
@@ -254,7 +265,7 @@ func (e *TimeoutError) ErrorCode() int {
 // ErrorData returns additional context for the error response.
 func (e *TimeoutError) ErrorData() map[string]any {
 	data := map[string]any{
-		"suggestion": SuggestTimeout,
+		"suggestion": e.suggestion(),
 	}
 	if e.Operation != "" {
 		data["operation"] = e.Operation
