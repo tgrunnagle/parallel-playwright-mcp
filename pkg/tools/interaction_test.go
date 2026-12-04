@@ -34,6 +34,7 @@ type mockLocator struct {
 	waitForFunc           func(opts playwright.LocatorWaitForOptions) error
 	filterFunc            func(opts playwright.LocatorFilterOptions)
 	scrollIntoViewFunc    func(opts playwright.LocatorScrollIntoViewIfNeededOptions) error
+	firstFunc             func() playwright.Locator
 }
 
 func (m *mockLocator) Click(opts ...playwright.LocatorClickOptions) error {
@@ -175,7 +176,12 @@ func (m *mockLocator) Filter(options ...playwright.LocatorFilterOptions) playwri
 	}
 	return m
 }
-func (m *mockLocator) First() playwright.Locator                             { return m }
+func (m *mockLocator) First() playwright.Locator {
+	if m.firstFunc != nil {
+		return m.firstFunc()
+	}
+	return m
+}
 func (m *mockLocator) Focus(options ...playwright.LocatorFocusOptions) error { return nil }
 func (m *mockLocator) FrameLocator(selector string) playwright.FrameLocator  { return nil }
 func (m *mockLocator) GetAttribute(name string, options ...playwright.LocatorGetAttributeOptions) (string, error) {
@@ -2395,16 +2401,36 @@ func TestWaitForHandler(t *testing.T) {
 	})
 }
 
+// TestScrollToolDescription checks that the scroll description gives the
+// two-calls stop rule, not a stop at the first heightGrew false, and that a
+// target scroll measures the document.
+func TestScrollToolDescription(t *testing.T) {
+	desc := ScrollTool().Description
+	for _, want := range []string{
+		"repeat to: bottom until two calls in a row return the same scrollHeight and container",
+		"heightGrew false alone does not mean the feed has ended",
+		"a selector or ref scroll always measures the document",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("scroll description %q does not contain %q", desc, want)
+		}
+	}
+	if strings.Contains(desc, "until heightGrew is false") {
+		t.Errorf("scroll description %q still says to stop when heightGrew is false", desc)
+	}
+}
+
 // TestScrollHandler tests scroll's validation, the scroll it performs, the
 // position it reports, and its failures.
 func TestScrollHandler(t *testing.T) {
-	position := map[string]any{"scrollY": 600, "scrollHeight": 3000, "viewportHeight": 600, "atBottom": false, "heightGrew": true}
-
 	tests := []struct {
 		name           string
 		args           map[string]any
+		container      string // the container the page script reports
 		failScript     string // a page script that fails
 		scrollIntoView error  // what ScrollIntoViewIfNeeded returns
+		matches        int    // how many elements a selector matches, 1 when zero
+		noMatch        bool   // the selector matches nothing
 		wantError      bool
 		want           []string
 		wantScroll     string // the to argument of the page scroll, or "into view"
@@ -2422,16 +2448,22 @@ func TestScrollHandler(t *testing.T) {
 		{name: "to top", args: map[string]any{"to": "top"}, want: []string{`"scrollY":600`}, wantScroll: "top"},
 		{name: "to bottom", args: map[string]any{"to": "bottom"},
 			want: []string{`"atBottom":false`}, wantScroll: "bottom"},
+		{name: "inner container", args: map[string]any{"to": "bottom"}, container: "main#list",
+			want: []string{`"container":"main#list"`, `"scrollY":600`}, wantScroll: "bottom"},
 		{name: "selector scrolls into view", args: map[string]any{"selector": "#far"},
 			want: []string{`"viewportHeight":600`}, wantScroll: "into view"},
+		{name: "selector with several matches scrolls to the first", args: map[string]any{"selector": "footer"}, matches: 2,
+			want: []string{`"viewportHeight":600`}, wantScroll: "into view"},
+		{name: "selector matches nothing", args: map[string]any{"selector": "#missing"}, noMatch: true,
+			wantError: true, want: []string{"[-32002]", "#missing"}},
 		{name: "short deadline cuts the growth wait", args: map[string]any{"timeout": float64(300)},
 			want: []string{`"scrollY":600`}, wantScroll: "down", wantShortWait: true},
-		{name: "height read fails", args: map[string]any{}, failScript: scrollHeightScript,
-			wantError: true, want: []string{"[-32005]", "to=down"}},
+		{name: "height read fails", args: map[string]any{"selector": "#far"}, failScript: scrollHeightScript,
+			wantError: true, want: []string{"[-32005]", "#far"}},
 		{name: "page scroll fails", args: map[string]any{"to": "bottom"}, failScript: scrollPageScript,
 			wantError: true, want: []string{"[-32005]", "to=bottom"}},
-		{name: "position read fails", args: map[string]any{}, failScript: scrollSettleScript,
-			wantError: true, want: []string{"[-32005]", "to=down"}, wantScroll: "down"},
+		{name: "position read fails", args: map[string]any{"selector": "#far"}, failScript: scrollSettleScript,
+			wantError: true, want: []string{"[-32005]", "#far"}, wantScroll: "into view"},
 		{name: "scroll into view fails", args: map[string]any{"selector": "#far"},
 			scrollIntoView: errors.New("Element is not attached to the DOM"),
 			wantError:      true, want: []string{"[-32002]", "#far"}, wantScroll: "into view"},
@@ -2441,12 +2473,30 @@ func TestScrollHandler(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var scrolled string
 			var wait int64 = -1
-			loc := &mockLocator{scrollIntoViewFunc: func(playwright.LocatorScrollIntoViewIfNeededOptions) error {
+			position := map[string]any{"scrollY": 600, "scrollHeight": 3000, "viewportHeight": 600, "atBottom": false, "heightGrew": true}
+			if tt.container != "" {
+				position["container"] = tt.container
+			}
+			matches := tt.matches
+			if matches == 0 && !tt.noMatch {
+				matches = 1
+			}
+			// Only the first match scrolls into view; scrolling the whole
+			// selector would show as "unnarrowed".
+			first := &mockLocator{scrollIntoViewFunc: func(playwright.LocatorScrollIntoViewIfNeededOptions) error {
+				scrolled = "into view"
 				return tt.scrollIntoView
 			}}
+			loc := &mockLocator{
+				countFunc: func() (int, error) { return matches, nil },
+				firstFunc: func() playwright.Locator { return first },
+				scrollIntoViewFunc: func(playwright.LocatorScrollIntoViewIfNeededOptions) error {
+					scrolled = "unnarrowed"
+					return nil
+				},
+			}
 			page := &mockInteractionPage{
 				locatorFunc: func(string, ...playwright.PageLocatorOptions) playwright.Locator {
-					scrolled = "into view"
 					return loc
 				},
 				evaluateFunc: func(expression string, arg ...any) (any, error) {
@@ -2457,8 +2507,10 @@ func TestScrollHandler(t *testing.T) {
 					case scrollHeightScript:
 						return 2400, nil
 					case scrollPageScript:
-						scrolled = arg[0].(string)
-						return nil, nil
+						page := arg[0].(map[string]any)
+						scrolled = page["to"].(string)
+						wait = page["wait"].(int64)
+						return position, nil
 					case scrollSettleScript:
 						settle := arg[0].(map[string]any)
 						if before := settle["before"]; before != 2400 {
@@ -2501,6 +2553,9 @@ func TestScrollHandler(t *testing.T) {
 			var got scrollResult
 			if err := json.Unmarshal([]byte(text), &got); err != nil {
 				t.Errorf("result is not scroll JSON: %v", err)
+			}
+			if tt.container == "" && strings.Contains(text, "container") {
+				t.Errorf("result %q has a container key for a document scroll", text)
 			}
 			full := scrollGrowthWait.Milliseconds()
 			if tt.wantShortWait && (wait < 0 || wait >= full) {
