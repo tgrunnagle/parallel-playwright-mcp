@@ -188,14 +188,19 @@ func TestFormatPDFText(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		pages []string
-		want  string
+		// partial is set when not every page was read.
+		partial bool
+		want    string
 	}{
-		{"two pages", []string{"First\n", " Second "}, "--- page 1 of 2 ---\nFirst\n\n--- page 2 of 2 ---\nSecond"},
-		{"one empty page", []string{"Text", ""}, "--- page 1 of 2 ---\nText\n\n--- page 2 of 2 ---"},
-		{"no text layer", []string{"", "  "}, "--- page 1 of 2 ---\n\n--- page 2 of 2 ---\n\n" + noTextLayerNotice},
+		{name: "two pages", pages: []string{"First\n", " Second "}, want: "--- page 1 of 2 ---\nFirst\n\n--- page 2 of 2 ---\nSecond"},
+		{name: "one empty page", pages: []string{"Text", ""}, want: "--- page 1 of 2 ---\nText\n\n--- page 2 of 2 ---"},
+		{name: "no text layer", pages: []string{"", "  ", "\n"}, want: "[no text layer: 3 pages; this PDF may be scanned images]"},
+		{name: "no text layer in one page", pages: []string{""}, want: "[no text layer: 1 page; this PDF may be scanned images]"},
+		// A truncated read gets the truncation notice instead.
+		{name: "no text in the pages read", pages: []string{"", ""}, partial: true, want: "--- page 1 of 2 ---\n\n--- page 2 of 2 ---"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := formatPDFText(tc.pages, len(tc.pages)); got != tc.want {
+			if got := formatPDFText(tc.pages, len(tc.pages), !tc.partial); got != tc.want {
 				t.Errorf("formatPDFText = %q, want %q", got, tc.want)
 			}
 		})

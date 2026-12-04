@@ -454,8 +454,9 @@ func TestFetchIntegration(t *testing.T) {
 	})
 
 	t.Run("scanned pdf", func(t *testing.T) {
-		result := call(t, map[string]any{"url": ts.URL + "/scanned.pdf", "sessionId": sessionID})
-		want := "--- page 1 of 2 ---\n\n--- page 2 of 2 ---\n\n" + noTextLayerNotice
+		// The notice comes whole within a small maxChars.
+		result := call(t, map[string]any{"url": ts.URL + "/scanned.pdf", "sessionId": sessionID, "maxChars": float64(100)})
+		want := "[no text layer: 2 pages; this PDF may be scanned images]"
 		if got := resultTexts(result)[0]; got != want {
 			t.Errorf("content = %q, want %q", got, want)
 		}

@@ -137,8 +137,9 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 // sandboxed renderer rather than the server, and ctx's deadline stops it.
 // Extraction stops at about maxBytes of text, so what the renderer sends
 // back, and the string built from it, is bounded too; cut text ends with a
-// truncation notice naming where it stopped. The page is closed on every path. A PDF with no text
-// gets the page markers and noTextLayerNotice. Errors: [-32004] naming
+// truncation notice naming where it stopped, and the page is closed on every
+// path. The text of a PDF with no text in any page, read whole, is
+// noTextLayerNotice alone. Errors: [-32004] naming
 // docURL when pdf.js cannot open the document (see pdfOpenError), [-32003]
 // when ctx ends, and [-32603] when the page cannot be set up or extraction
 // fails after the document opened.
@@ -199,7 +200,7 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 	}
 	stoppedAt := jsInt(obj["stoppedAt"])
 	if stoppedAt == 0 {
-		return formatPDFText(pages, total), nil
+		return formatPDFText(pages, total, true), nil
 	}
 	inPage, _ := obj["inPage"].(bool)
 	slog.Warn("PDF text truncated", "tool", "fetch", "stoppedAt", stoppedAt, "inPage", inPage, "totalPages", total)
@@ -208,7 +209,7 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 		// Nothing was read, which says nothing about a text layer.
 		return notice, nil
 	}
-	return formatPDFText(pages, total) + "\n\n" + notice, nil
+	return formatPDFText(pages, total, false) + "\n\n" + notice, nil
 }
 
 // jsInt returns a number from an evaluation result, or 0.
@@ -241,9 +242,10 @@ func byteSizeDescription(n int) string {
 	return fmt.Sprintf("%d-byte", n)
 }
 
-// formatPDFText joins the pages' text, each after its page marker. When no
-// page has text it adds noTextLayerNotice after the markers.
-func formatPDFText(pages []string, total int) string {
+// formatPDFText joins the pages' text, each after its page marker, empty
+// pages included. When wholeDocument is set, meaning every page was read, and
+// no page has text, it returns noTextLayerNotice alone instead.
+func formatPDFText(pages []string, total int, wholeDocument bool) string {
 	var b strings.Builder
 	hasText := false
 	for i, text := range pages {
@@ -257,13 +259,20 @@ func formatPDFText(pages []string, total int) string {
 			b.WriteString(text)
 		}
 	}
-	if !hasText {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString(noTextLayerNotice)
+	if wholeDocument && !hasText {
+		return noTextLayerNotice(total)
 	}
 	return b.String()
+}
+
+// noTextLayerNotice is the whole text of a PDF of total pages none of which
+// has text, on one line, so a small maxChars still shows all of it.
+func noTextLayerNotice(total int) string {
+	pages := "pages"
+	if total == 1 {
+		pages = "page"
+	}
+	return fmt.Sprintf("[no text layer: %d %s; this PDF may be scanned images]", total, pages)
 }
 
 // pdfPasswordException is the name pdf.js gives the exception for a

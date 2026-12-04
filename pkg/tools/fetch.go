@@ -50,9 +50,6 @@ const fetchMaxIndentedBytes = fetchMaxBodyBytes
 // fetchMaxRedirects is the most redirect hops fetch follows.
 const fetchMaxRedirects = 10
 
-// noTextLayerNotice follows the page markers of a PDF with no extractable text.
-const noTextLayerNotice = "[no text layer: this PDF may be scanned images]"
-
 // emptyBodyNotice is the content of a response with an empty body.
 const emptyBodyNotice = "[empty response body]"
 
