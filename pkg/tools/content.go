@@ -214,6 +214,10 @@ type sourceBlock struct {
 	// PageCount is the number of pages in the document; set by fetch for a
 	// PDF only.
 	PageCount int `json:"pageCount,omitempty"`
+	// LoadTimedOut is set by navigate_and_extract_text when the page's load
+	// event had not fired by the end of the time for navigation, and the page
+	// was read as it was then.
+	LoadTimedOut bool `json:"loadTimedOut,omitempty"`
 }
 
 // contentHash returns "sha256:" plus the first 16 hex characters of the SHA-256

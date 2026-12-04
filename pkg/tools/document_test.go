@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	stderrors "errors"
 	"strings"
 	"testing"
 	"time"
@@ -165,4 +166,95 @@ func TestNonHTMLDocument(t *testing.T) {
 			}
 		}
 	})
+}
+
+// errGotoTimeout is the error a navigation that waited out its timeout returns.
+var errGotoTimeout = stderrors.New("playwright: Timeout 30000ms exceeded.")
+
+// arrivalEval returns a page Evaluate that answers the document mark with
+// markErr, the arrival check with arrived, and any other script as an
+// ordinary page would, with text.
+func arrivalEval(markErr error, arrived bool) func(string, ...any) (any, error) {
+	return func(expression string, arg ...any) (any, error) {
+		switch expression {
+		case markDocumentJS:
+			return nil, markErr
+		case documentArrivedJS:
+			return arrived, nil
+		case documentInfoJS:
+			return map[string]any{"contentType": "text/html", "hasBody": true}, nil
+		case detectSuspectedBlockJS:
+			return map[string]any{"reason": ""}, nil
+		}
+		return "Article text", nil
+	}
+}
+
+// timeoutNavPage is a mockNavPage whose navigation times out.
+type timeoutNavPage struct {
+	mockNavPage
+}
+
+func (p *timeoutNavPage) Goto(string, ...playwright.PageGotoOptions) (playwright.Response, error) {
+	return nil, errGotoTimeout
+}
+
+// TestNavigationLoadTimeout checks what navigate and navigate_and_extract_text
+// return when the navigation times out: the readable-page hint, or the page's
+// text with loadTimedOut, only when a new document arrived.
+func TestNavigationLoadTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		markErr  error
+		arrived  bool
+		readable bool
+	}{
+		{"document arrived", nil, true, true},
+		{"no new document", nil, false, false},
+		{"mark failed", stderrors.New("page closed"), true, false},
+	} {
+		t.Run("navigate "+tc.name, func(t *testing.T) {
+			page := &documentNavPage{
+				mockPage: mockPage{gotoFunc: func(string, playwright.PageGotoOptions) (playwright.Response, error) { return nil, errGotoTimeout }},
+				eval:     arrivalEval(tc.markErr, tc.arrived),
+			}
+			handler := NavigateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+			result := callTool(t, handler, "navigate", map[string]any{"sessionId": "sess-test", "url": "https://example.com"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+				t.Fatalf("result = %q, want [-32003]", text)
+			}
+			if got := strings.Contains(text, "loaded far enough to read"); got != tc.readable {
+				t.Errorf("result = %q, readable-page hint present = %v, want %v", text, got, tc.readable)
+			}
+			if !tc.readable && !strings.Contains(text, errors.SuggestTimeout) {
+				t.Errorf("result = %q, want the default suggestion", text)
+			}
+		})
+
+		t.Run("navigate_and_extract_text "+tc.name, func(t *testing.T) {
+			page := &timeoutNavPage{mockNavPage{mockContentPage: mockContentPage{evaluateFunc: arrivalEval(tc.markErr, tc.arrived), url: "https://example.com"}}}
+			mgr := &mockSessionManager{
+				createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+					return &session.BrowserSession{ID: "sess-temp", Pages: map[string]playwright.Page{"tab-1": page}, ActiveTabID: "tab-1"}, nil
+				},
+				closeSessionFunc: func(context.Context, string) error { return nil },
+			}
+			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+			result := callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com"})
+			if !tc.readable {
+				if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+					t.Errorf("result = %q, want [-32003]", text)
+				}
+				return
+			}
+			blocks := textBlocks(t, result)
+			if result.IsError || blocks[0] != "Article text" {
+				t.Fatalf("blocks = %q, want the page text", blocks)
+			}
+			if src := decodeSourceBlock(t, blocks[len(blocks)-1]); !src.LoadTimedOut {
+				t.Errorf("source block = %+v, want loadTimedOut", src)
+			}
+		})
+	}
 }

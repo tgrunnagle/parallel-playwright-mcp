@@ -2,6 +2,7 @@ package errors
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -238,6 +239,21 @@ func TestElementNotFoundError(t *testing.T) {
 }
 
 func TestTimeoutError(t *testing.T) {
+	t.Run("hint replaces the default suggestion", func(t *testing.T) {
+		plain := NewTimeoutError("navigation to https://example.com", 0)
+		if got := plain.ErrorData()["suggestion"]; got != SuggestTimeout {
+			t.Errorf("suggestion = %v, want the default", got)
+		}
+		hinted := &TimeoutError{Operation: "navigation to https://example.com", Hint: "Read the page"}
+		if got := hinted.ErrorData()["suggestion"]; got != "Read the page" {
+			t.Errorf("ErrorData suggestion = %v, want the hint", got)
+		}
+		text := FormatErrorForTool(hinted)
+		if !strings.HasPrefix(text, "[-32003]") || !strings.HasSuffix(text, ". Read the page") || strings.Contains(text, SuggestTimeout) {
+			t.Errorf("FormatErrorForTool = %q, want the hint in place of the default suggestion", text)
+		}
+	})
+
 	t.Run("implements error interface", func(t *testing.T) {
 		err := NewTimeoutError("navigation", 30000)
 		var _ error = err

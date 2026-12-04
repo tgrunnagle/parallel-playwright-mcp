@@ -290,7 +290,7 @@ func parseClipRegion(vp map[string]any) *playwright.Rect {
 }
 
 // sourceBlockDescription describes the source block in the text tools' descriptions.
-const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and matchedElements, given only when a supplied selector matched more than one element, of which only the first is read."
+const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, matchedElements, given only when a supplied selector matched more than one element, of which only the first is read, and loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing."
 
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
@@ -366,7 +366,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		}
 
 		// Extract from the selector's first match, or from the body
-		ext, errResult := extractMarkdown(page, req, PlaywrightTimeoutFromContext(ctx))
+		ext, errResult := extractMarkdown(ctx, page, req)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -388,20 +388,24 @@ type extraction struct {
 }
 
 // extractMarkdown renders the first element matching the call's selector, or
-// body when it gives none, as markdown. A selector matching nothing fails at
-// once with [-32002]; any failure comes back as an error result.
-func extractMarkdown(page playwright.Page, req mcp.CallToolRequest, timeout *float64) (extraction, *mcp.CallToolResult) {
+// body when it gives none, as markdown, within ctx. A selector matching nothing
+// fails at once with [-32002], and running out of time with [-32003]; any
+// failure comes back as an error result.
+func extractMarkdown(ctx context.Context, page playwright.Page, req mcp.CallToolRequest) (extraction, *mcp.CallToolResult) {
 	_, given := req.GetArguments()["selector"].(string)
 	ext := extraction{selectorGiven: given}
-	element, matched, err := firstMatchCounted(page, req.GetString("selector", "body"), timeout)
+	element, matched, err := firstMatchCounted(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
 	if err != nil {
 		return ext, errorResult(err)
 	}
 	defer element.Dispose()
 	ext.matched = matched
 
-	result, err := element.Evaluate(extractTextAsMarkdownJS, nil)
+	result, err := callWithContext(ctx, func() (any, error) { return element.Evaluate(extractTextAsMarkdownJS, nil) })
 	if err != nil {
+		if ctxErr := HandleContextError(ctx, "reading the page"); ctxErr != nil {
+			return ext, errorResult(ctxErr)
+		}
 		return ext, internalErrorResult("Failed to extract text: %v", err)
 	}
 	text, ok := result.(string)
@@ -2324,9 +2328,14 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// share of the call's timeout after the temporary session was created.
 		gotoOpts := playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(navCtx), WaitUntil: waitUntil}
 
+		// Mark the new tab's empty document, so a load that times out can tell
+		// whether the page's document arrived.
+		marked := markShownDocument(navCtx, page)
+
 		// Navigate to URL. The session is new, so it has no earlier refused
 		// navigation to clear with TakeRefusedNavigation first.
 		resp, err := page.Goto(url, gotoOpts)
+		loadTimedOut := false
 		if err != nil {
 			if result, ok := navigationRefusedResult(sess, page, url); ok {
 				return result, nil
@@ -2334,14 +2343,21 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			if result, ok := downloadStartedResult(err, url); ok {
 				return result, nil
 			}
-			if isTimeoutError(err) {
+			switch {
+			case isTimeoutError(err) && marked && documentArrived(ctx, page):
+				// The document arrived but its load event did not fire in
+				// time: read it as it is, within the time kept for reading.
+				slog.Warn("load timed out; reading the page as it is", "tool", "navigate_and_extract_text", "url", url, "error", err)
+				loadTimedOut = true
+			case isTimeoutError(err):
 				slog.Error("navigation timeout", "tool", "navigate_and_extract_text", "url", url, "error", err)
 				return mcp.NewToolResultError(errors.FormatErrorForTool(
 					errors.WrapTimeoutError(fmt.Sprintf("navigation to %s", url), 0, err))), nil
+			default:
+				slog.Error("navigation failed", "tool", "navigate_and_extract_text", "url", url, "error", err)
+				return mcp.NewToolResultError(errors.FormatErrorForTool(
+					errors.WrapNavigationError(url, "", err))), nil
 			}
-			slog.Error("navigation failed", "tool", "navigate_and_extract_text", "url", url, "error", err)
-			return mcp.NewToolResultError(errors.FormatErrorForTool(
-				errors.WrapNavigationError(url, "", err))), nil
 		}
 
 		// Wait for the content before the status is checked, so a challenge
@@ -2384,12 +2400,14 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		}
 
 		// Extract from the selector's first match, or from the body
-		ext, errResult := extractMarkdown(page, req, PlaywrightTimeoutFromContext(ctx))
+		ext, errResult := extractMarkdown(ctx, page, req)
 		if errResult != nil {
 			return errResult, nil
 		}
 
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(textToolResult(ext, offset, maxChars), ext.sourceBlock(page, status, suspected)), nil
+		src := ext.sourceBlock(page, status, suspected)
+		src.LoadTimedOut = loadTimedOut
+		return withSourceBlock(textToolResult(ext, offset, maxChars), src), nil
 	}
 }

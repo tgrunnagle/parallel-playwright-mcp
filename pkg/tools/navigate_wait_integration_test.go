@@ -22,10 +22,35 @@ import (
 //     its cookie is set; the challenge sets it and reloads itself after one
 //     second, and the page then answers 200 with "Real content".
 //   - /challenge-stuck answers the same challenge and never clears.
+//   - /never-loads answers at once with a page whose image never finishes, so
+//     its load event never fires; /never-loads-403 does the same with 403.
+//   - /no-headers never sends its response headers.
+//
+// The requests that never finish end when the browser drops them or the
+// test ends.
 func startNotReadyServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	const challenge = `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><p>Checking your browser</p>%s</body></html>`
+	const neverLoads = `<!DOCTYPE html><html><head><title>Slow images</title></head><body><p>Article text</p><img src="/hang"></body></html>`
+	hang := make(chan struct{})
+	block := func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-hang:
+		case <-r.Context().Done():
+		}
+	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/hang", block)
+	mux.HandleFunc("/no-headers", block)
+	mux.HandleFunc("/never-loads", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, neverLoads)
+	})
+	mux.HandleFunc("/never-loads-403", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, neverLoads)
+	})
 	mux.HandleFunc("/late", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Late</title></head><body><h1>Results</h1>
@@ -48,7 +73,10 @@ func startNotReadyServer(t *testing.T) *httptest.Server {
 		fmt.Fprintf(w, challenge, "")
 	})
 	ts := httptest.NewServer(mux)
+	// Cleanups run last first: the blocked handlers return before Close
+	// waits for them.
 	t.Cleanup(ts.Close)
+	t.Cleanup(func() { close(hang) })
 	return ts
 }
 
@@ -111,6 +139,46 @@ func TestNavigateAndExtractTextWaitIntegration(t *testing.T) {
 		result, text := call(t, map[string]any{"url": ts.URL + "/challenge-stuck", "waitForSelector": "text=Real content", "timeout": float64(3000)})
 		if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, "bot challenge") {
 			t.Errorf("result = %q (error %v), want [-32003] saying the page looks like a bot challenge", text, result.IsError)
+		}
+	})
+
+	t.Run("load never fires", func(t *testing.T) {
+		start := time.Now()
+		result, text := call(t, map[string]any{"url": ts.URL + "/never-loads", "timeout": float64(4000)})
+		elapsed := time.Since(start)
+		if result.IsError || !strings.Contains(text, "Article text") {
+			t.Fatalf("result = %q (error %v), want the page text", text, result.IsError)
+		}
+		blocks := integrationTextBlocks(t, result)
+		if src := blocks[len(blocks)-1]; !strings.Contains(src, `"loadTimedOut":true`) {
+			t.Errorf("source block = %s, want loadTimedOut true", src)
+		}
+		if limit := 4500 * time.Millisecond; elapsed > limit {
+			t.Errorf("call took %v, want at most %v", elapsed, limit)
+		}
+	})
+
+	t.Run("load never fires on an error page", func(t *testing.T) {
+		result, text := call(t, map[string]any{"url": ts.URL + "/never-loads-403", "timeout": float64(4000)})
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "HTTP 403") || strings.Contains(text, "Article text") {
+			t.Errorf("result = %q (error %v), want [-32004] naming 403 instead of the page text", text, result.IsError)
+		}
+	})
+
+	t.Run("load never fires and the wait times out", func(t *testing.T) {
+		result, text := call(t, map[string]any{"url": ts.URL + "/never-loads", "waitForSelector": "text=Never appears", "timeout": float64(2000)})
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, "text=Never appears") {
+			t.Errorf("result = %q (error %v), want [-32003] naming the selector", text, result.IsError)
+		}
+	})
+
+	t.Run("load never fires and the content is there", func(t *testing.T) {
+		result, text := call(t, map[string]any{"url": ts.URL + "/never-loads", "waitForSelector": "text=Article text", "timeout": float64(2000)})
+		if result.IsError || !strings.Contains(text, "Article text") {
+			t.Fatalf("result = %q (error %v), want the page text", text, result.IsError)
+		}
+		if blocks := integrationTextBlocks(t, result); !strings.Contains(blocks[len(blocks)-1], `"loadTimedOut":true`) {
+			t.Errorf("source block = %s, want loadTimedOut true", blocks[len(blocks)-1])
 		}
 	})
 

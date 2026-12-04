@@ -994,6 +994,19 @@ func TestSuggestionsRespectEnabledTools(t *testing.T) {
 		})
 	}
 
+	t.Run("readable page after a load timeout", func(t *testing.T) {
+		const want = "The page loaded far enough to read; extract_text reads it as it is; waitUntil domcontentloaded avoids the wait"
+		if got := LoadTimedOutReadableSuggestion(); got != want {
+			t.Errorf("LoadTimedOutReadableSuggestion() = %q, want %q", got, want)
+		}
+		SetEnabledTools(without("extract_text"))
+		t.Cleanup(func() { SetEnabledTools(nil) })
+		const wantWithout = "The page loaded far enough to read; waitUntil domcontentloaded avoids the wait"
+		if got := LoadTimedOutReadableSuggestion(); got != wantWithout {
+			t.Errorf("without extract_text, LoadTimedOutReadableSuggestion() = %q, want %q", got, wantWithout)
+		}
+	})
+
 	t.Run("no set given names every tool", func(t *testing.T) {
 		SetEnabledTools(nil)
 		for _, tc := range []struct{ got, want string }{

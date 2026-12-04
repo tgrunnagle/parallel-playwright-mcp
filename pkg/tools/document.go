@@ -121,3 +121,58 @@ func nonHTMLDocumentResult(ctx context.Context, page playwright.Page, needBody b
 	slog.Warn("document is not an HTML page", "url", url, "contentType", contentType)
 	return errorResult(errors.NewNavigationError(url, reason)), true
 }
+
+// markDocumentJS marks the document the page shows. A document a later
+// navigation brings does not carry the mark.
+const markDocumentJS = `() => { document.__playwrightMcpEarlierDocument = true; }`
+
+// documentArrivedJS reports whether the page shows an unmarked document that
+// has a body element.
+const documentArrivedJS = `() => !document.__playwrightMcpEarlierDocument && !!document.body`
+
+// arrivalCheckTimeout bounds navigate's check, after its navigation timed out,
+// of whether the new document arrived. navigate keeps no reserve, so the check
+// runs past the call's deadline by at most this.
+const arrivalCheckTimeout = time.Second
+
+// markShownDocument marks the document page shows before a navigation, so
+// that documentArrived can tell it from the document the navigation brings. It
+// reports whether the mark was set; a failure is logged and reported as false.
+func markShownDocument(ctx context.Context, page playwright.Page) bool {
+	if _, err := evaluateWithContext(ctx, page, markDocumentJS); err != nil {
+		slog.Debug("could not mark the shown document", "error", err)
+		return false
+	}
+	return true
+}
+
+// documentArrived reports whether a navigation that timed out waiting for its
+// load event has brought a document that can be read: page shows a different
+// document than the one markShownDocument marked, and that document has a
+// body. A tab still on its earlier page, or on an empty new tab, has not. A
+// check that fails, or that ctx ends first, reports false.
+func documentArrived(ctx context.Context, page playwright.Page) bool {
+	v, err := evaluateWithContext(ctx, page, documentArrivedJS)
+	if err != nil {
+		slog.Debug("document arrival check failed", "error", err)
+		return false
+	}
+	arrived, _ := v.(bool)
+	return arrived
+}
+
+// withReadableHint sets the hint of timeoutErr, navigate's navigation
+// timeout, to say the page can be read as it is when marked is set and the
+// new document arrived, and returns timeoutErr. The check runs for at most
+// arrivalCheckTimeout, even when ctx has ended.
+func withReadableHint(ctx context.Context, page playwright.Page, marked bool, timeoutErr *errors.TimeoutError) *errors.TimeoutError {
+	if !marked {
+		return timeoutErr
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), arrivalCheckTimeout)
+	defer cancel()
+	if documentArrived(checkCtx, page) {
+		timeoutErr.Hint = errors.LoadTimedOutReadableSuggestion()
+	}
+	return timeoutErr
+}

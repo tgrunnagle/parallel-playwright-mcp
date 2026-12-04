@@ -1179,6 +1179,36 @@ func TestNavigateToolIntegration(t *testing.T) {
 			t.Errorf("summary = %s, want httpStatus 200", raw)
 		}
 	})
+
+	t.Run("load timeout names the readable page", func(t *testing.T) {
+		ts := startNotReadyServer(t)
+		result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + "/never-loads", "timeout": float64(2000)})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, "loaded far enough to read") {
+			t.Fatalf("result = %q (error %v), want [-32003] saying the page can be read", text, result.IsError)
+		}
+		if !strings.Contains(text, "extract_text") || !strings.Contains(text, "waitUntil domcontentloaded avoids the wait") {
+			t.Errorf("hint in %q does not name extract_text and waitUntil domcontentloaded", text)
+		}
+
+		extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+		result = callIntegrationTool(t, extract, "extract_text", map[string]any{"sessionId": sessionID})
+		if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, "Article text") {
+			t.Errorf("extract_text = %q (error %v), want the page text", text, result.IsError)
+		}
+	})
+
+	t.Run("load timeout with no new document", func(t *testing.T) {
+		ts := startNotReadyServer(t)
+		if result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": "data:text/html,<p>Earlier page</p>"}); result.IsError {
+			t.Fatalf("navigate failed: %s", extractTextContent(result.Content))
+		}
+		result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + "/no-headers", "timeout": float64(1500)})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") || strings.Contains(text, "loaded far enough to read") {
+			t.Errorf("result = %q (error %v), want [-32003] with the usual hint", text, result.IsError)
+		}
+	})
 }
 
 // TestGoBackToolIntegration tests the go_back tool with real browser instances.
@@ -4370,6 +4400,9 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if src.Title == nil || *src.Title != "Quarterly Report" {
 			t.Errorf("title = %v", src.Title)
+		}
+		if strings.Contains(raw, "loadTimedOut") {
+			t.Errorf("source block of a page read normally has loadTimedOut: %s", raw)
 		}
 	})
 
