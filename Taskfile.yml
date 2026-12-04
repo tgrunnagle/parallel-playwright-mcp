@@ -65,7 +65,7 @@ tasks:
     desc: Run the concurrency-sensitive unit tests under the race detector (requires cgo)
     cmds:
       - go clean -testcache
-      - go test -race ./pkg/session/... ./pkg/browser/... ./pkg/shutdown/... ./pkg/middleware/...
+      - go test -race ./pkg/session/... ./pkg/browser/... ./pkg/shutdown/... ./pkg/middleware/... ./pkg/errors/...
 
   test:coverage:
     desc: Run tests with coverage report
