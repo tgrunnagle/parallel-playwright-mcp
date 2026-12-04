@@ -417,7 +417,8 @@ func (s *BrowserSession) claimTabLocked(tabID string, opener playwright.Page) {
 
 // pageClosed stops tracking a closed tab. When it was the active tab, the tab
 // that opened it becomes active if still open, and otherwise the most recently
-// opened tab; with no tabs left the session has no active page.
+// opened tab, passing over tabs a CloseTab call is still closing unless every
+// remaining tab is; with no tabs left the session has no active page.
 func (s *BrowserSession) pageClosed(tabID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -434,21 +435,35 @@ func (s *BrowserSession) pageClosedLocked(tabID string) {
 	if s.ActiveTabID != tabID {
 		return
 	}
-	switch {
-	case s.Pages[opener] != nil:
-		s.ActiveTabID = opener
-	case len(s.tabOrder) > 0:
-		s.ActiveTabID = s.tabOrder[len(s.tabOrder)-1]
-	default:
-		s.ActiveTabID = ""
-	}
+	s.ActiveTabID = s.successorTabLocked(opener)
 	slog.Debug("active tab closed", "sessionID", LogID(s.ID), "closedTabID", tabID, "activeTabID", s.ActiveTabID)
+}
+
+// successorTabLocked picks the tab that becomes active when the active tab
+// closes: opener if still open, and otherwise the most recently opened tab.
+// A tab a CloseTab call is still closing is passed over, since it is about to
+// go, unless every remaining tab is closing. It returns "" when no tab is
+// left. The caller holds the lock.
+func (s *BrowserSession) successorTabLocked(opener string) string {
+	for _, skipClosing := range []bool{true, false} {
+		usable := func(id string) bool { return !skipClosing || s.closingTabs[id] == 0 }
+		if s.Pages[opener] != nil && usable(opener) {
+			return opener
+		}
+		for i := len(s.tabOrder) - 1; i >= 0; i-- {
+			if usable(s.tabOrder[i]) {
+				return s.tabOrder[i]
+			}
+		}
+	}
+	return ""
 }
 
 // RemoveTab stops tracking tabID as its close event would: when it was the
 // active tab, the tab that opened it, or else the most recently opened tab,
-// becomes active. Use it rather than RemovePage for a tab that is being
-// closed, since the close event then finds the tab gone and does nothing.
+// becomes active, as pageClosed chooses. Use it rather than RemovePage for a
+// tab that is being closed, since the close event then finds the tab gone and
+// does nothing.
 func (s *BrowserSession) RemoveTab(tabID string) {
 	s.pageClosed(tabID)
 }
@@ -462,7 +477,8 @@ var ErrLastTab = errors.New("the tab is the session's last open tab")
 
 // CloseTab closes tabID's page and stops tracking it as its close event
 // would: when it was the active tab, the tab that opened it, or else the most
-// recently opened tab, becomes active. It returns the tab that is active after
+// recently opened tab, becomes active, passing over tabs other calls are
+// still closing. It returns the tab that is active after
 // the close when the closed tab was the active one, and otherwise "", and the
 // number of tabs still open.
 //

@@ -104,6 +104,68 @@ func TestCloseTabActive(t *testing.T) {
 		}
 	})
 
+	t.Run("tab still closing is passed over", func(t *testing.T) {
+		// tab-3, the most recently opened, is still closing after its
+		// tab_close ran out of time, so closing the active tab-1 makes
+		// tab-2 active.
+		sess, pages := closeTabSession()
+		pages["tab-3"].release = make(chan struct{})
+		defer close(pages["tab-3"].release)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if _, _, err := sess.CloseTab(ctx, "tab-3"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("closing tab-3 = %v, want the deadline", err)
+		}
+		active, _, err := sess.CloseTab(context.Background(), "tab-1")
+		if err != nil {
+			t.Fatalf("CloseTab: %v", err)
+		}
+		if active != "tab-2" || sess.ActiveTabID != "tab-2" {
+			t.Errorf("CloseTab = %q, ActiveTabID %q; want tab-2, not the closing tab-3", active, sess.ActiveTabID)
+		}
+	})
+
+	t.Run("every remaining tab closing", func(t *testing.T) {
+		// With only closing tabs left, the rule falls back to them rather
+		// than leaving the session without an active tab.
+		sess, _ := closeTabSession()
+		sess.mu.Lock()
+		sess.closingTabs = map[string]int{"tab-2": 1, "tab-3": 1}
+		sess.mu.Unlock()
+		sess.RemoveTab("tab-1")
+		if sess.ActiveTabID != "tab-3" {
+			t.Errorf("ActiveTabID = %q, want tab-3", sess.ActiveTabID)
+		}
+	})
+
+	t.Run("tab made active while closing", func(t *testing.T) {
+		// tab-3 becomes the active tab, as by tab_switch, while its close
+		// is in flight: CloseTab reports the tab that took its place.
+		sess, pages := closeTabSession()
+		page := pages["tab-3"]
+		page.release = make(chan struct{})
+		done := make(chan struct{})
+		var active string
+		var err error
+		go func() {
+			defer close(done)
+			active, _, err = sess.CloseTab(context.Background(), "tab-3")
+		}()
+		waitFor(t, func() bool {
+			sess.mu.RLock()
+			defer sess.mu.RUnlock()
+			return sess.closingTabs["tab-3"] == 1
+		})
+		if !sess.SetActiveTab("tab-3") {
+			t.Fatal("SetActiveTab(tab-3) failed")
+		}
+		close(page.release)
+		<-done
+		if err != nil || active != "tab-2" || sess.ActiveTabID != "tab-2" {
+			t.Errorf("CloseTab = %q, %v, ActiveTabID %q; want tab-2", active, err, sess.ActiveTabID)
+		}
+	})
+
 	t.Run("close event first", func(t *testing.T) {
 		// The page's close event untracks the tab before Close returns:
 		// CloseTab still reports the tab that became active.
@@ -217,10 +279,38 @@ func TestCloseTabErrors(t *testing.T) {
 	})
 }
 
-// TestCloseTabConcurrent closes both tabs of a two-tab session at once:
-// exactly one close succeeds and the session keeps the other tab.
+// TestCloseTabBackgroundCloseFails abandons a close at its deadline and then
+// lets it fail with the page still open: the tab stays tracked and its claim
+// is released, so it counts as open again.
+func TestCloseTabBackgroundCloseFails(t *testing.T) {
+	sess, pages := closeTabSession()
+	page := pages["tab-3"]
+	page.release = make(chan struct{})
+	page.err = errors.New("protocol error")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, _, err := sess.CloseTab(ctx, "tab-3"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CloseTab = %v, want the deadline", err)
+	}
+	close(page.release)
+	waitFor(t, func() bool {
+		sess.mu.RLock()
+		defer sess.mu.RUnlock()
+		return len(sess.closingTabs) == 0
+	})
+	if _, ok := sess.GetPage("tab-3"); !ok || page.IsClosed() {
+		t.Error("a tab whose background close failed left the session")
+	}
+	if n := sess.PageCount(); n != 3 {
+		t.Errorf("PageCount = %d, want 3", n)
+	}
+}
+
+// TestCloseTabConcurrent closes both tabs of a two-tab session at once: the
+// second close is refused while the first is still in flight, and the session
+// keeps a tab.
 func TestCloseTabConcurrent(t *testing.T) {
-	for range 20 {
+	t.Run("different tabs", func(t *testing.T) {
 		sess := &BrowserSession{ID: "sess-close"}
 		release := make(chan struct{})
 		for _, id := range []string{"tab-1", "tab-2"} {
@@ -230,35 +320,31 @@ func TestCloseTabConcurrent(t *testing.T) {
 		}
 		sess.ActiveTabID = "tab-1"
 
-		errs := make(chan error, 2)
-		for _, id := range []string{"tab-1", "tab-2"} {
-			go func() {
-				_, _, err := sess.CloseTab(context.Background(), id)
-				errs <- err
-			}()
+		first := make(chan error, 1)
+		go func() {
+			_, _, err := sess.CloseTab(context.Background(), "tab-1")
+			first <- err
+		}()
+		waitFor(t, func() bool {
+			sess.mu.RLock()
+			defer sess.mu.RUnlock()
+			return sess.closingTabs["tab-1"] == 1
+		})
+		// tab-1's Close is blocked, so only the claim keeps tab-2 open.
+		if _, _, err := sess.CloseTab(context.Background(), "tab-2"); !errors.Is(err, ErrLastTab) {
+			t.Errorf("closing tab-2 while tab-1 closes = %v, want ErrLastTab", err)
 		}
 		close(release)
-		var closed, refused int
-		for range 2 {
-			switch err := <-errs; {
-			case err == nil:
-				closed++
-			case errors.Is(err, ErrLastTab):
-				refused++
-			default:
-				t.Fatalf("CloseTab: %v", err)
-			}
-		}
-		if closed != 1 || refused != 1 {
-			t.Fatalf("closed %d and refused %d, want 1 each", closed, refused)
+		if err := <-first; err != nil {
+			t.Fatalf("closing tab-1: %v", err)
 		}
 		if n := sess.PageCount(); n != 1 {
-			t.Fatalf("PageCount = %d, want 1", n)
+			t.Errorf("PageCount = %d, want 1", n)
 		}
-		if sess.ActivePage() == nil {
-			t.Fatal("the session has no active page after the close")
+		if sess.ActiveTabID != "tab-2" {
+			t.Errorf("ActiveTabID = %q, want tab-2", sess.ActiveTabID)
 		}
-	}
+	})
 
 	t.Run("same tab twice", func(t *testing.T) {
 		sess, pages := closeTabSession()

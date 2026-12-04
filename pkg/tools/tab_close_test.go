@@ -342,3 +342,14 @@ func TestTabCloseHandlerCloseFails(t *testing.T) {
 		}
 	})
 }
+
+// TestBringActiveTabToFrontTabGone covers a new active tab that closes before
+// tab_close brings it to the front: nothing is called and nothing fails.
+func TestBringActiveTabToFrontTabGone(t *testing.T) {
+	sess, _, pages := closeSession(t)
+	sess.RemoveTab("tab-3")
+	bringActiveTabToFront(context.Background(), sess, "tab-3")
+	if n := pages["tab-3"].calls.Load(); n != 0 {
+		t.Errorf("BringToFront called %d times on a tab that left the session, want 0", n)
+	}
+}
