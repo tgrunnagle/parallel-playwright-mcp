@@ -80,3 +80,44 @@ func waitForContent(waitCtx, readCtx context.Context, sess *session.BrowserSessi
 	slog.Error("waiting for content timed out", "selector", selector, "error", err)
 	return errorResult(errors.WrapTimeoutError(operation, timeoutMs, err))
 }
+
+// pdfContentType is the content type of a PDF, which a browser with a PDF
+// viewer shows as a page with no text to read.
+const pdfContentType = "application/pdf"
+
+// documentInfoJS reads the shown document's content type and whether it has a
+// body element. A document the browser does not render as HTML, such as XML
+// in Firefox, has none.
+const documentInfoJS = `() => ({contentType: document.contentType || '', hasBody: !!document.body})`
+
+// nonHTMLDocumentResult returns the [-32004] error pointing to fetch when page
+// shows a document the browser tools cannot read: a PDF, or, when needBody is
+// set, any document with no body element. JSON and plain text, which the
+// browser wraps in a body, pass. It returns false when the document passes, and
+// when the check fails or ctx ends first, so the page is read as before.
+func nonHTMLDocumentResult(ctx context.Context, page playwright.Page, needBody bool) (*mcp.CallToolResult, bool) {
+	v, err := evaluateWithContext(ctx, page, documentInfoJS)
+	if err != nil {
+		slog.Debug("document type check failed", "error", err)
+		return nil, false
+	}
+	info, ok := v.(map[string]any)
+	if !ok {
+		slog.Debug("document type check returned an unexpected result", "type", fmt.Sprintf("%T", v))
+		return nil, false
+	}
+	contentType, _ := info["contentType"].(string)
+	hasBody, known := info["hasBody"].(bool)
+	if contentType != pdfContentType && (!needBody || !known || hasBody) {
+		return nil, false
+	}
+
+	reason := "the document is not an HTML page"
+	if contentType != "" {
+		reason = fmt.Sprintf("the document is %s, not an HTML page", contentType)
+	}
+	reason += errors.ToolClause("fetch", "; use fetch to read it")
+	url := page.URL()
+	slog.Warn("document is not an HTML page", "url", url, "contentType", contentType)
+	return errorResult(errors.NewNavigationError(url, reason)), true
+}
