@@ -42,7 +42,8 @@ const pdfExtractPage = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>
 // a module worker built from the worker script's text, because the page's
 // routes do not reliably cover worker requests in every engine. Character maps
 // are fetched by the main thread (useWorkerFetch false) for the same reason.
-// A PDF pdf.js cannot open rejects with its error.
+// A PDF pdf.js cannot open returns {openError: {name, message}}, pdf.js's
+// exception, instead.
 const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 	const pdfjs = await import(origin + '/pdf.min.mjs');
 	const workerSource = await (await fetch(origin + '/pdf.worker.min.mjs')).text();
@@ -64,9 +65,9 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 		doc = await task.promise;
 	} catch (e) {
 		await task.destroy();
-		// Rethrow with the message: Playwright reports some pdf.js exceptions
-		// by name only.
-		throw new Error([e && e.name, e && e.message].filter(Boolean).join(': ') || String(e));
+		// Returned, not thrown, so a document pdf.js cannot open is told
+		// apart from a failure of the extraction itself.
+		return {openError: {name: String((e && e.name) || ''), message: String((e && e.message) || e)}};
 	}
 	// The bytes a UTF-16 code unit outside a surrogate pair costs once sent:
 	// its UTF-8 length, and 6, the length of its \uXXXX escape in the
@@ -137,9 +138,11 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes}) => {
 // Extraction stops at about maxBytes of text, so what the renderer sends
 // back, and the string built from it, is bounded too; cut text ends with a
 // truncation notice naming where it stopped. The page is closed on every path. A PDF with no text
-// gets the page markers and noTextLayerNotice. Errors: [-32003] when ctx
-// ends, [-32603] when the PDF cannot be parsed or the page cannot be set up.
-func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []byte, maxBytes int) (string, error) {
+// gets the page markers and noTextLayerNotice. Errors: [-32004] naming
+// docURL when pdf.js cannot open the document (see pdfOpenError), [-32003]
+// when ctx ends, and [-32603] when the page cannot be set up or extraction
+// fails after the document opened.
+func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []byte, docURL string, maxBytes int) (string, error) {
 	if bctx == nil {
 		return "", fmt.Errorf("PDF extraction needs a browser session")
 	}
@@ -170,13 +173,19 @@ func extractPDFText(ctx context.Context, bctx playwright.BrowserContext, data []
 			slog.Error("PDF extraction timed out", "tool", "fetch", "error", ctx.Err())
 			return "", errors.WrapTimeoutError("PDF extraction", 0, ctx.Err())
 		}
-		slog.Error("PDF could not be parsed", "tool", "fetch", "error", err)
-		return "", fmt.Errorf("PDF could not be parsed: %s", pdfErrorMessage(err))
+		slog.Error("PDF text extraction failed", "tool", "fetch", "error", err)
+		return "", fmt.Errorf("PDF text extraction failed: %s", pdfErrorMessage(err))
 	}
 
 	obj, ok := result.(map[string]any)
 	if !ok {
 		return "", fmt.Errorf("PDF extraction returned an unexpected result type %T", result)
+	}
+	if openErr, ok := obj["openError"].(map[string]any); ok {
+		name, _ := openErr["name"].(string)
+		message, _ := openErr["message"].(string)
+		slog.Warn("PDF could not be opened", "tool", "fetch", "url", docURL, "exception", name, "error", message)
+		return "", pdfOpenError(docURL, name, message)
 	}
 	total := jsInt(obj["total"])
 	rawPages, _ := obj["pages"].([]any)
@@ -255,6 +264,34 @@ func formatPDFText(pages []string, total int) string {
 		b.WriteString(noTextLayerNotice)
 	}
 	return b.String()
+}
+
+// pdfPasswordException is the name pdf.js gives the exception for a
+// document it cannot open without a password.
+const pdfPasswordException = "PasswordException"
+
+// pdfOpenErrorChars is the most characters of pdf.js's message that an
+// unreadable PDF's error quotes.
+const pdfOpenErrorChars = 200
+
+// pdfOpenError returns the [-32004] error for a PDF at docURL that pdf.js
+// could not open, from the name and message of the exception it raised: the
+// reason "the PDF is password-protected" for pdfPasswordException, and "the
+// PDF could not be parsed: <message>" otherwise, each with a hint that
+// replaces the default suggestion about the URL's format.
+func pdfOpenError(docURL, name, message string) *errors.NavigationError {
+	if name == pdfPasswordException {
+		navErr := errors.NewNavigationError(docURL, "the PDF is password-protected")
+		navErr.Hint = "fetch cannot open password-protected PDFs"
+		return navErr
+	}
+	reason := "the PDF could not be parsed"
+	if msg := cleanRemoteText(message, pdfOpenErrorChars); msg != "" {
+		reason += ": " + msg
+	}
+	navErr := errors.NewNavigationError(docURL, reason)
+	navErr.Hint = "The file may be damaged or not a PDF"
+	return navErr
 }
 
 // pdfErrorMessage returns the first line of a failed evaluation's error, which

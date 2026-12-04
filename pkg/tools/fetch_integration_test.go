@@ -71,6 +71,11 @@ func startFetchTestServer(t *testing.T) *httptest.Server {
 	servePDF("/download", "application/octet-stream", func() []byte { return twoPage })
 	// Cut inside the header, before any object: pdf.js finds no document.
 	servePDF("/corrupt.pdf", "application/pdf", func() []byte { return twoPage[:12] })
+	encrypted, err := os.ReadFile(filepath.Join("testdata", "encrypted.pdf"))
+	if err != nil {
+		t.Fatalf("reading encrypted PDF fixture: %v", err)
+	}
+	servePDF("/encrypted.pdf", "application/pdf", func() []byte { return encrypted })
 	servePDF("/scanned.pdf", "application/pdf", func() []byte { return buildTestPDF([]string{"", ""}, 1) })
 	// Ten thousand pages, so extraction outlasts a two-second timeout.
 	long := sync.OnceValue(func() []byte { return buildTestPDF([]string{"Page text"}, 10000) })
@@ -277,7 +282,7 @@ func TestFetchIntegration(t *testing.T) {
 			t.Helper()
 			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			text, err := extractPDFText(callCtx, sess.Context, twoPage, maxBytes)
+			text, err := extractPDFText(callCtx, sess.Context, twoPage, "", maxBytes)
 			if err != nil {
 				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
 			}
@@ -343,7 +348,7 @@ func TestFetchIntegration(t *testing.T) {
 			t.Helper()
 			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			text, err := extractPDFText(callCtx, sess.Context, data, maxBytes)
+			text, err := extractPDFText(callCtx, sess.Context, data, "", maxBytes)
 			if err != nil {
 				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
 			}
@@ -459,8 +464,8 @@ func TestFetchIntegration(t *testing.T) {
 	t.Run("corrupt pdf", func(t *testing.T) {
 		result := call(t, map[string]any{"url": ts.URL + "/corrupt.pdf", "sessionId": sessionID})
 		text := extractTextContent(result.Content)
-		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "PDF could not be parsed") {
-			t.Fatalf("want [-32603] naming the parse error, got %q", text)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "could not be parsed") || !strings.Contains(text, "damaged or not a PDF") {
+			t.Fatalf("want [-32004] naming the parse error, got %q", text)
 		}
 		assertExtractionPageClosed(t, mgr, sessionID)
 
@@ -469,6 +474,15 @@ func TestFetchIntegration(t *testing.T) {
 		if next.IsError {
 			t.Fatalf("next call failed: %s", extractTextContent(next.Content))
 		}
+	})
+
+	t.Run("encrypted pdf", func(t *testing.T) {
+		result := call(t, map[string]any{"url": ts.URL + "/encrypted.pdf", "sessionId": sessionID})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "password-protected") || strings.Contains(text, "correctly formatted") {
+			t.Fatalf("want [-32004] saying the PDF is password-protected, got %q", text)
+		}
+		assertExtractionPageClosed(t, mgr, sessionID)
 	})
 
 	t.Run("pdf timeout", func(t *testing.T) {

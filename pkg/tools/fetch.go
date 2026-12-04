@@ -65,7 +65,7 @@ func FetchTool() mcp.Tool {
 			"text is decoded to UTF-8 from its byte order mark, Content-Type charset, or HTML <meta> declaration, else read as UTF-8 when valid and as windows-1252 otherwise; a body of any media type, application/octet-stream included, is read as text when it is valid UTF-8 without control characters or starts with a byte order mark. "+
 			"With sessionId the request carries that session's cookies, user agent, and extra headers, and the response's Set-Cookie headers are not saved to the session; without it the request carries no cookies, sends the user agent a new Chromium session would, and opens a temporary browser session only to read a PDF. "+
 			"Use it for PDFs, JSON APIs, and other documents a browser downloads instead of rendering; use navigate and extract_text to read a rendered web page. "+
-			"Only http and https URLs are fetched, ports Chromium refuses are refused too, and a host that resolves to a private network address (loopback, localhost, RFC 1918, link-local) is refused when the connection is made while the server's tools.allowPrivateNetwork setting is off; up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked by the same rules, with a refused URL or redirect returning [-32602]; a status of 400 or above returns a [-32004] error naming the status and final URL, with the response's Retry-After value and the start of its body when that is text, and a hint for the status; a body over "+fetchMaxBodyDescription+", a content encoding other than gzip or deflate, or a body that is not text returns a [-32004] error; and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
+			"Only http and https URLs are fetched, ports Chromium refuses are refused too, and a host that resolves to a private network address (loopback, localhost, RFC 1918, link-local) is refused when the connection is made while the server's tools.allowPrivateNetwork setting is off; up to "+strconv.Itoa(fetchMaxRedirects)+" redirects are followed, each checked by the same rules, with a refused URL or redirect returning [-32602]; a status of 400 or above returns a [-32004] error naming the status and final URL, with the response's Retry-After value and the start of its body when that is text, and a hint for the status; a body over "+fetchMaxBodyDescription+", a content encoding other than gzip or deflate, a body that is not text, or a PDF that cannot be opened (password-protected, damaged, or not a PDF) returns a [-32004] error; and the last content block is the source block: url (final URL), httpStatus, contentType, fetchedAt (RFC 3339 UTC), totalChars, and contentHash."),
 		mcp.WithString("url",
 			mcp.Required(),
 			mcp.Description("http or https URL to download"),
@@ -590,7 +590,7 @@ func fetchRequestError(ctx context.Context, target string, err error) error {
 func fetchedText(ctx context.Context, bctx playwright.BrowserContext, kind bodyKind, resp *fetchResponse) (string, error) {
 	switch kind {
 	case kindPDF:
-		return extractPDFText(ctx, bctx, resp.body, fetchMaxTextBytes)
+		return extractPDFText(ctx, bctx, resp.body, resp.finalURL, fetchMaxTextBytes)
 	case kindJSON:
 		return indentedJSON(decodeText(resp.body, resp.mediaType, resp.charset)), nil
 	case kindText:
