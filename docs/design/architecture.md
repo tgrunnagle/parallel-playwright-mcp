@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document describes the server as built: its requirements, components, and the behavior they guarantee. The [README](../../README.md) is the user-facing reference; where both describe a tool, they must agree. Plans for work not yet built live in [docs/plan/](../plan/).
+This document describes the server as built: its requirements, components, and the behavior they guarantee. The [README](../../README.md) is the user-facing reference; where both describe a tool, they must agree. The original MVP phase plan, kept as a historical record, is in [docs/plan/](../plan/).
 
 A Model Context Protocol (MCP) server written in Go that provides browser automation capabilities through Playwright, supporting parallel browsing sessions and the streamable-http transport protocol.
 
@@ -655,7 +655,7 @@ A tool failure is not a JSON-RPC error. The handler returns `errorResult(err)` (
 }
 ```
 
-`FormatErrorForTool` builds the text as `[<code>] <message>`, then each context field present as ` (sessionId: ...)`, ` (selector: ...)`, ` (parameter: ...)`, ` (url: ...)`, ` (operation: ...)`, ` (timeout: <n>ms)`, ` (reason: ...)`, then `: <cause>`, then `. <suggestion>`. The typed errors' `ErrorData()` maps feed these fields; they are not sent to the client as structured data.
+`FormatErrorForTool` builds the text as `[<code>] <message>`, then each context field present as ` (sessionId: ...)`, ` (selector: ...)`, ` (parameter: ...)`, ` (url: ...)`, ` (operation: ...)`, ` (timeout: <n>ms)`, ` (reason: ...)`, then `: <cause>`, then `. <suggestion>`. `FormatError` fills these fields from the typed error's own fields (`pkg/errors/formatter.go`), not from the `ErrorData()` maps; they are not sent to the client as structured data.
 
 A hint that leaves out a disabled tool (§6.1) is left out of the text. A selector Playwright cannot parse is formatted as an invalid parameter:
 
@@ -721,7 +721,7 @@ retry:                    # Loaded and validated, but unused: no tool call is re
   jitter: 0.1
   retryableErrors: [-32002, -32003]
 
-enabled_tools: []         # Tools to serve; empty serves every tool (session_list only with auth on)
+# enabled_tools: [navigate, extract_text]  # Tools to serve; omitted or empty serves every tool (session_list only with auth on)
 
 tools:
   maxResponseChars: 40000  # Response budget for content tools, in characters
@@ -770,12 +770,12 @@ Authentication (`auth`):
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `MCP_HOST` | Server bind address | `127.0.0.1` |
+| `MCP_HOST` | Server bind address (the Docker image sets `0.0.0.0`) | `127.0.0.1` |
 | `MCP_PORT` | Server port | `3000` |
 | `MCP_ALLOWED_HOSTS` | Comma-separated `Host` allowlist (`server.allowedHosts`); an empty entry fails validation | empty |
 | `MCP_BROWSER_HEADLESS` | Run browsers headless | `true` |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Shut down and exit with status 1 once a browser engine has been unresponsive for 60 seconds (`browser.exitWhenUnresponsive`) | `false` |
-| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` |
+| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
 | `MCP_CONFIG_PATH` | Config file to load; without it, `config.yaml` in the working directory. A missing file logs a warning and uses the code defaults; a file that is present replaces the defaults only for the keys it sets | `config.yaml` |
 | `MCP_ENABLED_TOOLS` | Comma-separated tools to serve (`enabled_tools`); `session_list` is skipped with a warning when auth is off | all tools |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); empty disables profiles | empty |
@@ -790,7 +790,7 @@ Authentication (`auth`):
 
 ## 8. Project Structure
 
-Non-test Go files; each package also has `_test.go` unit tests, and `//go:build integration` tests beside them.
+Non-test Go files; each package also has `_test.go` unit tests, and the integration tests (`//go:build integration`) are listed in §11.
 
 ```
 cmd/
@@ -842,7 +842,7 @@ e2e/                       # End-to-end tests against the built binary (//go:bui
 
 ## 9. Shutdown
 
-`main` cancels its root context on the first `SIGINT` or `SIGTERM` (only `SIGINT` on Windows); a second signal exits at once with status 1. The `shutdown.Coordinator` then runs three phases under a 90-second total deadline (`shutdown.DefaultConfig`):
+`main` cancels its root context on the first `SIGINT` or `SIGTERM` (on Windows, Ctrl+C, and console close, logoff, or shutdown events, which Go delivers as `SIGTERM`); a second signal exits at once with status 1. The `shutdown.Coordinator` then runs three phases under a 90-second total deadline (`shutdown.DefaultConfig`):
 
 1. **Drain.** `http.Server.Shutdown` stops accepting connections and waits up to 30 seconds for in-flight requests, tracked by the request-tracking middleware.
 2. **Sessions.** The idle sweeper is stopped, so no sweep runs beside or after this phase, then `CloseAll` closes every browser session, up to 30 seconds.

@@ -38,21 +38,21 @@ Moved from the original MVP design document (now [docs/design/architecture.md](.
 
 ## Verification Plan
 
-### 1 Unit Tests
+### Unit Tests
 - JSON-RPC message parsing
 - Session manager operations
 - Tool argument validation
 
-### 2 Integration Tests
+### Integration Tests
 - MCP protocol compliance (initialize handshake, capability negotiation)
 - Session lifecycle (create → use → close)
 - Multi-browser session management
 
-### 3 E2E Tests
+### E2E Tests
 - Full automation workflow (session → navigate → interact → screenshot → close)
 - Parallel sessions with different browsers
 - Error handling and recovery
 
-### 4 Manual Validation
+### Manual Validation
 - **MCP Inspector**: Connect and test tools interactively
 - **Claude Desktop**: Configure as MCP server and test with Claude

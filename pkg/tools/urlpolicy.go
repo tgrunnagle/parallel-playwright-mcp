@@ -357,8 +357,8 @@ const (
 )
 
 // browserURLParamDescription describes the url parameter of navigate,
-// get_links, navigate_and_extract_text, and tab_new: the URLs the policy accepts and
-// how the rest are refused.
+// get_links, navigate_and_extract_text, and tab_new: the URLs the policy
+// accepts and how the rest are refused.
 const browserURLParamDescription = "http or https URL, data: URL, or about:blank. Any other scheme, or a host that is a private network address (loopback, localhost, RFC 1918, link-local) while the server's tools.allowPrivateNetwork setting is off, returns [-32602] before the page is touched, and the requests the page makes to such an address, by script, meta refresh, or subresource, are refused"
 
 // aboutBlank is the one about: URL the browser tools accept.

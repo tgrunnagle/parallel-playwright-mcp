@@ -234,7 +234,7 @@ Clicked element: ref=e6
 {"action":"click","target":"ref=e6","url":"http://localhost:8080/checkout","title":"Checkout","navigated":false,"newConsoleErrors":[],"failedRequests":["POST http://localhost:8080/api/cart 500"]}
 ```
 
-The summary lists console errors and failed requests (status 400 or above, or no response, with query strings removed) that appeared since the action started, at most 5 of each, each cut to 200 characters; entries left out are counted under `more`. Requests the session aborted itself (`blockResources`) are not listed as failed. Navigation tools add `httpStatus`, the status of the document the tab shows, and `suspectedBlock` when the page looks like a bot challenge. With `includeSnapshot: true`, a second content block holds a fresh snapshot, so the next call can use its refs without another round trip.
+The summary lists console errors and failed requests (status 400 or above, or no response, with query strings removed) that appeared since the action started, at most 5 of each, each cut to 200 characters; entries left out are counted under `more`. Requests the session aborted itself (`blockResources`, or a private address the [URL policy](#url-policy) refuses) are not listed as failed; `get_network_logs` shows them with `blocked: true`. Navigation tools add `httpStatus`, the status of the document the tab shows, and `suspectedBlock` when the page looks like a bot challenge. With `includeSnapshot: true`, a second content block holds a fresh snapshot, so the next call can use its refs without another round trip.
 
 Refs go stale when the page navigates: the new document's refs get a new prefix such as `f2e3`. A stale ref fails at once with `[-32002] Stale element ref`; take a new snapshot. A selector that matches several elements fails with `[-32002] Selector matched <n> elements`, describing the first three.
 
@@ -271,8 +271,8 @@ Content tools return at most `tools.maxResponseChars` characters (default 40000)
 | Target | Description |
 |--------|-------------|
 | `task setup` | Install Go deps and Playwright browsers |
-| `task deps` | Download Go modules only |
-| `task playwright:install` | Install the Playwright driver and browsers (`playwright:install-chromium` for Chromium only) |
+| `task deps` | Download Go modules and run `go mod tidy` |
+| `task playwright:install` | Install the Playwright driver, browsers, and the browsers' system dependencies (needs root on Linux); `playwright:install-chromium` installs only Chromium, without system dependencies |
 | `task run` | Build and run the server |
 | `task build` | Build the server binary to `bin/` |
 | `task test` | Run unit tests |

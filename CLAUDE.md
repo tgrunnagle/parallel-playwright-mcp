@@ -70,7 +70,7 @@ task build         # Build the server binary
 
 # Setup
 task setup         # Install deps + Playwright browsers
-task deps          # Download Go modules only
+task deps          # Download Go modules and run go mod tidy
 
 # Run
 task run           # Build and run the server
