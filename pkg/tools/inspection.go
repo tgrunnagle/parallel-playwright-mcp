@@ -526,13 +526,20 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, sta
 // goroutine and returns its result or, when ctx ends first, ctx's error. An
 // abandoned evaluation runs on until Playwright returns or the page closes.
 func evaluateWithContext(ctx context.Context, page playwright.Page, expression string, arg ...any) (any, error) {
+	return callWithContext(ctx, func() (any, error) { return page.Evaluate(expression, arg...) })
+}
+
+// callWithContext runs call, a Playwright call that takes no timeout, in a
+// goroutine and returns its result or, when ctx ends first, ctx's error. An
+// abandoned call runs on until Playwright returns or the page closes.
+func callWithContext(ctx context.Context, call func() (any, error)) (any, error) {
 	type evalResult struct {
 		value any
 		err   error
 	}
 	ch := make(chan evalResult, 1)
 	go func() {
-		v, err := page.Evaluate(expression, arg...)
+		v, err := call()
 		ch <- evalResult{v, err}
 	}()
 	select {
@@ -1921,6 +1928,7 @@ func GetLinksTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Return the page's hyperlinks as a JSON array of href, label, and id, optionally navigating to url first. "+
 			"Use it to choose where to go next; extract_text shows the same links in the context of the surrounding text. "+
+			"selector narrows the list to one part of the page and filter to links whose address or label contains a string; total, offset, and hasMore describe the narrowed list. "+
 			"Passing url navigates the session's active page, as navigate does, under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
 			"The second content block holds the pagination fields and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
 		mcp.WithString("sessionId",
@@ -1933,6 +1941,13 @@ func GetLinksTool() mcp.Tool {
 		mcp.WithString("waitUntil",
 			mcp.Enum("load", "domcontentloaded", "networkidle"),
 			mcp.Description("Wait condition for navigation (default: load)"),
+		),
+		mcp.WithString("selector",
+			mcp.Description("List only the links inside this element, such as a results container like #results or main (default: the whole page). "+
+				"The first match is used, and a selector that matches nothing returns [-32002] at once. "+selectorSyntaxDescription),
+		),
+		mcp.WithString("filter",
+			mcp.Description("List only links whose href or label contains this text, ignoring case, such as .pdf"),
 		),
 		mcp.WithNumber("limit",
 			mcp.Description("Maximum number of links to return (default: 50)"),
@@ -2013,16 +2028,10 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			}
 		}
 
-		// Extract links using JavaScript
-		result, err := page.Evaluate(getLinksJS)
+		links, err := collectLinks(ctx, page, req.GetString("selector", ""), req.GetString("filter", ""))
 		if err != nil {
 			slog.Error("failed to extract links", "tool", "get_links", "sessionID", session.LogID(sessionID), "error", err)
-			return internalErrorResult("Failed to extract links: %v", err), nil
-		}
-
-		links, ok := result.([]any)
-		if !ok && result != nil {
-			return internalErrorResult("Failed to extract links: unexpected result type"), nil
+			return errorResult(err), nil
 		}
 
 		linksPage, err := paginateItems(links, offset, limit, responseConfig.budget(), false)
@@ -2038,13 +2047,50 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 	}
 }
 
-// getLinksJS is the JavaScript code that extracts hyperlink information from the DOM.
+// collectLinks lists the links of page, or of the first element selector
+// matches when it is not empty, keeping those whose href or label contains
+// filter, ignoring case. A selector that matches nothing fails at once with
+// [-32002]. The listing runs under ctx's deadline, and running out fails with
+// [-32003]; any other failure is an internal error.
+func collectLinks(ctx context.Context, page playwright.Page, selector, filter string) ([]any, error) {
+	evaluate := func() (any, error) { return page.Evaluate(getLinksJS, filter) }
+	if selector != "" {
+		element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
+		if err != nil {
+			return nil, err
+		}
+		evaluate = func() (any, error) {
+			defer func() { _ = element.Dispose() }()
+			return element.Evaluate(collectLinksJS, filter)
+		}
+	}
+
+	result, err := callWithContext(ctx, evaluate)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, errors.WrapTimeoutError("listing links", 0, ctxErr)
+		}
+		return nil, fmt.Errorf("Failed to extract links: %w", err)
+	}
+	links, ok := result.([]any)
+	if !ok && result != nil {
+		return nil, fmt.Errorf("Failed to extract links: unexpected result type %T", result)
+	}
+	return links, nil
+}
+
+// getLinksJS lists the links of the whole document; see collectLinksJS.
+const getLinksJS = `(filter) => (` + collectLinksJS + `)(document, filter)`
+
+// collectLinksJS lists the links inside root, and root itself when it is a
+// link, keeping those whose href or label contains filter, ignoring case; an
+// empty filter keeps every link.
 //
 // A link's label is its rendered text (innerText, so text in separate blocks is
 // separated) with runs of whitespace collapsed to one space. When that is empty
 // it is the aria-label, then the title, then the alt text of the first image
 // inside the link. Labels are cut at 200 characters.
-const getLinksJS = `() => {
+const collectLinksJS = `(root, filter) => {
 	const squash = (s) => (s || '').replace(/\s+/g, ' ').trim();
 	const label = (a) => {
 		let text = squash(a.innerText);
@@ -2056,11 +2102,15 @@ const getLinksJS = `() => {
 		}
 		return text.substring(0, 200);
 	};
-	return Array.from(document.querySelectorAll('a[href]')).map(a => ({
+	const anchors = Array.from(root.querySelectorAll('a[href]'));
+	if (root.matches && root.matches('a[href]')) anchors.unshift(root);
+	const needle = (filter || '').toLowerCase();
+	return anchors.map(a => ({
 		id: a.id || undefined,
 		href: a.href,
 		label: label(a)
-	})).filter(link => link.href);
+	})).filter(link => link.href &&
+		(!needle || link.href.toLowerCase().includes(needle) || link.label.toLowerCase().includes(needle)));
 }`
 
 // NavigateAndExtractTextTool returns the navigate_and_extract_text MCP tool definition.

@@ -1627,6 +1627,20 @@ func TestGetLinksTool(t *testing.T) {
 	if _, ok := props["timeout"]; !ok {
 		t.Error("Expected 'timeout' property in input schema")
 	}
+	for _, name := range []string{"selector", "filter"} {
+		prop, ok := props[name].(map[string]any)
+		if !ok {
+			t.Errorf("Expected '%s' property in input schema", name)
+			continue
+		}
+		desc, _ := prop["description"].(string)
+		if name == "selector" && (!strings.Contains(desc, selectorSyntaxDescription) || !strings.Contains(desc, "#results")) {
+			t.Errorf("selector description = %q, want the selector syntax and a results-container example", desc)
+		}
+		if name == "filter" && !strings.Contains(desc, ".pdf") {
+			t.Errorf("filter description = %q, want the .pdf example", desc)
+		}
+	}
 }
 
 // TestGetLinksHandler tests the get_links handler.
@@ -1720,6 +1734,69 @@ func TestGetLinksHandler(t *testing.T) {
 	}
 
 	t.Run("pagination", testGetLinksPagination)
+
+	t.Run("selector matches nothing", func(t *testing.T) {
+		page := &noMatchContentPage{mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			t.Error("page evaluated, want the call to fail before listing links")
+			return nil, nil
+		}}}
+		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		result := callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "selector": "#results"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32002]") {
+			t.Errorf("result = %q, want [-32002]", text)
+		}
+	})
+
+	t.Run("evaluation times out", func(t *testing.T) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			<-release
+			return []any{}, nil
+		}}
+		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		start := time.Now()
+		result := callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "timeout": float64(50)})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Errorf("result = %q, want [-32003]", text)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("call took %v, want it to return at the 50ms deadline", elapsed)
+		}
+	})
+
+	t.Run("selector and filter reach the script", func(t *testing.T) {
+		var expressions []string
+		var args []any
+		page := &mockContentPage{evaluateFunc: func(expression string, arg ...any) (any, error) {
+			if expression == detectSuspectedBlockJS {
+				return map[string]any{"reason": ""}, nil
+			}
+			expressions = append(expressions, expression)
+			args = append(args, arg...)
+			return []any{}, nil
+		}}
+		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+
+		callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "filter": ".PDF"})
+		callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "selector": "#results", "filter": "annual"})
+		if len(expressions) != 2 || expressions[0] != getLinksJS || expressions[1] != collectLinksJS {
+			t.Fatalf("evaluated %d scripts, want the page script then the element script", len(expressions))
+		}
+		if len(args) != 2 || args[0] != ".PDF" || args[1] != "annual" {
+			t.Errorf("script args = %v, want each call's filter", args)
+		}
+	})
+}
+
+// noMatchContentPage is a mockContentPage on which every selector matches
+// nothing.
+type noMatchContentPage struct {
+	mockContentPage
+}
+
+func (p *noMatchContentPage) Locator(string, ...playwright.PageLocatorOptions) playwright.Locator {
+	return &mockLocator{countFunc: zero}
 }
 
 // TestLinkInfoStructure tests the LinkInfo type serialization.

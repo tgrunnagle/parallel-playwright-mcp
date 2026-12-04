@@ -77,6 +77,16 @@ var linkFixtures = map[string]string{
 <a href="/aria" aria-label="Aria only"></a>
 <a href="/title" title="Title only"></a>
 <a href="/empty"></a>`,
+	// docs has ten links, three of them PDFs, and one labelled "Annual Report"
+	// whose address does not contain the word.
+	"docs": `<a href="/r/q1.pdf">Q1</a> <a href="/r/q2.pdf">Q2</a> <a href="/r/q3.pdf">Q3</a>
+<a href="/r/2024">Annual Report</a> <a href="/about">About</a> <a href="/contact">Contact</a>
+<a href="/news">News</a> <a href="/jobs">Jobs</a> <a href="/help">Help</a> <a href="/terms">Terms</a>`,
+	// scoped has links outside #results and, inside it, five PDFs among seven links.
+	"scoped": `<nav><a href="/nav/home">Home</a> <a href="/nav/guide.pdf">Guide</a></nav>
+<div id="results"><a href="/res/1.pdf">R1</a> <a href="/res/2.pdf">R2</a> <a href="/res/page">Page</a>
+<a href="/res/3.pdf">R3</a> <a href="/res/4.pdf">R4</a> <a href="/res/other">Other</a> <a href="/res/5.pdf">R5</a></div>
+<footer><a href="/foot/terms.pdf">Terms</a></footer>`,
 }
 
 // openSessionAt creates a browser session and navigates it to url.
@@ -307,6 +317,55 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 		t.Fatalf("no link to %s in %+v", path, links)
 		return ""
 	}
+
+	// hrefs returns the paths of links, in order.
+	hrefs := func(links []LinkInfo) []string {
+		paths := make([]string, len(links))
+		for i, l := range links {
+			paths[i] = strings.TrimPrefix(l.Href, ts.URL)
+		}
+		return paths
+	}
+
+	t.Run("filter", func(t *testing.T) {
+		links, meta := linksAt(t, "docs", map[string]any{"filter": ".PDF"})
+		if got, want := strings.Join(hrefs(links), " "), "/r/q1.pdf /r/q2.pdf /r/q3.pdf"; got != want {
+			t.Errorf("links = %s, want %s", got, want)
+		}
+		if meta.Total != 3 || meta.HasMore {
+			t.Errorf("meta = %+v, want total 3 and no more", meta)
+		}
+	})
+
+	t.Run("filter matches the label", func(t *testing.T) {
+		links, meta := linksAt(t, "docs", map[string]any{"filter": "annual"})
+		if len(links) != 1 || links[0].Href != ts.URL+"/r/2024" || links[0].Label != "Annual Report" || meta.Total != 1 {
+			t.Errorf("links = %+v, meta %+v; want only the Annual Report link", links, meta)
+		}
+	})
+
+	t.Run("selector scope", func(t *testing.T) {
+		links, meta := linksAt(t, "scoped", map[string]any{"selector": "#results"})
+		want := "/res/1.pdf /res/2.pdf /res/page /res/3.pdf /res/4.pdf /res/other /res/5.pdf"
+		if got := strings.Join(hrefs(links), " "); got != want || meta.Total != 7 {
+			t.Errorf("links = %s (total %d), want %s", got, meta.Total, want)
+		}
+	})
+
+	t.Run("scope, filter, and paging", func(t *testing.T) {
+		links, meta := linksAt(t, "scoped", map[string]any{
+			"selector": "#results",
+			"filter":   ".pdf",
+			"limit":    float64(2),
+			"offset":   float64(2),
+		})
+		if got, want := strings.Join(hrefs(links), " "), "/res/3.pdf /res/4.pdf"; got != want {
+			t.Errorf("links = %s, want %s", got, want)
+		}
+		if meta.Total != 5 || meta.Offset != 2 || meta.Returned != 2 || !meta.HasMore {
+			t.Errorf("meta = %+v, want total 5, offset 2, returned 2, more", meta)
+		}
+	})
 
 	t.Run("label from blocks", func(t *testing.T) {
 		links, _ := linksAt(t, "labels", nil)
