@@ -815,16 +815,21 @@ const scrollSettleScript = `async ({before, wait}) => {
 ` + scrollSettleJS + `	return settle(null, before, wait);
 }`
 
-// scrollResult is scroll's result: the scroll position after the scroll and
-// any growth it triggered.
+// scrollResult is scroll's result: the scroll position of the scroll
+// container after the scroll and any growth it triggered. The container is the
+// element Container names, or the document when Container is empty, as it
+// always is for a selector or ref scroll.
 type scrollResult struct {
-	// ScrollY is the page's vertical scroll offset in CSS pixels.
+	// ScrollY is the container's vertical scroll offset in CSS pixels: the
+	// window's scrollY, or the element's scrollTop.
 	ScrollY int `json:"scrollY"`
-	// ScrollHeight is the document's scroll height in CSS pixels.
+	// ScrollHeight is the container's scroll height in CSS pixels.
 	ScrollHeight int `json:"scrollHeight"`
-	// ViewportHeight is the viewport's height in CSS pixels.
+	// ViewportHeight is the container's visible height in CSS pixels: the
+	// window's innerHeight, or the element's clientHeight.
 	ViewportHeight int `json:"viewportHeight"`
-	// AtBottom reports whether the viewport reaches the end of the document.
+	// AtBottom reports whether the visible area reaches the end of the
+	// container.
 	AtBottom bool `json:"atBottom"`
 	// HeightGrew reports whether the scroll height increased, as when a feed
 	// loads more rows.
@@ -846,9 +851,9 @@ func ScrollTool() mcp.Tool {
 			"Give a selector or ref to bring that element into view, or to: down or up (one viewport height), bottom, or top; with neither, it scrolls down, "+
 			"and when the document itself cannot scroll it moves the largest visible scrollable element instead. "+
 			"It then waits up to 1 second for the page to grow and returns JSON with scrollY, scrollHeight, viewportHeight, atBottom, and heightGrew, not a state summary, "+
-			"plus container (tag#id) when an inner element moved, which the other fields then describe. "+
+			"plus container (tag#id) when an inner element moved, which the other fields then describe; a selector or ref scroll always measures the document. "+
 			"heightGrew covers this call only and content can arrive after the wait, so heightGrew false alone does not mean the feed has ended: "+
-			"to load a whole feed, repeat to: bottom until two calls in a row return the same scrollHeight."),
+			"to load a whole feed, repeat to: bottom until two calls in a row return the same scrollHeight and container."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -860,7 +865,7 @@ func ScrollTool() mcp.Tool {
 			mcp.Description("Element ref from get_accessibility_tree to scroll into view, such as e3 or f1e2. Use instead of selector"),
 		),
 		mcp.WithString("to",
-			mcp.Description("Where to scroll the page, or its scrolling inner element, when no element is given: down (default) or up by one viewport height, bottom, or top"),
+			mcp.Description("Where to scroll the page (or, when the document cannot scroll, its largest scrollable inner element) when no element is given: down (default) or up by one viewport or element height, bottom, or top"),
 			mcp.Enum(scrollDirections...),
 		),
 	)
