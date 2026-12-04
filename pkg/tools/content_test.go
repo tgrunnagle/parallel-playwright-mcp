@@ -732,6 +732,15 @@ func TestTextToolResultEmpty(t *testing.T) {
 			}
 		})
 	}
+
+	// Past offset 0 an empty extraction is an ordinary page past the end, with
+	// or without a selector.
+	t.Run("selector at an offset", func(t *testing.T) {
+		blocks := textBlocks(t, textToolResult(extraction{selectorGiven: true, matched: 2}, 10, 100))
+		if len(blocks) != 2 || blocks[0] != "" || blocks[1] != "[end of content: 0 characters]" {
+			t.Errorf("blocks = %q, want an empty page and the end-of-content notice", blocks)
+		}
+	})
 }
 
 // decodeSourceBlock parses a source block, failing the test when it is not one.

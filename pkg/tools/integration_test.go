@@ -506,6 +506,10 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			`<pre id="lang-code"><code class="lang-c++">int x;</code></pre>`+
 			`<pre id="too-long" class="language-abcdefghijklmnopqrstuvwxyz1234">long</pre>`+
 			`<pre id="bad-char" class="language-go.mod">bad</pre>`+
+			`<pre id="both-lang" class="language-js"><code class="language-py">x</code></pre>`+
+			`<pre id="second-code"><code>a</code><code class="language-rb">b</code></pre>`+
+			"<pre id=\"tabs\"><code>\t<span class=\"line\">tabbed</span>\n\t<span class=\"line\">next</span></code></pre>"+
+			`<pre id="hidden-line"><code><span class="line">one</span><span class="line" style="display:none">secret-line</span><span class="line">two</span></code></pre>`+
 			`</body></html>`)
 	})
 	mux.HandleFunc("/md-table-parts", func(w http.ResponseWriter, r *http.Request) {
@@ -519,6 +523,10 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				</tbody>
 			</table>
 			<table><tr><td id="cell"><a href="/doc">Doc link</a><p>First para</p><p>Second para</p></td></tr></table>
+			<table>
+				<tr id="hidden-row" style="display:none"><td>Hidden row text</td></tr>
+				<tr><td id="hidden-cell" aria-hidden="true">Hidden cell text</td><td id="masked-cell" contenteditable="true" aria-label="Cell PIN" style="-webkit-text-security: disc">cell-pin-secret</td></tr>
+			</table>
 			<div id="stray"><p>Before stray</p></div>
 			<script>
 				const tr = document.createElement('tr');
@@ -540,12 +548,20 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
 			<p id="em-stars"><em>obj</em>, <em>*</em>, <em>**kw</em></p>
 			<p id="em-nested"><em>see <strong>this</strong> and <a href="/a*b">that</a></em></p>
+			<p id="em-code"><b><code>\*</code></b></p>
+			<p id="em-symbols-nested"><em>a <strong>**</strong></em></p>
+			<p id="strong-star"><strong>*</strong></p>
 			<p id="supsub">x<sup>2</sup> H<sub>2</sub>O x<sup>n + 1</sup></p>
 			<p id="cite">Claim<sup><a href="/other">[1]</a></sup></p>
 			<p id="math-annotation">Ratio <math><semantics><mfrac><mi>a</mi><mi>b</mi></mfrac><annotation encoding="application/x-tex">\frac{a}{b}</annotation></semantics></math> end</p>
 			<p id="math-alttext">Root <math alttext="\sqrt{x}"><msqrt><mi>x</mi></msqrt></math></p>
 			<p id="math-hidden">Shown <span style="display:none"><math alttext="hidden-tex"><mi>h</mi></math></span> after</p>
 			<p id="math-block">Block <math display="block" alttext="E=mc^2"><mi>E</mi></math></p>
+			<p id="math-plain">Plain <math><mi>y</mi></math></p>
+			<p id="math-other-ann">Alt <math alttext="z"><semantics><mi>z</mi><annotation encoding="text/plain">ignored</annotation></semantics></math></p>
+			<p id="math-multiline">Sum <math><semantics><mi>s</mi><annotation encoding="application/x-tex">a +
+				b</annotation></semantics></math></p>
+			<p id="sup-empty">x<sup></sup> y<sub> </sub>z</p>
 		</body></html>`)
 	})
 	mux.HandleFunc("/md-blockquote", func(w http.ResponseWriter, r *http.Request) {
@@ -1841,6 +1857,20 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		}
 		if strings.Contains(text, "Head") {
 			t.Errorf("Expected none of the thead text, got %q", text)
+		}
+		if text, want := partsText(t, "thead"), "| Head A | Head B | Head C |\n| --- | --- | --- |"; text != want {
+			t.Errorf("thead: text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("hidden or masked table part as root", func(t *testing.T) {
+		for _, selector := range []string{"#hidden-row", "#hidden-cell"} {
+			if text, want := partsText(t, selector), "The element matched by the selector has no visible text."; text != want {
+				t.Errorf("%s: text = %q, want %q", selector, text, want)
+			}
+		}
+		if text, want := partsText(t, "#masked-cell"), `[password "Cell PIN": set]`; text != want {
+			t.Errorf("masked cell: text = %q, want %q", text, want)
 		}
 	})
 
@@ -4996,6 +5026,9 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		for _, tc := range []struct{ selector, want string }{
 			{"#grid", "```\na\n  b\nc\n```"},
 			{"#divs", "```\none\n  two\n```"},
+			// Tab indentation before a block line is dropped, including the part
+			// of a chunk that also holds the line's newline.
+			{"#tabs", "```\ntabbed\nnext\n```"},
 		} {
 			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": tc.selector}); text != tc.want {
 				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
@@ -5015,6 +5048,10 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		if want := "```\nlet x = 1;\n```"; text != want {
 			t.Errorf("text = %q, want %q", text, want)
 		}
+		text = extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": "#hidden-line"})
+		if want := "```\none\ntwo\n```"; text != want {
+			t.Errorf("hidden block line: text = %q, want %q", text, want)
+		}
 	})
 
 	t.Run("fence language", func(t *testing.T) {
@@ -5023,6 +5060,9 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 			{"#lang-code", "```c++\nint x;\n```"},
 			{"#too-long", "```\nlong\n```"},
 			{"#bad-char", "```\nbad\n```"},
+			// The pre's class wins over its code's; a later code child is not read.
+			{"#both-lang", "```js\nx\n```"},
+			{"#second-code", "```\nab\n```"},
 		} {
 			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": tc.selector}); text != tc.want {
 				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
@@ -5043,11 +5083,25 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		if text, want := marks(t, "#em-nested"), "*see **this** and [that]("+ts.URL+"/a*b)*"; text != want {
 			t.Errorf("text = %q, want %q", text, want)
 		}
+		for _, tc := range []struct{ selector, want string }{
+			// Inline code inside letterless emphasis keeps its own backslash.
+			{"#em-code", "`" + `\*` + "`"},
+			// Letterless emphasis inside other emphasis keeps its escapes.
+			{"#em-symbols-nested", `*a \*\**`},
+			{"#strong-star", "*"},
+		} {
+			if text := marks(t, tc.selector); text != tc.want {
+				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
+			}
+		}
 	})
 
 	t.Run("superscript and subscript", func(t *testing.T) {
 		if text, want := marks(t, "#supsub"), "x^2 H_2O x^(n + 1)"; text != want {
 			t.Errorf("text = %q, want %q", text, want)
+		}
+		if text, want := marks(t, "#sup-empty"), "x yz"; text != want {
+			t.Errorf("empty sup and sub: text = %q, want %q", text, want)
 		}
 	})
 
@@ -5072,6 +5126,18 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if text, want := marks(t, "#math-block"), "Block\n$E=mc^2$"; text != want {
 			t.Errorf("text = %q, want display math on its own line %q", text, want)
+		}
+		for _, tc := range []struct{ selector, want string }{
+			// Without TeX the math renders its content.
+			{"#math-plain", "Plain y"},
+			// A non-TeX annotation is ignored in favor of alttext.
+			{"#math-other-ann", "Alt $z$"},
+			// A multi-line TeX annotation is joined onto one line.
+			{"#math-multiline", "Sum $a + b$"},
+		} {
+			if text := marks(t, tc.selector); text != tc.want {
+				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
+			}
 		}
 	})
 

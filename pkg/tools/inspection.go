@@ -631,6 +631,10 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // them survive. Tables read table.rows, so a nested table renders once, flattened
 // into its cell. Subtrees under aria-hidden="true" are treated as hidden.
 //
+// A selector on a table cell, row, or section renders that part (renderRoot). A
+// table part found inside the extracted element, outside any table, is a stray and
+// renders nothing.
+//
 // An ARIA table (role table, grid, or treegrid) renders like a <table>, from its
 // role="row" descendants and their cell-role descendants (ariaParts,
 // ariaRowCells); its content outside rows renders ahead of it.
@@ -647,13 +651,12 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // place of the host's light DOM, with each slot rendering its assigned nodes.
 // Iframes render as an [iframe "<title or src>"] placeholder without their content.
 //
-// A pre's code is read from its live descendants (preText): a br or a block-level
-// descendant ends a line, and buttons, hidden elements, and secret content are left
-// out. Its fence names a language-<x> or lang-<x> class. A selector on a table cell,
-// row, or section renders that part (renderRoot); met below the root, such a part
-// is a stray and renders nothing. A * in text inside emphasis is escaped, sup and
-// sub render as ^x and _x, and MathML renders as $<tex>$ from its TeX annotation
-// or alttext.
+// A pre's code is read from its live descendants (preText). A br or a block-level
+// descendant ends a line. Buttons, hidden elements, and secret content are left
+// out. The fence names the language from a language-<x> or lang-<x> class.
+//
+// A * in text inside emphasis is escaped as \*. Sup and sub render as ^x and _x.
+// MathML renders as $<tex>$ from its TeX annotation or alttext.
 const extractTextAsMarkdownJS = `(el) => {
 	const BT = String.fromCharCode(96);
 	const SKIP = new Set(['script','style','noscript','svg','template','meta','link']);
@@ -690,6 +693,9 @@ const extractTextAsMarkdownJS = `(el) => {
 	// emDepth counts the emphasis elements being rendered, so a literal * in
 	// their text is escaped and cannot close the markers early.
 	let emDepth = 0;
+	// plainEm is set while a letterless emphasis renders its content again without
+	// markers or escapes.
+	let plainEm = false;
 	// A TeX annotation inside a math element carries this encoding.
 	const TEX_ENCODING = 'application/x-tex';
 
@@ -1185,19 +1191,31 @@ const extractTextAsMarkdownJS = `(el) => {
 
 	// emphasis renders an em, i, strong, or b element between marker pairs. Its
 	// text nodes escape * while it renders. Content with no letter or digit, such
-	// as a lone * in a Python signature, is emitted without markers, and outside
-	// any other emphasis without the escapes either.
+	// as a lone * in a Python signature, is emitted without markers. Inside other
+	// emphasis it keeps the escapes, so the outer markers cannot close early.
+	// Outside, it renders once more with emDepth at 0, so its text carries no
+	// escapes and inline code keeps its own text. Emphasis inside that second
+	// render has no letter or digit either, so it adds no markers and does not
+	// render again: each node renders at most twice.
 	function emphasis(node, marker) {
+		const content = () => kids(node).map(md).join('').trim();
+		if (plainEm) return content();
 		let t;
 		emDepth++;
 		try {
-			t = kids(node).map(md).join('').trim();
+			t = content();
 		} finally {
 			emDepth--;
 		}
 		if (!t) return '';
-		if (!/[\p{L}\p{N}]/u.test(t)) return emDepth ? t : t.replace(/\\\*/g, '*');
-		return marker + t + marker;
+		if (/[\p{L}\p{N}]/u.test(t)) return marker + t + marker;
+		if (emDepth) return t;
+		plainEm = true;
+		try {
+			return content();
+		} finally {
+			plainEm = false;
+		}
 	}
 
 	// texOf returns a math element's TeX on one line: the text of a descendant
