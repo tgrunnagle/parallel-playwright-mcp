@@ -420,6 +420,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `wait_for`, `fetch` | true | false | false | true |
 | `session_create` | false | false | false | false |
 | `tab_switch` | false | false | true | false |
+| `tab_close` | false | true | true | false |
 | `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover`, `scroll`, `tab_new` | false | false | false | true |
 | `click`, `type`, `fill`, `select_option`, `press_key`, `evaluate` | false | true | false | true |
 | `session_close`, `session_save_profile` | false | true | true | false |
@@ -595,13 +596,15 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 | `tab_new` | Open a new tab in the session, optionally loading `url`; returns `{tabId, url}`. The tab does not become the active tab | `sessionId`*, `url`, `timeout` |
 | `tab_list` | List the session's tabs, oldest first, as a JSON array of `{tabId, url, title, isActive}` | `sessionId`*, `timeout` |
 | `tab_switch` | Make a tab the active tab and bring it to the front; returns `{tabId, url, title}` | `sessionId`*, `tabId`*, `timeout` |
-| `tab_close` | Close a tab | `sessionId`*, `tabId`* |
+| `tab_close` | Close a tab; returns `{closedTabId, newActiveTabId, remainingTabs}` | `sessionId`*, `tabId`*, `timeout` |
 
 `tab_new` checks `url` against the URL policy (§ 5.4) before it opens the tab, so a refused URL returns `[-32602]` and opens nothing. A `url` that fails to load returns `[-32004]` (or `[-32003]` when it runs out of time) and the new tab is closed. A session already holding its limit of 20 tabs returns `[-32603]`. A tab opened while another tool's action runs on the session does not become the active tab, nor that action's opened tab.
 
 `tab_list` returns a bare JSON array, `[]` for a session with no tabs. `isActive` is `true` for the session's active tab only. URLs are read without waiting; titles are read in all pages at once and one not read within 2 seconds, or before the call's `timeout`, is left empty, as is one that cannot be read. It changes neither the tabs nor the active tab. An unknown `sessionId` returns `[-32001]`.
 
 `tab_switch` brings the tab to the front, bounded by the call's `timeout`, reads its URL and title, and only then makes it the active tab, so the tools that follow act on it. A failure leaves the active tab unchanged: a `tabId` the session does not have open, including one that closes during the call, returns `[-32602]` naming it; running out of time returns `[-32003]`; any other browser failure returns `[-32603]`. Switching to the tab already active succeeds and changes nothing. `title` is read as `tab_list` reads it and omitted when empty. An unknown `sessionId` returns `[-32001]`.
+
+`tab_close` closes the tab's page, bounded by the call's `timeout`, and stops tracking it. When the closed tab was the active tab, the tab that opened it becomes active if still open, and otherwise the most recently opened tab, the same rule as for a tab that closes itself; it is brought to the front, a failure there being logged only, and returned as `newActiveTabId`, which is omitted when the closed tab was not active. A session keeps at least one tab: closing its last open tab, counting a tab another `tab_close` is still closing as closed, returns `[-32602]` and closes nothing; `session_close` ends the session. A `tabId` the session does not have open returns `[-32602]`; running out of time returns `[-32003]`, and the tab stays tracked until its close finishes; any other browser failure returns `[-32603]` and leaves the tab open. An unknown `sessionId` returns `[-32001]`.
 
 ### 5.6 Example Tool Schemas
 

@@ -36,6 +36,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"tab_new":                   TabNewHandler(mgr, tc, nil),
 		"tab_list":                  TabListHandler(mgr, tc),
 		"tab_switch":                TabSwitchHandler(mgr, tc),
+		"tab_close":                 TabCloseHandler(mgr, tc),
 		"click":                     ClickHandler(mgr, tc, rc),
 		"type":                      TypeHandler(mgr, tc, rc),
 		"fill":                      FillHandler(mgr, tc, rc),
@@ -91,6 +92,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"tab_new", map[string]any{}},
 		{"tab_list", map[string]any{}},
 		{"tab_switch", map[string]any{"tabId": "tab-1"}},
+		{"tab_close", map[string]any{"tabId": "tab-1"}},
 
 		// Other missing or invalid parameters.
 		{"navigate", map[string]any{"sessionId": sid}},
@@ -116,6 +118,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"tab_new", map[string]any{"sessionId": sid, "url": "file:///etc/hosts"}},
 		{"tab_new", map[string]any{"sessionId": sid, "url": float64(1)}},
 		{"tab_switch", map[string]any{"sessionId": sid}},
+		{"tab_close", map[string]any{"sessionId": sid}},
 
 		// Unknown session.
 		{"click", map[string]any{"sessionId": "sess-unknown", "selector": "#b"}},
@@ -123,11 +126,13 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"tab_new", map[string]any{"sessionId": "sess-unknown"}},
 		{"tab_list", map[string]any{"sessionId": "sess-unknown"}},
 		{"tab_switch", map[string]any{"sessionId": "sess-unknown", "tabId": "tab-1"}},
+		{"tab_close", map[string]any{"sessionId": "sess-unknown", "tabId": "tab-1"}},
 
 		// Session with no active page.
 		{"navigate", map[string]any{"sessionId": sid, "url": "https://example.com"}},
 		{"go_back", map[string]any{"sessionId": sid}},
 		{"tab_switch", map[string]any{"sessionId": sid, "tabId": "tab-9"}},
+		{"tab_close", map[string]any{"sessionId": sid, "tabId": "tab-9"}},
 		{"go_forward", map[string]any{"sessionId": sid}},
 		{"reload", map[string]any{"sessionId": sid}},
 		{"click", map[string]any{"sessionId": sid, "selector": "#b"}},

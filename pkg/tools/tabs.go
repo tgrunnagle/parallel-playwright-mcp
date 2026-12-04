@@ -306,6 +306,118 @@ func TabSwitchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 	}
 }
 
+// closeTabOperation names closing a tab in a timeout error.
+const closeTabOperation = "closing a tab"
+
+// TabCloseResult is the result of tab_close.
+type TabCloseResult struct {
+	// ClosedTabID identifies the tab that was closed.
+	ClosedTabID string `json:"closedTabId"`
+	// NewActiveTabID is the session's active tab after the close, set only
+	// when the closed tab was the active one.
+	NewActiveTabID string `json:"newActiveTabId,omitempty"`
+	// RemainingTabs is the number of tabs still open in the session.
+	RemainingTabs int `json:"remainingTabs"`
+}
+
+// TabCloseTool returns the tab_close MCP tool definition.
+func TabCloseTool() mcp.Tool {
+	return mcp.NewTool("tab_close",
+		tabCloseHints.option(),
+		timeoutParam(TimeoutDefault),
+		mcp.WithDescription("Close a tab in a browser session and return its closedTabId and remainingTabs, the number of tabs still open. "+
+			"Closing the active tab makes another tab active, the tab that opened it if still open and otherwise the most recently opened one, brings it to the front, and returns it as newActiveTabId; closing any other tab leaves the active tab unchanged. "+
+			"A session keeps at least one tab, so closing its last open tab returns [-32602] and closes nothing. "+
+			"An unknown sessionId returns [-32001]; a tabId the session does not have open returns [-32602]; running out of time returns [-32003], though the tab may still close; any other browser failure returns [-32603] and leaves the tab open."),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID whose tab to close"),
+		),
+		mcp.WithString("tabId",
+			mcp.Required(),
+			mcp.Description("ID of the tab to close, as tab_new or tab_list returns it"),
+		),
+	)
+}
+
+// TabCloseHandler returns the handler function for tab_close.
+func TabCloseHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "tab_close")
+
+		ctx, cancel := ApplyTimeout(ctx, req.GetArguments(), TimeoutDefault, timeoutConfig)
+		defer cancel()
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			slog.Error("missing required sessionId", "tool", "tab_close")
+			return requiredParamResult("sessionId"), nil
+		}
+		tabID := req.GetString("tabId", "")
+		if tabID == "" {
+			slog.Error("missing required tabId", "tool", "tab_close", "sessionID", session.LogID(sessionID))
+			return requiredParamResult("tabId"), nil
+		}
+
+		sess, ok := mgr.GetSession(ctx, sessionID)
+		if !ok {
+			slog.Error("session not found", "tool", "tab_close", "sessionID", session.LogID(sessionID))
+			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+		}
+
+		activeTabID, remaining, err := sess.CloseTab(ctx, tabID)
+		if err != nil {
+			return closeTabErrorResult(ctx, sessionID, tabID, err), nil
+		}
+		if activeTabID != "" {
+			bringActiveTabToFront(ctx, sess, activeTabID)
+		}
+
+		result := TabCloseResult{ClosedTabID: tabID, NewActiveTabID: activeTabID, RemainingTabs: remaining}
+		data, err := json.Marshal(result)
+		if err != nil {
+			slog.Error("failed to serialize result", "tool", "tab_close", "sessionID", session.LogID(sessionID), "error", err)
+			return internalErrorResult("failed to serialize tab_close result: %v", err), nil
+		}
+		slog.Info("tab closed", "tool", "tab_close", "sessionID", session.LogID(sessionID), "tabID", tabID, "activeTabID", activeTabID, "remainingTabs", remaining)
+		return mcp.NewToolResultStructured(result, fmt.Sprintf("Closed tab %s\n%s", tabID, data)), nil
+	}
+}
+
+// closeTabErrorResult renders a failure of sess.CloseTab: an unknown tab, the
+// session's last tab, the call's deadline, or the browser failing to close
+// the page.
+func closeTabErrorResult(ctx context.Context, sessionID, tabID string, err error) *mcp.CallToolResult {
+	switch {
+	case stderrors.Is(err, session.ErrTabNotOpen):
+		return tabNotFoundResult("tab_close", sessionID, tabID)
+	case stderrors.Is(err, session.ErrLastTab):
+		slog.Debug("refused to close the last tab", "tool", "tab_close", "sessionID", session.LogID(sessionID), "tabID", tabID)
+		return paramErrorResult("tabId", fmt.Sprintf("tab %q is the session's last open tab, and a session keeps at least one", tabID)+
+			errors.ToolClause("session_close", "; close the session with session_close instead"))
+	}
+	if ctxErr := HandleContextError(ctx, closeTabOperation); ctxErr != nil {
+		slog.Error("closing tab timed out", "tool", "tab_close", "sessionID", session.LogID(sessionID), "tabID", tabID, "error", err)
+		return errorResult(ctxErr)
+	}
+	slog.Error("failed to close tab", "tool", "tab_close", "sessionID", session.LogID(sessionID), "tabID", tabID, "error", err)
+	return internalErrorResult("failed to close tab %s: %v", tabID, err)
+}
+
+// bringActiveTabToFront brings the tab that became active when tab_close
+// closed the active tab to the front. The tab is already active and the close
+// done, so a failure is logged rather than failing the call. BringToFront
+// takes no timeout, so the call's deadline bounds it.
+func bringActiveTabToFront(ctx context.Context, sess *session.BrowserSession, tabID string) {
+	page, ok := sess.GetPage(tabID)
+	if !ok {
+		return
+	}
+	if _, err := callWithContext(ctx, func() (any, error) { return nil, page.BringToFront() }); err != nil {
+		slog.Warn("failed to bring the new active tab to the front", "tool", "tab_close", "sessionID", session.LogID(sess.ID), "tabID", tabID, "error", err)
+	}
+}
+
 // tabNotFoundResult is tool's [-32602] error for a tabId the session does not
 // have open.
 func tabNotFoundResult(tool, sessionID, tabID string) *mcp.CallToolResult {
