@@ -322,8 +322,8 @@ func TestCreateSession(t *testing.T) {
 		if session.ActiveTabID == "" {
 			t.Error("ActiveTabID not set")
 		}
-		if len(session.ActiveTabID) < 4 || session.ActiveTabID[:4] != "tab-" {
-			t.Errorf("ActiveTabID should start with 'tab-', got %s", session.ActiveTabID)
+		if !tabIDPattern.MatchString(session.ActiveTabID) {
+			t.Errorf("ActiveTabID = %q, want it to match %s", session.ActiveTabID, tabIDPattern)
 		}
 		if _, exists := session.Pages[session.ActiveTabID]; !exists {
 			t.Error("ActiveTabID not found in Pages map")

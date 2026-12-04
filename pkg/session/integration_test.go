@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -272,6 +273,91 @@ func TestCloseAllIntegration(t *testing.T) {
 
 		if err1 == nil || err2 == nil {
 			t.Error("expected errors when using closed contexts")
+		}
+	})
+}
+
+func TestTabTrackingIntegration(t *testing.T) {
+	pool := setupPool(t)
+	defer pool.Stop(context.Background())
+
+	mgr := NewManager(pool)
+	ctx := context.Background()
+
+	// openSecondTab creates a session, opens a second tab in its context, and
+	// waits for the session to track it.
+	openSecondTab := func(t *testing.T) (*BrowserSession, []playwright.Page) {
+		t.Helper()
+		session, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserChromium})
+		if err != nil {
+			skipIfPlaywrightNotInstalled(t, err)
+			t.Fatalf("CreateSession failed: %v", err)
+		}
+		first := session.ActivePage()
+		second, err := session.Context.NewPage()
+		if err != nil {
+			t.Fatalf("NewPage failed: %v", err)
+		}
+		waitFor(t, func() bool { return session.PageCount() == 2 })
+		return session, []playwright.Page{first, second}
+	}
+
+	t.Run("initial tab is tracked after CreateSession", func(t *testing.T) {
+		session, err := mgr.CreateSession(ctx, SessionOptions{BrowserType: browser.BrowserChromium})
+		if err != nil {
+			skipIfPlaywrightNotInstalled(t, err)
+			t.Fatalf("CreateSession failed: %v", err)
+		}
+		defer mgr.CloseSession(ctx, session.ID)
+
+		if !tabIDPattern.MatchString(session.ActiveTabID) {
+			t.Errorf("ActiveTabID = %q, want it to match %s", session.ActiveTabID, tabIDPattern)
+		}
+		page, ok := session.GetPage(session.ActiveTabID)
+		if !ok || page == nil || page != session.ActivePage() {
+			t.Fatalf("GetPage(ActiveTabID) = %v, %v; want the active page", page, ok)
+		}
+		want := []TabInfo{{TabID: session.ActiveTabID, URL: "about:blank", IsActive: true}}
+		if got := session.ListPages(); !slices.Equal(got, want) {
+			t.Errorf("ListPages() = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("a second tab is listed and can become active", func(t *testing.T) {
+		session, pages := openSecondTab(t)
+		defer mgr.CloseSession(ctx, session.ID)
+
+		tabs := session.ListPages()
+		if len(tabs) != 2 || !tabs[0].IsActive || tabs[1].IsActive {
+			t.Fatalf("ListPages() = %+v, want the initial tab active and the new tab after it", tabs)
+		}
+		if !session.SetActiveTab(tabs[1].TabID) || session.ActivePage() != pages[1] {
+			t.Error("SetActiveTab to the new tab did not make it the active page")
+		}
+	})
+
+	t.Run("CloseSession closes every tab", func(t *testing.T) {
+		session, pages := openSecondTab(t)
+		if err := mgr.CloseSession(ctx, session.ID); err != nil {
+			t.Fatalf("CloseSession failed: %v", err)
+		}
+		for i, page := range pages {
+			if !page.IsClosed() {
+				t.Errorf("tab %d is still open after CloseSession", i)
+			}
+		}
+	})
+
+	t.Run("CloseAll closes every tab of every session", func(t *testing.T) {
+		_, pages1 := openSecondTab(t)
+		_, pages2 := openSecondTab(t)
+		if err := mgr.CloseAll(ctx); err != nil {
+			t.Fatalf("CloseAll failed: %v", err)
+		}
+		for i, page := range append(pages1, pages2...) {
+			if !page.IsClosed() {
+				t.Errorf("tab %d is still open after CloseAll", i)
+			}
 		}
 	})
 }

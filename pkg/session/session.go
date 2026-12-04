@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,43 @@ import (
 // MaxTabs caps the tabs a session tracks. A page opened past it is closed at
 // once and never tracked.
 const MaxTabs = 20
+
+// tabIDPrefix starts every tab ID.
+const tabIDPrefix = "tab-"
+
+// tabIDLength is the number of random characters after tabIDPrefix.
+const tabIDLength = 8
+
+// generateTabID returns a tab ID: tabIDPrefix and tabIDLength lowercase hex
+// characters from a random UUID. A tab ID needs to be unique only within its
+// session, and it grants nothing; the session ID is the handle.
+func generateTabID() string {
+	id := strings.ReplaceAll(uuid.New().String(), "-", "")
+	return tabIDPrefix + id[:tabIDLength]
+}
+
+// newTabIDLocked returns a generated tab ID that no tracked tab uses. The
+// caller holds the lock.
+func (s *BrowserSession) newTabIDLocked() string {
+	for {
+		id := generateTabID()
+		if _, taken := s.Pages[id]; !taken {
+			return id
+		}
+	}
+}
+
+// TabInfo describes one tab of a session.
+type TabInfo struct {
+	// TabID is the tab's identifier within the session.
+	TabID string `json:"tabId"`
+	// URL is the page's current URL.
+	URL string `json:"url"`
+	// Title is the page's title, or empty when it could not be read.
+	Title string `json:"title"`
+	// IsActive reports whether the tab is the session's active tab.
+	IsActive bool `json:"isActive"`
+}
 
 // BrowserSession represents an isolated browser session, reached by its ID.
 // Each session contains a Playwright browser context with one or more pages (tabs).
@@ -170,7 +208,7 @@ func (s *BrowserSession) pageOpened(page playwright.Page) {
 		return
 	}
 
-	tabID := "tab-" + uuid.New().String()
+	tabID := s.newTabIDLocked()
 	s.addPageWithLoggingLocked(tabID, page)
 	if openerID, ok := s.tabIDForLocked(opener); ok {
 		if s.tabOpeners == nil {
@@ -405,6 +443,9 @@ func (s *BrowserSession) pageSnapshot() []playwright.Page {
 func (s *BrowserSession) AddPage(tabID string, page playwright.Page) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.Pages == nil {
+		s.Pages = make(map[string]playwright.Page)
+	}
 	if _, exists := s.Pages[tabID]; !exists {
 		s.tabOrder = append(s.tabOrder, tabID)
 	}
@@ -481,6 +522,52 @@ func (s *BrowserSession) TabIDs() []string {
 	return ids
 }
 
+// ListPages describes the session's tabs, oldest first. A tab added without a
+// place in the tab order, as by setting Pages directly, follows the rest in
+// tab ID order. The tabs are copied under the read lock and read after it is
+// released: Title waits on the page, and the browser's event goroutine needs
+// the write lock to deliver the reply. A title that cannot be read is empty.
+func (s *BrowserSession) ListPages() []TabInfo {
+	type tab struct {
+		id   string
+		page playwright.Page
+	}
+	s.mu.RLock()
+	tabs := make([]tab, 0, len(s.Pages))
+	for _, id := range s.tabOrder {
+		if page, ok := s.Pages[id]; ok {
+			tabs = append(tabs, tab{id, page})
+		}
+	}
+	if len(tabs) < len(s.Pages) {
+		var unordered []string
+		for id := range s.Pages {
+			if !slices.Contains(s.tabOrder, id) {
+				unordered = append(unordered, id)
+			}
+		}
+		slices.Sort(unordered)
+		for _, id := range unordered {
+			tabs = append(tabs, tab{id, s.Pages[id]})
+		}
+	}
+	activeTabID := s.ActiveTabID
+	s.mu.RUnlock()
+
+	infos := make([]TabInfo, len(tabs))
+	for i, t := range tabs {
+		infos[i] = TabInfo{TabID: t.id, IsActive: t.id == activeTabID}
+		if t.page == nil {
+			continue
+		}
+		infos[i].URL = t.page.URL()
+		if title, err := t.page.Title(); err == nil {
+			infos[i].Title = title
+		}
+	}
+	return infos
+}
+
 // CleanupNetworkListeners calls and removes all network cleanup functions for the session.
 // This should be called before closing the session to properly remove event listeners.
 // Safe to call even if networkCleanups is nil or empty.
@@ -526,6 +613,9 @@ func (s *BrowserSession) AddPageWithLogging(tabID string, page playwright.Page) 
 // addPageWithLoggingLocked is AddPageWithLogging for callers that hold the
 // write lock. It records a new tab ID as the most recently opened tab.
 func (s *BrowserSession) addPageWithLoggingLocked(tabID string, page playwright.Page) {
+	if s.Pages == nil {
+		s.Pages = make(map[string]playwright.Page)
+	}
 	// Clean up existing page if present
 	if _, exists := s.Pages[tabID]; !exists {
 		s.tabOrder = append(s.tabOrder, tabID)

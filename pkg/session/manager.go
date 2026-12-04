@@ -413,7 +413,7 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 	}
 
 	// Generate tab ID for initial page
-	initialTabID := "tab-" + uuid.New().String()
+	initialTabID := generateTabID()
 
 	// Initialize console log buffer
 	consoleLogs := NewConsoleLogBuffer(DefaultConsoleLogBufferSize)
