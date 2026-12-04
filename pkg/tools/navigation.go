@@ -520,9 +520,11 @@ func handleNavigationError(err error, target string) *mcp.CallToolResult {
 // Chromium.
 const downloadStartedMarker = "Download is starting"
 
-// downloadStartedReason is the reason given for a navigation that started a
-// download. It names fetch, which reads such URLs.
-const downloadStartedReason = "URL starts a download; use fetch to read it"
+// downloadStartedReason returns the reason given for a navigation that started
+// a download. It names fetch, which reads such URLs, when fetch is enabled.
+func downloadStartedReason() string {
+	return "URL starts a download" + errors.ToolClause("fetch", "; use fetch to read it")
+}
 
 // downloadStartedResult returns the [-32004] error pointing to fetch when err
 // is a navigation that started a download, and false otherwise.
@@ -531,7 +533,7 @@ func downloadStartedResult(err error, target string) (*mcp.CallToolResult, bool)
 		return nil, false
 	}
 	slog.Warn("navigation started a download", "target", target)
-	return errorResult(errors.NewNavigationError(target, downloadStartedReason)), true
+	return errorResult(errors.NewNavigationError(target, downloadStartedReason())), true
 }
 
 // isTimeoutError checks if the error is a timeout error based on error message.

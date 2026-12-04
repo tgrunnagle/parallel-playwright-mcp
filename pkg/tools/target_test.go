@@ -154,7 +154,8 @@ func TestElementTargetLocate(t *testing.T) {
 		loc := &mockLocator{countFunc: func() (int, error) { return 0, nil }}
 		target, _ := resolveTarget(map[string]any{"ref": "e9"}, false)
 		_, err := target.locate(pageWith(loc, &located))
-		want := "[-32002] Stale element ref (reason: ref e9 is not on the current page). Take a new snapshot with get_accessibility_tree"
+		want := "[-32002] Stale element ref (reason: ref e9 is not on the current page). " +
+			"The ref no longer matches the page; refs change when the page changes. Take a new snapshot with get_accessibility_tree"
 		if got := errorResultText(err); got != want {
 			t.Errorf("error = %q, want %q", got, want)
 		}

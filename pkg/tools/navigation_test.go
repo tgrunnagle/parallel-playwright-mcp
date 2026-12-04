@@ -1361,6 +1361,10 @@ func TestHandleNavigationError(t *testing.T) {
 		target      string
 		expectCode  string
 		expectInMsg string
+		// enabled, when non-nil, is the enabled tool set for the row.
+		enabled []string
+		// notInMsg must not appear in the message.
+		notInMsg string
 	}{
 		{
 			name:        "timeout error",
@@ -1390,10 +1394,23 @@ func TestHandleNavigationError(t *testing.T) {
 			expectCode:  "[-32004]",
 			expectInMsg: "URL starts a download; use fetch to read it",
 		},
+		{
+			name:        "download started without fetch",
+			err:         errors.New("playwright: Download is starting"),
+			target:      "https://example.com/report.pdf",
+			expectCode:  "[-32004]",
+			expectInMsg: "(reason: URL starts a download)",
+			enabled:     []string{"navigate"},
+			notInMsg:    "fetch",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.enabled != nil {
+				pkgerrors.SetEnabledTools(tt.enabled)
+				t.Cleanup(func() { pkgerrors.SetEnabledTools(nil) })
+			}
 			result := handleNavigationError(tt.err, tt.target)
 
 			if result == nil {
@@ -1416,6 +1433,10 @@ func TestHandleNavigationError(t *testing.T) {
 
 			if !strings.Contains(text, tt.target) {
 				t.Errorf("Expected result to contain target '%s', got '%s'", tt.target, text)
+			}
+
+			if tt.notInMsg != "" && strings.Contains(text, tt.notInMsg) {
+				t.Errorf("Expected result not to contain '%s', got '%s'", tt.notInMsg, text)
 			}
 		})
 	}

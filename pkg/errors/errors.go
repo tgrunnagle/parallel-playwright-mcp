@@ -66,7 +66,7 @@ func (e *SessionNotFoundError) ErrorCode() int {
 // ErrorData returns additional context for the error response.
 func (e *SessionNotFoundError) ErrorData() map[string]any {
 	data := map[string]any{
-		"suggestion": SuggestSessionNotFound,
+		"suggestion": SessionNotFoundSuggestion(),
 	}
 	if e.SessionID != "" {
 		data["sessionId"] = e.SessionID
@@ -181,7 +181,7 @@ func NewStaleRefError(ref string) *ElementNotFoundError {
 	return &ElementNotFoundError{
 		Message:    MsgStaleRef,
 		Reason:     fmt.Sprintf("ref %s is not on the current page", ref),
-		Suggestion: SuggestStaleRef,
+		Suggestion: StaleRefSuggestion(),
 	}
 }
 
@@ -191,7 +191,7 @@ func NewMultipleMatchError(selector string, count int, described []string, err e
 	e := &ElementNotFoundError{
 		Selector:   selector,
 		Message:    fmt.Sprintf("Selector matched %d elements", count),
-		Suggestion: SuggestMultipleMatch,
+		Suggestion: MultipleMatchSuggestion(),
 		Err:        err,
 	}
 	if len(described) > 0 {
@@ -414,7 +414,7 @@ func (e *InteractionError) ErrorCode() int {
 // ErrorData returns additional context for the error response.
 func (e *InteractionError) ErrorData() map[string]any {
 	data := map[string]any{
-		"suggestion": SuggestInteractionFailed,
+		"suggestion": InteractionFailedSuggestion(),
 	}
 	if e.Operation != "" {
 		data["operation"] = e.Operation

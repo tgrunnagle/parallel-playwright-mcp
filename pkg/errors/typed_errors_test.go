@@ -13,11 +13,12 @@ func TestStaleRefError(t *testing.T) {
 		t.Errorf("ErrorCode() = %d, want %d", err.ErrorCode(), CodeElementNotFound)
 	}
 	got := FormatErrorForTool(err)
-	want := "[-32002] Stale element ref (reason: ref f2e7 is not on the current page). Take a new snapshot with get_accessibility_tree"
+	want := "[-32002] Stale element ref (reason: ref f2e7 is not on the current page). " +
+		"The ref no longer matches the page; refs change when the page changes. Take a new snapshot with get_accessibility_tree"
 	if got != want {
 		t.Errorf("FormatErrorForTool() =\n%q\nwant\n%q", got, want)
 	}
-	if data := err.ErrorData(); data["suggestion"] != SuggestStaleRef || data["reason"] != "ref f2e7 is not on the current page" {
+	if data := err.ErrorData(); data["suggestion"] != StaleRefSuggestion() || data["reason"] != "ref f2e7 is not on the current page" {
 		t.Errorf("ErrorData() = %v", data)
 	}
 	if !strings.Contains(err.Error(), "stale element ref") {
@@ -34,7 +35,7 @@ func TestMultipleMatchError(t *testing.T) {
 		"[-32002] Selector matched 3 elements",
 		"(selector: button)",
 		`(reason: first matches: <button> "A"; <button> "B"; <button> "C")`,
-		SuggestMultipleMatch,
+		MultipleMatchSuggestion(),
 	} {
 		if !strings.Contains(got, part) {
 			t.Errorf("FormatErrorForTool() = %q, want it to contain %q", got, part)
@@ -72,7 +73,7 @@ func TestInteractionError(t *testing.T) {
 	}
 
 	got := FormatErrorForTool(err)
-	want := "[-32005] Interaction failed (selector: #go) (operation: click): element is detached. " + SuggestInteractionFailed
+	want := "[-32005] Interaction failed (selector: #go) (operation: click): element is detached. " + InteractionFailedSuggestion()
 	if got != want {
 		t.Errorf("FormatErrorForTool() =\n%q\nwant\n%q", got, want)
 	}
