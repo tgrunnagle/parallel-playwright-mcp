@@ -1926,13 +1926,9 @@ func GetLinksTool() mcp.Tool {
 	return mcp.NewTool("get_links",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Return the page's hyperlinks as a JSON array of href, label, and id, optionally navigating to url first. "+
-			"Use it to choose where to go next; extract_text shows the same links in the context of the surrounding text. "+
-			"Only links a reader can see are listed, once each: links under display: none or with visibility: hidden, javascript: links, links with an empty href, and repeats of an earlier link's href and label are left out. "+
-			"A label is the link's visible text, else its aria-label, title, or image alt text. "+
-			"selector narrows the list to one part of the page and filter to links whose address or label contains a string; total, offset, and hasMore describe the narrowed list. "+
-			"Passing url navigates the session's active page, as navigate does, under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
-			"The second content block holds the pagination fields and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
+		mcp.WithDescription("Return the page's visible hyperlinks as a JSON array of href, label (the link's visible text, else its aria-label, title, or image alt), and id, optionally navigating to url first, as navigate does and under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
+			"Links under display: none or visibility: hidden, javascript: links, links with an empty href, and repeats of an earlier link's href and label are left out; selector keeps the links inside one part of the page and filter those whose address or label contains a string, and extract_text shows links in the context of their text. "+
+			"The second content block holds the pagination fields, which count the narrowed list, and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
