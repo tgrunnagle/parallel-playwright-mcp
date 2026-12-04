@@ -29,6 +29,9 @@ var browserURLTools = []struct {
 	{"navigate_and_extract_text", func(m session.BrowserSessionManager, p *URLPolicy) server.ToolHandlerFunc {
 		return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), p)
 	}, map[string]any{}},
+	{"tab_new", func(m session.BrowserSessionManager, p *URLPolicy) server.ToolHandlerFunc {
+		return TabNewHandler(m, DefaultTimeoutConfig(), p)
+	}, map[string]any{"sessionId": "sess-x"}},
 }
 
 // wantRefusedBeforeSession calls the tool at index i of browserURLTools with

@@ -108,8 +108,16 @@ type BrowserSession struct {
 	tabCapWarned bool
 	// newTabsOpening counts the NewTab calls waiting on the browser for
 	// their page. While any is, a page without an opener is never made the
-	// active tab, since it may be one of theirs.
+	// active tab, since it may be one of theirs: the page event arrives
+	// before NewPage returns, so nothing yet tells NewTab's page apart. The
+	// cost falls on other tools: a popup opened without an opener, such as
+	// a rel=noopener link, by an action running at the same moment is
+	// tracked but neither made active nor claimed by the action's watch.
 	newTabsOpening int
+	// closingPastCap holds the pages pageOpened closed past MaxTabs while a
+	// NewTab waited, so NewTab reports ErrTabLimit for its own page rather
+	// than tracking a page that is closing. Cleared when no NewTab waits.
+	closingPastCap map[playwright.Page]struct{}
 	// titleReads holds the page title reads in flight, at most one per page.
 	// A later read of a page's title waits on its read rather than starting
 	// another, so reads do not pile up on a page that does not answer.
@@ -210,6 +218,12 @@ func (s *BrowserSession) pageOpened(page playwright.Page) {
 		return
 	}
 	if s.atTabCapLocked() {
+		if s.newTabsOpening > 0 {
+			if s.closingPastCap == nil {
+				s.closingPastCap = make(map[playwright.Page]struct{})
+			}
+			s.closingPastCap[page] = struct{}{}
+		}
 		s.mu.Unlock()
 		s.closeTabPastCap(page)
 		return
@@ -285,8 +299,9 @@ var errNoContext = errors.New("session has no browser context")
 // NewTab opens a new, blank tab in the session's context and returns its tab
 // ID and page. The tab is tracked like any page the context opens, but never
 // becomes the active tab. NewTab returns ErrTabLimit, without opening a page,
-// when the session already tracks MaxTabs tabs, or when other tabs fill the
-// session while the page opens, closing the page then.
+// when the session's tracked tabs and the NewTab calls still opening theirs
+// reach MaxTabs, or when other tabs fill the session while the page opens,
+// closing the page then.
 //
 // Opening the page waits for the browser, so it runs on its own goroutine and
 // NewTab returns ctx's error as soon as ctx ends; a page that opens after that
@@ -296,7 +311,9 @@ func (s *BrowserSession) NewTab(ctx context.Context) (string, playwright.Page, e
 		return "", nil, errNoContext
 	}
 	s.mu.Lock()
-	if len(s.Pages) >= MaxTabs {
+	// Counting the opens in flight keeps concurrent calls from each opening
+	// a page the cap would only close again.
+	if len(s.Pages)+s.newTabsOpening >= MaxTabs {
 		s.mu.Unlock()
 		return "", nil, ErrTabLimit
 	}
@@ -304,8 +321,9 @@ func (s *BrowserSession) NewTab(ctx context.Context) (string, playwright.Page, e
 	s.mu.Unlock()
 
 	type opened struct {
-		page playwright.Page
-		err  error
+		page    playwright.Page
+		err     error
+		pastCap bool
 	}
 	done := make(chan opened, 1)
 	go func() {
@@ -314,9 +332,14 @@ func (s *BrowserSession) NewTab(ctx context.Context) (string, playwright.Page, e
 		// pageOpened, before NewPage returns, so the page is tracked, or
 		// closed past the cap, by now.
 		s.mu.Lock()
+		_, pastCap := s.closingPastCap[page]
+		delete(s.closingPastCap, page)
 		s.newTabsOpening--
+		if s.newTabsOpening == 0 {
+			s.closingPastCap = nil
+		}
 		s.mu.Unlock()
-		done <- opened{page, err}
+		done <- opened{page, err, pastCap}
 	}()
 
 	var page playwright.Page
@@ -324,6 +347,9 @@ func (s *BrowserSession) NewTab(ctx context.Context) (string, playwright.Page, e
 	case r := <-done:
 		if r.err != nil {
 			return "", nil, fmt.Errorf("failed to open a new tab: %w", r.err)
+		}
+		if r.pastCap {
+			return "", nil, ErrTabLimit
 		}
 		page = r.page
 	case <-ctx.Done():
@@ -409,6 +435,14 @@ func (s *BrowserSession) pageClosed(tabID string) {
 		s.ActiveTabID = ""
 	}
 	slog.Debug("active tab closed", "sessionID", LogID(s.ID), "closedTabID", tabID, "activeTabID", s.ActiveTabID)
+}
+
+// RemoveTab stops tracking tabID as its close event would: when it was the
+// active tab, the tab that opened it, or else the most recently opened tab,
+// becomes active. Use it rather than RemovePage for a tab that is being
+// closed, since the close event then finds the tab gone and does nothing.
+func (s *BrowserSession) RemoveTab(tabID string) {
+	s.pageClosed(tabID)
 }
 
 // ActivePage returns the currently active page in the session.

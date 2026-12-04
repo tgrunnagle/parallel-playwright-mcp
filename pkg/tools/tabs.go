@@ -33,7 +33,7 @@ func TabNewTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a new tab in an existing browser session, sharing its cookies and storage, optionally load a URL in it, and return the new tab's tabId and url. "+
 			"The new tab does not become the active tab: the session's other tools keep acting on the tab they acted on before. "+
-			fmt.Sprintf("A session holds at most %d tabs; a url the server refuses returns [-32602] before the tab opens, and one that fails to load returns [-32004], or [-32003] when it runs out of time, and closes the new tab.", session.MaxTabs)),
+			fmt.Sprintf("A session holds at most %d tabs; a url the server refuses returns [-32602] before the tab opens, and one that fails to load returns [-32004], or [-32003] when it runs out of time, and closes the new tab; a session at the limit returns [-32603].", session.MaxTabs)),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID to open the tab in"),
@@ -91,13 +91,13 @@ func TabNewHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		}
 
 		result := TabNewResult{TabID: tabID, URL: page.URL()}
-		slog.Info("tab opened", "tool", "tab_new", "sessionID", session.LogID(sessionID), "tabID", tabID)
-		line := fmt.Sprintf("Opened tab %s", tabID)
 		data, err := json.Marshal(result)
 		if err != nil {
+			slog.Error("failed to serialize result", "tool", "tab_new", "sessionID", session.LogID(sessionID), "error", err)
 			return internalErrorResult("failed to serialize tab_new result: %v", err), nil
 		}
-		return mcp.NewToolResultStructured(result, line+"\n"+string(data)), nil
+		slog.Info("tab opened", "tool", "tab_new", "sessionID", session.LogID(sessionID), "tabID", tabID)
+		return mcp.NewToolResultStructured(result, fmt.Sprintf("Opened tab %s\n%s", tabID, data)), nil
 	}
 }
 
@@ -139,7 +139,9 @@ func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string,
 		result = handleNavigationError(err, url)
 	}
 
-	sess.RemovePage(tabID)
+	// RemoveTab, unlike RemovePage, moves the active tab off this one, which
+	// it became if the active tab closed while it loaded.
+	sess.RemoveTab(tabID)
 	go func() {
 		if err := page.Close(); err != nil {
 			slog.Debug("failed to close tab after its navigation failed", "tool", "tab_new", "sessionID", session.LogID(sess.ID), "tabID", tabID, "error", err)

@@ -30,6 +30,10 @@ type tabMockPage struct {
 	gotoURLs []string
 	gotoOpts []playwright.PageGotoOptions
 	gotoErr  error
+	// gotoHook, when set, runs as Goto starts.
+	gotoHook func()
+	// gotoDelay makes Goto take that long before it returns.
+	gotoDelay time.Duration
 }
 
 func newTabMockPage() *tabMockPage {
@@ -43,6 +47,10 @@ func (p *tabMockPage) URL() string {
 }
 
 func (p *tabMockPage) Goto(url string, opts ...playwright.PageGotoOptions) (playwright.Response, error) {
+	if p.gotoHook != nil {
+		p.gotoHook()
+	}
+	time.Sleep(p.gotoDelay)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.gotoURLs = append(p.gotoURLs, url)
@@ -310,6 +318,54 @@ func TestTabNewHandlerNavigationFailure(t *testing.T) {
 				t.Error("the tab whose navigation failed was not closed")
 			}
 		})
+	}
+}
+
+// TestTabNewHandlerNavigationTimeout runs the call out of time while the tab
+// loads: [-32003] naming the navigation, and the tab leaves the session.
+func TestTabNewHandlerNavigationTimeout(t *testing.T) {
+	page := newTabMockPage()
+	page.gotoDelay = 200 * time.Millisecond
+	page.gotoErr = errors.New("Timeout 50ms exceeded")
+	sess, _, mgr := tabSession(page, nil)
+
+	result := callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": "https://slow.example/", "timeout": float64(50)})
+	text := extractTextContent(result.Content)
+	if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, "navigation to https://slow.example/") {
+		t.Errorf("result = %q, want a [-32003] error naming the navigation", text)
+	}
+	if n := sess.PageCount(); n != 1 {
+		t.Errorf("PageCount = %d, want 1: the timed-out tab must leave the session", n)
+	}
+	select {
+	case <-page.closeCh:
+	case <-time.After(2 * time.Second):
+		t.Error("the tab whose navigation timed out was not closed")
+	}
+}
+
+// TestTabNewHandlerActiveTabClosesDuringLoad closes the active tab while the
+// new tab loads, which makes the new tab active, then fails the load: the
+// session must not be left with the removed tab as its active tab.
+func TestTabNewHandlerActiveTabClosesDuringLoad(t *testing.T) {
+	page := newTabMockPage()
+	page.gotoErr = errors.New("net::ERR_CONNECTION_REFUSED at https://nowhere.invalid/")
+	sess, _, mgr := tabSession(page, nil)
+	var newTabID string
+	page.gotoHook = func() {
+		sess.RemoveTab("tab-1")
+		newTabID = sess.ActiveTabID
+	}
+
+	result := callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": "https://nowhere.invalid/"})
+	if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32004]") {
+		t.Fatalf("result = %q, want [-32004]", text)
+	}
+	if !tabIDPattern.MatchString(newTabID) {
+		t.Fatalf("active tab while loading = %q, want the new tab", newTabID)
+	}
+	if sess.ActiveTabID == newTabID || sess.ActiveTabID != "" {
+		t.Errorf("ActiveTabID = %q after the failed load, want none: no tabs remain", sess.ActiveTabID)
 	}
 }
 

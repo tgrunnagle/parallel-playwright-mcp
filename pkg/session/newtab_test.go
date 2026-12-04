@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,11 +68,14 @@ func TestNewTabUsesPageEventID(t *testing.T) {
 }
 
 // TestNewTabDuringActionIsNotActivated opens a tab while an action's tab watch
-// runs: the action must neither switch to it nor claim it.
+// runs: the action must neither switch to it nor claim it. A popup the
+// action's page opens while NewTab waits still becomes active and is claimed.
 func TestNewTabDuringActionIsNotActivated(t *testing.T) {
 	_, sess, ctx, first := newTabSession(t)
 	page := &mockPage{}
+	popup := &mockPage{opener: first}
 	ctx.newPageFunc = func() (playwright.Page, error) {
+		ctx.openPage(popup)
 		ctx.openPage(page)
 		return page, nil
 	}
@@ -81,21 +85,125 @@ func TestNewTabDuringActionIsNotActivated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTab: %v", err)
 	}
-	if sess.ActivePage() != first {
-		t.Errorf("active tab = %q, want the initial tab; the new tab %q became active", sess.ActiveTabID, tabID)
+	if sess.ActivePage() != popup {
+		t.Errorf("active tab = %q, want the action's popup %q; the new tab is %q", sess.ActiveTabID, tabIDOf(sess, popup), tabID)
 	}
-	if opened := sess.EndTabWatch(watch); opened != nil {
-		t.Error("the running action claimed the new tab")
+	if opened := sess.EndTabWatch(watch); opened != popup {
+		t.Errorf("the running action claimed %v, want its popup and not the new tab", opened)
+	}
+}
+
+// TestNewTabCountsOpensInFlight checks that a NewTab waiting on the browser
+// counts toward MaxTabs, so a second call refuses without opening a page.
+func TestNewTabCountsOpensInFlight(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+	for i := sess.PageCount(); i < MaxTabs-1; i++ {
+		ctx.openPage(&mockPage{opener: first})
+	}
+	release := make(chan struct{})
+	var calls atomic.Int32
+	ctx.newPageFunc = func() (playwright.Page, error) {
+		calls.Add(1)
+		<-release
+		return &mockPage{}, nil
 	}
 
-	// A popup opened by the page once NewTab is done still becomes active.
-	watch = sess.WatchTabs(first)
-	popup := &mockPage{opener: first}
-	ctx.openPage(popup)
-	if sess.ActivePage() != popup {
-		t.Error("a popup the action opened did not become active after NewTab returned")
+	firstDone := make(chan error, 1)
+	go func() {
+		_, _, err := sess.NewTab(context.Background())
+		firstDone <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for openingCount(sess) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the first NewTab never started opening its page")
+		}
+		time.Sleep(time.Millisecond)
 	}
-	sess.EndTabWatch(watch)
+
+	if _, _, err := sess.NewTab(context.Background()); !errors.Is(err, ErrTabLimit) {
+		t.Errorf("second NewTab = %v, want ErrTabLimit", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("NewPage called %d times, want 1", n)
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Errorf("first NewTab: %v", err)
+	}
+	if n := sess.PageCount(); n != MaxTabs {
+		t.Errorf("PageCount = %d, want %d", n, MaxTabs)
+	}
+}
+
+// TestNewTabPastCapThenTabCloses has the page event close NewTab's page past
+// the cap, then another tab close before NewTab looks: NewTab must still
+// report the limit rather than track the closing page.
+func TestNewTabPastCapThenTabCloses(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+	var others []*mockPage
+	page := &mockPage{closeCalls: make(chan struct{}, 1)}
+	ctx.newPageFunc = func() (playwright.Page, error) {
+		for i := sess.PageCount(); i < MaxTabs; i++ {
+			other := &mockPage{opener: first}
+			others = append(others, other)
+			ctx.openPage(other)
+		}
+		ctx.openPage(page)
+		others[0].fireClose()
+		return page, nil
+	}
+
+	if _, _, err := sess.NewTab(context.Background()); !errors.Is(err, ErrTabLimit) {
+		t.Fatalf("NewTab = %v, want ErrTabLimit", err)
+	}
+	select {
+	case <-page.closeCalls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the page opened past the limit was not closed")
+	}
+	if tabIDOf(sess, page) != "" {
+		t.Error("the page opened past the limit is tracked")
+	}
+	if n := openingCount(sess); n != 0 {
+		t.Errorf("newTabsOpening = %d, want 0", n)
+	}
+	sess.mu.RLock()
+	defer sess.mu.RUnlock()
+	if sess.closingPastCap != nil {
+		t.Errorf("closingPastCap = %v, want it cleared", sess.closingPastCap)
+	}
+}
+
+// TestRemoveTabMovesActiveTab removes a tab that became active when the
+// active tab closed: another open tab becomes active, as on a close event.
+func TestRemoveTabMovesActiveTab(t *testing.T) {
+	_, sess, ctx, first := newTabSession(t)
+	other := &mockPage{}
+	ctx.openPage(other)
+	tabID, _, err := sess.NewTab(context.Background())
+	if err != nil {
+		t.Fatalf("NewTab: %v", err)
+	}
+	first.fireClose()
+	if sess.ActiveTabID != tabID {
+		t.Fatalf("ActiveTabID = %q after the active tab closed, want the newest tab %q", sess.ActiveTabID, tabID)
+	}
+
+	sess.RemoveTab(tabID)
+	if _, ok := sess.GetPage(tabID); ok {
+		t.Error("the removed tab is still tracked")
+	}
+	if sess.ActivePage() != other {
+		t.Errorf("ActiveTabID = %q, want the remaining tab %q", sess.ActiveTabID, tabIDOf(sess, other))
+	}
+}
+
+// openingCount returns sess.newTabsOpening.
+func openingCount(sess *BrowserSession) int {
+	sess.mu.RLock()
+	defer sess.mu.RUnlock()
+	return sess.newTabsOpening
 }
 
 func TestNewTabAtLimit(t *testing.T) {
@@ -153,6 +261,9 @@ func TestNewTabPageError(t *testing.T) {
 	if n := sess.PageCount(); n != 1 {
 		t.Errorf("PageCount = %d, want 1", n)
 	}
+	if n := openingCount(sess); n != 0 {
+		t.Errorf("newTabsOpening = %d, want 0", n)
+	}
 }
 
 // TestNewTabAbandoned ends the call while the browser has not opened the
@@ -181,6 +292,11 @@ func TestNewTabAbandoned(t *testing.T) {
 	}
 	if tabIDOf(sess, page) != "" {
 		t.Error("the abandoned page is tracked")
+	}
+	// The open goroutine decrements the count before it hands the page to
+	// the close, so the count is settled once the page closed.
+	if n := openingCount(sess); n != 0 {
+		t.Errorf("newTabsOpening = %d, want 0", n)
 	}
 }
 
