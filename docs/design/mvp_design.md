@@ -601,7 +601,7 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 
 `tab_list` returns a bare JSON array, `[]` for a session with no tabs. `isActive` is `true` for the session's active tab only. URLs are read without waiting; titles are read in all pages at once and one not read within 2 seconds, or before the call's `timeout`, is left empty, as is one that cannot be read. It changes neither the tabs nor the active tab. An unknown `sessionId` returns `[-32001]`.
 
-`tab_switch` brings the tab to the front, bounded by the call's `timeout`, and only then makes it the active tab, so the tools that follow act on it. A failure leaves the active tab unchanged: a `tabId` the session does not have open, including one that closes during the call, returns `[-32602]` naming it; running out of time returns `[-32003]`; any other browser failure returns `[-32603]`. Switching to the tab already active succeeds and changes nothing. `title` is read as `tab_list` reads it and omitted when empty. An unknown `sessionId` returns `[-32001]`.
+`tab_switch` brings the tab to the front, bounded by the call's `timeout`, reads its URL and title, and only then makes it the active tab, so the tools that follow act on it. A failure leaves the active tab unchanged: a `tabId` the session does not have open, including one that closes during the call, returns `[-32602]` naming it; running out of time returns `[-32003]`; any other browser failure returns `[-32603]`. Switching to the tab already active succeeds and changes nothing. `title` is read as `tab_list` reads it and omitted when empty. An unknown `sessionId` returns `[-32001]`.
 
 ### 5.6 Example Tool Schemas
 

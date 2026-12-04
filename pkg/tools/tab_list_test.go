@@ -84,7 +84,7 @@ func TestTabListTool(t *testing.T) {
 	if tool.Name != "tab_list" {
 		t.Errorf("Name = %q, want tab_list", tool.Name)
 	}
-	titleWait := fmt.Sprintf("within %d seconds, or before the call's timeout", int(tabListTitleWait.Seconds()))
+	titleWait := fmt.Sprintf("within %d seconds, or before the call's timeout", int(tabTitleWait.Seconds()))
 	for _, want := range []string{"List the tabs", "tabId", "isActive", "[-32001]", titleWait} {
 		if !strings.Contains(tool.Description, want) {
 			t.Errorf("Description = %q, want it to contain %q", tool.Description, want)

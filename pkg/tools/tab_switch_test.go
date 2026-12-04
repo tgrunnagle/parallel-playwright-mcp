@@ -90,7 +90,7 @@ func TestTabSwitchTool(t *testing.T) {
 	if tool.Name != "tab_switch" {
 		t.Errorf("Name = %q, want tab_switch", tool.Name)
 	}
-	for _, want := range []string{"active tab", "bring it to the front", "tabId", "[-32001]", "[-32602]"} {
+	for _, want := range []string{"active tab", "bring it to the front", "tabId", "[-32001]", "[-32602]", "[-32003]", "[-32603]", "leaving the active tab unchanged"} {
 		if !strings.Contains(tool.Description, want) {
 			t.Errorf("Description = %q, want it to contain %q", tool.Description, want)
 		}
@@ -334,6 +334,7 @@ func TestTabSwitchHandlerBringToFrontFails(t *testing.T) {
 		}
 	})
 
+	// The tab closes after it comes to the front, before its info is read.
 	t.Run("tab closes after it comes to the front", func(t *testing.T) {
 		sess, mgr, _, second := switchSession()
 		second.bringToFront = func() error {
@@ -349,6 +350,30 @@ func TestTabSwitchHandlerBringToFrontFails(t *testing.T) {
 			t.Errorf("active tab = %q, want tab-1 unchanged", sess.ActiveTabID)
 		}
 	})
+}
+
+// TestTabSwitchHandlerTabClosesDuringInfoRead closes the tab while its title
+// is read, after its page was found for the read: SetActiveTab then fails, and
+// the call returns tab-not-found with the active tab never moved.
+func TestTabSwitchHandlerTabClosesDuringInfoRead(t *testing.T) {
+	var sess *session.BrowserSession
+	closing := &switchPage{mockPage: &mockPage{
+		urlFunc: func() string { return "https://example.com/closing" },
+		titleFunc: func() (string, error) {
+			sess.RemoveTab("tab-2")
+			return "Closing", nil
+		},
+	}}
+	sess, mgr := listSession(map[string]playwright.Page{"tab-1": newSwitchPage("about:blank", ""), "tab-2": closing}, "tab-1")
+
+	result := callTabSwitch(t, mgr, map[string]any{"sessionId": "sess-123", "tabId": "tab-2"})
+	text := extractTextContent(result.Content)
+	if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, `tab "tab-2" is not open`) {
+		t.Errorf("result = %q (error %v), want a [-32602] tab-not-found error", text, result.IsError)
+	}
+	if sess.ActiveTabID != "tab-1" {
+		t.Errorf("active tab = %q, want tab-1 unchanged", sess.ActiveTabID)
+	}
 }
 
 // TestTabSwitchHandlerConcurrent switches the same session's tab from many
