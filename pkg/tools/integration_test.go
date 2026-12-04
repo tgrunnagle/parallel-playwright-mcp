@@ -179,6 +179,7 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				<tbody>
 					<tr><td>Alice</td><td>30</td></tr>
 					<tr><td>Bob</td><td>25</td></tr>
+					<tr><td>Carol|Dee</td><td>40</td></tr>
 				</tbody>
 			</table>
 		</body></html>`)
@@ -380,6 +381,7 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				<tr><th>Key</th><th>Detail</th></tr>
 				<tr><td>Outer row</td><td><table><tr><td>Inner A</td><td>Inner B</td></tr></table></td></tr>
 				<tr><td>Linked</td><td><a href="/cell">Cell link</a></td></tr>
+				<tr><td>Piped</td><td><table><tr><td><table><tr><td>a|b</td></tr></table></td></tr></table></td></tr>
 			</table>
 		</body></html>`)
 	})
@@ -490,6 +492,76 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			<pre><code>func main() {
 	fmt.Println("hello")
 }</code></pre>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-code-lines", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><style>.line { display: block; }</style></head><body>`+
+			`<pre id="spans"><code><span class="line">cd my-website</span><span class="line">  npm run start</span><span class="line">    <span>echo</span> done</span></code></pre>`+
+			"<pre id=\"grid\"><code style=\"display:grid\"><span>a</span>\n<span>  b</span>\n<span>c</span>\n</code></pre>"+
+			"<pre id=\"divs\"><code>  <div>one</div>\n  <div>  two</div>\n</code></pre>"+
+			`<pre id="br">first<br>  second<br>third</pre>`+
+			`<pre id="chrome"><button>Copy</button><code>let x = 1;<span style="display:none">hidden-code</span></code></pre>`+
+			`<pre id="go" class="language-go">package main</pre>`+
+			`<pre id="lang-code"><code class="lang-c++">int x;</code></pre>`+
+			`<pre id="too-long" class="language-abcdefghijklmnopqrstuvwxyz1234">long</pre>`+
+			`<pre id="bad-char" class="language-go.mod">bad</pre>`+
+			`<pre id="both-lang" class="language-js"><code class="language-py">x</code></pre>`+
+			`<pre id="second-code"><code>a</code><code class="language-rb">b</code></pre>`+
+			"<pre id=\"tabs\"><code>\t<span class=\"line\">tabbed</span>\n\t<span class=\"line\">next</span></code></pre>"+
+			`<pre id="hidden-line"><code><span class="line">one</span><span class="line" style="display:none">secret-line</span><span class="line">two</span></code></pre>`+
+			`</body></html>`)
+	})
+	mux.HandleFunc("/md-table-parts", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<table>
+				<thead><tr><th>Head A</th><th>Head B</th><th>Head C</th></tr></thead>
+				<tbody id="body">
+					<tr id="row"><td>R1 a</td><td>R1 b</td><td>R1 c</td></tr>
+					<tr><td>R2 a</td><td>R2 b</td><td>R2 c</td></tr>
+				</tbody>
+			</table>
+			<table><tr><td id="cell"><a href="/doc">Doc link</a><p>First para</p><p>Second para</p></td></tr></table>
+			<table>
+				<tr id="hidden-row" style="display:none"><td>Hidden row text</td></tr>
+				<tr><td id="hidden-cell" aria-hidden="true">Hidden cell text</td><td id="masked-cell" contenteditable="true" aria-label="Cell PIN" style="-webkit-text-security: disc">cell-pin-secret</td></tr>
+			</table>
+			<div id="stray"><p>Before stray</p></div>
+			<script>
+				const tr = document.createElement('tr');
+				tr.innerHTML = '<td>Stray cell</td>';
+				document.getElementById('stray').appendChild(tr);
+			</script>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-matches", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p class="m"></p><p class="m">Two</p><p class="m">Three</p><p class="m">Four</p><p class="m">Five</p>
+			<p class="n">First full</p><p class="n">Second full</p><p class="n">Third full</p>
+			<p id="lone"></p>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-inline-marks", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p id="em-stars"><em>obj</em>, <em>*</em>, <em>**kw</em></p>
+			<p id="em-nested"><em>see <strong>this</strong> and <a href="/a*b">that</a></em></p>
+			<p id="em-code"><b><code>\*</code></b></p>
+			<p id="em-symbols-nested"><em>a <strong>**</strong></em></p>
+			<p id="strong-star"><strong>*</strong></p>
+			<p id="supsub">x<sup>2</sup> H<sub>2</sub>O x<sup>n + 1</sup></p>
+			<p id="cite">Claim<sup><a href="/other">[1]</a></sup></p>
+			<p id="math-annotation">Ratio <math><semantics><mfrac><mi>a</mi><mi>b</mi></mfrac><annotation encoding="application/x-tex">\frac{a}{b}</annotation></semantics></math> end</p>
+			<p id="math-alttext">Root <math alttext="\sqrt{x}"><msqrt><mi>x</mi></msqrt></math></p>
+			<p id="math-hidden">Shown <span style="display:none"><math alttext="hidden-tex"><mi>h</mi></math></span> after</p>
+			<p id="math-block">Block <math display="block" alttext="E=mc^2"><mi>E</mi></math></p>
+			<p id="math-plain">Plain <math><mi>y</mi></math></p>
+			<p id="math-other-ann">Alt <math alttext="z"><semantics><mi>z</mi><annotation encoding="text/plain">ignored</annotation></semantics></math></p>
+			<p id="math-multiline">Sum <math><semantics><mi>s</mi><annotation encoding="application/x-tex">a +
+				b</annotation></semantics></math></p>
+			<p id="sup-empty">x<sup></sup> y<sub> </sub>z</p>
 		</body></html>`)
 	})
 	mux.HandleFunc("/md-blockquote", func(w http.ResponseWriter, r *http.Request) {
@@ -1752,6 +1824,83 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		}
 	})
 
+	// partsText reads the /md-table-parts page through extract_text with selector
+	// and returns the markdown block.
+	partsServer := startTestHTTPServer(t)
+	partsID := openSessionAt(t, mgr, partsServer.URL+"/md-table-parts")
+	partsText := func(t *testing.T, selector string) string {
+		t.Helper()
+		result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": partsID, "selector": selector})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		return integrationTextBlocks(t, result)[0]
+	}
+
+	t.Run("table cell as root", func(t *testing.T) {
+		want := "[Doc link](" + partsServer.URL + "/doc)\n\nFirst para\n\nSecond para"
+		if text := partsText(t, "#cell"); text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("table row as root", func(t *testing.T) {
+		if text, want := partsText(t, "#row"), "| R1 a | R1 b | R1 c |\n| --- | --- | --- |"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("table section as root", func(t *testing.T) {
+		text := partsText(t, "#body")
+		if want := "| R1 a | R1 b | R1 c |\n| --- | --- | --- |\n| R2 a | R2 b | R2 c |"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		if strings.Contains(text, "Head") {
+			t.Errorf("Expected none of the thead text, got %q", text)
+		}
+		if text, want := partsText(t, "thead"), "| Head A | Head B | Head C |\n| --- | --- | --- |"; text != want {
+			t.Errorf("thead: text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("hidden or masked table part as root", func(t *testing.T) {
+		for _, selector := range []string{"#hidden-row", "#hidden-cell"} {
+			if text, want := partsText(t, selector), "The element matched by the selector has no visible text."; text != want {
+				t.Errorf("%s: text = %q, want %q", selector, text, want)
+			}
+		}
+		if text, want := partsText(t, "#masked-cell"), `[password "Cell PIN": set]`; text != want {
+			t.Errorf("masked cell: text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("empty first match", func(t *testing.T) {
+		id := openSessionAt(t, mgr, partsServer.URL+"/md-matches")
+		result := callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": id, "selector": "p.m"})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		blocks := integrationTextBlocks(t, result)
+		want := "The element matched by the selector has no visible text. The selector matched 5 elements; only the first is read."
+		if len(blocks) != 2 || blocks[0] != want {
+			t.Fatalf("blocks = %q, want the selector message and the source block", blocks)
+		}
+		if !strings.Contains(blocks[1], `"matchedElements":5`) {
+			t.Errorf("source block lacks matchedElements 5: %s", blocks[1])
+		}
+
+		lone := integrationTextBlocks(t, callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": id, "selector": "#lone"}))
+		if lone[0] != "The element matched by the selector has no visible text." {
+			t.Errorf("single empty match: text = %q", lone[0])
+		}
+	})
+
+	t.Run("stray table row", func(t *testing.T) {
+		if text := partsText(t, "#stray"); text != "Before stray" {
+			t.Errorf("text = %q, want only the paragraph; a tr below the root renders nothing", text)
+		}
+	})
+
 	t.Run("source block", func(t *testing.T) {
 		ts := startTestHTTPServer(t)
 		titledID := openSessionAt(t, mgr, ts.URL+"/titled")
@@ -1777,6 +1926,13 @@ func TestExtractTextToolIntegration(t *testing.T) {
 		}
 		if _, ok := fields["suspectedBlock"]; ok {
 			t.Errorf("source block has suspectedBlock on a normal extract_text page: %s", blocks[1])
+		}
+		if _, ok := fields["matchedElements"]; ok {
+			t.Errorf("source block has matchedElements with no selector: %s", blocks[1])
+		}
+		single := integrationTextBlocks(t, callIntegrationTool(t, extractTextHandler, "extract_text", map[string]any{"sessionId": titledID, "selector": "h1"}))
+		if strings.Contains(single[len(single)-1], "matchedElements") {
+			t.Errorf("source block has matchedElements for a selector matching one element: %s", single[len(single)-1])
 		}
 		src := decodeSourceBlock(t, blocks[1])
 		if src.HTTPStatus == nil || *src.HTTPStatus != http.StatusOK {
@@ -4289,6 +4445,10 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		if want := "| Linked | [Cell link](" + ts.URL + "/cell) |"; !strings.Contains(text, want) {
 			t.Errorf("Expected %q in output, got:\n%s", want, text)
 		}
+		// A pipe two tables deep is escaped once, by the outermost cell.
+		if want := `| Piped | a\|b |`; !strings.Contains(text, want) {
+			t.Errorf("Expected %q in output, got:\n%s", want, text)
+		}
 	})
 
 	t.Run("form controls", func(t *testing.T) {
@@ -4493,6 +4653,9 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if !strings.Contains(text, "| Bob | 25 |") {
 			t.Errorf("Expected table data row in output, got:\n%s", text)
+		}
+		if want := `| Carol\|Dee | 40 |`; !strings.Contains(text, want) {
+			t.Errorf("Expected %q, a pipe in a cell escaped once, got:\n%s", want, text)
 		}
 	})
 
@@ -4836,6 +4999,145 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		}
 		if !strings.Contains(text, "```") {
 			t.Errorf("Expected fenced code block markers, got:\n%s", text)
+		}
+	})
+
+	t.Run("matched elements", func(t *testing.T) {
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": ts.URL + "/md-matches", "selector": "p.n"})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		blocks := integrationTextBlocks(t, result)
+		if len(blocks) != 2 || blocks[0] != "First full" {
+			t.Fatalf("blocks = %q, want the first match's text and the source block", blocks)
+		}
+		if src := decodeSourceBlock(t, blocks[1]); src.MatchedElements != 3 || !strings.Contains(blocks[1], `"matchedElements":3`) {
+			t.Errorf("source block = %s, want matchedElements 3", blocks[1])
+		}
+	})
+
+	t.Run("code lines from block spans", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": "#spans"})
+		if want := "```\ncd my-website\n  npm run start\n    echo done\n```"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		// A newline text node between block lines, as highlighters emit, ends
+		// the line once rather than adding a blank line.
+		for _, tc := range []struct{ selector, want string }{
+			{"#grid", "```\na\n  b\nc\n```"},
+			{"#divs", "```\none\n  two\n```"},
+			// Tab indentation before a block line is dropped, including the part
+			// of a chunk that also holds the line's newline.
+			{"#tabs", "```\ntabbed\nnext\n```"},
+		} {
+			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": tc.selector}); text != tc.want {
+				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
+			}
+		}
+	})
+
+	t.Run("code lines from br", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": "#br"})
+		if want := "```\nfirst\n  second\nthird\n```"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("buttons and hidden text left out of code", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": "#chrome"})
+		if want := "```\nlet x = 1;\n```"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		text = extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": "#hidden-line"})
+		if want := "```\none\ntwo\n```"; text != want {
+			t.Errorf("hidden block line: text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("fence language", func(t *testing.T) {
+		for _, tc := range []struct{ selector, want string }{
+			{"#go", "```go\npackage main\n```"},
+			{"#lang-code", "```c++\nint x;\n```"},
+			{"#too-long", "```\nlong\n```"},
+			{"#bad-char", "```\nbad\n```"},
+			// The pre's class wins over its code's; a later code child is not read.
+			{"#both-lang", "```js\nx\n```"},
+			{"#second-code", "```\nab\n```"},
+		} {
+			if text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-code-lines", "selector": tc.selector}); text != tc.want {
+				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
+			}
+		}
+	})
+
+	// marks reads one element of the /md-inline-marks page.
+	marks := func(t *testing.T, selector string) string {
+		t.Helper()
+		return extractMarkdown(t, map[string]any{"url": ts.URL + "/md-inline-marks", "selector": selector})
+	}
+
+	t.Run("emphasis with asterisks", func(t *testing.T) {
+		if text, want := marks(t, "#em-stars"), `*obj*, *, *\*\*kw*`; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		if text, want := marks(t, "#em-nested"), "*see **this** and [that]("+ts.URL+"/a*b)*"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		for _, tc := range []struct{ selector, want string }{
+			// Inline code inside letterless emphasis keeps its own backslash.
+			{"#em-code", "`" + `\*` + "`"},
+			// Letterless emphasis inside other emphasis keeps its escapes.
+			{"#em-symbols-nested", `*a \*\**`},
+			{"#strong-star", "*"},
+		} {
+			if text := marks(t, tc.selector); text != tc.want {
+				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
+			}
+		}
+	})
+
+	t.Run("superscript and subscript", func(t *testing.T) {
+		if text, want := marks(t, "#supsub"), "x^2 H_2O x^(n + 1)"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		if text, want := marks(t, "#sup-empty"), "x yz"; text != want {
+			t.Errorf("empty sup and sub: text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("citation marker unchanged", func(t *testing.T) {
+		if text, want := marks(t, "#cite"), "Claim[[1]]("+ts.URL+"/other)"; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("math from annotation", func(t *testing.T) {
+		if text, want := marks(t, "#math-annotation"), `Ratio $\frac{a}{b}$ end`; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+	})
+
+	t.Run("math from alttext", func(t *testing.T) {
+		if text, want := marks(t, "#math-alttext"), `Root $\sqrt{x}$`; text != want {
+			t.Errorf("text = %q, want %q", text, want)
+		}
+		if text := marks(t, "#math-hidden"); text != "Shown after" {
+			t.Errorf("text = %q, want the hidden math left out", text)
+		}
+		if text, want := marks(t, "#math-block"), "Block\n$E=mc^2$"; text != want {
+			t.Errorf("text = %q, want display math on its own line %q", text, want)
+		}
+		for _, tc := range []struct{ selector, want string }{
+			// Without TeX the math renders its content.
+			{"#math-plain", "Plain y"},
+			// A non-TeX annotation is ignored in favor of alttext.
+			{"#math-other-ann", "Alt $z$"},
+			// A multi-line TeX annotation is joined onto one line.
+			{"#math-multiline", "Sum $a + b$"},
+		} {
+			if text := marks(t, tc.selector); text != tc.want {
+				t.Errorf("%s: text = %q, want %q", tc.selector, text, tc.want)
+			}
 		}
 	})
 

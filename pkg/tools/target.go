@@ -105,13 +105,20 @@ func (t elementTarget) locate(page playwright.Page) (playwright.Locator, error) 
 // counted, and running out of it returns [-32003]. The caller disposes of the
 // handle.
 func firstMatch(page playwright.Page, selector string, timeout *float64) (playwright.ElementHandle, error) {
+	element, _, err := firstMatchCounted(page, selector, timeout)
+	return element, err
+}
+
+// firstMatchCounted is firstMatch that also returns how many elements selector
+// matched when it was counted.
+func firstMatchCounted(page playwright.Page, selector string, timeout *float64) (playwright.ElementHandle, int, error) {
 	loc := page.Locator(selector)
 	count, err := loc.Count()
 	if err != nil {
-		return nil, errors.WrapElementNotFoundError("", 0, err)
+		return nil, 0, errors.WrapElementNotFoundError("", 0, err)
 	}
 	if count == 0 {
-		return nil, errors.NewElementNotFoundError(selector, 0)
+		return nil, 0, errors.NewElementNotFoundError(selector, 0)
 	}
 	element, err := loc.First().ElementHandle(playwright.LocatorElementHandleOptions{Timeout: timeout})
 	if err != nil {
@@ -122,11 +129,11 @@ func firstMatch(page playwright.Page, selector string, timeout *float64) (playwr
 			if timeout != nil {
 				ms = int(*timeout)
 			}
-			return nil, errors.WrapTimeoutError("waiting for "+selector, ms, err)
+			return nil, 0, errors.WrapTimeoutError("waiting for "+selector, ms, err)
 		}
-		return nil, errors.WrapElementNotFoundError(selector, 0, err)
+		return nil, 0, errors.WrapElementNotFoundError(selector, 0, err)
 	}
-	return element, nil
+	return element, count, nil
 }
 
 // targetFromArgs reads the target of an interaction tool call, as resolveTarget

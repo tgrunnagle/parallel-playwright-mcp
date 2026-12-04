@@ -290,7 +290,7 @@ func parseClipRegion(vp map[string]any) *playwright.Rect {
 }
 
 // sourceBlockDescription describes the source block in the text tools' descriptions.
-const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."
+const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and matchedElements, given only when a supplied selector matched more than one element, of which only the first is read."
 
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
@@ -358,35 +358,60 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		suspected := detectSuspectedBlock(ctx, page, status)
 
 		// Extract from the selector's first match, or from the body
-		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
+		ext, errResult := extractMarkdown(page, req, PlaywrightTimeoutFromContext(ctx))
 		if errResult != nil {
 			return errResult, nil
 		}
 
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, status, suspected)), nil
+		return withSourceBlock(textToolResult(ext, offset, maxChars), ext.sourceBlock(page, status, suspected)), nil
 	}
 }
 
-// extractMarkdown renders the first element selector matches as markdown, with
-// surrounding whitespace trimmed. A selector matching nothing fails at once with
-// [-32002]; any failure comes back as an error result.
-func extractMarkdown(page playwright.Page, selector string, timeout *float64) (string, *mcp.CallToolResult) {
-	element, err := firstMatch(page, selector, timeout)
+// extraction is what a browser text tool read from the page.
+type extraction struct {
+	// text is the markdown, with surrounding whitespace trimmed.
+	text string
+	// selectorGiven reports whether the caller supplied the selector, rather
+	// than leaving it to default to body.
+	selectorGiven bool
+	// matched is how many elements the selector matched; only the first is read.
+	matched int
+}
+
+// extractMarkdown renders the first element matching the call's selector, or
+// body when it gives none, as markdown. A selector matching nothing fails at
+// once with [-32002]; any failure comes back as an error result.
+func extractMarkdown(page playwright.Page, req mcp.CallToolRequest, timeout *float64) (extraction, *mcp.CallToolResult) {
+	_, given := req.GetArguments()["selector"].(string)
+	ext := extraction{selectorGiven: given}
+	element, matched, err := firstMatchCounted(page, req.GetString("selector", "body"), timeout)
 	if err != nil {
-		return "", errorResult(err)
+		return ext, errorResult(err)
 	}
 	defer element.Dispose()
+	ext.matched = matched
 
 	result, err := element.Evaluate(extractTextAsMarkdownJS, nil)
 	if err != nil {
-		return "", internalErrorResult("Failed to extract text: %v", err)
+		return ext, internalErrorResult("Failed to extract text: %v", err)
 	}
 	text, ok := result.(string)
 	if !ok {
-		return "", internalErrorResult("Failed to extract text: unexpected result type")
+		return ext, internalErrorResult("Failed to extract text: unexpected result type")
 	}
-	return strings.TrimSpace(text), nil
+	ext.text = strings.TrimSpace(text)
+	return ext, nil
+}
+
+// sourceBlock describes where ext came from on page. It names the match count
+// when a supplied selector matched more than one element.
+func (ext extraction) sourceBlock(page playwright.Page, status *int, suspected string) sourceBlock {
+	src := newSourceBlock(page, ext.text, status, suspected)
+	if ext.selectorGiven && ext.matched > 1 {
+		src.MatchedElements = ext.matched
+	}
+	return src
 }
 
 // blockMarkerKind says how a suspected-block marker is matched against a page.
@@ -578,13 +603,21 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int
 }
 
 // textToolResult builds the paged result of a text tool from its full extraction.
-// An empty page reports itself only on the first call; at a non-zero offset it
-// falls through so the caller gets the usual end-of-content notice.
-func textToolResult(text string, offset, maxChars int) *mcp.CallToolResult {
-	if text == "" && offset == 0 {
-		return mcp.NewToolResultText("No visible text found on the page.")
+// An empty extraction reports itself only on the first call, naming the element
+// rather than the page when the caller chose it with a selector; at a non-zero
+// offset it falls through so the caller gets the usual end-of-content notice.
+func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
+	if ext.text == "" && offset == 0 {
+		if !ext.selectorGiven {
+			return mcp.NewToolResultText("No visible text found on the page.")
+		}
+		msg := "The element matched by the selector has no visible text."
+		if ext.matched > 1 {
+			msg += fmt.Sprintf(" The selector matched %d elements; only the first is read.", ext.matched)
+		}
+		return mcp.NewToolResultText(msg)
 	}
-	return textPageResult(text, offset, maxChars)
+	return textPageResult(ext.text, offset, maxChars)
 }
 
 // extractTextAsMarkdownJS is the JavaScript code that extracts visible text from the DOM
@@ -597,6 +630,10 @@ func textToolResult(text string, offset, maxChars int) *mcp.CallToolResult {
 // Heading and table cell content goes through the inline renderer, so links inside
 // them survive. Tables read table.rows, so a nested table renders once, flattened
 // into its cell. Subtrees under aria-hidden="true" are treated as hidden.
+//
+// A selector on a table cell, row, or section renders that part (renderRoot). A
+// table part found inside the extracted element, outside any table, is a stray and
+// renders nothing.
 //
 // An ARIA table (role table, grid, or treegrid) renders like a <table>, from its
 // role="row" descendants and their cell-role descendants (ariaParts,
@@ -613,6 +650,13 @@ func textToolResult(text string, offset, maxChars int) *mcp.CallToolResult {
 // is masked with -webkit-text-security. Open shadow roots are walked in
 // place of the host's light DOM, with each slot rendering its assigned nodes.
 // Iframes render as an [iframe "<title or src>"] placeholder without their content.
+//
+// A pre's code is read from its live descendants (preText). A br or a block-level
+// descendant ends a line. Buttons, hidden elements, and secret content are left
+// out. The fence names the language from a language-<x> or lang-<x> class.
+//
+// A * in text inside emphasis is escaped as \*. Sup and sub render as ^x and _x.
+// MathML renders as $<tex>$ from its TeX annotation or alttext.
 const extractTextAsMarkdownJS = `(el) => {
 	const BT = String.fromCharCode(96);
 	const SKIP = new Set(['script','style','noscript','svg','template','meta','link']);
@@ -639,7 +683,21 @@ const extractTextAsMarkdownJS = `(el) => {
 	const CURRENCY_SYMBOLS = new Set(['$','€','£']);
 	const PREFIX_SYMBOLS = new Set(['$','€','£','(']);
 	const SUFFIX_SYMBOLS = new Set([')','%',')%']);
+	// Inside a pre, these elements contribute nothing, and a descendant with one of
+	// these displays is a line of its own.
+	const PRE_SKIP = new Set(['BUTTON','SCRIPT','STYLE']);
+	const PRE_LINE_DISPLAYS = new Set(['block','flex','grid','list-item','table-row']);
+	// A code fence names its language from a language-<x> or lang-<x> class.
+	const FENCE_LANGUAGE = /^(?:language|lang)-([A-Za-z0-9+#-]{1,20})$/;
 	let cellDepth = 0;
+	// emDepth counts the emphasis elements being rendered, so a literal * in
+	// their text is escaped and cannot close the markers early.
+	let emDepth = 0;
+	// plainEm is set while a letterless emphasis renders its content again without
+	// markers or escapes.
+	let plainEm = false;
+	// A TeX annotation inside a math element carries this encoding.
+	const TEX_ENCODING = 'application/x-tex';
 
 	function isHidden(node) {
 		if (node.getAttribute('aria-hidden') === 'true') return true;
@@ -760,6 +818,84 @@ const extractTextAsMarkdownJS = `(el) => {
 		return clean(withoutSecrets(node).textContent);
 	}
 
+	// preText returns a pre element's code, built from its live descendants so that
+	// computed style is available. Text nodes are kept exactly and a br is a
+	// newline. A descendant laid out as a block (PRE_LINE_DISPLAYS) starts and ends
+	// a line, adding a newline only when the text does not already end with one, so
+	// highlighters that put each line in its own block element keep their lines.
+	// The break after a block is held until more text comes: a text node that
+	// starts with a newline, as in markup with a newline between line elements,
+	// supplies it, so the lines are not doubled. Spaces and tabs alone on the line
+	// before a block, left by indented markup, are dropped.
+	// Buttons (copy buttons), script and style, hidden elements, and secret content
+	// contribute nothing. Trailing newlines are dropped.
+	function preText(node) {
+		// The code is collected in chunks and joined once, and line is the text
+		// after the last newline written, so no step reads back the whole output
+		// and the walk stays linear in the code's length.
+		const chunks = [];
+		let line = '';
+		let empty = true;
+		let pendingBreak = false;
+		const append = s => {
+			chunks.push(s);
+			empty = false;
+			const i = s.lastIndexOf('\n');
+			line = i < 0 ? line + s : s.slice(i + 1);
+		};
+		const atLineStart = () => empty || line === '';
+		const write = s => {
+			if (pendingBreak) {
+				pendingBreak = false;
+				if (!s.startsWith('\n')) append('\n');
+			}
+			append(s);
+		};
+		// dropLine removes the current line's text from the end of the chunks.
+		const dropLine = () => {
+			let n = line.length;
+			while (n > 0) {
+				const last = chunks.pop();
+				if (last.length > n) { chunks.push(last.slice(0, last.length - n)); n = 0; } else { n -= last.length; }
+			}
+			line = '';
+		};
+		const startLine = () => {
+			if (pendingBreak) { pendingBreak = false; append('\n'); return; }
+			if (line && /^[ \t]+$/.test(line)) dropLine();
+			if (!atLineStart()) append('\n');
+		};
+		const walk = n => {
+			for (const k of n.childNodes) {
+				if (k.nodeType === Node.TEXT_NODE) { if (k.textContent) write(k.textContent); continue; }
+				if (k.nodeType !== Node.ELEMENT_NODE) continue;
+				if (PRE_SKIP.has(k.tagName) || isHidden(k) || isSecretContent(k)) continue;
+				if (k.tagName === 'BR') { write('\n'); continue; }
+				let block = false;
+				try { block = PRE_LINE_DISPLAYS.has(window.getComputedStyle(k).display); } catch(e) {}
+				if (block) startLine();
+				walk(k);
+				if (block && !atLineStart()) pendingBreak = true;
+			}
+		};
+		walk(node);
+		return clean(chunks.join('').replace(/\n+$/, ''));
+	}
+
+	// fenceLanguage returns the language named by a language-<x> or lang-<x> class
+	// on a pre or its first code child, or '' when neither names a valid one.
+	function fenceLanguage(pre) {
+		const code = Array.from(pre.children).find(c => c.tagName === 'CODE');
+		for (const el of [pre, code]) {
+			if (!el) continue;
+			for (const c of el.classList) {
+				const m = FENCE_LANGUAGE.exec(c);
+				if (m) return m[1];
+			}
+		}
+		return '';
+	}
+
 	// secretToken renders a secret control with only whether it holds a value.
 	function secretToken(node) {
 		return token('password', controlLabel(node), node.value ? 'set' : 'empty');
@@ -812,11 +948,13 @@ const extractTextAsMarkdownJS = `(el) => {
 
 	// renderCell renders a cell unit {el, before, after} on one line: the cell
 	// element's content, if it has one, between the loose nodes attached to it.
+	// Only the outermost cell escapes pipes: a table nested in it flattens into
+	// its text unescaped, so each pipe is escaped once however deep it sits.
 	function renderCell(unit) {
 		cellDepth++;
 		try {
-			const t = [...unit.before.map(md), unit.el ? cellContent(unit.el) : '', ...unit.after.map(md)].join(' ');
-			return oneLine(t).replace(/\|/g, '\\|');
+			const t = oneLine([...unit.before.map(md), unit.el ? cellContent(unit.el) : '', ...unit.after.map(md)].join(' '));
+			return cellDepth === 1 ? t.replace(/\|/g, '\\|') : t;
 		} finally {
 			cellDepth--;
 		}
@@ -1033,9 +1171,66 @@ const extractTextAsMarkdownJS = `(el) => {
 		return out + '\n';
 	}
 
+	// renderHTMLTable renders the rows of an HTML table, or of one of its sections.
+	function renderHTMLTable(rows) {
+		return renderTable(rows, r => Array.from(r.cells, el => ({el, before: [], after: []})), 'colspan', 'rowspan');
+	}
+
+	// renderRoot renders the extraction root. A table part there is what the caller
+	// asked for, so it renders instead of being dropped as a stray: a cell as block
+	// content, a row as a one-row table, and a section as a table of its rows.
+	// Anything else, and a hidden or masked part, renders through md.
+	function renderRoot(node) {
+		const tag = node.nodeType === Node.ELEMENT_NODE ? node.tagName.toLowerCase() : '';
+		if (!/^(td|th|tr|thead|tbody|tfoot)$/.test(tag) || isHidden(node) || (node.isContentEditable && isMasked(node))) {
+			return md(node);
+		}
+		if (tag === 'td' || tag === 'th') return kids(node).map(md).join('');
+		return renderHTMLTable(tag === 'tr' ? [node] : Array.from(node.rows));
+	}
+
+	// emphasis renders an em, i, strong, or b element between marker pairs. Its
+	// text nodes escape * while it renders. Content with no letter or digit, such
+	// as a lone * in a Python signature, is emitted without markers. Inside other
+	// emphasis it keeps the escapes, so the outer markers cannot close early.
+	// Outside, it renders once more with emDepth at 0, so its text carries no
+	// escapes and inline code keeps its own text. Emphasis inside that second
+	// render has no letter or digit either, so it adds no markers and does not
+	// render again: each node renders at most twice.
+	function emphasis(node, marker) {
+		const content = () => kids(node).map(md).join('').trim();
+		if (plainEm) return content();
+		let t;
+		emDepth++;
+		try {
+			t = content();
+		} finally {
+			emDepth--;
+		}
+		if (!t) return '';
+		if (/[\p{L}\p{N}]/u.test(t)) return marker + t + marker;
+		if (emDepth) return t;
+		plainEm = true;
+		try {
+			return content();
+		} finally {
+			plainEm = false;
+		}
+	}
+
+	// texOf returns a math element's TeX on one line: the text of a descendant
+	// TeX annotation, or else its alttext; '' when it has neither.
+	function texOf(node) {
+		const ann = Array.from(node.getElementsByTagName('annotation')).find(a => a.getAttribute('encoding') === TEX_ENCODING);
+		let tex = ann ? ann.textContent : '';
+		if (!tex.trim()) tex = node.getAttribute('alttext') || '';
+		return clean(tex).replace(/\s*[\r\n]+\s*/g, ' ').trim();
+	}
+
 	function md(node) {
 		if (node.nodeType === Node.TEXT_NODE) {
-			return clean(node.textContent).replace(/[ \t]+/g, ' ');
+			const t = clean(node.textContent).replace(/[ \t]+/g, ' ');
+			return emDepth ? t.replace(/\*/g, '\\*') : t;
 		}
 		if (node.nodeType !== Node.ELEMENT_NODE) return '';
 
@@ -1059,6 +1254,18 @@ const extractTextAsMarkdownJS = `(el) => {
 		}
 
 		const inner = () => kids(node).map(md).join('');
+		// generic renders an element with no case of its own: its content, on lines
+		// of its own when it is laid out as a block.
+		const generic = () => {
+			const content = inner();
+			try {
+				const display = window.getComputedStyle(node).display;
+				if (display === 'block' || display === 'flex' || display === 'grid') {
+					return '\n' + content + '\n';
+				}
+			} catch(e) {}
+			return content;
+		};
 
 		switch(tag) {
 		case 'input': return renderInput(node);
@@ -1080,13 +1287,19 @@ const extractTextAsMarkdownJS = `(el) => {
 		}
 		case 'br': return '\n';
 		case 'hr': return '\n\n---\n\n';
-		case 'strong': case 'b': {
-			const t = inner().trim();
-			return t ? '**' + t + '**' : '';
+		case 'strong': case 'b': return emphasis(node, '**');
+		case 'em': case 'i': return emphasis(node, '*');
+		case 'sup': case 'sub': {
+			// A citation marker is a linked sup; it renders as plain content.
+			if (node.querySelector('a')) return generic();
+			const t = oneLine(inner());
+			if (!t) return '';
+			return (tag === 'sup' ? '^' : '_') + (/\s/.test(t) ? '(' + t + ')' : t);
 		}
-		case 'em': case 'i': {
-			const t = inner().trim();
-			return t ? '*' + t + '*' : '';
+		case 'math': {
+			const tex = texOf(node);
+			if (!tex) return generic();
+			return node.getAttribute('display') === 'block' ? '\n$' + tex + '$\n' : '$' + tex + '$';
 		}
 		case 'a': {
 			const t = inner().trim();
@@ -1109,9 +1322,9 @@ const extractTextAsMarkdownJS = `(el) => {
 			return t ? BT + t + BT : '';
 		}
 		case 'pre': {
-			const t = codeText(node);
+			const t = preText(node);
 			if (!t) return '';
-			return '\n\n' + CODE_OPEN + BT.repeat(3) + '\n' + t + '\n' + BT.repeat(3) + CODE_CLOSE + '\n\n';
+			return '\n\n' + CODE_OPEN + BT.repeat(3) + fenceLanguage(node) + '\n' + t + '\n' + BT.repeat(3) + CODE_CLOSE + '\n\n';
 		}
 		case 'blockquote': {
 			const t = inner().trim();
@@ -1135,19 +1348,13 @@ const extractTextAsMarkdownJS = `(el) => {
 			return marker + t.split('\n').map((l, k) => k ? pad + l : l).join('\n') + '\n';
 		}
 		case 'table':
-			return renderTable(Array.from(node.rows), r => Array.from(r.cells, el => ({el, before: [], after: []})), 'colspan', 'rowspan');
+			return renderHTMLTable(Array.from(node.rows));
 		case 'thead': case 'tbody': case 'tfoot': case 'tr': case 'th': case 'td':
+			// Table parts render through their table; one met on its own below the
+			// extraction root is a stray and renders nothing.
 			return '';
-		default: {
-			const content = inner();
-			try {
-				const display = window.getComputedStyle(node).display;
-				if (display === 'block' || display === 'flex' || display === 'grid') {
-					return '\n' + content + '\n';
-				}
-			} catch(e) {}
-			return content;
-		}
+		default:
+			return generic();
 		}
 	}
 
@@ -1159,7 +1366,7 @@ const extractTextAsMarkdownJS = `(el) => {
 	// marker, a list item's continuation indent, "> ", or a mix of them), because pre
 	// emits a blank line before its sentinel, so that prefix is kept as is. Runs of
 	// blank quote lines collapse like runs of blank lines.
-	const parts = md(el).split(/(\u0000[^\u0000\u0001]*\u0001)/);
+	const parts = renderRoot(el).split(/(\u0000[^\u0000\u0001]*\u0001)/);
 	const text = parts.map((part, i) => {
 		if (i % 2 === 1) return part.slice(1, -1);
 		const lines = part.split('\n');
@@ -1981,12 +2188,12 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		suspected := detectSuspectedBlock(ctx, page, status)
 
 		// Extract from the selector's first match, or from the body
-		text, errResult := extractMarkdown(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
+		ext, errResult := extractMarkdown(page, req, PlaywrightTimeoutFromContext(ctx))
 		if errResult != nil {
 			return errResult, nil
 		}
 
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(textToolResult(text, offset, maxChars), newSourceBlock(page, text, status, suspected)), nil
+		return withSourceBlock(textToolResult(ext, offset, maxChars), ext.sourceBlock(page, status, suspected)), nil
 	}
 }

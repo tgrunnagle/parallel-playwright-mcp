@@ -701,6 +701,46 @@ func testExtractTextPagination(t *testing.T) {
 			t.Errorf("source block = %+v", src)
 		}
 	})
+
+	t.Run("empty selector match names the element", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return "", nil }}
+		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test", "selector": "#x"}))
+		if len(blocks) != 2 || blocks[0] != "The element matched by the selector has no visible text." {
+			t.Fatalf("blocks = %q", blocks)
+		}
+		if src := decodeSourceBlock(t, blocks[1]); src.MatchedElements != 0 {
+			t.Errorf("matchedElements = %d, want none for a single match", src.MatchedElements)
+		}
+	})
+}
+
+func TestTextToolResultEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ext  extraction
+		want string
+	}{
+		{"no selector", extraction{matched: 1}, "No visible text found on the page."},
+		{"selector with one match", extraction{selectorGiven: true, matched: 1}, "The element matched by the selector has no visible text."},
+		{"selector with several matches", extraction{selectorGiven: true, matched: 5},
+			"The element matched by the selector has no visible text. The selector matched 5 elements; only the first is read."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := textBlocks(t, textToolResult(tc.ext, 0, 100))[0]; got != tc.want {
+				t.Errorf("text = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Past offset 0 an empty extraction is an ordinary page past the end, with
+	// or without a selector.
+	t.Run("selector at an offset", func(t *testing.T) {
+		blocks := textBlocks(t, textToolResult(extraction{selectorGiven: true, matched: 2}, 10, 100))
+		if len(blocks) != 2 || blocks[0] != "" || blocks[1] != "[end of content: 0 characters]" {
+			t.Errorf("blocks = %q, want an empty page and the end-of-content notice", blocks)
+		}
+	})
 }
 
 // decodeSourceBlock parses a source block, failing the test when it is not one.
