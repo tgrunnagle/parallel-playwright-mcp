@@ -97,13 +97,13 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		rec := startAction(ctx, sess, page, "navigate", "", args, timeoutConfig, responseConfig)
 
-		if opts.Timeout == nil {
-			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-		}
-
 		// Mark the document the tab shows, so a timeout can tell whether the
 		// navigation brought a new one.
 		marked := markShownDocument(ctx, page)
+
+		if opts.Timeout == nil {
+			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
+		}
 
 		// Execute navigation
 		sess.TakeRefusedNavigation(page)

@@ -2324,13 +2324,14 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			return internalErrorResult("no active page in temporary session"), nil
 		}
 
-		// Build navigation options. The navigation gets what is left of its
-		// share of the call's timeout after the temporary session was created.
-		gotoOpts := playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(navCtx), WaitUntil: waitUntil}
-
 		// Mark the new tab's empty document, so a load that times out can tell
 		// whether the page's document arrived.
 		marked := markShownDocument(navCtx, page)
+
+		// Build navigation options. The navigation gets what is left of its
+		// share of the call's timeout after the session was created and the
+		// document marked.
+		gotoOpts := playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(navCtx), WaitUntil: waitUntil}
 
 		// Navigate to URL. The session is new, so it has no earlier refused
 		// navigation to clear with TakeRefusedNavigation first.
