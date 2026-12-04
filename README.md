@@ -159,7 +159,13 @@ mkdir -p -m 700 "$dir" && mv "$profileDir/shop.json" "$dir/"
 | `go_forward` | Go forward in browser history |
 | `reload` | Reload the current page |
 
-A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `navigate_and_extract_text`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. On a server that does not serve `fetch`, the reason is `URL starts a download` alone; every error hint names only tools the server serves.
+A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `tab_new`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. On a server that does not serve `fetch`, the reason is `URL starts a download` alone; every error hint names only tools the server serves.
+
+### Tabs
+
+| Tool | Description |
+|------|-------------|
+| `tab_new` | Open a new tab in a session, optionally loading `url` in it, and return `{"tabId": ..., "url": ...}`. The tab shares the session's cookies and storage and does not become the active tab, so the other tools keep acting on the tab they acted on before. A `url` that fails to load returns `[-32004]` (`[-32003]` when it runs out of time) and closes the tab; a session already holding 20 tabs returns `[-32603]` |
 
 ### Interaction
 
@@ -295,7 +301,7 @@ See [config.yaml](config.yaml) for the full configuration reference.
 
 ### URL policy
 
-`navigate`, `get_links` with `url`, and `navigate_and_extract_text` load `http` and `https` URLs, `data:` URLs, and `about:blank`; `fetch` downloads `http` and `https` URLs only. Any other scheme (`javascript:`, `file:`, `chrome:`, `view-source:`) returns `[-32602]` before the browser sees it.
+`navigate`, `get_links` with `url`, `navigate_and_extract_text`, and `tab_new` with `url` load `http` and `https` URLs, `data:` URLs, and `about:blank`; `fetch` downloads `http` and `https` URLs only. Any other scheme (`javascript:`, `file:`, `chrome:`, `view-source:`) returns `[-32602]` before the browser sees it.
 
 Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, and a few other reserved ranges (such as `192.0.0.0/24`); the full list is in the [design doc](docs/design/mvp_design.md). A tool asked for one returns `[-32602]` naming the setting; `fetch` checks every address at the moment it connects, redirects included, and through a proxy refuses a host the server itself cannot resolve; and every browser session aborts the requests its pages make to one, by script, meta refresh, or subresource. Server redirects within a browser session are not refused, because Playwright does not route redirect hops. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`. Refusing private addresses routes every browser request, which turns off the browser's HTTP cache, and costs one lookup per new host per session (cached for 60 seconds); allowing them removes both costs.
 

@@ -33,6 +33,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"go_back":                   GoBackHandler(mgr, tc, rc),
 		"go_forward":                GoForwardHandler(mgr, tc, rc),
 		"reload":                    ReloadHandler(mgr, tc, rc),
+		"tab_new":                   TabNewHandler(mgr, tc, nil),
 		"click":                     ClickHandler(mgr, tc, rc),
 		"type":                      TypeHandler(mgr, tc, rc),
 		"fill":                      FillHandler(mgr, tc, rc),
@@ -85,6 +86,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"query_selector", map[string]any{"selector": "#b"}},
 		{"get_accessibility_tree", map[string]any{}},
 		{"get_links", map[string]any{}},
+		{"tab_new", map[string]any{}},
 
 		// Other missing or invalid parameters.
 		{"navigate", map[string]any{"sessionId": sid}},
@@ -107,10 +109,13 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"wait_for", map[string]any{"sessionId": sid, "text": "x", "state": "gone"}},
 		{"scroll", map[string]any{"sessionId": sid, "selector": "#b", "to": "bottom"}},
 		{"scroll", map[string]any{"sessionId": sid, "to": "sideways"}},
+		{"tab_new", map[string]any{"sessionId": sid, "url": "file:///etc/hosts"}},
+		{"tab_new", map[string]any{"sessionId": sid, "url": float64(1)}},
 
 		// Unknown session.
 		{"click", map[string]any{"sessionId": "sess-unknown", "selector": "#b"}},
 		{"get_html", map[string]any{"sessionId": "sess-unknown"}},
+		{"tab_new", map[string]any{"sessionId": "sess-unknown"}},
 
 		// Session with no active page.
 		{"navigate", map[string]any{"sessionId": sid, "url": "https://example.com"}},
