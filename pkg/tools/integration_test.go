@@ -375,6 +375,7 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
 			<p><a href="/about">About</a> and <a href="javascript:void(0)">Script link</a></p>
+			<p><a href="/other#s2">Other part</a> and <a href="/md-structure">This page</a></p>
 			<p><img src="/a.png" alt="Logo"></p>
 			<h2><a href="/x">Docs</a></h2>
 			<table id="outer">
@@ -383,6 +384,38 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 				<tr><td>Linked</td><td><a href="/cell">Cell link</a></td></tr>
 				<tr><td>Piped</td><td><table><tr><td><table><tr><td>a|b</td></tr></table></td></tr></table></td></tr>
 			</table>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-same-page", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p>Short: <a href="#s2">Part 2</a></p>
+			<p>Full: <a href="/md-same-page#s2">Part 2</a></p>
+			<p>Back: <a href="#">Top</a></p>
+			<h2 id="s2">Second part</h2>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-empty-links", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p>A <a href="/story" aria-label="Full story"></a> end</p>
+			<p>B <a href="/story" title="Titled story"><svg width="8" height="8"></svg></a> end</p>
+			<p>C <a href="/story"></a> end</p>
+			<p>D <a href="#h2" aria-label="Permalink"></a> end</p>
+			<p>E <a href="javascript:void(0)" aria-label="Menu"></a> end</p>
+			<p>F <a href="/story" aria-label="Label">Text</a> end</p>
+			<p>G <a href="/story" aria-label="  " title="Fallback title"></a> end</p>
+			<p>H <b><a href="/story" aria-label="Rated 5* by users"></a></b> end</p>
+			<h2 id="h2">Heading</h2>
+		</body></html>`)
+	})
+	mux.HandleFunc("/md-data-image", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p>A <img alt="Logo" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="> mark</p>
+			<p>B <img alt="Logo" src="DATA:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="> mark</p>
+			<p>C <img alt="" src="data:image/png;base64,AAAA"> mark</p>
+			<p>D <img alt="Blob logo" src="blob:http://127.0.0.1/0b1c2d3e"> mark</p>
 		</body></html>`)
 	})
 	mux.HandleFunc("/md-forms", func(w http.ResponseWriter, r *http.Request) {
@@ -480,10 +513,19 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
 			<p>Before frames</p>
-			<iframe title="Payment form" srcdoc="<p>Inside titled frame</p>"></iframe>
+			<iframe title="Payment form" src="/md-frame-pay"></iframe>
 			<iframe src="/md-headings"></iframe>
+			<iframe title="Ad" src="about:blank"></iframe>
+			<iframe title="  " src="DATA:text/html,<p>Inline frame</p>"></iframe>
+			<iframe title="Script" src="javascript:void(0)"></iframe>
+			<iframe title="Doc" srcdoc="<p>Srcdoc frame</p>" src="/md-headings"></iframe>
+			<iframe title="Inline doc" srcdoc="<p>Only srcdoc</p>"></iframe>
 			<p>After frames</p>
 		</body></html>`)
+	})
+	mux.HandleFunc("/md-frame-pay", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body><p>Inside titled frame</p></body></html>`)
 	})
 	mux.HandleFunc("/md-code", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -4412,6 +4454,36 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 		if !strings.Contains(text, "Script link") || strings.Contains(text, "javascript:") {
 			t.Errorf("Expected javascript: link rendered as text only, got:\n%s", text)
 		}
+		// A link to another document keeps its fragment in the absolute URL, and a
+		// link to the page itself with no fragment keeps its absolute URL.
+		for _, want := range []string{
+			"[Other part](" + ts.URL + "/other#s2)",
+			"[This page](" + ts.URL + "/md-structure)",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("Expected %q in output, got:\n%s", want, text)
+			}
+		}
+	})
+
+	t.Run("same-page links", func(t *testing.T) {
+		for _, path := range []string{"/md-same-page", "/md-same-page#top"} {
+			text := extractMarkdown(t, map[string]any{"url": ts.URL + path})
+
+			for _, want := range []string{
+				"Short: [Part 2](#s2)",
+				"Full: [Part 2](#s2)",
+				// An empty fragment is still a same-page link.
+				"Back: [Top](#)",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("loaded as %s: expected %q in output, got:\n%s", path, want, text)
+				}
+			}
+			if strings.Contains(text, ts.URL) {
+				t.Errorf("loaded as %s: expected no page URL in same-page links, got:\n%s", path, text)
+			}
+		}
 	})
 
 	t.Run("images", func(t *testing.T) {
@@ -4419,6 +4491,49 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 
 		if want := "![Logo](" + ts.URL + "/a.png)"; !strings.Contains(text, want) {
 			t.Errorf("Expected %q in output, got:\n%s", want, text)
+		}
+	})
+
+	t.Run("labelled empty link", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-empty-links"})
+
+		story := ts.URL + "/story"
+		for _, want := range []string{
+			"A [Full story](" + story + ") end",
+			// With no aria-label, the title attribute is the label.
+			"B [Titled story](" + story + ") end",
+			// No label, a same-page link, and a javascript: link render nothing.
+			"C end",
+			"D end",
+			"E end",
+			// Rendered text wins over the label.
+			"F [Text](" + story + ") end",
+			// A blank aria-label falls through to the title.
+			"G [Fallback title](" + story + ") end",
+			// A label inside emphasis escapes * like page text does.
+			`H **[Rated 5\* by users](` + story + `)** end`,
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("Expected %q in output, got:\n%s", want, text)
+			}
+		}
+		for _, absent := range []string{"Permalink", "Menu", "Label", "javascript:", "#h2"} {
+			if strings.Contains(text, absent) {
+				t.Errorf("Expected no %q in output, got:\n%s", absent, text)
+			}
+		}
+	})
+
+	t.Run("data image keeps only alt", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-data-image"})
+
+		for _, want := range []string{"A Logo mark", "B Logo mark", "C mark", "D Blob logo mark"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("Expected %q in output, got:\n%s", want, text)
+			}
+		}
+		if strings.Contains(strings.ToLower(text), "base64") || strings.Contains(text, "blob:") || strings.Contains(text, "](") {
+			t.Errorf("Expected inline image data left out, got:\n%s", text)
 		}
 	})
 
@@ -4586,16 +4701,29 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 	t.Run("iframe placeholder", func(t *testing.T) {
 		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-iframe"})
 
-		if n := strings.Count(text, `[iframe "Payment form"]`); n != 1 {
-			t.Errorf("Expected one titled iframe token, found %d:\n%s", n, text)
+		for _, want := range []string{
+			`[iframe "Payment form": ` + ts.URL + `/md-frame-pay]`,
+			`[iframe "": ` + ts.URL + `/md-headings]`,
+			// A frame with no usable address has no source part.
+			`[iframe "Ad"]`,
+			`[iframe ""]`,
+			`[iframe "Script"]`,
+			// A srcdoc document replaces the src one, so src is not its address.
+			`[iframe "Doc"]`,
+			`[iframe "Inline doc"]`,
+		} {
+			if n := strings.Count(text, want); n != 1 {
+				t.Errorf("Expected one %s token, found %d:\n%s", want, n, text)
+			}
 		}
-		if want := `[iframe "` + ts.URL + `/md-headings"]`; strings.Count(text, want) != 1 {
-			t.Errorf("Expected one %s token, got:\n%s", want, text)
+		if n := strings.Count(text, "[iframe "); n != 7 {
+			t.Errorf("Expected 7 iframe tokens, found %d:\n%s", n, text)
 		}
-		if n := strings.Count(text, "[iframe "); n != 2 {
-			t.Errorf("Expected 2 iframe tokens, found %d:\n%s", n, text)
+		if strings.Contains(text, "about:") || strings.Contains(strings.ToLower(text), "data:") || strings.Contains(text, "javascript:") {
+			t.Errorf("Expected no unusable frame source, got:\n%s", text)
 		}
-		if strings.Contains(text, "Inside titled frame") || strings.Contains(text, "Main Title") {
+		if strings.Contains(text, "Inside titled frame") || strings.Contains(text, "Main Title") || strings.Contains(text, "Inline frame") ||
+			strings.Contains(text, "Srcdoc frame") || strings.Contains(text, "Only srcdoc") {
 			t.Errorf("Iframe content should be absent, got:\n%s", text)
 		}
 		if !strings.Contains(text, "Before frames") || !strings.Contains(text, "After frames") {

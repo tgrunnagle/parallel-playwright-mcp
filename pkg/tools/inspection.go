@@ -297,7 +297,7 @@ func ExtractTextTool() mcp.Tool {
 	return mcp.NewTool("extract_text",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Return the page's visible text as markdown, with headings, links, lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
+		mcp.WithDescription("Return the page's visible text as markdown, with headings, links (a link to another part of the same page as [text](#fragment)), lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), form controls as tokens such as [textbox \"Email\": a@b.c], and iframes as [iframe \"<title>\": <frame URL>] without their content; secret values such as passwords are never included. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
 			"Output over the response budget is cut; read the rest with offset. "+
 			sourceBlockDescription),
@@ -626,7 +626,11 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // through extractMarkdown.
 //
 // Relative link and image URLs are resolved against the page, so they come out
-// absolute; absolute URLs are kept as written.
+// absolute; absolute URLs are kept as written. A link to another part of the same
+// page renders as its fragment alone, as [text](#id) or [text](#). A link with no
+// rendered text to another document takes its aria-label, or else its title, as
+// its text, and renders nothing without one. An image whose
+// source is data: or blob: renders as its alt text alone.
 // Heading and table cell content goes through the inline renderer, so links inside
 // them survive. Tables read table.rows, so a nested table renders once, flattened
 // into its cell. Subtrees under aria-hidden="true" are treated as hidden.
@@ -649,7 +653,9 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // password field, its autocomplete names a credential or card field, or its text
 // is masked with -webkit-text-security. Open shadow roots are walked in
 // place of the host's light DOM, with each slot rendering its assigned nodes.
-// Iframes render as an [iframe "<title or src>"] placeholder without their content.
+// Iframes render as an [iframe "<title>": <src>] placeholder without their content,
+// with the frame's absolute source; a source that is empty or about:, data:, blob:,
+// or javascript:, or that a srcdoc overrides, is left out, as in [iframe "<title>"].
 //
 // A pre's code is read from its live descendants (preText). A br or a block-level
 // descendant ends a line. Buttons, hidden elements, and secret content are left
@@ -698,6 +704,10 @@ const extractTextAsMarkdownJS = `(el) => {
 	let plainEm = false;
 	// A TeX annotation inside a math element carries this encoding.
 	const TEX_ENCODING = 'application/x-tex';
+	// A URL with one of these schemes holds its content inline, not an address.
+	const INLINE_DATA = /^(?:data|blob):/i;
+	// An iframe source with one of these schemes is no address an agent can open.
+	const FRAME_NO_ADDRESS = /^(?:about|data|blob|javascript):/i;
 
 	function isHidden(node) {
 		if (node.getAttribute('aria-hidden') === 'true') return true;
@@ -713,6 +723,19 @@ const extractTextAsMarkdownJS = `(el) => {
 	function resolveURL(raw, resolved) {
 		if (!raw) return '';
 		return clean(/^[a-z][a-z0-9+.-]*:/i.test(raw.trim()) ? raw.trim() : (resolved || ''));
+	}
+
+	// samePageFragment returns the fragment, # included, of an anchor that links to
+	// another part of the document it is in, and '' for any other anchor. The
+	// anchor's resolved href and the document's URL are compared without their
+	// fragments; a link to the page with no fragment is not a same-page link.
+	function samePageFragment(node) {
+		const href = typeof node.href === 'string' && node.getAttribute('href') ? node.href : '';
+		const at = href.indexOf('#');
+		if (at < 0) return '';
+		const page = node.ownerDocument.URL;
+		const pageAt = page.indexOf('#');
+		return href.slice(0, at) === (pageAt < 0 ? page : page.slice(0, pageAt)) ? clean(href.slice(at)) : '';
 	}
 
 	// kids returns the nodes rendered in place of an element's children: an open
@@ -1274,8 +1297,10 @@ const extractTextAsMarkdownJS = `(el) => {
 		case 'select': return renderSelect(node);
 		case 'button': return token('button', controlLabel(node, node.textContent.replace(/\s+/g, ' ').trim()));
 		case 'iframe': {
-			const src = resolveURL(node.getAttribute('src'), node.src);
-			return ' [iframe ' + quote((node.getAttribute('title') || '').trim() || src) + '] ';
+			// A srcdoc document replaces the src one, so src is not the frame's address.
+			const src = node.hasAttribute('srcdoc') ? '' : resolveURL(node.getAttribute('src'), node.src);
+			const title = (node.getAttribute('title') || '').trim();
+			return src && !FRAME_NO_ADDRESS.test(src) ? token('iframe', title, src) : token('iframe', title);
 		}
 		case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': {
 			const t = oneLine(inner());
@@ -1302,17 +1327,28 @@ const extractTextAsMarkdownJS = `(el) => {
 			return node.getAttribute('display') === 'block' ? '\n$' + tex + '$\n' : '$' + tex + '$';
 		}
 		case 'a': {
-			const t = inner().trim();
 			const href = resolveURL(node.getAttribute('href'), node.href);
+			const fragment = samePageFragment(node);
+			const usable = !!href && !/^javascript:/i.test(href);
+			let t = inner().trim();
+			// An anchor with no text, such as an overlay over a headline card, is
+			// labelled by its aria-label or title when it leads to another document.
+			if (!t && usable && !fragment) {
+				const label = (node.getAttribute('aria-label') || '').trim() || (node.getAttribute('title') || '').trim();
+				t = clean(label).replace(/\s+/g, ' ').trim();
+				if (emDepth) t = t.replace(/\*/g, '\\*');
+			}
 			if (!t) return '';
-			if (!href || /^javascript:/i.test(href)) return t;
+			if (fragment) return '[' + t + '](' + fragment + ')';
+			if (!usable) return t;
 			return '[' + t + '](' + href + ')';
 		}
 		case 'img': {
 			const alt = clean(node.alt || node.getAttribute('aria-label') || '');
 			if (!alt) return '';
 			const src = resolveURL(node.getAttribute('src'), node.currentSrc || node.src);
-			return src ? '![' + alt + '](' + src + ')' : alt;
+			// Inline image data carries no address an agent can use.
+			return src && !INLINE_DATA.test(src) ? '![' + alt + '](' + src + ')' : alt;
 		}
 		case 'code': {
 			if (node.parentElement && node.parentElement.tagName.toLowerCase() === 'pre') {
