@@ -294,6 +294,52 @@ func TestActivePageInfoEmptyTitleOnError(t *testing.T) {
 	}
 }
 
+func TestTabPageInfo(t *testing.T) {
+	t.Run("reads the tab's URL and title", func(t *testing.T) {
+		sess := &BrowserSession{}
+		sess.AddPage("tab-1", &mockPage{url: "http://h/1", title: "One"})
+		sess.AddPage("tab-2", &mockPage{url: "http://h/2", title: "Two"})
+		sess.SetActiveTab("tab-1")
+
+		url, title, ok := sess.TabPageInfo(context.Background(), "tab-2", testTitleWait)
+		if !ok || url != "http://h/2" || title != "Two" {
+			t.Errorf("TabPageInfo(tab-2) = %q, %q, %v; want http://h/2, Two, true", url, title, ok)
+		}
+	})
+
+	t.Run("unknown tab", func(t *testing.T) {
+		sess := &BrowserSession{}
+		sess.AddPage("tab-1", &mockPage{url: "http://h/1", title: "One"})
+		if url, title, ok := sess.TabPageInfo(context.Background(), "tab-9", testTitleWait); ok || url != "" || title != "" {
+			t.Errorf("TabPageInfo(tab-9) = %q, %q, %v; want empty and false", url, title, ok)
+		}
+	})
+
+	t.Run("title that cannot be read is empty", func(t *testing.T) {
+		sess := &BrowserSession{}
+		sess.AddPage("tab-1", &mockPage{url: "http://h/1", title: "ignored", titleErr: errors.New("page closed")})
+		if url, title, ok := sess.TabPageInfo(context.Background(), "tab-1", testTitleWait); !ok || url != "http://h/1" || title != "" {
+			t.Errorf("TabPageInfo(tab-1) = %q, %q, %v; want the URL, an empty title, and true", url, title, ok)
+		}
+	})
+
+	t.Run("title not given before the wait passes is empty", func(t *testing.T) {
+		busy := &mockPage{url: "http://h/busy", title: "late", titleBlock: make(chan struct{})}
+		defer close(busy.titleBlock)
+		sess := &BrowserSession{}
+		sess.AddPage("tab-1", busy)
+
+		start := time.Now()
+		url, title, ok := sess.TabPageInfo(context.Background(), "tab-1", 50*time.Millisecond)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("TabPageInfo took %v with a 50ms wait", elapsed)
+		}
+		if !ok || url != "http://h/busy" || title != "" {
+			t.Errorf("TabPageInfo(tab-1) = %q, %q, %v; want the URL, an empty title, and true", url, title, ok)
+		}
+	})
+}
+
 // testTitleWait bounds title reads in tests whose pages answer at once.
 const testTitleWait = 5 * time.Second
 

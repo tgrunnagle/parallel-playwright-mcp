@@ -503,6 +503,22 @@ func (s *BrowserSession) activePageInfo(ctx context.Context, wait time.Duration)
 	return page.URL(), waitTitles(ctx, wait, []*titleRead{read})[0]
 }
 
+// TabPageInfo returns the URL and title of the tab tabID, bounded in time as
+// ListPages is: the title is left empty when ctx ends or wait passes before
+// the page gives it. ok is false when the session does not track the tab.
+func (s *BrowserSession) TabPageInfo(ctx context.Context, tabID string, wait time.Duration) (url, title string, ok bool) {
+	s.mu.Lock()
+	page := s.Pages[tabID]
+	if page == nil {
+		s.mu.Unlock()
+		return "", "", false
+	}
+	read := s.titleReadLocked(page)
+	s.mu.Unlock()
+
+	return page.URL(), waitTitles(ctx, wait, []*titleRead{read})[0], true
+}
+
 // titleReadLocked returns page's title read in flight, starting one when none
 // is. The caller holds the write lock.
 func (s *BrowserSession) titleReadLocked(page playwright.Page) *titleRead {
