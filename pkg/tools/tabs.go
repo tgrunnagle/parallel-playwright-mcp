@@ -154,7 +154,8 @@ func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string,
 
 // tabListTitleWait caps how long tab_list waits for the tabs' titles, which
 // are read at once. A page busy running script answers late, and its title is
-// then left empty rather than holding up the list.
+// then left empty rather than holding up the list. tab_list's description
+// derives its wait from this value; the README and the design doc state it too.
 const tabListTitleWait = 2 * time.Second
 
 // TabListTool returns the tab_list MCP tool definition.
@@ -163,7 +164,8 @@ func TabListTool() mcp.Tool {
 		readOnlyLocalHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("List the tabs open in a browser session, oldest first, as a JSON array: each tab's tabId, url, title, and isActive, which is true for the one tab the session's other tools act on. "+
-			"A title the page does not give within 2 seconds is left empty. Listing does not change the tabs or the active tab. An unknown sessionId returns [-32001]."),
+			fmt.Sprintf("A title the page does not give within %d seconds, or before the call's timeout, is left empty. ", int(tabListTitleWait.Seconds()))+
+			"Listing does not change the tabs or the active tab. An unknown sessionId returns [-32001]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID whose tabs to list"),

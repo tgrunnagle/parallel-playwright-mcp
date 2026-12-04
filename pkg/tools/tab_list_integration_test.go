@@ -4,7 +4,6 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -14,20 +13,6 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
-// tabListOf decodes a successful tab_list result.
-func tabListOf(t *testing.T, result *mcp.CallToolResult) []session.TabInfo {
-	t.Helper()
-	text := extractTextContent(result.Content)
-	if result.IsError {
-		t.Fatalf("tab_list failed: %s", text)
-	}
-	var got []session.TabInfo
-	if err := json.Unmarshal([]byte(text), &got); err != nil {
-		t.Fatalf("tab_list result %q: %v", text, err)
-	}
-	return got
-}
-
 // TestTabListToolIntegration lists a session's tabs with tab_list in a real
 // browser.
 func TestTabListToolIntegration(t *testing.T) {
@@ -35,7 +20,7 @@ func TestTabListToolIntegration(t *testing.T) {
 
 	t.Run("new session lists its blank tab", func(t *testing.T) {
 		h := newRefHarness(t)
-		tabs := tabListOf(t, h.mustCall("tab_list", map[string]any{}))
+		tabs := tabListResult(t, h.mustCall("tab_list", map[string]any{}))
 		if len(tabs) != 1 {
 			t.Fatalf("tab_list = %+v, want one tab", tabs)
 		}
@@ -51,7 +36,7 @@ func TestTabListToolIntegration(t *testing.T) {
 		first := h.session().ActiveTabID
 		opened := tabNewOf(t, h.mustCall("tab_new", map[string]any{"url": ts.URL + "/report"}))
 
-		tabs := tabListOf(t, h.mustCall("tab_list", map[string]any{}))
+		tabs := tabListResult(t, h.mustCall("tab_list", map[string]any{}))
 		want := []session.TabInfo{
 			{TabID: first, URL: ts.URL + "/opener", Title: "Opener", IsActive: true},
 			{TabID: opened.TabID, URL: ts.URL + "/report", Title: "Report"},
@@ -64,7 +49,7 @@ func TestTabListToolIntegration(t *testing.T) {
 		if !sess.SetActiveTab(opened.TabID) {
 			t.Fatalf("SetActiveTab(%s) failed", opened.TabID)
 		}
-		tabs = tabListOf(t, h.mustCall("tab_list", map[string]any{}))
+		tabs = tabListResult(t, h.mustCall("tab_list", map[string]any{}))
 		if len(tabs) != 2 || tabs[0].IsActive || !tabs[1].IsActive {
 			t.Errorf("tab_list after switching = %+v, want only %s active", tabs, opened.TabID)
 		}
@@ -76,9 +61,9 @@ func TestTabListToolIntegration(t *testing.T) {
 			t.Fatalf("closing the tab: %v", err)
 		}
 		waitFor(t, 5*time.Second, "the closed tab to leave the list", func() bool {
-			return len(tabListOf(t, h.mustCall("tab_list", map[string]any{}))) == 1
+			return len(tabListResult(t, h.mustCall("tab_list", map[string]any{}))) == 1
 		})
-		tabs = tabListOf(t, h.mustCall("tab_list", map[string]any{}))
+		tabs = tabListResult(t, h.mustCall("tab_list", map[string]any{}))
 		if len(tabs) != 1 || tabs[0].TabID != first || !tabs[0].IsActive {
 			t.Errorf("tab_list after the close = %+v, want only %s, active", tabs, first)
 		}
@@ -107,7 +92,7 @@ func TestTabListToolIntegration(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		tabs := tabListOf(t, h.mustCall("tab_list", map[string]any{}))
+		tabs := tabListResult(t, h.mustCall("tab_list", map[string]any{}))
 		if len(tabs) != n+1 {
 			t.Errorf("tab_list listed %d tabs, want %d", len(tabs), n+1)
 		}
