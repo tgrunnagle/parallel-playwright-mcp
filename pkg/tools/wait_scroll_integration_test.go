@@ -109,6 +109,23 @@ func waitScrollTestPages(t *testing.T) *httptest.Server {
 			pane.appendChild(row);
 		}
 		</script>`)
+	// Three panes scroll inside a clipped frame: a small sidebar first in
+	// document order, the larger main list, and a still larger drawer that is
+	// hidden. scroll moves the largest visible one, the list.
+	page("/panes", "Panes", `<style>html, body { margin: 0; height: 100vh; overflow: hidden; }
+		.pane { overflow-y: auto; } .pane div { height: 100px; }
+		#side { height: 200px; width: 100px; } #list { height: 400px; width: 600px; }
+		#drawer { height: 100vh; width: 100vw; visibility: hidden; position: fixed; top: 0; left: 0; }</style>
+		<nav id="side" class="pane"></nav><main id="list" class="pane"></main><div id="drawer" class="pane"></div>
+		<script>
+		for (const pane of document.querySelectorAll('.pane')) {
+			for (let i = 1; i <= 30; i++) {
+				const row = document.createElement('div');
+				row.textContent = 'Row ' + i;
+				pane.appendChild(row);
+			}
+		}
+		</script>`)
 	page("/short", "Short", `<p>Nothing more to load.</p>`)
 	page("/far", "Far", `<div style="height: 4000px">Spacer</div><button>Far away</button>`)
 	page("/footers", "Footers", `<div style="height: 3000px">Spacer</div><footer id="first">First footer</footer>
@@ -322,6 +339,19 @@ func TestScrollIntegration(t *testing.T) {
 		}
 		if y := toFloat(h.eval(`window.scrollY`)); y != 0 {
 			t.Errorf("window.scrollY = %v after scrolling the pane, want 0", y)
+		}
+	})
+
+	t.Run("largest visible pane", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/panes"})
+		got := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		if got.Container != "main#list" || got.ViewportHeight != 400 || !got.AtBottom {
+			t.Errorf("scroll to bottom with three panes = %+v, want container main#list, the largest visible pane", got)
+		}
+		for _, id := range []string{"side", "drawer"} {
+			if top := toFloat(h.eval(`document.getElementById('` + id + `').scrollTop`)); top != 0 {
+				t.Errorf("#%s scrollTop = %v after scroll, want 0", id, top)
+			}
 		}
 	})
 
