@@ -2395,6 +2395,23 @@ func TestWaitForHandler(t *testing.T) {
 	})
 }
 
+// TestScrollToolDescription checks that the scroll description gives the
+// two-calls stop rule, not a stop at the first heightGrew false.
+func TestScrollToolDescription(t *testing.T) {
+	desc := ScrollTool().Description
+	for _, want := range []string{
+		"repeat to: bottom until two calls in a row return the same scrollHeight",
+		"heightGrew false alone does not mean the feed has ended",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("scroll description %q does not contain %q", desc, want)
+		}
+	}
+	if strings.Contains(desc, "until heightGrew is false") {
+		t.Errorf("scroll description %q still says to stop when heightGrew is false", desc)
+	}
+}
+
 // TestScrollHandler tests scroll's validation, the scroll it performs, the
 // position it reports, and its failures.
 func TestScrollHandler(t *testing.T) {

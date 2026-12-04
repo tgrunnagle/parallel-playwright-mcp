@@ -779,7 +779,8 @@ func ScrollTool() mcp.Tool {
 		mcp.WithDescription("Scroll the page, or scroll an element into view, so content that loads on scroll appears. "+
 			"Give a selector or ref to bring that element into view, or to: down or up (one viewport height), bottom, or top; with neither, it scrolls down. "+
 			"It then waits up to 1 second for the page to grow and returns JSON with scrollY, scrollHeight, viewportHeight, atBottom, and heightGrew, not a state summary. "+
-			"Repeat to: bottom until heightGrew is false to load a whole feed."),
+			"heightGrew reports growth during this call only; content can arrive after the wait, so heightGrew false alone does not mean the feed has ended. "+
+			"To load a whole feed, repeat to: bottom until two calls in a row return the same scrollHeight."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),

@@ -51,6 +51,27 @@ func waitScrollTestPages(t *testing.T) *httptest.Server {
 			if (n < 90 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 200) add(30);
 		});
 		</script>`)
+	// The late feed appends 30 rows two seconds after a scroll reaches the
+	// bottom, after scroll's one-second growth wait, up to 90 rows.
+	page("/late", "Late", `<div id="rows"></div>
+		<script>
+		let n = 0, pending = false;
+		const rows = document.getElementById('rows');
+		function add(k) {
+			for (let i = 0; i < k; i++) {
+				const row = document.createElement('div');
+				row.style.height = '100px';
+				row.textContent = 'Row ' + (++n);
+				rows.appendChild(row);
+			}
+		}
+		add(30);
+		window.addEventListener('scroll', () => {
+			if (pending || n >= 90 || window.scrollY + window.innerHeight < document.documentElement.scrollHeight - 200) return;
+			pending = true;
+			setTimeout(() => { add(30); pending = false; }, 2000);
+		});
+		</script>`)
 	page("/short", "Short", `<p>Nothing more to load.</p>`)
 	page("/far", "Far", `<div style="height: 4000px">Spacer</div><button>Far away</button>`)
 	return startPages(t, mux)
@@ -171,11 +192,28 @@ func TestScrollIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("late growth shows in the next call", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/late"})
+		first := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		if first.HeightGrew {
+			t.Fatalf("first scroll to bottom = %+v, want heightGrew false: the rows arrive after the wait", first)
+		}
+		time.Sleep(3 * time.Second)
+		second := scrollResultOf(t, h, map[string]any{"to": "bottom"})
+		if second.ScrollHeight <= first.ScrollHeight {
+			t.Errorf("second scroll height %d, want more than the first call's %d", second.ScrollHeight, first.ScrollHeight)
+		}
+	})
+
 	t.Run("short page", func(t *testing.T) {
 		h.mustCall("navigate", map[string]any{"url": ts.URL + "/short"})
-		got := scrollResultOf(t, h, map[string]any{})
-		if !got.AtBottom || got.HeightGrew {
-			t.Errorf("scroll on a short page = %+v, want atBottom true and heightGrew false", got)
+		first := scrollResultOf(t, h, map[string]any{})
+		if !first.AtBottom || first.HeightGrew {
+			t.Errorf("scroll on a short page = %+v, want atBottom true and heightGrew false", first)
+		}
+		second := scrollResultOf(t, h, map[string]any{})
+		if second.ScrollHeight != first.ScrollHeight || !second.AtBottom {
+			t.Errorf("second scroll on a short page = %+v, want atBottom true and the first call's scrollHeight %d", second, first.ScrollHeight)
 		}
 	})
 
