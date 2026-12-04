@@ -46,6 +46,9 @@ var (
 	// tools act on, and switching to the same tab again changes nothing
 	// further. It loads no page.
 	tabSwitchHints = toolHints{idempotent: true}
+	// tabCloseHints is for tab_close: it closes a page for good, and closing
+	// a closed tab changes nothing further. It loads no page.
+	tabCloseHints = toolHints{destructive: true, idempotent: true}
 )
 
 // option returns the tool option that sets all four hints.

@@ -92,6 +92,7 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 		"tab_new",
 		"tab_list",
 		"tab_switch",
+		"tab_close",
 		"click",
 		"type",
 		"fill",
