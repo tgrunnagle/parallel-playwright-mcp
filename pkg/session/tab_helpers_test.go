@@ -162,6 +162,40 @@ func TestListPages(t *testing.T) {
 		}
 	})
 
+	t.Run("one title read in flight per page", func(t *testing.T) {
+		busy := &mockPage{title: "busy", titleBlock: make(chan struct{})}
+		answering := &mockPage{title: "ok"}
+		sess := &BrowserSession{}
+		sess.AddPage("tab-busy", busy)
+		sess.AddPage("tab-ok", answering)
+
+		inFlight := func() int {
+			sess.mu.RLock()
+			defer sess.mu.RUnlock()
+			return len(sess.tabTitleReads)
+		}
+		const listings = 5
+		for range listings {
+			sess.ListPages(context.Background(), time.Millisecond)
+			// Let the answering page's read finish, so the next listing starts
+			// a new one for it while the busy page's read is still running.
+			waitFor(t, func() bool { return inFlight() == 1 })
+		}
+		if got := busy.titleCalls.Load(); got != 1 {
+			t.Errorf("busy page Title called %d times over %d listings, want 1", got, listings)
+		}
+		if got := answering.titleCalls.Load(); got != listings {
+			t.Errorf("answering page Title called %d times over %d listings, want %d", got, listings, listings)
+		}
+
+		// Once the read finishes, the next listing gets the title.
+		close(busy.titleBlock)
+		waitFor(t, func() bool { return inFlight() == 0 })
+		if got := sess.ListPages(context.Background(), testTitleWait); got[0].Title != "busy" {
+			t.Errorf("ListPages() after the read finished = %+v, want the busy tab's title", got)
+		}
+	})
+
 	t.Run("a busy tab's title is left empty once ctx ends", func(t *testing.T) {
 		busy := &mockPage{title: "busy", titleBlock: make(chan struct{})}
 		defer close(busy.titleBlock)

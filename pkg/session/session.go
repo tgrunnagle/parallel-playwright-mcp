@@ -107,11 +107,15 @@ type BrowserSession struct {
 	// titleRead is the activePageInfo title read in flight, or nil when none
 	// is. Later reads wait on it rather than starting another.
 	titleRead *titleRead
+	// tabTitleReads holds the ListPages title reads in flight, at most one
+	// per page. A later listing waits on a page's read rather than starting
+	// another, so reads do not pile up on a page that does not answer.
+	tabTitleReads map[playwright.Page]*titleRead
 	// shownDocs holds each page's shown-document record, from the page's
 	// first navigation response until it closes or leaves the session.
 	shownDocs map[playwright.Page]*shownDocument
 	// mu protects concurrent access to Pages, ActiveTabID, LastAccess,
-	// titleRead, shownDocs, and the tab tracking fields.
+	// titleRead, tabTitleReads, shownDocs, and the tab tracking fields.
 	mu sync.RWMutex
 }
 
@@ -524,21 +528,20 @@ func (s *BrowserSession) TabIDs() []string {
 
 // ListPages describes the session's tabs, oldest first. A tab added without a
 // place in the tab order, as by setting Pages directly, follows the rest in
-// tab ID order. The tabs are copied under the read lock and read after it is
-// released: Title waits on the page, and the browser's event goroutine needs
-// the write lock to deliver the reply.
+// tab ID order.
 //
 // The URL is read locally and never blocks. Titles are evaluated in the pages,
-// which wait for each page's main thread, so they are read at once, each in its
-// own goroutine, and a title not read when ctx ends or wait passes is left
-// empty, as is one that cannot be read. A read left behind finishes in the
-// background.
+// which wait for each page's main thread, so they are read after the lock is
+// released, all at once, and a title not read when ctx ends or wait passes is
+// left empty, as is one that cannot be read. A page has at most one title read
+// in flight: a later listing waits on it rather than starting another, and a
+// read left behind finishes in the background.
 func (s *BrowserSession) ListPages(ctx context.Context, wait time.Duration) []TabInfo {
 	type tab struct {
 		id   string
 		page playwright.Page
 	}
-	s.mu.RLock()
+	s.mu.Lock()
 	tabs := make([]tab, 0, len(s.Pages))
 	for _, id := range s.tabOrder {
 		if page, ok := s.Pages[id]; ok {
@@ -557,38 +560,43 @@ func (s *BrowserSession) ListPages(ctx context.Context, wait time.Duration) []Ta
 			tabs = append(tabs, tab{id, s.Pages[id]})
 		}
 	}
-	activeTabID := s.ActiveTabID
-	s.mu.RUnlock()
-
 	infos := make([]TabInfo, len(tabs))
-	titles := make([]chan string, len(tabs))
+	reads := make([]*titleRead, len(tabs))
 	for i, t := range tabs {
-		infos[i] = TabInfo{TabID: t.id, IsActive: t.id == activeTabID}
+		infos[i] = TabInfo{TabID: t.id, IsActive: t.id == s.ActiveTabID}
 		if t.page == nil {
 			continue
 		}
-		infos[i].URL = t.page.URL()
-		// Buffered, so a read finishing after ListPages returns does not block.
-		titles[i] = make(chan string, 1)
-		go func(page playwright.Page, out chan<- string) {
-			title, err := page.Title()
-			if err != nil {
-				title = ""
+		read := s.tabTitleReads[t.page]
+		if read == nil {
+			read = &titleRead{page: t.page, done: make(chan struct{})}
+			if s.tabTitleReads == nil {
+				s.tabTitleReads = make(map[playwright.Page]*titleRead)
 			}
-			out <- title
-		}(t.page, titles[i])
+			s.tabTitleReads[t.page] = read
+			go s.readTabTitle(read)
+		}
+		reads[i] = read
+	}
+	s.mu.Unlock()
+
+	for i, t := range tabs {
+		if t.page != nil {
+			infos[i].URL = t.page.URL()
+		}
 	}
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	expired := false
-	for i, out := range titles {
-		if out == nil {
+	for i, read := range reads {
+		if read == nil {
 			continue
 		}
 		if !expired {
 			select {
-			case infos[i].Title = <-out:
+			case <-read.done:
+				infos[i].Title = read.title
 				continue
 			case <-ctx.Done():
 			case <-timer.C:
@@ -597,11 +605,27 @@ func (s *BrowserSession) ListPages(ctx context.Context, wait time.Duration) []Ta
 		}
 		// Past the bound, take only a title already read.
 		select {
-		case infos[i].Title = <-out:
+		case <-read.done:
+			infos[i].Title = read.title
 		default:
 		}
 	}
 	return infos
+}
+
+// readTabTitle runs read's page.Title call for ListPages and clears it from
+// the session. A title that cannot be read is empty.
+func (s *BrowserSession) readTabTitle(read *titleRead) {
+	title, err := read.page.Title()
+	if err == nil {
+		read.title = title
+	}
+	s.mu.Lock()
+	if s.tabTitleReads[read.page] == read {
+		delete(s.tabTitleReads, read.page)
+	}
+	s.mu.Unlock()
+	close(read.done)
 }
 
 // CleanupNetworkListeners calls and removes all network cleanup functions for the session.
