@@ -395,6 +395,18 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			<h2 id="s2">Second part</h2>
 		</body></html>`)
 	})
+	mux.HandleFunc("/md-empty-links", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<p>A <a href="/story" aria-label="Full story"></a> end</p>
+			<p>B <a href="/story" title="Titled story"><svg width="8" height="8"></svg></a> end</p>
+			<p>C <a href="/story"></a> end</p>
+			<p>D <a href="#h2" aria-label="Permalink"></a> end</p>
+			<p>E <a href="javascript:void(0)" aria-label="Menu"></a> end</p>
+			<p>F <a href="/story" aria-label="Label">Text</a> end</p>
+			<h2 id="h2">Heading</h2>
+		</body></html>`)
+	})
 	mux.HandleFunc("/md-data-image", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
@@ -4473,6 +4485,32 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 
 		if want := "![Logo](" + ts.URL + "/a.png)"; !strings.Contains(text, want) {
 			t.Errorf("Expected %q in output, got:\n%s", want, text)
+		}
+	})
+
+	t.Run("labelled empty link", func(t *testing.T) {
+		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-empty-links"})
+
+		story := ts.URL + "/story"
+		for _, want := range []string{
+			"A [Full story](" + story + ") end",
+			// With no aria-label, the title attribute is the label.
+			"B [Titled story](" + story + ") end",
+			// No label, a same-page link, and a javascript: link render nothing.
+			"C end",
+			"D end",
+			"E end",
+			// Rendered text wins over the label.
+			"F [Text](" + story + ") end",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("Expected %q in output, got:\n%s", want, text)
+			}
+		}
+		for _, absent := range []string{"Permalink", "Menu", "Label", "javascript:", "#h2"} {
+			if strings.Contains(text, absent) {
+				t.Errorf("Expected no %q in output, got:\n%s", absent, text)
+			}
 		}
 	})
 

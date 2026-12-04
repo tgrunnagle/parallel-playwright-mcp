@@ -627,7 +627,9 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 //
 // Relative link and image URLs are resolved against the page, so they come out
 // absolute; absolute URLs are kept as written. A link to another part of the same
-// page renders as its fragment alone, as [text](#id) or [text](#). An image whose
+// page renders as its fragment alone, as [text](#id) or [text](#). A link with no
+// rendered text to another document takes its aria-label, or else its title, as
+// its text, and renders nothing without one. An image whose
 // source is data: or blob: renders as its alt text alone.
 // Heading and table cell content goes through the inline renderer, so links inside
 // them survive. Tables read table.rows, so a nested table renders once, flattened
@@ -1324,12 +1326,19 @@ const extractTextAsMarkdownJS = `(el) => {
 			return node.getAttribute('display') === 'block' ? '\n$' + tex + '$\n' : '$' + tex + '$';
 		}
 		case 'a': {
-			const t = inner().trim();
 			const href = resolveURL(node.getAttribute('href'), node.href);
-			if (!t) return '';
 			const fragment = samePageFragment(node);
+			const usable = !!href && !/^javascript:/i.test(href);
+			let t = inner().trim();
+			// An anchor with no text, such as an overlay over a headline card, is
+			// labelled by its aria-label or title when it leads to another document.
+			if (!t && usable && !fragment) {
+				const label = (node.getAttribute('aria-label') || '').trim() || (node.getAttribute('title') || '').trim();
+				t = clean(label).replace(/\s+/g, ' ').trim();
+			}
+			if (!t) return '';
 			if (fragment) return '[' + t + '](' + fragment + ')';
-			if (!href || /^javascript:/i.test(href)) return t;
+			if (!usable) return t;
 			return '[' + t + '](' + href + ')';
 		}
 		case 'img': {
