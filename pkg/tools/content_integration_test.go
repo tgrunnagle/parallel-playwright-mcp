@@ -55,9 +55,56 @@ func startContentTestServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/to-forbidden-links", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/forbidden-links", http.StatusFound)
 	})
+	mux.HandleFunc("/link-fixture/", func(w http.ResponseWriter, r *http.Request) {
+		body, ok := linkFixtures[strings.TrimPrefix(r.URL.Path, "/link-fixture/")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, "<!DOCTYPE html><html><body>%s</body></html>", body)
+	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return ts
+}
+
+// linkFixtures are the get_links fixture pages served at /link-fixture/<name>.
+var linkFixtures = map[string]string{
+	"labels": `<a href="/blocks"><div>speedtest.net</div><div>https://www.speedtest.net</div></a>
+<a href="/home"><img alt="Python logo" src="/l.png"></a>
+<a href="/text" aria-label="Aria name">Visible   text</a>
+<a href="/aria" aria-label="Aria only"></a>
+<a href="/title" title="Title only"></a>
+<a href="/empty"></a>`,
+	// docs has ten links, three of them PDFs, and one labelled "Annual Report"
+	// whose address does not contain the word.
+	"docs": `<a href="/r/q1.pdf">Q1</a> <a href="/r/q2.pdf">Q2</a> <a href="/r/q3.pdf">Q3</a>
+<a href="/r/2024">Annual Report</a> <a href="/about">About</a> <a href="/contact">Contact</a>
+<a href="/news">News</a> <a href="/jobs">Jobs</a> <a href="/help">Help</a> <a href="/terms">Terms</a>`,
+	// scoped has links outside #results and, inside it, five PDFs among seven links.
+	"scoped": `<nav><a href="/nav/home">Home</a> <a href="/nav/guide.pdf">Guide</a></nav>
+<div id="results"><a href="/res/1.pdf">R1</a> <a href="/res/2.pdf">R2</a> <a href="/res/page">Page</a>
+<a href="/res/3.pdf">R3</a> <a href="/res/4.pdf">R4</a> <a href="/res/other">Other</a> <a href="/res/5.pdf">R5</a></div>
+<footer><a href="/foot/terms.pdf">Terms</a></footer>`,
+	// hidden's menu holds two links, so the second reuses the first's cached
+	// display: none ancestor.
+	"hidden": `<nav style="display: none"><ul><li><a href="/menu/item">Menu item</a></li><li><a href="/menu/other">Other item</a></li></ul></nav>
+<a href="/invisible" style="visibility: hidden">Invisible</a>
+<div style="visibility: collapse"><a href="/collapsed">Collapsed</a></div>
+<a href="/shown">Shown</a>`,
+	"rendered": `<div style="position: fixed; top: 0"><a href="/fixed">Fixed</a></div>
+<a href="/contents" style="display: contents">Contents</a>
+<div style="height: 5000px"></div>
+<a href="/below">Below</a>`,
+	"script":      `<a href="javascript:void(0)">Menu</a> <a href=" JavaScript:open()">Open</a> <a href="">Empty</a> <a href="/real">Real</a>`,
+	"unparseable": `<a href="http://[bad">Bad</a> <a href="/good">Good</a>`,
+	"long-label":  `<a href="/long">` + strings.Repeat("x", 300) + `</a>`,
+	// svg has an SVG link, whose href property is not a string.
+	"svg": `<svg width="40" height="40"><a href="/svg-logo"><rect width="40" height="40"/></a></svg> <a href="/plain">Plain</a>
+<svg width="80" height="20"><a href="/svg-text"><text x="0" y="15">Home</text></a></svg>`,
+	"duplicates": `<a href="/dup">Same</a> <a href="/other">Other</a> <a href="/dup">Same</a>
+<a href="/dup">Different label</a> <a href="/dup"> Same </a>`,
 }
 
 // openSessionAt creates a browser session and navigates it to url.
@@ -267,6 +314,182 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 	if meta.URL != ts.URL+"/links" || meta.HTTPStatus == nil || *meta.HTTPStatus != http.StatusOK || meta.SuspectedBlock != "" {
 		t.Errorf("meta = %+v, want the page's url and httpStatus 200, and no suspectedBlock", meta)
 	}
+
+	// linksAt lists the links of the fixture page name, with args added.
+	linksAt := func(t *testing.T, name string, args map[string]any) ([]LinkInfo, linksPageMeta) {
+		t.Helper()
+		call := map[string]any{"sessionId": sessionID, "url": ts.URL + "/link-fixture/" + name}
+		for k, v := range args {
+			call[k] = v
+		}
+		return decode(t, callIntegrationTool(t, handler, "get_links", call))
+	}
+	// labelOf returns the label of the link to path, failing when it is not listed.
+	labelOf := func(t *testing.T, links []LinkInfo, path string) string {
+		t.Helper()
+		for _, l := range links {
+			if l.Href == ts.URL+path {
+				return l.Label
+			}
+		}
+		t.Fatalf("no link to %s in %+v", path, links)
+		return ""
+	}
+
+	// hrefs returns the paths of links, in order.
+	hrefs := func(links []LinkInfo) []string {
+		paths := make([]string, len(links))
+		for i, l := range links {
+			paths[i] = strings.TrimPrefix(l.Href, ts.URL)
+		}
+		return paths
+	}
+
+	t.Run("filter", func(t *testing.T) {
+		links, meta := linksAt(t, "docs", map[string]any{"filter": ".PDF"})
+		if got, want := strings.Join(hrefs(links), " "), "/r/q1.pdf /r/q2.pdf /r/q3.pdf"; got != want {
+			t.Errorf("links = %s, want %s", got, want)
+		}
+		if meta.Total != 3 || meta.HasMore {
+			t.Errorf("meta = %+v, want total 3 and no more", meta)
+		}
+	})
+
+	t.Run("filter matches the label", func(t *testing.T) {
+		links, meta := linksAt(t, "docs", map[string]any{"filter": "annual"})
+		if len(links) != 1 || links[0].Href != ts.URL+"/r/2024" || links[0].Label != "Annual Report" || meta.Total != 1 {
+			t.Errorf("links = %+v, meta %+v; want only the Annual Report link", links, meta)
+		}
+	})
+
+	t.Run("selector scope", func(t *testing.T) {
+		links, meta := linksAt(t, "scoped", map[string]any{"selector": "#results"})
+		want := "/res/1.pdf /res/2.pdf /res/page /res/3.pdf /res/4.pdf /res/other /res/5.pdf"
+		if got := strings.Join(hrefs(links), " "); got != want || meta.Total != 7 {
+			t.Errorf("links = %s (total %d), want %s", got, meta.Total, want)
+		}
+	})
+
+	t.Run("selector match that is itself a link", func(t *testing.T) {
+		links, meta := linksAt(t, "docs", map[string]any{"selector": `a[href="/about"]`})
+		if got := strings.Join(hrefs(links), " "); got != "/about" || meta.Total != 1 {
+			t.Errorf("links = %s (total %d), want only /about", got, meta.Total)
+		}
+	})
+
+	t.Run("unparseable href left out", func(t *testing.T) {
+		links, meta := linksAt(t, "unparseable", nil)
+		if got := strings.Join(hrefs(links), " "); got != "/good" || meta.Total != 1 {
+			t.Errorf("links = %s (total %d), want only /good", got, meta.Total)
+		}
+	})
+
+	t.Run("label cut at 200 characters", func(t *testing.T) {
+		links, _ := linksAt(t, "long-label", nil)
+		if got := labelOf(t, links, "/long"); got != strings.Repeat("x", 200) {
+			t.Errorf("label is %d characters, want 200", len(got))
+		}
+	})
+
+	t.Run("scope, filter, and paging", func(t *testing.T) {
+		links, meta := linksAt(t, "scoped", map[string]any{
+			"selector": "#results",
+			"filter":   ".pdf",
+			"limit":    float64(2),
+			"offset":   float64(2),
+		})
+		if got, want := strings.Join(hrefs(links), " "), "/res/3.pdf /res/4.pdf"; got != want {
+			t.Errorf("links = %s, want %s", got, want)
+		}
+		if meta.Total != 5 || meta.Offset != 2 || meta.Returned != 2 || !meta.HasMore {
+			t.Errorf("meta = %+v, want total 5, offset 2, returned 2, more", meta)
+		}
+	})
+
+	t.Run("hidden links left out", func(t *testing.T) {
+		links, meta := linksAt(t, "hidden", nil)
+		if got := strings.Join(hrefs(links), " "); got != "/shown" || meta.Total != 1 {
+			t.Errorf("links = %s (total %d), want only /shown", got, meta.Total)
+		}
+	})
+
+	t.Run("rendered links kept", func(t *testing.T) {
+		links, meta := linksAt(t, "rendered", nil)
+		if got, want := strings.Join(hrefs(links), " "), "/fixed /contents /below"; got != want || meta.Total != 3 {
+			t.Errorf("links = %s (total %d), want %s", got, meta.Total, want)
+		}
+	})
+
+	t.Run("script links left out", func(t *testing.T) {
+		links, meta := linksAt(t, "script", nil)
+		if got := strings.Join(hrefs(links), " "); got != "/real" || meta.Total != 1 {
+			t.Errorf("links = %s (total %d), want only /real", got, meta.Total)
+		}
+	})
+
+	t.Run("svg links", func(t *testing.T) {
+		links, meta := linksAt(t, "svg", nil)
+		if got, want := strings.Join(hrefs(links), " "), "/svg-logo /plain /svg-text"; got != want || meta.Total != 3 {
+			t.Errorf("links = %s (total %d), want %s", got, meta.Total, want)
+		}
+		if got := labelOf(t, links, "/svg-text"); got != "Home" {
+			t.Errorf("SVG link label = %q, want its text Home", got)
+		}
+		links, meta = linksAt(t, "svg", map[string]any{"filter": "LOGO"})
+		if got := strings.Join(hrefs(links), " "); got != "/svg-logo" || meta.Total != 1 {
+			t.Errorf("filtered links = %s (total %d), want only /svg-logo", got, meta.Total)
+		}
+		links, meta = linksAt(t, "svg", map[string]any{"filter": "home"})
+		if got := strings.Join(hrefs(links), " "); got != "/svg-text" || meta.Total != 1 {
+			t.Errorf("links filtered by label = %s (total %d), want only /svg-text", got, meta.Total)
+		}
+	})
+
+	t.Run("duplicates collapsed", func(t *testing.T) {
+		links, meta := linksAt(t, "duplicates", nil)
+		var got []string
+		for _, l := range links {
+			got = append(got, strings.TrimPrefix(l.Href, ts.URL)+"="+l.Label)
+		}
+		want := "/dup=Same /other=Other /dup=Different label"
+		if strings.Join(got, " ") != want || meta.Total != 3 {
+			t.Errorf("links = %v (total %d), want %s", got, meta.Total, want)
+		}
+	})
+
+	t.Run("label from blocks", func(t *testing.T) {
+		links, _ := linksAt(t, "labels", nil)
+		if got, want := labelOf(t, links, "/blocks"), "speedtest.net https://www.speedtest.net"; got != want {
+			t.Errorf("label = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("label from image alt", func(t *testing.T) {
+		links, _ := linksAt(t, "labels", nil)
+		if got := labelOf(t, links, "/home"); got != "Python logo" {
+			t.Errorf("label = %q, want the image's alt text", got)
+		}
+	})
+
+	t.Run("label prefers text", func(t *testing.T) {
+		links, _ := linksAt(t, "labels", nil)
+		if got := labelOf(t, links, "/text"); got != "Visible text" {
+			t.Errorf("label = %q, want the link's text with whitespace collapsed", got)
+		}
+		if got := labelOf(t, links, "/aria"); got != "Aria only" {
+			t.Errorf("label = %q, want the aria-label of a link with no text", got)
+		}
+		if got := labelOf(t, links, "/title"); got != "Title only" {
+			t.Errorf("label = %q, want the title of a link with no text or aria-label", got)
+		}
+	})
+
+	t.Run("unlabelled link kept", func(t *testing.T) {
+		links, _ := linksAt(t, "labels", nil)
+		if got := labelOf(t, links, "/empty"); got != "" {
+			t.Errorf("label = %q, want empty", got)
+		}
+	})
 
 	t.Run("status in the meta block", func(t *testing.T) {
 		// The URL redirects, so the block's url must be the final one.

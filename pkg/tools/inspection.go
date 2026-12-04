@@ -526,13 +526,20 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, sta
 // goroutine and returns its result or, when ctx ends first, ctx's error. An
 // abandoned evaluation runs on until Playwright returns or the page closes.
 func evaluateWithContext(ctx context.Context, page playwright.Page, expression string, arg ...any) (any, error) {
+	return callWithContext(ctx, func() (any, error) { return page.Evaluate(expression, arg...) })
+}
+
+// callWithContext runs call, a Playwright call that takes no timeout, in a
+// goroutine and returns its result or, when ctx ends first, ctx's error. An
+// abandoned call runs on until Playwright returns or the page closes.
+func callWithContext(ctx context.Context, call func() (any, error)) (any, error) {
 	type evalResult struct {
 		value any
 		err   error
 	}
 	ch := make(chan evalResult, 1)
 	go func() {
-		v, err := page.Evaluate(expression, arg...)
+		v, err := call()
 		ch <- evalResult{v, err}
 	}()
 	select {
@@ -1955,10 +1962,9 @@ func GetLinksTool() mcp.Tool {
 	return mcp.NewTool("get_links",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Return the page's hyperlinks as a JSON array of href, label, and id, optionally navigating to url first. "+
-			"Use it to choose where to go next; extract_text shows the same links in the context of the surrounding text. "+
-			"Passing url navigates the session's active page, as navigate does, under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
-			"The second content block holds the pagination fields and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
+		mcp.WithDescription("Return the page's visible hyperlinks as a JSON array of href, label (the link's visible text, else its aria-label, title, or image alt), and id, optionally navigating to url first, as navigate does and under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
+			"Links under display: none or visibility: hidden, javascript: links, links with an empty href or one that does not parse, and repeats of an earlier link's href and label are left out; selector keeps the links inside one part of the page and filter those whose address or label contains a string, and extract_text shows links in the context of their text. "+
+			"The second content block holds the pagination fields, which count the narrowed list, and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1969,6 +1975,13 @@ func GetLinksTool() mcp.Tool {
 		mcp.WithString("waitUntil",
 			mcp.Enum("load", "domcontentloaded", "networkidle"),
 			mcp.Description("Wait condition for navigation (default: load)"),
+		),
+		mcp.WithString("selector",
+			mcp.Description("List only the links inside this element, such as a results container like #results or main (default: the whole page). "+
+				"The first match is used, and a selector that matches nothing returns [-32002] at once. "+selectorSyntaxDescription),
+		),
+		mcp.WithString("filter",
+			mcp.Description("List only links whose href or label contains this text, ignoring case, such as .pdf"),
 		),
 		mcp.WithNumber("limit",
 			mcp.Description("Maximum number of links to return (default: 50)"),
@@ -2049,16 +2062,10 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			}
 		}
 
-		// Extract links using JavaScript
-		result, err := page.Evaluate(getLinksJS)
+		links, err := collectLinks(ctx, page, req.GetString("selector", ""), req.GetString("filter", ""))
 		if err != nil {
 			slog.Error("failed to extract links", "tool", "get_links", "sessionID", session.LogID(sessionID), "error", err)
-			return internalErrorResult("Failed to extract links: %v", err), nil
-		}
-
-		links, ok := result.([]any)
-		if !ok && result != nil {
-			return internalErrorResult("Failed to extract links: unexpected result type"), nil
+			return errorResult(err), nil
 		}
 
 		linksPage, err := paginateItems(links, offset, limit, responseConfig.budget(), false)
@@ -2074,13 +2081,123 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 	}
 }
 
-// getLinksJS is the JavaScript code that extracts hyperlink information from the DOM.
-const getLinksJS = `() => {
-	return Array.from(document.querySelectorAll('a[href]')).map(a => ({
-		id: a.id || undefined,
-		href: a.href,
-		label: (a.textContent || a.getAttribute('aria-label') || '').trim().substring(0, 200)
-	})).filter(link => link.href);
+// collectLinks lists the links of page, or of the first element selector
+// matches when it is not empty, keeping those whose href or label contains
+// filter, ignoring case. A selector that matches nothing fails at once with
+// [-32002]. The listing runs under ctx's deadline, and running out fails with
+// [-32003]; any other failure is an internal error.
+func collectLinks(ctx context.Context, page playwright.Page, selector, filter string) ([]any, error) {
+	evaluate := func() (any, error) { return page.Evaluate(getLinksJS, filter) }
+	if selector != "" {
+		element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
+		if err != nil {
+			return nil, err
+		}
+		evaluate = func() (any, error) {
+			defer func() { _ = element.Dispose() }()
+			return element.Evaluate(collectLinksJS, filter)
+		}
+	}
+
+	result, err := callWithContext(ctx, evaluate)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, errors.WrapTimeoutError("listing links", 0, ctxErr)
+		}
+		return nil, fmt.Errorf("Failed to extract links: %w", err)
+	}
+	links, ok := result.([]any)
+	if !ok && result != nil {
+		return nil, fmt.Errorf("Failed to extract links: unexpected result type %T", result)
+	}
+	return links, nil
+}
+
+// getLinksJS lists the links of the whole document; see collectLinksJS.
+const getLinksJS = `(filter) => (` + collectLinksJS + `)(document, filter)`
+
+// collectLinksJS lists the links inside root, and root itself when it is a
+// link, keeping those whose href or label contains filter, ignoring case; an
+// empty filter keeps every link.
+//
+// Only links a reader can see are listed, once each. A link is left out when
+// it or an ancestor has computed display: none, when its own computed
+// visibility is hidden or collapse, when its href attribute is empty, does not
+// parse, or uses the javascript: scheme, or when an earlier link has the same
+// href and label. A link that is off screen, fixed in place, or laid out with
+// display: contents is kept. Whether an element is under display: none is
+// cached, so each ancestor's style is read once.
+//
+// A link's label is its rendered text (innerText, so text in separate blocks is
+// separated) with runs of whitespace collapsed to one space. When that is empty
+// it is the aria-label, then the title, then the alt text of the first image
+// inside the link. Labels are cut at 200 characters.
+const collectLinksJS = `(root, filter) => {
+	const squash = (s) => (s || '').replace(/\s+/g, ' ').trim();
+	const label = (a) => {
+		// An SVG link has no innerText, so its text comes from textContent.
+		let text = squash(typeof a.innerText === 'string' ? a.innerText : a.textContent);
+		if (!text) text = squash(a.getAttribute('aria-label'));
+		if (!text) text = squash(a.getAttribute('title'));
+		if (!text) {
+			const img = a.querySelector('img');
+			text = squash(img && img.getAttribute('alt'));
+		}
+		return text.substring(0, 200);
+	};
+	const undisplayed = new Map();
+	const inDisplayNone = (el) => {
+		const walked = [];
+		let none = false;
+		for (let e = el; e; e = e.parentElement) {
+			if (undisplayed.has(e)) {
+				none = undisplayed.get(e);
+				break;
+			}
+			walked.push(e);
+			if (getComputedStyle(e).display === 'none') {
+				none = true;
+				break;
+			}
+		}
+		for (const e of walked) undisplayed.set(e, none);
+		return none;
+	};
+	// An SVG link's href is an SVGAnimatedString, so every link's address is
+	// resolved from its attribute; one that does not parse is left out.
+	const address = (a) => {
+		const raw = (a.getAttribute('href') || '').trim();
+		if (!raw) return '';
+		try {
+			const url = new URL(raw, a.baseURI);
+			return url.protocol === 'javascript:' ? '' : url.href;
+		} catch (e) {
+			return '';
+		}
+	};
+	const shown = (a) => {
+		const visibility = getComputedStyle(a).visibility;
+		if (visibility === 'hidden' || visibility === 'collapse') return false;
+		return !inDisplayNone(a);
+	};
+	const anchors = Array.from(root.querySelectorAll('a[href]'));
+	if (root.matches && root.matches('a[href]')) anchors.unshift(root);
+	const needle = (filter || '').toLowerCase();
+	const seen = new Set();
+	const links = [];
+	for (const a of anchors) {
+		const href = address(a);
+		if (!href || !shown(a)) continue;
+		const link = {id: a.id || undefined, href, label: label(a)};
+		if (needle && !link.href.toLowerCase().includes(needle) && !link.label.toLowerCase().includes(needle)) continue;
+		// A serialized URL holds no newlines and squash removes them from
+		// labels, so the key is unambiguous.
+		const key = link.href + '\n' + link.label;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		links.push(link);
+	}
+	return links;
 }`
 
 // NavigateAndExtractTextTool returns the navigate_and_extract_text MCP tool definition.

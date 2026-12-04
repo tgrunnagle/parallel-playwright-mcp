@@ -189,7 +189,7 @@ Every `selector` parameter, on the interaction and inspection tools alike, takes
 | CSS | `#email`, `.item > a` |
 | XPath | `//h1`, `xpath=//main//p` |
 
-`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `query_selector` without `all`, and `scroll` act on the first match, and a selector matching nothing returns `[-32002]` at once instead of waiting for the element timeout. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` need a selector that matches exactly one element. When `extract_text` or `navigate_and_extract_text` is given a selector that matches several elements, the source block's `matchedElements` says how many, and an empty first match is reported as "The element matched by the selector has no visible text." rather than as an empty page. `query_selector` with `all` returns every match, or an empty list. `get_accessibility_tree` needs a selector that matches exactly one element.
+`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `get_links`, `query_selector` without `all`, and `scroll` act on the first match, and a selector matching nothing returns `[-32002]` at once instead of waiting for the element timeout. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` need a selector that matches exactly one element. When `extract_text` or `navigate_and_extract_text` is given a selector that matches several elements, the source block's `matchedElements` says how many, and an empty first match is reported as "The element matched by the selector has no visible text." rather than as an empty page. `query_selector` with `all` returns every match, or an empty list. `get_accessibility_tree` needs a selector that matches exactly one element.
 
 ### Acting on refs
 
@@ -230,7 +230,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 | `evaluate` | Execute a JavaScript expression in the page context |
 | `query_selector` | Query element info (tag, attributes, text, bounding box) by selector |
 | `get_accessibility_tree` | Get an ARIA snapshot of the page, or of one element by `selector`, with element refs for the interaction tools |
-| `get_links` | Get all hyperlinks from the page with IDs and labels; the second block adds the page's `url`, `title`, `httpStatus`, and `suspectedBlock` |
+| `get_links` | Get the page's visible hyperlinks with IDs and labels, leaving out hidden, `javascript:`, and repeated links, optionally only those inside `selector` (such as `#results`) or whose address or label contains `filter` (such as `.pdf`, ignoring case); the second block adds the page's `url`, `title`, `httpStatus`, and `suspectedBlock` |
 | `get_console_logs` | Retrieve browser console log messages |
 | `get_network_logs` | Retrieve captured network request/response logs |
 | `navigate_and_extract_text` | Navigate to a URL and extract visible text as markdown (creates a temporary session); a page answering HTTP 400 or above returns a `[-32004]` error naming the status and final URL, saying when the page looks like a bot challenge, with a hint for the status |

@@ -425,7 +425,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 `destructiveHint` and `idempotentHint` mean nothing for a read-only tool, so read-only tools set them to false rather than leaving mcp-go's destructive default.
 
-**Selectors.** Every `selector` parameter goes through `page.Locator`, so all tools accept the same syntax: `role=button[name="Save"]` (recommended), `text=Sign in`, CSS, and XPath. The inspection tools that take a selector (`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, and `query_selector` without `all`) and `scroll` count matches first and return `[-32002]` at once when there are none, then act on the first match. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` require a single match.
+**Selectors.** Every `selector` parameter goes through `page.Locator`, so all tools accept the same syntax: `role=button[name="Save"]` (recommended), `text=Sign in`, CSS, and XPath. The inspection tools that take a selector (`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `get_links`, and `query_selector` without `all`) and `scroll` count matches first and return `[-32002]` at once when there are none, then act on the first match. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` require a single match.
 
 ### 5.1 Session Management Tools
 
@@ -521,10 +521,12 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 | `get_accessibility_tree` | Get an ARIA snapshot with element refs | `sessionId`*, `selector`, `depth`, `maxChars`, `offset`, `timeout` |
 | `evaluate` | Execute JavaScript | `sessionId`*, `expression`*, `maxChars`, `timeout` |
 | `query_selector` | Query element info | `sessionId`*, `selector`*, `all`, `limit`, `offset`, `timeout` |
-| `get_links` | Get hyperlinks with IDs and labels; the second block names the page (see List tools below), and an error page is listed, not refused | `sessionId`*, `url`, `waitUntil`, `timeout`, `limit`, `offset` |
+| `get_links` | Get the hyperlinks a reader can see, once each, with IDs and labels, optionally only those inside `selector`'s first match or whose address or label contains `filter`; the second block names the page (see List tools below), and an error page is listed, not refused | `sessionId`*, `url`, `waitUntil`, `selector`, `filter`, `timeout`, `limit`, `offset` |
 | `get_console_logs` | Get captured console messages | `sessionId`*, `level`, `limit`, `offset`, `timeout` |
 | `get_network_logs` | Get captured network requests | `sessionId`*, `limit`, `offset`, `filter`, `timeout` |
 | `fetch` | Download a URL with an HTTP GET and return its text (PDF, JSON, XML, CSV, HTML, other text) | `url`*, `sessionId`, `maxChars`, `offset`, `timeout` |
+
+**get_links.** Each link is `{href, label, id}`: `href` is the resolved address, `id` the anchor's `id` attribute when it has one, and `label` the anchor's rendered text (`innerText`, so text in separate blocks is separated) with runs of whitespace collapsed to one space. When that is empty, the label is the `aria-label`, then the `title` attribute, then the `alt` text of the first image inside the anchor; a link with none of them is listed with an empty label. Labels are cut at 200 characters. Only links a reader can see are listed, once each: a link is left out when it or an ancestor has computed `display: none`, when its own computed `visibility` is `hidden` or `collapse`, when its `href` attribute is empty, does not parse as a URL, or uses the `javascript:` scheme, or when an earlier link has the same `href` and `label` (the first keeps its position; links that share an address but differ in label are all kept). A link that is rendered but off screen, fixed in place, or laid out with `display: contents` is kept. `selector` lists only the links inside its first match (the match itself included when it is a link), and `filter` only the links whose `href` or `label` contains the string, ignoring case, such as `.pdf`; `total`, `offset`, and `hasMore` describe the list after both. The listing script runs under the call's deadline, and running out returns `[-32003]`.
 
 **fetch.** `fetch` downloads a URL with Go's `net/http` rather than through the page, so a PDF or JSON response that the browser would download or wrap in a viewer comes back as text. The request is a `GET` only.
 

@@ -601,6 +601,25 @@ func TestGetLinksPageBlock(t *testing.T) {
 	if meta.Total != 2 || meta.URL != fixture.URL()+"/links" || meta.Title != "Link Page" || meta.HTTPStatus != http.StatusOK {
 		t.Errorf("second block = %+v, want 2 links, the fixture URL, its title, and status 200", meta)
 	}
+
+	// filter keeps only the links whose address or label contains it.
+	result, err = client.CallTool(ctx, "get_links", map[string]any{"sessionId": sessionID, "filter": "TWO"})
+	if err != nil {
+		t.Fatalf("get_links with filter failed: %v", err)
+	}
+	if result.IsError || len(result.Content) != 2 {
+		t.Fatalf("get_links with filter returned %v", result.Content)
+	}
+	var links []struct {
+		Href  string `json:"href"`
+		Label string `json:"label"`
+	}
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &links); err != nil {
+		t.Fatalf("first block is not a JSON array: %v: %q", err, result.Content[0].Text)
+	}
+	if len(links) != 1 || links[0].Href != fixture.URL()+"/two" || links[0].Label != "Two" {
+		t.Errorf("filtered links = %+v, want only the link to /two", links)
+	}
 }
 
 // TestIdleSessionsAreClosed verifies that the idle sweeper closes a session
