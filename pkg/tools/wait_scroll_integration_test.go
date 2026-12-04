@@ -111,6 +111,8 @@ func waitScrollTestPages(t *testing.T) *httptest.Server {
 		</script>`)
 	page("/short", "Short", `<p>Nothing more to load.</p>`)
 	page("/far", "Far", `<div style="height: 4000px">Spacer</div><button>Far away</button>`)
+	page("/footers", "Footers", `<div style="height: 3000px">Spacer</div><footer id="first">First footer</footer>
+		<div style="height: 3000px">Spacer</div><footer id="second">Second footer</footer>`)
 	return startPages(t, mux)
 }
 
@@ -320,6 +322,40 @@ func TestScrollIntegration(t *testing.T) {
 		}
 		if y := toFloat(h.eval(`window.scrollY`)); y != 0 {
 			t.Errorf("window.scrollY = %v after scrolling the pane, want 0", y)
+		}
+	})
+
+	t.Run("selector with several matches", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/footers"})
+		inView := func(id string) string {
+			return `(() => { const r = document.getElementById('` + id + `').getBoundingClientRect(); return r.top >= 0 && r.bottom <= window.innerHeight; })()`
+		}
+		if h.eval(inView("first")) == true {
+			t.Fatal("first footer is in the viewport before scrolling")
+		}
+		result := h.call("scroll", map[string]any{"selector": "footer"})
+		if result.IsError {
+			t.Fatalf("scroll to a selector with two matches failed: %s", extractTextContent(result.Content))
+		}
+		if h.eval(inView("first")) != true {
+			t.Error("first footer not in the viewport after scroll {selector: footer}")
+		}
+		if h.eval(inView("second")) == true {
+			t.Error("second footer in the viewport after scroll {selector: footer}, want the first match")
+		}
+	})
+
+	t.Run("selector matches nothing", func(t *testing.T) {
+		h.mustCall("navigate", map[string]any{"url": ts.URL + "/short"})
+		start := time.Now()
+		result := h.call("scroll", map[string]any{"selector": "#missing", "timeout": float64(5000)})
+		elapsed := time.Since(start)
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32002]") {
+			t.Fatalf("scroll to a missing selector = %q, want a [-32002] error", text)
+		}
+		if elapsed >= time.Second {
+			t.Errorf("scroll to a missing selector took %v, want under 1s", elapsed)
 		}
 	})
 

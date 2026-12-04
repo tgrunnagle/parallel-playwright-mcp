@@ -839,7 +839,7 @@ func ScrollTool() mcp.Tool {
 			mcp.Description("Browser session ID"),
 		),
 		mcp.WithString("selector",
-			mcp.Description("Element to scroll into view. Give at most one of selector or ref, and not with to. "+selectorSyntaxDescription),
+			mcp.Description("Element to scroll into view; the first match is used, and a selector matching nothing fails at once. Give at most one of selector or ref, and not with to. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
 			mcp.Description("Element ref from get_accessibility_tree to scroll into view, such as e3 or f1e2. Use instead of selector"),
@@ -930,9 +930,17 @@ func scrollElementIntoView(ctx context.Context, page playwright.Page, target ele
 	return evaluateScroll(ctx, page, scrollSettleScript, map[string]any{"before": before}, sessionID, target.Label, "read position")
 }
 
-// scrollToElement brings target into view.
+// scrollToElement brings target into view. A selector target uses its first
+// match, as the text tools do, and fails at once with [-32002] when it matches
+// nothing; a ref target resolves as in the other interaction tools.
 func scrollToElement(ctx context.Context, page playwright.Page, target elementTarget, sessionID string) *mcp.CallToolResult {
-	locator, err := target.locate(page)
+	var locator playwright.Locator
+	var err error
+	if target.Ref == "" {
+		locator, _, err = firstMatchLocator(page, target.Selector)
+	} else {
+		locator, err = target.locate(page)
+	}
 	if err != nil {
 		slog.Error("element target did not resolve", "tool", "scroll", "sessionID", session.LogID(sessionID), "target", target.Label, "error", err)
 		return errorResult(err)

@@ -112,15 +112,11 @@ func firstMatch(page playwright.Page, selector string, timeout *float64) (playwr
 // firstMatchCounted is firstMatch that also returns how many elements selector
 // matched when it was counted.
 func firstMatchCounted(page playwright.Page, selector string, timeout *float64) (playwright.ElementHandle, int, error) {
-	loc := page.Locator(selector)
-	count, err := loc.Count()
+	first, count, err := firstMatchLocator(page, selector)
 	if err != nil {
-		return nil, 0, errors.WrapElementNotFoundError("", 0, err)
+		return nil, 0, err
 	}
-	if count == 0 {
-		return nil, 0, errors.NewElementNotFoundError(selector, 0)
-	}
-	element, err := loc.First().ElementHandle(playwright.LocatorElementHandleOptions{Timeout: timeout})
+	element, err := first.ElementHandle(playwright.LocatorElementHandleOptions{Timeout: timeout})
 	if err != nil {
 		// Match the error types, not the text: the text names the selector,
 		// which may itself contain "timeout".
@@ -134,6 +130,21 @@ func firstMatchCounted(page playwright.Page, selector string, timeout *float64) 
 		return nil, 0, errors.WrapElementNotFoundError(selector, 0, err)
 	}
 	return element, count, nil
+}
+
+// firstMatchLocator returns a locator for the first element selector matches,
+// and how many elements it matched when counted. A selector that matches
+// nothing fails at once with [-32002].
+func firstMatchLocator(page playwright.Page, selector string) (playwright.Locator, int, error) {
+	loc := page.Locator(selector)
+	count, err := loc.Count()
+	if err != nil {
+		return nil, 0, errors.WrapElementNotFoundError("", 0, err)
+	}
+	if count == 0 {
+		return nil, 0, errors.NewElementNotFoundError(selector, 0)
+	}
+	return loc.First(), count, nil
 }
 
 // targetFromArgs reads the target of an interaction tool call, as resolveTarget

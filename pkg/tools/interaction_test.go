@@ -2421,6 +2421,8 @@ func TestScrollHandler(t *testing.T) {
 		container      string // the container the page script reports
 		failScript     string // a page script that fails
 		scrollIntoView error  // what ScrollIntoViewIfNeeded returns
+		matches        int    // how many elements a selector matches, 1 when zero
+		noMatch        bool   // the selector matches nothing
 		wantError      bool
 		want           []string
 		wantScroll     string // the to argument of the page scroll, or "into view"
@@ -2442,6 +2444,10 @@ func TestScrollHandler(t *testing.T) {
 			want: []string{`"container":"main#list"`, `"scrollY":600`}, wantScroll: "bottom"},
 		{name: "selector scrolls into view", args: map[string]any{"selector": "#far"},
 			want: []string{`"viewportHeight":600`}, wantScroll: "into view"},
+		{name: "selector with several matches scrolls to the first", args: map[string]any{"selector": "footer"}, matches: 2,
+			want: []string{`"viewportHeight":600`}, wantScroll: "into view"},
+		{name: "selector matches nothing", args: map[string]any{"selector": "#missing"}, noMatch: true,
+			wantError: true, want: []string{"[-32002]", "#missing"}},
 		{name: "short deadline cuts the growth wait", args: map[string]any{"timeout": float64(300)},
 			want: []string{`"scrollY":600`}, wantScroll: "down", wantShortWait: true},
 		{name: "height read fails", args: map[string]any{"selector": "#far"}, failScript: scrollHeightScript,
@@ -2463,12 +2469,19 @@ func TestScrollHandler(t *testing.T) {
 			if tt.container != "" {
 				position["container"] = tt.container
 			}
-			loc := &mockLocator{scrollIntoViewFunc: func(playwright.LocatorScrollIntoViewIfNeededOptions) error {
-				return tt.scrollIntoView
-			}}
+			matches := tt.matches
+			if matches == 0 && !tt.noMatch {
+				matches = 1
+			}
+			loc := &mockLocator{
+				countFunc: func() (int, error) { return matches, nil },
+				scrollIntoViewFunc: func(playwright.LocatorScrollIntoViewIfNeededOptions) error {
+					scrolled = "into view"
+					return tt.scrollIntoView
+				},
+			}
 			page := &mockInteractionPage{
 				locatorFunc: func(string, ...playwright.PageLocatorOptions) playwright.Locator {
-					scrolled = "into view"
 					return loc
 				},
 				evaluateFunc: func(expression string, arg ...any) (any, error) {

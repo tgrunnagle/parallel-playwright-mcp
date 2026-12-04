@@ -189,7 +189,7 @@ Every `selector` parameter, on the interaction and inspection tools alike, takes
 | CSS | `#email`, `.item > a` |
 | XPath | `//h1`, `xpath=//main//p` |
 
-`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, and `query_selector` without `all` act on the first match, and a selector matching nothing returns `[-32002]` at once instead of waiting for the element timeout. When `extract_text` or `navigate_and_extract_text` is given a selector that matches several elements, the source block's `matchedElements` says how many, and an empty first match is reported as "The element matched by the selector has no visible text." rather than as an empty page. `query_selector` with `all` returns every match, or an empty list. `get_accessibility_tree` needs a selector that matches exactly one element.
+`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `query_selector` without `all`, and `scroll` act on the first match, and a selector matching nothing returns `[-32002]` at once instead of waiting for the element timeout. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` need a selector that matches exactly one element. When `extract_text` or `navigate_and_extract_text` is given a selector that matches several elements, the source block's `matchedElements` says how many, and an empty first match is reported as "The element matched by the selector has no visible text." rather than as an empty page. `query_selector` with `all` returns every match, or an empty list. `get_accessibility_tree` needs a selector that matches exactly one element.
 
 ### Acting on refs
 
