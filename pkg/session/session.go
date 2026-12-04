@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,43 @@ import (
 // MaxTabs caps the tabs a session tracks. A page opened past it is closed at
 // once and never tracked.
 const MaxTabs = 20
+
+// tabIDPrefix starts every tab ID.
+const tabIDPrefix = "tab-"
+
+// tabIDLength is the number of random characters after tabIDPrefix.
+const tabIDLength = 8
+
+// generateTabID returns a tab ID: tabIDPrefix and tabIDLength lowercase hex
+// characters from a random UUID. A tab ID needs to be unique only within its
+// session, and it grants nothing; the session ID is the handle.
+func generateTabID() string {
+	id := strings.ReplaceAll(uuid.New().String(), "-", "")
+	return tabIDPrefix + id[:tabIDLength]
+}
+
+// newTabIDLocked returns an ID from generate that no tracked tab uses,
+// generating again while the ID is taken. The caller holds the lock.
+func (s *BrowserSession) newTabIDLocked(generate func() string) string {
+	for {
+		id := generate()
+		if _, taken := s.Pages[id]; !taken {
+			return id
+		}
+	}
+}
+
+// TabInfo describes one tab of a session.
+type TabInfo struct {
+	// TabID is the tab's identifier within the session.
+	TabID string `json:"tabId"`
+	// URL is the page's current URL.
+	URL string `json:"url"`
+	// Title is the page's title, or empty when it could not be read.
+	Title string `json:"title"`
+	// IsActive reports whether the tab is the session's active tab.
+	IsActive bool `json:"isActive"`
+}
 
 // BrowserSession represents an isolated browser session, reached by its ID.
 // Each session contains a Playwright browser context with one or more pages (tabs).
@@ -66,14 +104,15 @@ type BrowserSession struct {
 	tabWatches map[*TabWatch]struct{}
 	// tabCapWarned records that the MaxTabs warning has been logged.
 	tabCapWarned bool
-	// titleRead is the activePageInfo title read in flight, or nil when none
-	// is. Later reads wait on it rather than starting another.
-	titleRead *titleRead
+	// titleReads holds the page title reads in flight, at most one per page.
+	// A later read of a page's title waits on its read rather than starting
+	// another, so reads do not pile up on a page that does not answer.
+	titleReads map[playwright.Page]*titleRead
 	// shownDocs holds each page's shown-document record, from the page's
 	// first navigation response until it closes or leaves the session.
 	shownDocs map[playwright.Page]*shownDocument
 	// mu protects concurrent access to Pages, ActiveTabID, LastAccess,
-	// titleRead, shownDocs, and the tab tracking fields.
+	// titleReads, shownDocs, and the tab tracking fields.
 	mu sync.RWMutex
 }
 
@@ -170,7 +209,7 @@ func (s *BrowserSession) pageOpened(page playwright.Page) {
 		return
 	}
 
-	tabID := "tab-" + uuid.New().String()
+	tabID := s.newTabIDLocked(generateTabID)
 	s.addPageWithLoggingLocked(tabID, page)
 	if openerID, ok := s.tabIDForLocked(opener); ok {
 		if s.tabOpeners == nil {
@@ -319,9 +358,8 @@ type titleRead struct {
 // activePageInfo is ActivePageInfo bounded in time. The URL is read locally
 // and never blocks; the title is evaluated in the page, which waits for the
 // page's main thread, so it is left empty when ctx ends or wait passes first.
-// The title read finishes in the background, and a session has at most one
-// in flight: a later call waits on that read, or, when the active tab has
-// changed since it started, leaves the title empty.
+// The title read joins the page's read in flight, if any, and finishes in the
+// background.
 func (s *BrowserSession) activePageInfo(ctx context.Context, wait time.Duration) (url, title string) {
 	s.mu.Lock()
 	page := s.Pages[s.ActiveTabID]
@@ -329,38 +367,71 @@ func (s *BrowserSession) activePageInfo(ctx context.Context, wait time.Duration)
 		s.mu.Unlock()
 		return "", ""
 	}
-	read := s.titleRead
-	if read == nil {
-		read = &titleRead{page: page, done: make(chan struct{})}
-		s.titleRead = read
-		go s.readTitle(read)
-	}
+	read := s.titleReadLocked(page)
 	s.mu.Unlock()
 
-	url = page.URL()
-	if read.page != page {
-		return url, ""
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-read.done:
-		title = read.title
-	case <-ctx.Done():
-	case <-timer.C:
-	}
-	return url, title
+	return page.URL(), waitTitles(ctx, wait, []*titleRead{read})[0]
 }
 
-// readTitle runs read's page.Title call and clears it from the session.
+// titleReadLocked returns page's title read in flight, starting one when none
+// is. The caller holds the write lock.
+func (s *BrowserSession) titleReadLocked(page playwright.Page) *titleRead {
+	if read := s.titleReads[page]; read != nil {
+		return read
+	}
+	read := &titleRead{page: page, done: make(chan struct{})}
+	if s.titleReads == nil {
+		s.titleReads = make(map[playwright.Page]*titleRead)
+	}
+	s.titleReads[page] = read
+	go s.readTitle(read)
+	return read
+}
+
+// readTitle runs read's page.Title call and clears it from the session. A
+// title that cannot be read is empty.
 func (s *BrowserSession) readTitle(read *titleRead) {
-	read.title, _ = read.page.Title()
+	if title, err := read.page.Title(); err == nil {
+		read.title = title
+	}
 	s.mu.Lock()
-	if s.titleRead == read {
-		s.titleRead = nil
+	if s.titleReads[read.page] == read {
+		delete(s.titleReads, read.page)
 	}
 	s.mu.Unlock()
 	close(read.done)
+}
+
+// waitTitles waits for reads until each is done, ctx ends, or wait passes,
+// and returns their titles in order. A title not read by then, or whose read
+// is nil, is empty.
+func waitTitles(ctx context.Context, wait time.Duration, reads []*titleRead) []string {
+	titles := make([]string, len(reads))
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	expired := false
+	for i, read := range reads {
+		if read == nil {
+			continue
+		}
+		if !expired {
+			select {
+			case <-read.done:
+				titles[i] = read.title
+				continue
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			expired = true
+		}
+		// Past the bound, take only a title already read.
+		select {
+		case <-read.done:
+			titles[i] = read.title
+		default:
+		}
+	}
+	return titles
 }
 
 // TakeRefusedNavigation reports why the session's host policy aborted a
@@ -405,6 +476,9 @@ func (s *BrowserSession) pageSnapshot() []playwright.Page {
 func (s *BrowserSession) AddPage(tabID string, page playwright.Page) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.Pages == nil {
+		s.Pages = make(map[string]playwright.Page)
+	}
 	if _, exists := s.Pages[tabID]; !exists {
 		s.tabOrder = append(s.tabOrder, tabID)
 	}
@@ -481,6 +555,63 @@ func (s *BrowserSession) TabIDs() []string {
 	return ids
 }
 
+// ListPages describes the session's tabs, oldest first. A tab added without a
+// place in the tab order, as by setting Pages directly, follows the rest in
+// tab ID order.
+//
+// The URL is read locally and never blocks. Titles are evaluated in the pages,
+// which wait for each page's main thread, so they are read after the lock is
+// released, all at once, and a title not read when ctx ends or wait passes is
+// left empty, as is one that cannot be read. Each read joins the page's read
+// in flight, if any, and finishes in the background.
+func (s *BrowserSession) ListPages(ctx context.Context, wait time.Duration) []TabInfo {
+	s.mu.Lock()
+	ids := s.orderedTabIDsLocked()
+	infos := make([]TabInfo, len(ids))
+	pages := make([]playwright.Page, len(ids))
+	reads := make([]*titleRead, len(ids))
+	for i, id := range ids {
+		infos[i] = TabInfo{TabID: id, IsActive: id == s.ActiveTabID}
+		pages[i] = s.Pages[id]
+		if pages[i] != nil {
+			reads[i] = s.titleReadLocked(pages[i])
+		}
+	}
+	s.mu.Unlock()
+
+	for i, page := range pages {
+		if page != nil {
+			infos[i].URL = page.URL()
+		}
+	}
+	for i, title := range waitTitles(ctx, wait, reads) {
+		infos[i].Title = title
+	}
+	return infos
+}
+
+// orderedTabIDsLocked returns the tracked tab IDs in tab order, then any
+// tracked tab missing from the order, sorted by ID. The caller holds the lock.
+func (s *BrowserSession) orderedTabIDsLocked() []string {
+	ids := make([]string, 0, len(s.Pages))
+	for _, id := range s.tabOrder {
+		if _, ok := s.Pages[id]; ok {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == len(s.Pages) {
+		return ids
+	}
+	var unordered []string
+	for id := range s.Pages {
+		if !slices.Contains(s.tabOrder, id) {
+			unordered = append(unordered, id)
+		}
+	}
+	slices.Sort(unordered)
+	return append(ids, unordered...)
+}
+
 // CleanupNetworkListeners calls and removes all network cleanup functions for the session.
 // This should be called before closing the session to properly remove event listeners.
 // Safe to call even if networkCleanups is nil or empty.
@@ -526,6 +657,9 @@ func (s *BrowserSession) AddPageWithLogging(tabID string, page playwright.Page) 
 // addPageWithLoggingLocked is AddPageWithLogging for callers that hold the
 // write lock. It records a new tab ID as the most recently opened tab.
 func (s *BrowserSession) addPageWithLoggingLocked(tabID string, page playwright.Page) {
+	if s.Pages == nil {
+		s.Pages = make(map[string]playwright.Page)
+	}
 	// Clean up existing page if present
 	if _, exists := s.Pages[tabID]; !exists {
 		s.tabOrder = append(s.tabOrder, tabID)
