@@ -39,8 +39,11 @@ const pdfExtractPage = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>
 // pdf.js and returns {total, first, pages, stoppedAt, inPage}, pages holding
 // one string per page read from page first. When firstPage is past the last
 // page it reads nothing and returns {total, beyond: true}.
-// It counts what it collects in bytes, as UTF-8 and with control characters
-// at the length of their protocol escape, plus each page marker, and stops
+// Between two text items it adds a newline or a space where their positions
+// show a line break or a gap and the items carry none (see separator). It
+// counts what it collects in bytes, separators included, as UTF-8 and with
+// control characters at the length of their protocol escape, plus each page
+// marker, and stops
 // before passing maxBytes: stoppedAt is then the page it stopped in (inPage
 // true, that page's text cut) or before (inPage false), and 0 when every page
 // was read. So a PDF never sends more than about maxBytes back. pdf.js runs its parser in
@@ -81,6 +84,20 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes, firstPage, lastPag
 	const unitCost = (c) => c < 0x20 ? 6 : c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xe000 ? 6 : 3;
 	const isHigh = (c) => c >= 0xd800 && c < 0xdc00;
 	const isLow = (c) => c >= 0xdc00 && c < 0xe000;
+	// What goes between the page's text so far and an item drawn at
+	// transform t, after prev: a newline when its baseline is more than
+	// half prev's height away, a space when it is on prev's line more than
+	// 0.2 of prev's height after prev's end, and nothing when the text or
+	// the item already separates them. pdf.js separates most runs itself
+	// but not, for one, runs in different form XObjects.
+	const separator = (prev, t, text, str) => {
+		if (!prev || text === '') return '';
+		if (Math.abs(t[5] - prev.y) > prev.height / 2) {
+			return text.endsWith('\n') ? '' : '\n';
+		}
+		if (t[4] - prev.end > prev.height * 0.2 && !/\s$/.test(text) && !/^\s/.test(str)) return ' ';
+		return '';
+	};
 	try {
 		const pages = [];
 		let used = 0;
@@ -102,12 +119,18 @@ const pdfExtractJS = `async ({origin, documentPath, maxBytes, firstPage, lastPag
 			// the limit.
 			const reader = page.streamTextContent().getReader();
 			let text = '';
+			// The last item with text and a size: its baseline, where it
+			// ends, and its height.
+			let prev = null;
 			while (!stoppedAt) {
 				const {value, done} = await reader.read();
 				if (done) break;
 				for (const item of value.items) {
 					if (typeof item.str !== 'string') continue;
-					const s = item.hasEOL ? item.str + '\n' : item.str;
+					const t = item.transform;
+					const placed = item.str !== '' && item.height > 0 && Array.isArray(t);
+					const s = (placed ? separator(prev, t, text, item.str) : '') + (item.hasEOL ? item.str + '\n' : item.str);
+					if (placed) prev = {y: t[5], end: t[4] + item.width, height: item.height};
 					// A pair is counted and kept whole, so the cut never falls
 					// inside one.
 					let end = 0;

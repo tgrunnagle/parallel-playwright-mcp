@@ -159,6 +159,28 @@ var pdfFixtures = map[string]func() []byte{
 	"encrypted.pdf": func() []byte {
 		return buildStreamTestPDF([]string{"BT /F1 18 Tf 72 700 Td (Confidential) Tj ET"}, encryptedFixturePassword)
 	},
+	"separated-items.pdf": func() []byte { return buildStreamTestPDF(separatedItemsFixturePages(), "") },
+}
+
+// separatedItemsFixturePages are the pages of testdata/separated-items.pdf.
+// Each draws text runs in a form XObject apart from the page's own, which
+// pdf.js joins with no separator: on page 1 two lines ("www.irs.gov" over
+// "Future Developments"), on page 2 two runs on one line 30 points apart
+// ("price stability." then "Page 1 of 17"; the first run is 72.684 points
+// wide), and on page 3 a grid of four by four "x", 30 points apart and 30
+// points between lines.
+func separatedItemsFixturePages() []string {
+	var grid strings.Builder
+	for row := range 4 {
+		for col := range 4 {
+			fmt.Fprintf(&grid, "q 1 0 0 1 %d %d cm /X1 Do Q\n", 30*col, -30*row)
+		}
+	}
+	return []string{
+		"BT /F1 12 Tf 72 700 Td (www.irs.gov) Tj ET\n/X1 Do" + pdfTestFormSeparator + "BT /F2 18 Tf 72 670 Td (Future Developments) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (price stability.) Tj ET\n/X1 Do" + pdfTestFormSeparator + "BT /F1 12 Tf 174.684 700 Td (Page 1 of 17) Tj ET",
+		grid.String() + pdfTestFormSeparator + "BT /F1 12 Tf 72 700 Td (x) Tj ET",
+	}
 }
 
 // TestPDFFixtures checks that each PDF under testdata is the one its
@@ -465,3 +487,6 @@ func TestExtractPDFTextErrors(t *testing.T) {
 		})
 	}
 }
+
+// separatedGridText is the text of page 3 of testdata/separated-items.pdf.
+const separatedGridText = "x x x x\nx x x x\nx x x x\nx x x x"

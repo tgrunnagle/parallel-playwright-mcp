@@ -76,6 +76,11 @@ func startFetchTestServer(t *testing.T) *httptest.Server {
 		t.Fatalf("reading encrypted PDF fixture: %v", err)
 	}
 	servePDF("/encrypted.pdf", "application/pdf", func() []byte { return encrypted })
+	separated, err := os.ReadFile(filepath.Join("testdata", "separated-items.pdf"))
+	if err != nil {
+		t.Fatalf("reading separated-items PDF fixture: %v", err)
+	}
+	servePDF("/separated.pdf", "application/pdf", func() []byte { return separated })
 	servePDF("/scanned.pdf", "application/pdf", func() []byte { return buildTestPDF([]string{"", ""}, 1) })
 	// Ten thousand pages, so extraction outlasts a two-second timeout.
 	long := sync.OnceValue(func() []byte { return buildTestPDF([]string{"Page text"}, 10000) })
@@ -322,6 +327,26 @@ func TestFetchIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("pdf item separation", func(t *testing.T) {
+		for _, tc := range []struct{ name, pages, want string }{
+			// Runs on two lines with no end-of-line flag from pdf.js.
+			{"lines", "1", "--- page 1 of 3 ---\nwww.irs.gov\nFuture Developments"},
+			// Runs on one line, 30 points apart.
+			{"same line", "2", "--- page 2 of 3 ---\nprice stability. Page 1 of 17"},
+			{"single characters", "3", "--- page 3 of 3 ---\n" + separatedGridText},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				result := call(t, map[string]any{"url": ts.URL + "/separated.pdf", "sessionId": sessionID, "pages": tc.pages})
+				if result.IsError {
+					t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+				}
+				if got := resultTexts(result)[0]; got != tc.want {
+					t.Errorf("content = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
 	t.Run("pdf text truncated at the limit", func(t *testing.T) {
 		twoPage, err := os.ReadFile(filepath.Join("testdata", "two-page.pdf"))
 		if err != nil {
@@ -388,6 +413,56 @@ func TestFetchIntegration(t *testing.T) {
 		}
 		if !strings.Contains(pdfTruncatedNotice(2, 2, false, page2Marker-1), "before page 2 of 2") {
 			t.Error("between-pages notice does not say before page 2")
+		}
+
+		// Separators count toward the limit: every limit from 10 bytes to the
+		// whole text of a page of single-character items that each gain a
+		// space or a newline (which costs 6, its escape's length).
+		separated, err := os.ReadFile(filepath.Join("testdata", "separated-items.pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gridPage := pdfPageRange{first: 3, last: 3}
+		extractGrid := func(t *testing.T, maxBytes int) string {
+			t.Helper()
+			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			text, _, err := extractPDFText(callCtx, sess.Context, separated, "", maxBytes, gridPage)
+			if err != nil {
+				t.Fatalf("extractPDFText(%d): %v", maxBytes, err)
+			}
+			return text
+		}
+		fullGrid := "--- page 3 of 3 ---\n" + separatedGridText
+		if got := extractGrid(t, 1<<20); got != fullGrid {
+			t.Fatalf("text = %q, want %q", got, fullGrid)
+		}
+		for maxBytes := 10; maxBytes < len(fullGrid)+40; maxBytes++ {
+			text := extractGrid(t, maxBytes)
+			if text == fullGrid {
+				continue
+			}
+			before, inPage := "\n\n"+pdfTruncatedNotice(3, 3, false, maxBytes), "\n\n"+pdfTruncatedNotice(3, 3, true, maxBytes)
+			cut, found := strings.CutSuffix(text, inPage)
+			if !found {
+				// Stopped before the page's marker: the notice alone.
+				if text != strings.TrimPrefix(before, "\n\n") {
+					t.Errorf("maxBytes %d: text = %q, want it to end with %q", maxBytes, text, inPage)
+				}
+				continue
+			}
+			if !strings.HasPrefix(fullGrid, cut) {
+				t.Errorf("maxBytes %d: text before the notice %q is not a prefix of %q", maxBytes, cut, fullGrid)
+			}
+			// What the limit counts: the cut text, with each newline after
+			// the marker's at its escape's length, and the blank line before
+			// the marker.
+			if n := len(cut) + 5*(strings.Count(cut, "\n")-1) + 2; n > maxBytes {
+				t.Errorf("maxBytes %d: %d bytes counted before the notice", maxBytes, n)
+			}
+			if len(cut) > maxBytes {
+				t.Errorf("maxBytes %d: %d bytes before the notice", maxBytes, len(cut))
+			}
 		}
 		assertExtractionPageClosed(t, mgr, sessionID)
 	})
