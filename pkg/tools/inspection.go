@@ -655,7 +655,7 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // place of the host's light DOM, with each slot rendering its assigned nodes.
 // Iframes render as an [iframe "<title>": <src>] placeholder without their content,
 // with the frame's absolute source; a source that is empty or about:, data:, blob:,
-// or javascript: is left out, as in [iframe "<title>"].
+// or javascript:, or that a srcdoc overrides, is left out, as in [iframe "<title>"].
 //
 // A pre's code is read from its live descendants (preText). A br or a block-level
 // descendant ends a line. Buttons, hidden elements, and secret content are left
@@ -1297,7 +1297,8 @@ const extractTextAsMarkdownJS = `(el) => {
 		case 'select': return renderSelect(node);
 		case 'button': return token('button', controlLabel(node, node.textContent.replace(/\s+/g, ' ').trim()));
 		case 'iframe': {
-			const src = resolveURL(node.getAttribute('src'), node.src);
+			// A srcdoc document replaces the src one, so src is not the frame's address.
+			const src = node.hasAttribute('srcdoc') ? '' : resolveURL(node.getAttribute('src'), node.src);
 			const title = (node.getAttribute('title') || '').trim();
 			return src && !FRAME_NO_ADDRESS.test(src) ? token('iframe', title, src) : token('iframe', title);
 		}
@@ -1335,6 +1336,7 @@ const extractTextAsMarkdownJS = `(el) => {
 			if (!t && usable && !fragment) {
 				const label = (node.getAttribute('aria-label') || '').trim() || (node.getAttribute('title') || '').trim();
 				t = clean(label).replace(/\s+/g, ' ').trim();
+				if (emDepth) t = t.replace(/\*/g, '\\*');
 			}
 			if (!t) return '';
 			if (fragment) return '[' + t + '](' + fragment + ')';

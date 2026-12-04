@@ -404,6 +404,8 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			<p>D <a href="#h2" aria-label="Permalink"></a> end</p>
 			<p>E <a href="javascript:void(0)" aria-label="Menu"></a> end</p>
 			<p>F <a href="/story" aria-label="Label">Text</a> end</p>
+			<p>G <a href="/story" aria-label="  " title="Fallback title"></a> end</p>
+			<p>H <b><a href="/story" aria-label="Rated 5* by users"></a></b> end</p>
 			<h2 id="h2">Heading</h2>
 		</body></html>`)
 	})
@@ -413,6 +415,7 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			<p>A <img alt="Logo" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="> mark</p>
 			<p>B <img alt="Logo" src="DATA:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="> mark</p>
 			<p>C <img alt="" src="data:image/png;base64,AAAA"> mark</p>
+			<p>D <img alt="Blob logo" src="blob:http://127.0.0.1/0b1c2d3e"> mark</p>
 		</body></html>`)
 	})
 	mux.HandleFunc("/md-forms", func(w http.ResponseWriter, r *http.Request) {
@@ -514,6 +517,9 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 			<iframe src="/md-headings"></iframe>
 			<iframe title="Ad" src="about:blank"></iframe>
 			<iframe title="  " src="DATA:text/html,<p>Inline frame</p>"></iframe>
+			<iframe title="Script" src="javascript:void(0)"></iframe>
+			<iframe title="Doc" srcdoc="<p>Srcdoc frame</p>" src="/md-headings"></iframe>
+			<iframe title="Inline doc" srcdoc="<p>Only srcdoc</p>"></iframe>
 			<p>After frames</p>
 		</body></html>`)
 	})
@@ -4502,6 +4508,10 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 			"E end",
 			// Rendered text wins over the label.
 			"F [Text](" + story + ") end",
+			// A blank aria-label falls through to the title.
+			"G [Fallback title](" + story + ") end",
+			// A label inside emphasis escapes * like page text does.
+			`H **[Rated 5\* by users](` + story + `)** end`,
 		} {
 			if !strings.Contains(text, want) {
 				t.Errorf("Expected %q in output, got:\n%s", want, text)
@@ -4517,12 +4527,12 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 	t.Run("data image keeps only alt", func(t *testing.T) {
 		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-data-image"})
 
-		for _, want := range []string{"A Logo mark", "B Logo mark", "C mark"} {
+		for _, want := range []string{"A Logo mark", "B Logo mark", "C mark", "D Blob logo mark"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("Expected %q in output, got:\n%s", want, text)
 			}
 		}
-		if strings.Contains(strings.ToLower(text), "base64") || strings.Contains(text, "](") {
+		if strings.Contains(strings.ToLower(text), "base64") || strings.Contains(text, "blob:") || strings.Contains(text, "](") {
 			t.Errorf("Expected inline image data left out, got:\n%s", text)
 		}
 	})
@@ -4697,18 +4707,23 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 			// A frame with no usable address has no source part.
 			`[iframe "Ad"]`,
 			`[iframe ""]`,
+			`[iframe "Script"]`,
+			// A srcdoc document replaces the src one, so src is not its address.
+			`[iframe "Doc"]`,
+			`[iframe "Inline doc"]`,
 		} {
 			if n := strings.Count(text, want); n != 1 {
 				t.Errorf("Expected one %s token, found %d:\n%s", want, n, text)
 			}
 		}
-		if n := strings.Count(text, "[iframe "); n != 4 {
-			t.Errorf("Expected 4 iframe tokens, found %d:\n%s", n, text)
+		if n := strings.Count(text, "[iframe "); n != 7 {
+			t.Errorf("Expected 7 iframe tokens, found %d:\n%s", n, text)
 		}
-		if strings.Contains(text, "about:") || strings.Contains(strings.ToLower(text), "data:") {
+		if strings.Contains(text, "about:") || strings.Contains(strings.ToLower(text), "data:") || strings.Contains(text, "javascript:") {
 			t.Errorf("Expected no unusable frame source, got:\n%s", text)
 		}
-		if strings.Contains(text, "Inside titled frame") || strings.Contains(text, "Main Title") || strings.Contains(text, "Inline frame") {
+		if strings.Contains(text, "Inside titled frame") || strings.Contains(text, "Main Title") || strings.Contains(text, "Inline frame") ||
+			strings.Contains(text, "Srcdoc frame") || strings.Contains(text, "Only srcdoc") {
 			t.Errorf("Iframe content should be absent, got:\n%s", text)
 		}
 		if !strings.Contains(text, "Before frames") || !strings.Contains(text, "After frames") {
