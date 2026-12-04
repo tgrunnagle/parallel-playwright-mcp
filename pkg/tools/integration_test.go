@@ -498,10 +498,16 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><body>
 			<p>Before frames</p>
-			<iframe title="Payment form" srcdoc="<p>Inside titled frame</p>"></iframe>
+			<iframe title="Payment form" src="/md-frame-pay"></iframe>
 			<iframe src="/md-headings"></iframe>
+			<iframe title="Ad" src="about:blank"></iframe>
+			<iframe title="  " src="DATA:text/html,<p>Inline frame</p>"></iframe>
 			<p>After frames</p>
 		</body></html>`)
+	})
+	mux.HandleFunc("/md-frame-pay", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><body><p>Inside titled frame</p></body></html>`)
 	})
 	mux.HandleFunc("/md-code", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -4647,16 +4653,24 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 	t.Run("iframe placeholder", func(t *testing.T) {
 		text := extractMarkdown(t, map[string]any{"url": ts.URL + "/md-iframe"})
 
-		if n := strings.Count(text, `[iframe "Payment form"]`); n != 1 {
-			t.Errorf("Expected one titled iframe token, found %d:\n%s", n, text)
+		for _, want := range []string{
+			`[iframe "Payment form": ` + ts.URL + `/md-frame-pay]`,
+			`[iframe "": ` + ts.URL + `/md-headings]`,
+			// A frame with no usable address has no source part.
+			`[iframe "Ad"]`,
+			`[iframe ""]`,
+		} {
+			if n := strings.Count(text, want); n != 1 {
+				t.Errorf("Expected one %s token, found %d:\n%s", want, n, text)
+			}
 		}
-		if want := `[iframe "` + ts.URL + `/md-headings"]`; strings.Count(text, want) != 1 {
-			t.Errorf("Expected one %s token, got:\n%s", want, text)
+		if n := strings.Count(text, "[iframe "); n != 4 {
+			t.Errorf("Expected 4 iframe tokens, found %d:\n%s", n, text)
 		}
-		if n := strings.Count(text, "[iframe "); n != 2 {
-			t.Errorf("Expected 2 iframe tokens, found %d:\n%s", n, text)
+		if strings.Contains(text, "about:") || strings.Contains(strings.ToLower(text), "data:") {
+			t.Errorf("Expected no unusable frame source, got:\n%s", text)
 		}
-		if strings.Contains(text, "Inside titled frame") || strings.Contains(text, "Main Title") {
+		if strings.Contains(text, "Inside titled frame") || strings.Contains(text, "Main Title") || strings.Contains(text, "Inline frame") {
 			t.Errorf("Iframe content should be absent, got:\n%s", text)
 		}
 		if !strings.Contains(text, "Before frames") || !strings.Contains(text, "After frames") {

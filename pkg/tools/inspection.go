@@ -297,7 +297,7 @@ func ExtractTextTool() mcp.Tool {
 	return mcp.NewTool("extract_text",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Return the page's visible text as markdown, with headings, links (a link to another part of the same page as [text](#fragment)), lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), and form controls as tokens such as [textbox \"Email\": a@b.c]; secret values such as passwords are never included. "+
+		mcp.WithDescription("Return the page's visible text as markdown, with headings, links (a link to another part of the same page as [text](#fragment)), lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), form controls as tokens such as [textbox \"Email\": a@b.c], and iframes as [iframe \"<title>\": <frame URL>] without their content; secret values such as passwords are never included. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
 			"Output over the response budget is cut; read the rest with offset. "+
 			sourceBlockDescription),
@@ -651,7 +651,9 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // password field, its autocomplete names a credential or card field, or its text
 // is masked with -webkit-text-security. Open shadow roots are walked in
 // place of the host's light DOM, with each slot rendering its assigned nodes.
-// Iframes render as an [iframe "<title or src>"] placeholder without their content.
+// Iframes render as an [iframe "<title>": <src>] placeholder without their content,
+// with the frame's absolute source; a source that is empty or about:, data:, blob:,
+// or javascript: is left out, as in [iframe "<title>"].
 //
 // A pre's code is read from its live descendants (preText). A br or a block-level
 // descendant ends a line. Buttons, hidden elements, and secret content are left
@@ -702,6 +704,8 @@ const extractTextAsMarkdownJS = `(el) => {
 	const TEX_ENCODING = 'application/x-tex';
 	// A URL with one of these schemes holds its content inline, not an address.
 	const INLINE_DATA = /^(?:data|blob):/i;
+	// An iframe source with one of these schemes is no address an agent can open.
+	const FRAME_NO_ADDRESS = /^(?:about|data|blob|javascript):/i;
 
 	function isHidden(node) {
 		if (node.getAttribute('aria-hidden') === 'true') return true;
@@ -1292,7 +1296,8 @@ const extractTextAsMarkdownJS = `(el) => {
 		case 'button': return token('button', controlLabel(node, node.textContent.replace(/\s+/g, ' ').trim()));
 		case 'iframe': {
 			const src = resolveURL(node.getAttribute('src'), node.src);
-			return ' [iframe ' + quote((node.getAttribute('title') || '').trim() || src) + '] ';
+			const title = (node.getAttribute('title') || '').trim();
+			return src && !FRAME_NO_ADDRESS.test(src) ? token('iframe', title, src) : token('iframe', title);
 		}
 		case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': {
 			const t = oneLine(inner());
