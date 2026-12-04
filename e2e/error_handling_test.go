@@ -601,3 +601,50 @@ func getErrorText(result *helpers.ToolResult) string {
 func containsIgnoreCase(s, substr string) bool {
 	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
 }
+
+// TestErrorHintsRespectEnabledTools verifies that on a server serving only some
+// tools, a click whose selector matches two elements suggests a more specific
+// selector and does not name get_accessibility_tree, which is not served.
+func TestErrorHintsRespectEnabledTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_ENABLED_TOOLS=session_create,session_close,navigate,click"))
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start test server: %v", err)
+	}
+	defer server.Stop()
+
+	fixture := helpers.NewInlineFixtureServer("<html><body><button>One</button><button>Two</button></body></html>")
+	defer fixture.Close()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize MCP client: %v", err)
+	}
+	defer client.Close(ctx)
+
+	sessionID, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
+	defer client.CloseSession(ctx, sessionID)
+	if err := client.Navigate(ctx, sessionID, fixture.URL()); err != nil {
+		t.Fatalf("failed to navigate: %v", err)
+	}
+
+	result, err := client.CallTool(ctx, "click", map[string]any{"sessionId": sessionID, "selector": "button"})
+	if err != nil {
+		t.Fatalf("tool call should not return transport error: %v", err)
+	}
+	text := extractTextContent(result)
+	if !result.IsError || !strings.Contains(text, "["+strconv.Itoa(codeElementNotFound)+"]") {
+		t.Fatalf("click on two matches = %q, want a [%d] error", text, codeElementNotFound)
+	}
+	if !strings.Contains(text, "Use a more specific selector") {
+		t.Errorf("error = %q, want it to suggest a more specific selector", text)
+	}
+	if strings.Contains(text, "get_accessibility_tree") {
+		t.Errorf("error = %q, names get_accessibility_tree, which the server does not serve", text)
+	}
+}

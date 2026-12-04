@@ -138,4 +138,42 @@ func TestInspectionSelectorMissingIntegration(t *testing.T) {
 			}
 		})
 	}
+
+	// A selector Playwright cannot parse is an invalid parameter, reported with
+	// the parser's message, not an element to look for.
+	t.Run("malformed selector", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)
+		}{
+			{"extract_text", ExtractTextHandler(mgr, timeouts, DefaultResponseConfig())},
+			{"get_html", GetHTMLHandler(mgr, timeouts, DefaultResponseConfig())},
+			{"screenshot", ScreenshotHandler(mgr, timeouts)},
+		} {
+			start := time.Now()
+			result, err := tc.handler(ctx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: tc.name, Arguments: map[string]any{
+					"sessionId": sessionID,
+					"selector":  "div[[[bad",
+				}},
+			})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("%s returned error: %v", tc.name, err)
+			}
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: selector)") {
+				t.Errorf("%s = %q, want [-32602] naming selector", tc.name, text)
+			}
+			if !strings.Contains(text, "while parsing css selector") {
+				t.Errorf("%s = %q, want the parser's message", tc.name, text)
+			}
+			if strings.Contains(text, "ensure the element exists") {
+				t.Errorf("%s = %q, should not suggest the element is missing", tc.name, text)
+			}
+			if elapsed >= limit {
+				t.Errorf("%s took %v, want under %v", tc.name, elapsed, limit)
+			}
+		}
+	})
 }

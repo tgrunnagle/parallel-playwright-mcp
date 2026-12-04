@@ -182,7 +182,8 @@ func (r *actionRecorder) snapshotBlocks(ctx context.Context) []mcp.Content {
 	}
 	return []mcp.Content{
 		mcp.NewTextContent(runeSlice(snapshot, 0, r.budget)),
-		mcp.NewTextContent(fmt.Sprintf("[truncated: %d more characters; call get_accessibility_tree with offset=%d]", total-r.budget, r.budget)),
+		mcp.NewTextContent(fmt.Sprintf("[truncated: %d more characters%s]", total-r.budget,
+			errors.ToolClause("get_accessibility_tree", fmt.Sprintf("; call get_accessibility_tree with offset=%d", r.budget)))),
 	}
 }
 

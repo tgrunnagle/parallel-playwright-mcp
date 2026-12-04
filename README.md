@@ -159,7 +159,7 @@ mkdir -p -m 700 "$dir" && mv "$profileDir/shop.json" "$dir/"
 | `go_forward` | Go forward in browser history |
 | `reload` | Reload the current page |
 
-A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `navigate_and_extract_text`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`.
+A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `navigate_and_extract_text`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. On a server that does not serve `fetch`, the reason is `URL starts a download` alone; every error hint names only tools the server serves.
 
 ### Interaction
 
@@ -189,7 +189,7 @@ Every `selector` parameter, on the interaction and inspection tools alike, takes
 | CSS | `#email`, `.item > a` |
 | XPath | `//h1`, `xpath=//main//p` |
 
-`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `get_links`, `query_selector` without `all`, and `scroll` act on the first match, and a selector matching nothing returns `[-32002]` at once instead of waiting for the element timeout. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` need a selector that matches exactly one element. When `extract_text` or `navigate_and_extract_text` is given a selector that matches several elements, the source block's `matchedElements` says how many, and an empty first match is reported as "The element matched by the selector has no visible text." rather than as an empty page. `query_selector` with `all` returns every match, or an empty list. `get_accessibility_tree` needs a selector that matches exactly one element.
+`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `get_links`, `query_selector` without `all`, and `scroll` act on the first match, and a selector matching nothing returns `[-32002]` at once instead of waiting for the element timeout. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` need a selector that matches exactly one element. When `extract_text` or `navigate_and_extract_text` is given a selector that matches several elements, the source block's `matchedElements` says how many, and an empty first match is reported as "The element matched by the selector has no visible text." rather than as an empty page. `query_selector` with `all` returns every match, or an empty list. `get_accessibility_tree` needs a selector that matches exactly one element. A selector Playwright cannot parse, such as `div[[`, returns `[-32602]` naming `selector`, with the parser's message as the reason.
 
 ### Acting on refs
 

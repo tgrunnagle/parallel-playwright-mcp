@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -917,4 +918,136 @@ func TestFormatError_InvalidParamsError(t *testing.T) {
 	if got != want {
 		t.Errorf("FormatErrorForTool() =\n%q\nwant\n%q", got, want)
 	}
+}
+
+// TestSuggestionsRespectEnabledTools checks that a hint names a tool only when
+// the tool is enabled, in the formatted text and in ErrorData(), and that
+// without it the hint is its base sentence.
+func TestSuggestionsRespectEnabledTools(t *testing.T) {
+	t.Cleanup(func() { SetEnabledTools(nil) })
+
+	// all lists every tool a hint names; each row drops one of them.
+	all := []string{"session_create", "session_close", "session_list", "get_accessibility_tree", "fetch"}
+	without := func(name string) []string {
+		var kept []string
+		for _, n := range all {
+			if n != name {
+				kept = append(kept, n)
+			}
+		}
+		return kept
+	}
+
+	typed := []struct {
+		name     string
+		build    func() MCPError
+		disabled string
+		want     string
+	}{
+		{"stale ref", func() MCPError { return NewStaleRefError("e3") }, "get_accessibility_tree", baseStaleRef},
+		{"multiple match", func() MCPError { return NewMultipleMatchError("button", 2, nil, nil) }, "get_accessibility_tree", baseMultipleMatch},
+		{"interaction failed", func() MCPError { return WrapInteractionError("click", "#go", errors.New("detached")) }, "get_accessibility_tree", baseInteractionFailed},
+		{"session not found", func() MCPError { return NewSessionNotFoundError("sess-1") }, "session_create", baseSessionNotFound},
+	}
+	for _, tc := range typed {
+		t.Run(tc.name, func(t *testing.T) {
+			SetEnabledTools(without(tc.disabled))
+			t.Cleanup(func() { SetEnabledTools(nil) })
+
+			// Some errors read their suggestion when built, so build after
+			// setting the enabled set.
+			err := tc.build()
+			text := FormatErrorForTool(err)
+			if strings.Contains(text, tc.disabled) {
+				t.Errorf("FormatErrorForTool() = %q, want no mention of %s", text, tc.disabled)
+			}
+			if !strings.HasSuffix(text, ". "+tc.want) {
+				t.Errorf("FormatErrorForTool() = %q, want it to end with the base sentence %q", text, tc.want)
+			}
+			if got := FormatError(err).Data.Suggestion; got != tc.want {
+				t.Errorf("FormatError().Data.Suggestion = %q, want %q", got, tc.want)
+			}
+			if got := err.ErrorData()["suggestion"]; got != tc.want {
+				t.Errorf("ErrorData() suggestion = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	limits := []struct {
+		name         string
+		perPrincipal bool
+		disabled     string
+		want         string
+	}{
+		{"session limit per principal without session_close", true, "session_close", "Close one of your sessions; session_list lists them."},
+		{"session limit per principal without session_list", true, "session_list", "Close one of your sessions with session_close."},
+		{"server-wide session limit without session_close", false, "session_close",
+			"Close a session you no longer need, or retry later; the sessions may belong to other clients."},
+	}
+	for _, tc := range limits {
+		t.Run(tc.name, func(t *testing.T) {
+			SetEnabledTools(without(tc.disabled))
+			t.Cleanup(func() { SetEnabledTools(nil) })
+			if got := SessionLimitSuggestion(tc.perPrincipal); got != tc.want {
+				t.Errorf("SessionLimitSuggestion(%v) = %q, want %q", tc.perPrincipal, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("no set given names every tool", func(t *testing.T) {
+		SetEnabledTools(nil)
+		for _, tc := range []struct{ got, want string }{
+			{SessionNotFoundSuggestion(), "Verify the session ID or create a new session with session_create"},
+			{StaleRefSuggestion(), "The ref no longer matches the page; refs change when the page changes. Take a new snapshot with get_accessibility_tree"},
+			{MultipleMatchSuggestion(), "Use a more specific selector, or take a snapshot with get_accessibility_tree and target the element by ref"},
+			{InteractionFailedSuggestion(), "Check that the element is in a state that accepts this action, or take a new snapshot with get_accessibility_tree"},
+			{SessionLimitSuggestion(true), "Close one of your sessions with session_close; session_list lists them."},
+			{SessionLimitSuggestion(false), "Close a session you no longer need with session_close, or retry later; the sessions may belong to other clients."},
+		} {
+			if tc.got != tc.want {
+				t.Errorf("suggestion = %q, want %q", tc.got, tc.want)
+			}
+		}
+	})
+
+	t.Run("empty set enables no tool", func(t *testing.T) {
+		SetEnabledTools([]string{})
+		t.Cleanup(func() { SetEnabledTools(nil) })
+		if ToolEnabled("fetch") || ToolClause("fetch", "x") != "" {
+			t.Error("an empty enabled set should enable no tool")
+		}
+	})
+
+	// Run under -race: setting the set while other goroutines format errors
+	// must not race.
+	t.Run("concurrent", func(t *testing.T) {
+		t.Cleanup(func() { SetEnabledTools(nil) })
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					_ = FormatErrorForTool(WrapInteractionError("click", "#go", nil))
+					_ = NewStaleRefError("e1").ErrorData()
+					_ = SessionLimitSuggestion(false)
+				}
+			}()
+		}
+		for i := range 200 {
+			if i%2 == 0 {
+				SetEnabledTools([]string{"click"})
+			} else {
+				SetEnabledTools(nil)
+			}
+		}
+		close(stop)
+		wg.Wait()
+	})
 }

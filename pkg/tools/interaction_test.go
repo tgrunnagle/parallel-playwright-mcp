@@ -1959,6 +1959,8 @@ func TestHandleInteractionError(t *testing.T) {
 		operation    string
 		selector     string
 		expectedCode string
+		// locator is passed to handleInteractionError; nil when unset.
+		locator playwright.Locator
 	}{
 		{
 			name:         "timeout error",
@@ -2002,11 +2004,43 @@ func TestHandleInteractionError(t *testing.T) {
 			selector:     "#input",
 			expectedCode: "[-32005]",
 		},
+		{
+			name:         "malformed selector is an invalid parameter",
+			err:          errors.New("playwright: Unknown engine \"nope\" while parsing selector nope=foo\nCall log:\n  - waiting for locator('nope=foo')"),
+			operation:    "click",
+			selector:     "nope=foo",
+			expectedCode: "[-32602] Invalid parameters (parameter: selector) (reason: Unknown engine \"nope\" while parsing selector nope=foo)",
+			locator:      &mockLocator{},
+		},
+		{
+			name:         "strict mode violation on a selector naming a parse marker",
+			err:          errors.New("playwright: strict mode violation: locator('text=Unknown engine') resolved to 2 elements:"),
+			operation:    "click",
+			selector:     "text=Unknown engine",
+			expectedCode: "[-32002] Selector matched 2 elements",
+			locator:      &mockLocator{},
+		},
+		{
+			name:         "timeout on a selector naming a parse marker",
+			err:          errors.New("playwright: timeout: Timeout 5000ms exceeded."),
+			operation:    "click",
+			selector:     "text=Malformed selector",
+			expectedCode: "[-32003]",
+			locator:      &mockLocator{},
+		},
+		{
+			name:         "page script error is not a malformed selector",
+			err:          errors.New("playwright: SyntaxError: Unexpected token '}'"),
+			operation:    "scroll",
+			selector:     "#feed",
+			expectedCode: "[-32005]",
+			locator:      &mockLocator{},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := handleInteractionError(tt.err, tt.operation, tt.selector, nil)
+			result := handleInteractionError(tt.err, tt.operation, tt.selector, tt.locator)
 			text := extractTextContent(result.Content)
 			if !strings.Contains(text, tt.expectedCode) {
 				t.Errorf("Expected error code %s in result, got: %s", tt.expectedCode, text)

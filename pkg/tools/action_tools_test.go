@@ -10,6 +10,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -186,6 +187,18 @@ func TestActionToolsIncludeSnapshot(t *testing.T) {
 		want := "[truncated: " + strconv.Itoa(10) + " more characters; call get_accessibility_tree with offset=50]"
 		if notice := blockText(t, got, 2); notice != want {
 			t.Errorf("notice = %q, want %q", notice, want)
+		}
+	})
+
+	t.Run("notice names get_accessibility_tree only when it is enabled", func(t *testing.T) {
+		errors.SetEnabledTools([]string{"click"})
+		t.Cleanup(func() { errors.SetEnabledTools(nil) })
+		got := runActionTool(t, click, &ResponseConfig{MaxResponseChars: 50}, strings.Repeat("a", 60), 200, withSnapshot)
+		if len(got.Content) != 3 {
+			t.Fatalf("got %d blocks, want summary, snapshot and notice", len(got.Content))
+		}
+		if notice := blockText(t, got, 2); notice != "[truncated: 10 more characters]" {
+			t.Errorf("notice = %q, want %q", notice, "[truncated: 10 more characters]")
 		}
 	})
 }

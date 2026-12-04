@@ -425,7 +425,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 `destructiveHint` and `idempotentHint` mean nothing for a read-only tool, so read-only tools set them to false rather than leaving mcp-go's destructive default.
 
-**Selectors.** Every `selector` parameter goes through `page.Locator`, so all tools accept the same syntax: `role=button[name="Save"]` (recommended), `text=Sign in`, CSS, and XPath. The inspection tools that take a selector (`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `get_links`, and `query_selector` without `all`) and `scroll` count matches first and return `[-32002]` at once when there are none, then act on the first match. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` require a single match.
+**Selectors.** Every `selector` parameter goes through `page.Locator`, so all tools accept the same syntax: `role=button[name="Save"]` (recommended), `text=Sign in`, CSS, and XPath. The inspection tools that take a selector (`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `get_links`, and `query_selector` without `all`) and `scroll` count matches first and return `[-32002]` at once when there are none, then act on the first match. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` require a single match. A selector Playwright cannot parse (a CSS syntax error such as `div[[`, an unknown engine such as `nope=foo`, or an XPath expression that does not compile) is an invalid parameter, not a missing element: every tool that takes a `selector` returns `[-32602]` naming `selector`, with the first line of Playwright's parser message as the reason. A well-formed selector that matches nothing still returns `[-32002]`.
 
 ### 5.1 Session Management Tools
 
@@ -463,7 +463,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `go_forward` | Go forward in history | `sessionId`*, `includeSnapshot`, `timeout` |
 | `reload` | Reload current page | `sessionId`*, `waitUntil`, `includeSnapshot`, `timeout` |
 
-A navigation that starts a download instead of loading a page (Playwright's `Download is starting` error, as for a PDF in headless Chromium) returns `[-32004]` with the reason `URL starts a download; use fetch to read it`, from every navigation tool: `navigate`, `go_back`, `go_forward`, `reload`, and `get_links` through `handleNavigationError`, and `navigate_and_extract_text`'s own navigation, so the agent knows to read the URL with `fetch`.
+A navigation that starts a download instead of loading a page (Playwright's `Download is starting` error, as for a PDF in headless Chromium) returns `[-32004]` with the reason `URL starts a download; use fetch to read it`, from every navigation tool: `navigate`, `go_back`, `go_forward`, `reload`, and `get_links` through `handleNavigationError`, and `navigate_and_extract_text`'s own navigation, so the agent knows to read the URL with `fetch`. On a server that does not serve `fetch`, the reason is `URL starts a download` alone (§6.1).
 
 ### 5.3 Interaction Tools
 
@@ -508,7 +508,7 @@ A navigation that starts a download instead of loading a page (Playwright's `Dow
 - Each list holds at most 5 entries of at most 200 characters; entries left out are counted under `"more": {"newConsoleErrors": <n>, "failedRequests": <m>}`, omitted when nothing was cut.
 - The result's structured content is the summary. Its text is the tool's one-line message, a newline, then the summary JSON, so hosts that pass only `content` still see it. Console messages or requests that arrive after the settle window appear in the next summary.
 
-With `includeSnapshot: true`, the result appends a second content block holding the snapshot (§5.4) taken after the settle window, cut to the response budget; a cut snapshot adds a third block, `[truncated: <n> more characters; call get_accessibility_tree with offset=<k>]`. If the snapshot fails after a successful action, the second block reports the error and the result stays a success.
+With `includeSnapshot: true`, the result appends a second content block holding the snapshot (§5.4) taken after the settle window, cut to the response budget; a cut snapshot adds a third block, `[truncated: <n> more characters; call get_accessibility_tree with offset=<k>]`, or `[truncated: <n> more characters]` on a server that does not serve `get_accessibility_tree` (§6.1). If the snapshot fails after a successful action, the second block reports the error and the result stays a success.
 
 ### 5.4 Inspection Tools
 
@@ -737,11 +737,25 @@ The page is rendered as markdown. Links and images carry absolute URLs, except t
 | -32004 | Navigation Failed | Page load failed |
 | -32005 | Interaction Failed | An element action failed for another reason |
 
-Every tool error goes through `errors.FormatErrorForTool`, so its text starts with `[<code>]`. Missing or invalid parameters use -32602 and unexpected server-side failures use -32603. -32002 carries one of three messages:
+Every tool error goes through `errors.FormatErrorForTool`, so its text starts with `[<code>]`. Missing or invalid parameters use -32602, including a selector Playwright cannot parse (§5, "Selectors"), and unexpected server-side failures use -32603. -32002 carries one of three messages:
 
 - `Element not found`: the selector matched no element.
-- `Stale element ref`: a ref is not on the current page, with reason `ref <r> is not on the current page` and suggestion `Take a new snapshot with get_accessibility_tree`. It is returned at once, without waiting for the timeout.
+- `Stale element ref`: a ref is not on the current page, with reason `ref <r> is not on the current page` and suggestion `The ref no longer matches the page; refs change when the page changes. Take a new snapshot with get_accessibility_tree`. It is returned at once, without waiting for the timeout.
 - `Selector matched <n> elements`: a strict mode violation, with the first 3 matches' tag and text (80 characters each) in the reason.
+
+**Hints name only enabled tools.** A suggestion or hint that names a tool is a base sentence that reads on its own, plus a clause naming the tool, built with `errors.ToolClause`; the clause is left out when the server does not serve the tool. `newMCPServer` passes the names of the tools it registers (`enabled_tools` or `MCP_ENABLED_TOOLS`, less the auth-only tools when auth is off) to `errors.SetEnabledTools` before it accepts requests; with no set given, as in tests, every tool counts as enabled. The hints and their base sentences:
+
+| Hint | Base sentence | Clause |
+|------|---------------|--------|
+| Session not found | `Verify the session ID` | ` or create a new session with session_create` |
+| Stale ref | `The ref no longer matches the page; refs change when the page changes` | `. Take a new snapshot with get_accessibility_tree` |
+| Selector matched several elements | `Use a more specific selector` | `, or take a snapshot with get_accessibility_tree and target the element by ref` |
+| Interaction failed | `Check that the element is in a state that accepts this action` | `, or take a new snapshot with get_accessibility_tree` |
+| Session limit | `Close one of your sessions` / `Close a session you no longer need` | ` with session_close`, and `; session_list lists them` |
+| Snapshot cut (`includeSnapshot`) | `[truncated: <n> more characters` | `; call get_accessibility_tree with offset=<k>` |
+| Download started | `URL starts a download` | `; use fetch to read it` |
+
+Tool descriptions are not changed: a description is shown only for a registered tool.
 
 If retry is later wired to `retry.retryableErrors` (default `[-32002, -32003]`), the stale-ref and multi-match errors must be excluded: retrying them cannot succeed.
 
@@ -761,6 +775,12 @@ If retry is later wired to `retry.retryableErrors` (default `[-32002, -32003]`),
     }
   }
 }
+```
+
+The formatted text and `data.suggestion` carry the same string, so a hint that leaves out a disabled tool (§6.1) leaves it out of both. A selector Playwright cannot parse is formatted as an invalid parameter:
+
+```
+[-32602] Invalid parameters (parameter: selector) (reason: Unexpected token "" while parsing css selector "div[[". Did you mean to CSS.escape it?). Verify all required parameters are provided with correct types
 ```
 
 A navigation error's suggestion is `Verify the URL is accessible and correctly formatted` unless it carries a hint (`NavigationError.Hint`), which replaces it in both the formatted text and `data`. `fetch` sets the hint from `errors.HTTPStatusHint` for an HTTP error status:

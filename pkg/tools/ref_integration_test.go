@@ -366,4 +366,35 @@ func TestAmbiguousSelectorIntegration(t *testing.T) {
 	if elapsed > 3*time.Second {
 		t.Errorf("Expected the strict mode violation to fail fast, took %v", elapsed)
 	}
+
+	t.Run("well-formed selector naming a parse marker", func(t *testing.T) {
+		// Playwright escapes the quotes when it echoes this selector in its
+		// strict mode message, so removing the selector's text does not hide
+		// the marker there.
+		h.mustCall("evaluate", map[string]any{"expression": `() => { for (const b of document.querySelectorAll('button')) b.textContent = 'Malformed selector'; }`})
+		text := extractTextContent(h.call("click", map[string]any{
+			"selector": "role=button[name='Malformed selector']", "timeout": float64(5000),
+		}).Content)
+		if !strings.HasPrefix(text, "[-32002] Selector matched 3 elements") {
+			t.Errorf("click on a well-formed selector naming a parse marker = %q, want the multi-match error", text)
+		}
+	})
+
+	t.Run("malformed selector", func(t *testing.T) {
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"scroll", map[string]any{}},
+			{"click", map[string]any{"timeout": float64(5000)}},
+			{"query_selector", map[string]any{"all": true}},
+			{"get_accessibility_tree", map[string]any{}},
+		} {
+			tc.args["selector"] = "div[[[bad"
+			text := extractTextContent(h.call(tc.tool, tc.args).Content)
+			if !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: selector)") {
+				t.Errorf("%s = %q, want a [-32602] error naming selector", tc.tool, text)
+			}
+		}
+	})
 }
