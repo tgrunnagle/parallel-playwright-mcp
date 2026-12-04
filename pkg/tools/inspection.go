@@ -1927,7 +1927,7 @@ func GetLinksTool() mcp.Tool {
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Return the page's visible hyperlinks as a JSON array of href, label (the link's visible text, else its aria-label, title, or image alt), and id, optionally navigating to url first, as navigate does and under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
-			"Links under display: none or visibility: hidden, javascript: links, links with an empty href, and repeats of an earlier link's href and label are left out; selector keeps the links inside one part of the page and filter those whose address or label contains a string, and extract_text shows links in the context of their text. "+
+			"Links under display: none or visibility: hidden, javascript: links, links with an empty href or one that does not parse, and repeats of an earlier link's href and label are left out; selector keeps the links inside one part of the page and filter those whose address or label contains a string, and extract_text shows links in the context of their text. "+
 			"The second content block holds the pagination fields, which count the narrowed list, and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -2099,7 +2099,8 @@ const getLinksJS = `(filter) => (` + collectLinksJS + `)(document, filter)`
 const collectLinksJS = `(root, filter) => {
 	const squash = (s) => (s || '').replace(/\s+/g, ' ').trim();
 	const label = (a) => {
-		let text = squash(a.innerText);
+		// An SVG link has no innerText, so its text comes from textContent.
+		let text = squash(typeof a.innerText === 'string' ? a.innerText : a.textContent);
 		if (!text) text = squash(a.getAttribute('aria-label'));
 		if (!text) text = squash(a.getAttribute('title'));
 		if (!text) {
@@ -2153,8 +2154,9 @@ const collectLinksJS = `(root, filter) => {
 		if (!href || !shown(a)) continue;
 		const link = {id: a.id || undefined, href, label: label(a)};
 		if (needle && !link.href.toLowerCase().includes(needle) && !link.label.toLowerCase().includes(needle)) continue;
-		// A serialized URL holds no spaces, so the key is unambiguous.
-		const key = link.href + ' ' + link.label;
+		// A serialized URL holds no newlines and squash removes them from
+		// labels, so the key is unambiguous.
+		const key = link.href + '\n' + link.label;
 		if (seen.has(key)) continue;
 		seen.add(key);
 		links.push(link);
