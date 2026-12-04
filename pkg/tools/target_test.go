@@ -368,6 +368,9 @@ func TestSelectorSyntaxError(t *testing.T) {
 			"//div[", "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '//div[' is not a valid XPath expression."},
 		{"strict mode violation echoing a marker", "playwright: strict mode violation: locator('text=Unknown engine') resolved to 2 elements:",
 			"text=Unknown engine", ""},
+		{"real strict mode violation with an escaped selector", `playwright: Error: strict mode violation: locator('role=button[name=\'Malformed selector\']') resolved to 2 elements:`,
+			"role=button[name='Malformed selector']", ""},
+		{"timeout error type", "", "text=Unknown engine", ""},
 		{"timeout whose call log names a marker", "playwright: timeout: Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator('text=Malformed selector')",
 			"text=Malformed selector", ""},
 		{"other error echoing the selector", "playwright: Element is not attached to the DOM: text=while parsing selector",
@@ -377,7 +380,12 @@ func TestSelectorSyntaxError(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := selectorSyntaxError(errors.New(tt.msg), tt.selector)
+			err := errors.New(tt.msg)
+			if tt.msg == "" {
+				// Playwright wraps a timeout in ErrTimeout; the text may name the selector.
+				err = fmt.Errorf("%w: waiting for locator('text=Unknown engine') while parsing selector", playwright.ErrTimeout)
+			}
+			got := selectorSyntaxError(err, tt.selector)
 			switch {
 			case tt.wantReason == "" && got != nil:
 				t.Errorf("selectorSyntaxError = %v, want nil", got)

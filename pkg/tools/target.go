@@ -223,12 +223,17 @@ var selectorParseMarkers = []string{
 // contains a marker, such as text=Unknown engine, must not count: only the
 // first line is read (the call log follows it), a strict mode violation or a
 // timeout is never a parse error, and the selector's own text is removed
-// before the markers are matched.
+// before the markers are matched. The strict mode check reads the message's
+// start, after Playwright's "playwright: " and "Error: " prefixes, since the
+// echoed selector may be escaped and so survive the removal.
 func selectorSyntaxError(err error, selector string) *errors.InvalidParamsError {
+	if stderrors.Is(err, playwright.ErrTimeout) {
+		return nil
+	}
 	reason, _, _ := strings.Cut(err.Error(), "\n")
 	reason = strings.TrimSpace(strings.TrimPrefix(reason, "playwright: "))
-	lower := strings.ToLower(reason)
-	if strings.HasPrefix(lower, "strict mode violation") || strings.HasPrefix(lower, "timeout") {
+	head := strings.ToLower(strings.TrimPrefix(reason, "Error: "))
+	if strings.HasPrefix(head, "strict mode violation") || strings.HasPrefix(head, "timeout") {
 		return nil
 	}
 	scan := reason
