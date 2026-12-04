@@ -21,7 +21,7 @@ func NavigateTool() mcp.Tool {
 	return mcp.NewTool("navigate",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, including the HTTP status of the document the tab shows and, when the page looks like a bot challenge or block page, a suspectedBlock reason; any other scheme, or a private network address the server refuses, returns [-32602], a URL that starts a download, or a PDF the browser shows in its viewer, returns [-32004] pointing to fetch, and a load that times out after the page's document arrived returns [-32003] saying the page can be read as it is. "+
+		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, including the HTTP status of the document the tab shows and, when the page looks like a bot challenge or block page, a suspectedBlock reason; any other scheme, or a private network address the server refuses, returns [-32602]; a URL that starts a download, or a PDF the browser shows in its viewer, returns [-32004] pointing to fetch; and a load that times out after the page's document arrived returns [-32003] saying the page can be read as it is. "+
 			"Use go_back, go_forward, or reload to move through history instead, or navigate_and_extract_text for a one-off read with no session. "+
 			"Set includeSnapshot to get element refs for the next action without another call."+
 			" "+openedTabDescription),
@@ -104,8 +104,10 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		marked := markShownDocument(markCtx, page)
 		cancelMark()
 
-		if opts.Timeout == nil {
-			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
+		// The navigation gets what is left of the call's timeout after the
+		// mark, even when the caller set one.
+		if remaining := PlaywrightTimeoutFromContext(ctx); remaining != nil && (opts.Timeout == nil || *remaining < *opts.Timeout) {
+			opts.Timeout = remaining
 		}
 
 		// Execute navigation
@@ -120,7 +122,7 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 				slog.Error("navigation context error", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", ctxErr)
 				var timeoutErr *errors.TimeoutError
 				if stderrors.As(ctxErr, &timeoutErr) {
-					withReadableHint(ctx, page, marked, timeoutErr)
+					addReadableHint(ctx, page, marked, timeoutErr)
 				}
 				return errorResult(ctxErr), nil
 			}
@@ -129,7 +131,9 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			}
 			if isTimeoutError(err) {
 				slog.Error("navigation timeout", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", err)
-				return errorResult(withReadableHint(ctx, page, marked, errors.WrapTimeoutError(operation, 0, err))), nil
+				timeoutErr := errors.WrapTimeoutError(operation, 0, err)
+				addReadableHint(ctx, page, marked, timeoutErr)
+				return errorResult(timeoutErr), nil
 			}
 			slog.Error("navigation failed", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", err)
 			return handleNavigationError(err, url), nil

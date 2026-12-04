@@ -122,6 +122,16 @@ func nonHTMLDocumentResult(ctx context.Context, page playwright.Page, needBody b
 	return errorResult(errors.NewNavigationError(url, reason)), true
 }
 
+// nonHTMLBodyResult is nonHTMLDocumentResult for the text tools, which read
+// the body when args give no selector: a PDF or a document with no body is
+// pointed to fetch. A selector names what to read, so it skips the check.
+func nonHTMLBodyResult(ctx context.Context, page playwright.Page, args map[string]any) (*mcp.CallToolResult, bool) {
+	if _, selectorGiven := args["selector"].(string); selectorGiven {
+		return nil, false
+	}
+	return nonHTMLDocumentResult(ctx, page, true)
+}
+
 // markDocumentJS marks the document the page shows. A document a later
 // navigation brings does not carry the mark.
 const markDocumentJS = `() => { document.__playwrightMcpEarlierDocument = true; }`
@@ -163,18 +173,17 @@ func documentArrived(ctx context.Context, page playwright.Page) bool {
 	return arrived
 }
 
-// withReadableHint sets the hint of timeoutErr, navigate's navigation
-// timeout, to say the page can be read as it is when marked is set and the
-// new document arrived, and returns timeoutErr. The check runs for at most
-// documentCheckTimeout, even when ctx has ended.
-func withReadableHint(ctx context.Context, page playwright.Page, marked bool, timeoutErr *errors.TimeoutError) *errors.TimeoutError {
+// addReadableHint sets the hint of timeoutErr, navigate's navigation timeout,
+// to say the page can be read as it is when marked is set and the new document
+// arrived. The check runs for at most documentCheckTimeout, even when ctx has
+// ended.
+func addReadableHint(ctx context.Context, page playwright.Page, marked bool, timeoutErr *errors.TimeoutError) {
 	if !marked {
-		return timeoutErr
+		return
 	}
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), documentCheckTimeout)
 	defer cancel()
 	if documentArrived(checkCtx, page) {
 		timeoutErr.Hint = errors.LoadTimedOutReadableSuggestion()
 	}
-	return timeoutErr
 }

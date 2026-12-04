@@ -266,9 +266,11 @@ func TestNavigateMarkDoesNotBlock(t *testing.T) {
 	hung := make(chan struct{})
 	t.Cleanup(func() { close(hung) })
 	navigated := false
+	var gotoTimeout *float64
 	page := &documentNavPage{
-		mockPage: mockPage{gotoFunc: func(string, playwright.PageGotoOptions) (playwright.Response, error) {
+		mockPage: mockPage{gotoFunc: func(_ string, opts playwright.PageGotoOptions) (playwright.Response, error) {
 			navigated = true
+			gotoTimeout = opts.Timeout
 			return nil, nil
 		}},
 		eval: func(expression string, arg ...any) (any, error) {
@@ -289,4 +291,173 @@ func TestNavigateMarkDoesNotBlock(t *testing.T) {
 	if elapsed > documentCheckTimeout+2*time.Second {
 		t.Errorf("navigate took %v, want the mark abandoned after about %v", elapsed, documentCheckTimeout)
 	}
+	// The navigation gets what the mark left of the caller's timeout.
+	if gotoTimeout == nil || *gotoTimeout > float64(10000-documentCheckTimeout.Milliseconds()) {
+		t.Errorf("Goto timeout = %v, want at most %d", gotoTimeout, 10000-documentCheckTimeout.Milliseconds())
+	}
+}
+
+// TestNavigateDeadlineTimeout checks navigate's timeout when the call's
+// deadline passes before the navigation returns: [-32003], with the
+// readable-page hint only when a new document arrived. The arrival check runs
+// after the deadline.
+func TestNavigateDeadlineTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		arrived bool
+	}{
+		{"document arrived", true},
+		{"no new document", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := &documentNavPage{
+				mockPage: mockPage{gotoFunc: func(_ string, opts playwright.PageGotoOptions) (playwright.Response, error) {
+					// Return after the deadline with an error that is not a
+					// timeout, so only the context names the timeout.
+					time.Sleep(time.Duration(*opts.Timeout)*time.Millisecond + 100*time.Millisecond)
+					return nil, stderrors.New("navigation interrupted")
+				}},
+				eval: arrivalEval(nil, tc.arrived),
+			}
+			handler := NavigateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+			result := callTool(t, handler, "navigate", map[string]any{"sessionId": "sess-test", "url": "https://example.com", "timeout": float64(300)})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+				t.Fatalf("result = %q, want [-32003]", text)
+			}
+			if got := strings.Contains(text, "loaded far enough to read"); got != tc.arrived {
+				t.Errorf("result = %q, readable-page hint present = %v, want %v", text, got, tc.arrived)
+			}
+		})
+	}
+}
+
+// TestExtractReadingTimeout checks that a read that outlasts the call's
+// timeout returns [-32003] rather than waiting on the page.
+func TestExtractReadingTimeout(t *testing.T) {
+	hung := make(chan struct{})
+	t.Cleanup(func() { close(hung) })
+	page := &mockContentPage{url: "https://example.com", evaluateFunc: func(expression string, arg ...any) (any, error) {
+		switch expression {
+		case documentInfoJS:
+			return map[string]any{"contentType": "text/html", "hasBody": true}, nil
+		case detectSuspectedBlockJS:
+			return map[string]any{"reason": ""}, nil
+		}
+		<-hung
+		return "late text", nil
+	}}
+	handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+	result := callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test", "timeout": float64(300)})
+	text := extractTextContent(result.Content)
+	if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, "reading the page") {
+		t.Errorf("result = %q, want [-32003] naming the read", text)
+	}
+}
+
+// waitPage is a page for waitForContent: every selector resolves to locator,
+// and the suspected-block check reports suspected.
+type waitPage struct {
+	playwright.Page
+	locator   *mockLocator
+	suspected string
+}
+
+func (p *waitPage) Locator(string, ...playwright.PageLocatorOptions) playwright.Locator {
+	return p.locator
+}
+
+func (p *waitPage) Evaluate(string, ...any) (any, error) {
+	return map[string]any{"reason": p.suspected}, nil
+}
+
+func (p *waitPage) URL() string { return "https://example.com" }
+
+// TestWaitForContent checks each outcome of waiting for waitForSelector.
+func TestWaitForContent(t *testing.T) {
+	const selector = "#results"
+	run := func(t *testing.T, waitCtx context.Context, page *waitPage) *mcp.CallToolResult {
+		t.Helper()
+		return waitForContent(waitCtx, context.Background(), &session.BrowserSession{}, page, nil, selector)
+	}
+	live := func(t *testing.T) context.Context {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	ended := func() context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	waitFor := func(err error) *mockLocator {
+		return &mockLocator{waitForFunc: func(playwright.LocatorWaitForOptions) error { return err }}
+	}
+	wantPrefix := func(t *testing.T, result *mcp.CallToolResult, prefix, contains string) string {
+		t.Helper()
+		if result == nil {
+			t.Fatalf("result = nil, want %s", prefix)
+		}
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, prefix) || !strings.Contains(text, contains) {
+			t.Errorf("result = %q, want %s containing %q", text, prefix, contains)
+		}
+		return text
+	}
+
+	t.Run("visible", func(t *testing.T) {
+		if result := run(t, live(t), &waitPage{locator: waitFor(nil)}); result != nil {
+			t.Errorf("result = %q, want nil", extractTextContent(result.Content))
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		text := wantPrefix(t, run(t, live(t), &waitPage{locator: waitFor(playwright.ErrTimeout)}), "[-32003]", "waiting for selector #results to be visible")
+		if strings.Contains(text, "bot challenge") {
+			t.Errorf("result = %q, want no bot challenge", text)
+		}
+	})
+
+	t.Run("timeout on a challenge page", func(t *testing.T) {
+		page := &waitPage{locator: waitFor(playwright.ErrTimeout), suspected: "challenge title"}
+		wantPrefix(t, run(t, live(t), page), "[-32003]", "; the page looks like a bot challenge (challenge title)")
+	})
+
+	t.Run("wait outlives the context", func(t *testing.T) {
+		waitCtx, cancel := context.WithCancel(context.Background())
+		locator := &mockLocator{waitForFunc: func(playwright.LocatorWaitForOptions) error {
+			cancel()
+			return stderrors.New("target closed")
+		}}
+		wantPrefix(t, run(t, waitCtx, &waitPage{locator: locator}), "[-32003]", "waiting for selector")
+	})
+
+	t.Run("malformed selector", func(t *testing.T) {
+		err := stderrors.New("playwright: Unexpected token \"\" while parsing css selector \"#results\". Did you mean to CSS.escape it?")
+		wantPrefix(t, run(t, live(t), &waitPage{locator: waitFor(err)}), "[-32602]", "parameter: waitForSelector")
+	})
+
+	t.Run("other failure", func(t *testing.T) {
+		wantPrefix(t, run(t, live(t), &waitPage{locator: waitFor(stderrors.New("page crashed"))}), "[-32603]", "page crashed")
+	})
+
+	t.Run("context already ended", func(t *testing.T) {
+		for _, visible := range []bool{true, false} {
+			waited := false
+			locator := &mockLocator{
+				waitForFunc:   func(playwright.LocatorWaitForOptions) error { waited = true; return nil },
+				isVisibleFunc: func() (bool, error) { return visible, nil },
+			}
+			result := run(t, ended(), &waitPage{locator: locator})
+			if waited {
+				t.Error("WaitFor called after the context ended, want one IsVisible check")
+			}
+			if visible && result != nil {
+				t.Errorf("visible: result = %q, want nil", extractTextContent(result.Content))
+			}
+			if !visible {
+				wantPrefix(t, result, "[-32003]", "waiting for selector")
+			}
+		}
+	})
 }

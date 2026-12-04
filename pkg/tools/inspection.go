@@ -357,12 +357,8 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		status := shownStatus(sess, page, nil)
 		suspected := detectSuspectedBlock(ctx, page, status)
 
-		// Without a selector the body is read, so a document that has none,
-		// or a PDF, is pointed to fetch.
-		if _, selectorGiven := args["selector"].(string); !selectorGiven {
-			if result, ok := nonHTMLDocumentResult(ctx, page, true); ok {
-				return result, nil
-			}
+		if result, ok := nonHTMLBodyResult(ctx, page, args); ok {
+			return result, nil
 		}
 
 		// Extract from the selector's first match, or from the body
@@ -2220,10 +2216,11 @@ func NavigateAndExtractTextTool() mcp.Tool {
 	return mcp.NewTool("navigate_and_extract_text",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session. "+
-			"Use it for a one-off read with no session to manage; use session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
+		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session; "+
+			"use it for a one-off read with no session to manage, and session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
 			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created; "+
-			"a page answering HTTP 400 or above, checked after any waitForSelector wait so that a challenge page that clears itself is read as the page it becomes, returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status, and without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch. "+
+			"a page answering HTTP 400 or above, checked after any waitForSelector wait so that a challenge page that clears itself is read as the page it becomes, returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
+			"Without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch. "+
 			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
@@ -2392,12 +2389,8 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// Check the whole page for block-page markers before extracting
 		suspected := detectSuspectedBlock(ctx, page, status)
 
-		// Without a selector the body is read, so a document that has none,
-		// or a PDF, is pointed to fetch.
-		if _, selectorGiven := args["selector"].(string); !selectorGiven {
-			if result, ok := nonHTMLDocumentResult(ctx, page, true); ok {
-				return result, nil
-			}
+		if result, ok := nonHTMLBodyResult(ctx, page, args); ok {
+			return result, nil
 		}
 
 		// Extract from the selector's first match, or from the body

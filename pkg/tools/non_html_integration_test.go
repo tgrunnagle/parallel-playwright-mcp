@@ -78,6 +78,7 @@ func TestNonHTMLDocumentIntegration(t *testing.T) {
 	t.Run("rss in firefox is a download", func(t *testing.T) {
 		result := callIntegrationTool(t, navigateAndExtract, "navigate_and_extract_text", map[string]any{"url": ts.URL + "/feed.rss", "browserType": "firefox"})
 		text := extractTextContent(result.Content)
+		skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
 		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "use fetch to read it") {
 			t.Errorf("result = %q (error %v), want [-32004] naming fetch", text, result.IsError)
 		}
