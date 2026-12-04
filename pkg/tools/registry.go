@@ -21,6 +21,9 @@ var AllToolNames = []string{
 	"go_forward",
 	"reload",
 
+	// Tabs
+	"tab_new",
+
 	// Interaction
 	"click",
 	"type",
@@ -83,6 +86,9 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: GoBackTool(), Handler: GoBackHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: GoForwardTool(), Handler: GoForwardHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: ReloadTool(), Handler: ReloadHandler(mgr, timeoutConfig, responseConfig)},
+
+		// Tabs
+		{Tool: TabNewTool(), Handler: TabNewHandler(mgr, timeoutConfig, urlPolicy)},
 
 		// Interaction
 		{Tool: ClickTool(), Handler: ClickHandler(mgr, timeoutConfig, responseConfig)},

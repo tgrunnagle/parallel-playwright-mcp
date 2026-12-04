@@ -410,7 +410,7 @@ An **engine** is one launched browser of a browser type, shared by every session
 
 > **Note:** All tools except `session_create`, `navigate_and_extract_text`, and `fetch` require the `sessionId` parameter. `navigate_and_extract_text` and `fetch` take it optionally. Without it, `navigate_and_extract_text` runs in a temporary session; `fetch` uses no browser unless the body is a PDF, whose text it reads in a temporary session, and at most `session.maxTotal` session-less fetches run at once (§ 7).
 
-Every tool takes an optional `timeout` in milliseconds. Its default is the server's timeout for the tool's category (`session.timeout` in config): navigation (30000) for `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `fetch` (download and PDF extraction together); element (5000) for the interaction tools, `extract_text`, `get_html`, and `query_selector`; script (30000) for `evaluate`; and default (30000) for the rest. Each tool's `timeout` description names its category and the accepted range: a `timeout` must be a number from 1 to 600000 (ten minutes). Zero, a negative value, a non-number, or anything above 600000 returns `[-32602]` naming `timeout` and the range; the check runs once for every tool, in `Registry`, before the tool's handler. The `waitUntil` of `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `navigate_and_extract_text` must be `load`, `domcontentloaded`, or `networkidle`; any other value returns `[-32602]` listing them, rather than falling back to `load`. A `maxChars` above the response budget is clamped to the budget, however large.
+Every tool takes an optional `timeout` in milliseconds. Its default is the server's timeout for the tool's category (`session.timeout` in config): navigation (30000) for `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, `tab_new` (opening the tab and loading its `url` together), and `fetch` (download and PDF extraction together); element (5000) for the interaction tools, `extract_text`, `get_html`, and `query_selector`; script (30000) for `evaluate`; and default (30000) for the rest. Each tool's `timeout` description names its category and the accepted range: a `timeout` must be a number from 1 to 600000 (ten minutes). Zero, a negative value, a non-number, or anything above 600000 returns `[-32602]` naming `timeout` and the range; the check runs once for every tool, in `Registry`, before the tool's handler. The `waitUntil` of `navigate`, `go_back`, `go_forward`, `reload`, `get_links`, and `navigate_and_extract_text` must be `load`, `domcontentloaded`, or `networkidle`; any other value returns `[-32602]` listing them, rather than falling back to `load`. A `maxChars` above the response budget is clamped to the budget, however large.
 
 **Annotations.** Every tool sets all four MCP annotation hints explicitly, since mcp-go defaults a tool to destructive and open-world. Clients may use them to decide what to auto-approve; tools that can submit forms or trigger page actions stay destructive.
 
@@ -419,7 +419,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `get_console_logs`, `get_network_logs` | true | false | false | false |
 | `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `wait_for`, `fetch` | true | false | false | true |
 | `session_create` | false | false | false | false |
-| `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover`, `scroll` | false | false | false | true |
+| `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover`, `scroll`, `tab_new` | false | false | false | true |
 | `click`, `type`, `fill`, `select_option`, `press_key`, `evaluate` | false | true | false | true |
 | `session_close`, `session_save_profile` | false | true | true | false |
 
@@ -593,10 +593,12 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
-| `tab_new` | Create new tab | `sessionId`*, `url` |
+| `tab_new` | Open a new tab in the session, optionally loading `url`; returns `{tabId, url}`. The tab does not become the active tab | `sessionId`*, `url`, `timeout` |
 | `tab_list` | List tabs in session | `sessionId`* |
 | `tab_switch` | Switch active tab | `sessionId`*, `tabId`* |
 | `tab_close` | Close a tab | `sessionId`*, `tabId`* |
+
+`tab_new` checks `url` against the URL policy (§ 5.4) before it opens the tab, so a refused URL returns `[-32602]` and opens nothing. A `url` that fails to load returns `[-32004]` (or `[-32003]` when it runs out of time) and the new tab is closed. A session already holding its limit of 20 tabs returns `[-32603]`. A tab opened while another tool's action runs on the session does not become the active tab, nor that action's opened tab.
 
 ### 5.6 Example Tool Schemas
 

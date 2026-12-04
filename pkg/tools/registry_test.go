@@ -73,6 +73,7 @@ func TestToolAnnotations(t *testing.T) {
 		"get_links":                 pageChange,
 		"hover":                     pageChange,
 		"scroll":                    pageChange,
+		"tab_new":                   pageChange,
 		"click":                     pageAction,
 		"type":                      pageAction,
 		"fill":                      pageAction,

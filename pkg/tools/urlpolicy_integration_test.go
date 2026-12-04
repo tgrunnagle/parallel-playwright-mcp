@@ -105,6 +105,7 @@ type policyHandlers struct {
 	navExtract  func(args map[string]any) *mcp.CallToolResult
 	extract     func(args map[string]any) *mcp.CallToolResult
 	networkLogs func(args map[string]any) *mcp.CallToolResult
+	tabNew      func(args map[string]any) *mcp.CallToolResult
 }
 
 // newPolicyHandlers builds a manager with policy's host policy on pool and
@@ -118,6 +119,7 @@ func newPolicyHandlers(t *testing.T, pool browser.BrowserPool, policy *URLPolicy
 	navExtract := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
 	extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	logs := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	tabNew := TabNewHandler(mgr, DefaultTimeoutConfig(), policy)
 	return &policyHandlers{
 		mgr:      mgr,
 		navigate: func(args map[string]any) *mcp.CallToolResult { return callTool(t, navigate, "navigate", args) },
@@ -127,6 +129,7 @@ func newPolicyHandlers(t *testing.T, pool browser.BrowserPool, policy *URLPolicy
 		},
 		extract:     func(args map[string]any) *mcp.CallToolResult { return callTool(t, extract, "extract_text", args) },
 		networkLogs: func(args map[string]any) *mcp.CallToolResult { return callTool(t, logs, "get_network_logs", args) },
+		tabNew:      func(args map[string]any) *mcp.CallToolResult { return callTool(t, tabNew, "tab_new", args) },
 	}
 }
 
@@ -325,6 +328,39 @@ func TestURLPolicyIntegration(t *testing.T) {
 		// get_links with url and navigate_and_extract_text report it the same way.
 		wantError(t, h.getLinks(map[string]any{"sessionId": id, "url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
 		wantError(t, h.navExtract(map[string]any{"url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
+
+		// So does tab_new, whose page the route covers too; the refused tab
+		// leaves the session and closes.
+		wantError(t, h.tabNew(map[string]any{"sessionId": id, "url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
+		if n := sess.PageCount(); n != 1 {
+			t.Errorf("PageCount after the refused tab_new = %d, want 1", n)
+		}
+		waitFor(t, 5*time.Second, "the refused tab to close", func() bool { return len(sess.Context.Pages()) == 1 })
+	})
+
+	t.Run("tab_new navigation the route finds private", func(t *testing.T) {
+		var lookups atomic.Int32
+		policy := NewURLPolicy(false)
+		policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+			if lookups.Add(1) == 1 {
+				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
+			}
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		h := newPolicyHandlers(t, pool, policy)
+		id := h.newSession(t, browser.BrowserChromium)
+		before := private.count("")
+		wantError(t, h.tabNew(map[string]any{"sessionId": id, "url": fmt.Sprintf("http://flip.test:%d/", privatePort)}), "[-32004]", refusedNavigationReason)
+		if n := private.count("") - before; n != 0 {
+			t.Errorf("fixture received %d requests, want 0", n)
+		}
+		sess, ok := h.mgr.GetSession(context.Background(), id)
+		if !ok {
+			t.Fatal("session not found")
+		}
+		if n := sess.PageCount(); n != 1 {
+			t.Errorf("PageCount after the refused tab_new = %d, want 1", n)
+		}
 	})
 
 	t.Run("navigation the route finds private", func(t *testing.T) {
