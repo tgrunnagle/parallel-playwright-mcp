@@ -2,6 +2,8 @@ package session
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -104,6 +106,10 @@ type BrowserSession struct {
 	tabWatches map[*TabWatch]struct{}
 	// tabCapWarned records that the MaxTabs warning has been logged.
 	tabCapWarned bool
+	// newTabsOpening counts the NewTab calls waiting on the browser for
+	// their page. While any is, a page without an opener is never made the
+	// active tab, since it may be one of theirs.
+	newTabsOpening int
 	// titleReads holds the page title reads in flight, at most one per page.
 	// A later read of a page's title waits on its read rather than starting
 	// another, so reads do not pile up on a page that does not answer.
@@ -217,7 +223,9 @@ func (s *BrowserSession) pageOpened(page playwright.Page) {
 		}
 		s.tabOpeners[tabID] = openerID
 	}
-	activate := len(s.tabWatches) > 0
+	// A page NewTab opens has no opener and must not become active, even
+	// while an action's watch runs.
+	activate := len(s.tabWatches) > 0 && (opener != nil || s.newTabsOpening == 0)
 	if activate {
 		s.ActiveTabID = tabID
 		s.claimTabLocked(tabID, opener)
@@ -265,6 +273,94 @@ func (s *BrowserSession) closeTabPastCap(page playwright.Page) {
 			slog.Debug("failed to close tab opened past the limit", "sessionID", LogID(s.ID), "error", err)
 		}
 	}()
+}
+
+// ErrTabLimit is returned by NewTab when the session already tracks MaxTabs
+// tabs.
+var ErrTabLimit = fmt.Errorf("the session already has its limit of %d tabs", MaxTabs)
+
+// errNoContext is returned by NewTab for a session without a browser context.
+var errNoContext = errors.New("session has no browser context")
+
+// NewTab opens a new, blank tab in the session's context and returns its tab
+// ID and page. The tab is tracked like any page the context opens, but never
+// becomes the active tab. NewTab returns ErrTabLimit, without opening a page,
+// when the session already tracks MaxTabs tabs, or when other tabs fill the
+// session while the page opens, closing the page then.
+//
+// Opening the page waits for the browser, so it runs on its own goroutine and
+// NewTab returns ctx's error as soon as ctx ends; a page that opens after that
+// is closed in the background.
+func (s *BrowserSession) NewTab(ctx context.Context) (string, playwright.Page, error) {
+	if s.Context == nil {
+		return "", nil, errNoContext
+	}
+	s.mu.Lock()
+	if len(s.Pages) >= MaxTabs {
+		s.mu.Unlock()
+		return "", nil, ErrTabLimit
+	}
+	s.newTabsOpening++
+	s.mu.Unlock()
+
+	type opened struct {
+		page playwright.Page
+		err  error
+	}
+	done := make(chan opened, 1)
+	go func() {
+		page, err := s.Context.NewPage()
+		// playwright-go delivers the context's page event, and so runs
+		// pageOpened, before NewPage returns, so the page is tracked, or
+		// closed past the cap, by now.
+		s.mu.Lock()
+		s.newTabsOpening--
+		s.mu.Unlock()
+		done <- opened{page, err}
+	}()
+
+	var page playwright.Page
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return "", nil, fmt.Errorf("failed to open a new tab: %w", r.err)
+		}
+		page = r.page
+	case <-ctx.Done():
+		slog.Warn("abandoned new tab: the call's deadline passed before the browser opened the page; closing it in the background",
+			"sessionID", LogID(s.ID), "error", ctx.Err())
+		go func() {
+			if r := <-done; r.page != nil {
+				_ = r.page.Close()
+			}
+		}()
+		return "", nil, fmt.Errorf("failed to open a new tab: %w", ctx.Err())
+	}
+
+	s.mu.Lock()
+	tabID, tracked := s.tabIDForLocked(page)
+	if tracked {
+		s.mu.Unlock()
+		return tabID, page, nil
+	}
+	// The page event has not tracked the page: it was closed past the cap,
+	// or it has not been seen, so track the page here.
+	if s.atTabCapLocked() {
+		s.mu.Unlock()
+		s.closeTabPastCap(page)
+		return "", nil, ErrTabLimit
+	}
+	tabID = s.newTabIDLocked(generateTabID)
+	s.addPageWithLoggingLocked(tabID, page)
+	s.mu.Unlock()
+
+	page.OnClose(func(playwright.Page) { s.pageClosed(tabID) })
+	// A close before the handler was registered would leave the tab tracked.
+	if page.IsClosed() {
+		s.pageClosed(tabID)
+	}
+	slog.Debug("new tab tracked", "sessionID", LogID(s.ID), "tabID", tabID, "active", false)
+	return tabID, page, nil
 }
 
 // claimTabLocked records tabID as the tab the running actions opened. A tab

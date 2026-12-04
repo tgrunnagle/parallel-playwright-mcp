@@ -1,0 +1,344 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
+)
+
+// tabIDPattern is the form of every generated tab ID.
+var tabIDPattern = regexp.MustCompile(`^tab-[0-9a-f]{8}$`)
+
+// tabMockPage is a page tab_new opens. Its URL is about:blank until Goto
+// loads one.
+type tabMockPage struct {
+	mockPage
+	mu       sync.Mutex
+	current  string
+	closed   bool
+	closeCh  chan struct{}
+	gotoURLs []string
+	gotoOpts []playwright.PageGotoOptions
+	gotoErr  error
+}
+
+func newTabMockPage() *tabMockPage {
+	return &tabMockPage{current: "about:blank", closeCh: make(chan struct{}, 1)}
+}
+
+func (p *tabMockPage) URL() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.current
+}
+
+func (p *tabMockPage) Goto(url string, opts ...playwright.PageGotoOptions) (playwright.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gotoURLs = append(p.gotoURLs, url)
+	if len(opts) > 0 {
+		p.gotoOpts = append(p.gotoOpts, opts[0])
+	}
+	if p.gotoErr != nil {
+		return nil, p.gotoErr
+	}
+	p.current = url + "#loaded"
+	return nil, nil
+}
+
+func (p *tabMockPage) OnClose(func(playwright.Page)) {}
+
+func (p *tabMockPage) IsClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
+}
+
+func (p *tabMockPage) Close(...playwright.PageCloseOptions) error {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.closeCh <- struct{}{}
+	return nil
+}
+
+// tabMockContext opens page, or fails with err.
+type tabMockContext struct {
+	playwright.BrowserContext
+	page  playwright.Page
+	err   error
+	calls int
+}
+
+func (c *tabMockContext) NewPage() (playwright.Page, error) {
+	c.calls++
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.page, nil
+}
+
+// tabSession returns a session with one active tab on a context that opens
+// page, and a manager that finds it as sess-123.
+func tabSession(page playwright.Page, newPageErr error) (*session.BrowserSession, *tabMockContext, *mockSessionManager) {
+	first := &mockPage{}
+	bctx := &tabMockContext{page: page, err: newPageErr}
+	sess := &session.BrowserSession{
+		ID:          "sess-123",
+		Context:     bctx,
+		ActiveTabID: "tab-1",
+		Pages:       map[string]playwright.Page{"tab-1": first},
+	}
+	mgr := &mockSessionManager{
+		getSessionFunc: func(id string) (*session.BrowserSession, bool) {
+			if id != sess.ID {
+				return nil, false
+			}
+			return sess, true
+		},
+	}
+	return sess, bctx, mgr
+}
+
+// callTabNew runs the tab_new handler, wrapped as Registry wraps it.
+func callTabNew(t *testing.T, mgr session.BrowserSessionManager, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	handler := withTimeoutCheck(TabNewHandler(mgr, DefaultTimeoutConfig(), nil))
+	result, err := handler(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "tab_new", Arguments: args},
+	})
+	if err != nil {
+		t.Fatalf("handler returned error: %v", err)
+	}
+	return result
+}
+
+func TestTabNewTool(t *testing.T) {
+	tool := TabNewTool()
+	if tool.Name != "tab_new" {
+		t.Errorf("Name = %q, want tab_new", tool.Name)
+	}
+	if !strings.Contains(tool.Description, "new tab") || !strings.Contains(tool.Description, "tabId") {
+		t.Errorf("Description = %q, want it to explain opening a new tab and returning its tabId", tool.Description)
+	}
+	props := tool.InputSchema.Properties
+	for _, name := range []string{"sessionId", "url", "timeout"} {
+		prop, ok := props[name].(map[string]any)
+		if !ok {
+			t.Errorf("no %s property in the input schema", name)
+			continue
+		}
+		if desc, _ := prop["description"].(string); desc == "" {
+			t.Errorf("%s has no description", name)
+		}
+	}
+	if typ := props["url"].(map[string]any)["type"]; typ != "string" {
+		t.Errorf("url type = %v, want string", typ)
+	}
+	if len(tool.InputSchema.Required) != 1 || tool.InputSchema.Required[0] != "sessionId" {
+		t.Errorf("Required = %v, want only sessionId", tool.InputSchema.Required)
+	}
+}
+
+func TestTabNewHandlerValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"missing sessionId", map[string]any{}, "[-32602] Invalid parameters (parameter: sessionId) (reason: sessionId is required)"},
+		{"empty sessionId", map[string]any{"sessionId": ""}, "sessionId is required"},
+		{"non-string sessionId", map[string]any{"sessionId": float64(7)}, "sessionId is required"},
+		{"non-string url", map[string]any{"sessionId": "sess-123", "url": true}, "[-32602] Invalid parameters (parameter: url) (reason: url must be a string)"},
+		{"refused scheme", map[string]any{"sessionId": "sess-123", "url": "file:///etc/passwd"}, "[-32602]"},
+		{"timeout out of range", map[string]any{"sessionId": "sess-123", "timeout": float64(0)}, "[-32602]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			page := newTabMockPage()
+			_, bctx, mgr := tabSession(page, nil)
+			result := callTabNew(t, mgr, tt.args)
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.Contains(text, tt.want) {
+				t.Errorf("result = %q (error %v), want an error containing %q", text, result.IsError, tt.want)
+			}
+			if bctx.calls != 0 {
+				t.Errorf("NewPage called %d times for invalid arguments, want 0", bctx.calls)
+			}
+		})
+	}
+}
+
+func TestTabNewHandlerSessionNotFound(t *testing.T) {
+	page := newTabMockPage()
+	_, bctx, mgr := tabSession(page, nil)
+
+	var gotID string
+	find := mgr.getSessionFunc
+	mgr.getSessionFunc = func(id string) (*session.BrowserSession, bool) {
+		gotID = id
+		return find(id)
+	}
+
+	result := callTabNew(t, mgr, map[string]any{"sessionId": "sess-unknown"})
+	text := extractTextContent(result.Content)
+	if !result.IsError || !strings.HasPrefix(text, "[-32001] Session not found") {
+		t.Errorf("result = %q, want [-32001] Session not found", text)
+	}
+	if gotID != "sess-unknown" {
+		t.Errorf("GetSession called with %q, want sess-unknown", gotID)
+	}
+	if bctx.calls != 0 {
+		t.Errorf("NewPage called %d times, want 0", bctx.calls)
+	}
+}
+
+// tabNewResult decodes a successful result's JSON line and checks it matches
+// the structured content.
+func tabNewResult(t *testing.T, result *mcp.CallToolResult) TabNewResult {
+	t.Helper()
+	text := extractTextContent(result.Content)
+	if result.IsError {
+		t.Fatalf("tab_new failed: %s", text)
+	}
+	line, data, ok := strings.Cut(text, "\n")
+	if !ok {
+		t.Fatalf("result %q has no JSON line", text)
+	}
+	var got TabNewResult
+	if err := json.Unmarshal([]byte(data), &got); err != nil {
+		t.Fatalf("result JSON %q: %v", data, err)
+	}
+	if line != "Opened tab "+got.TabID {
+		t.Errorf("first line = %q, want %q", line, "Opened tab "+got.TabID)
+	}
+	if structured, ok := result.StructuredContent.(TabNewResult); !ok || structured != got {
+		t.Errorf("StructuredContent = %#v, want %#v", result.StructuredContent, got)
+	}
+	var raw map[string]any
+	_ = json.Unmarshal([]byte(data), &raw)
+	if _, ok := raw["tabId"]; !ok {
+		t.Errorf("result JSON %s has no tabId field", data)
+	}
+	return got
+}
+
+func TestTabNewHandlerWithoutURL(t *testing.T) {
+	page := newTabMockPage()
+	sess, bctx, mgr := tabSession(page, nil)
+
+	got := tabNewResult(t, callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": ""}))
+	if !tabIDPattern.MatchString(got.TabID) {
+		t.Errorf("tabId = %q, want it to match %s", got.TabID, tabIDPattern)
+	}
+	if got.URL != "about:blank" {
+		t.Errorf("url = %q, want about:blank", got.URL)
+	}
+	if bctx.calls != 1 {
+		t.Errorf("NewPage called %d times, want 1", bctx.calls)
+	}
+	if len(page.gotoURLs) != 0 {
+		t.Errorf("Goto called with %v, want no navigation", page.gotoURLs)
+	}
+	if tracked, ok := sess.GetPage(got.TabID); !ok || tracked != page {
+		t.Errorf("GetPage(%q) = %v, %v; want the new page", got.TabID, tracked, ok)
+	}
+	if sess.ActiveTabID != "tab-1" {
+		t.Errorf("ActiveTabID = %q, want tab-1: the new tab must not become active", sess.ActiveTabID)
+	}
+}
+
+func TestTabNewHandlerWithURL(t *testing.T) {
+	page := newTabMockPage()
+	sess, _, mgr := tabSession(page, nil)
+
+	got := tabNewResult(t, callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": "https://example.com/report"}))
+	if len(page.gotoURLs) != 1 || page.gotoURLs[0] != "https://example.com/report" {
+		t.Fatalf("Goto calls = %v, want one to https://example.com/report", page.gotoURLs)
+	}
+	if page.gotoOpts[0].Timeout == nil || *page.gotoOpts[0].Timeout <= 0 {
+		t.Errorf("Goto timeout = %v, want the call's remaining time", page.gotoOpts[0].Timeout)
+	}
+	if got.URL != "https://example.com/report#loaded" {
+		t.Errorf("url = %q, want the page's URL after loading", got.URL)
+	}
+	if _, ok := sess.GetPage(got.TabID); !ok {
+		t.Errorf("tab %q is not tracked", got.TabID)
+	}
+	if sess.ActiveTabID != "tab-1" {
+		t.Errorf("ActiveTabID = %q, want tab-1", sess.ActiveTabID)
+	}
+}
+
+func TestTabNewHandlerNavigationFailure(t *testing.T) {
+	tests := []struct {
+		name    string
+		gotoErr error
+		want    string
+	}{
+		{"load error", errors.New("net::ERR_NAME_NOT_RESOLVED at https://nowhere.invalid/"), "[-32004]"},
+		{"download", errors.New("Download is starting"), "[-32004] Navigation failed"},
+		{"timeout", errors.New("Timeout 30000ms exceeded"), "[-32003]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			page := newTabMockPage()
+			page.gotoErr = tt.gotoErr
+			sess, _, mgr := tabSession(page, nil)
+
+			result := callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": "https://nowhere.invalid/"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, tt.want) {
+				t.Errorf("result = %q, want an error starting %q", text, tt.want)
+			}
+			if n := sess.PageCount(); n != 1 {
+				t.Errorf("PageCount = %d, want 1: the failed tab must leave the session", n)
+			}
+			select {
+			case <-page.closeCh:
+			case <-time.After(2 * time.Second):
+				t.Error("the tab whose navigation failed was not closed")
+			}
+		})
+	}
+}
+
+func TestTabNewHandlerPageCreationFailure(t *testing.T) {
+	sess, _, mgr := tabSession(nil, errors.New("Target page, context or browser has been closed"))
+
+	result := callTabNew(t, mgr, map[string]any{"sessionId": "sess-123"})
+	text := extractTextContent(result.Content)
+	if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "has been closed") {
+		t.Errorf("result = %q, want a [-32603] error with the browser's reason", text)
+	}
+	if n := sess.PageCount(); n != 1 {
+		t.Errorf("PageCount = %d, want 1", n)
+	}
+}
+
+func TestTabNewHandlerTabLimit(t *testing.T) {
+	page := newTabMockPage()
+	sess, bctx, mgr := tabSession(page, nil)
+	for i := sess.PageCount(); i < session.MaxTabs; i++ {
+		sess.AddPage(fmt.Sprintf("tab-x%d", i), &mockPage{})
+	}
+
+	result := callTabNew(t, mgr, map[string]any{"sessionId": "sess-123"})
+	text := extractTextContent(result.Content)
+	if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "Tab limit reached") {
+		t.Errorf("result = %q, want a [-32603] tab limit error", text)
+	}
+	if bctx.calls != 0 {
+		t.Errorf("NewPage called %d times at the limit, want 0", bctx.calls)
+	}
+}

@@ -103,6 +103,11 @@ func (m *mockPage) OnClose(fn func(playwright.Page)) {
 	m.closeHandlers = append(m.closeHandlers, fn)
 }
 
+// IsClosed reports whether Close was called, or the test marked the page closed.
+func (m *mockPage) IsClosed() bool {
+	return m.closed
+}
+
 func (m *mockPage) Opener() (playwright.Page, error) {
 	return m.opener, nil
 }

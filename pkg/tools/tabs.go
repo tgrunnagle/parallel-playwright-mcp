@@ -1,1 +1,149 @@
 package tools
+
+import (
+	"context"
+	"encoding/json"
+	stderrors "errors"
+	"fmt"
+	"log/slog"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
+)
+
+// openTabOperation names opening a tab in a timeout error.
+const openTabOperation = "opening a new tab"
+
+// TabNewResult is the result of tab_new.
+type TabNewResult struct {
+	// TabID identifies the new tab within its session.
+	TabID string `json:"tabId"`
+	// URL is the tab's URL: about:blank without a url argument, and otherwise
+	// the URL loaded, after any redirects.
+	URL string `json:"url"`
+}
+
+// TabNewTool returns the tab_new MCP tool definition.
+func TabNewTool() mcp.Tool {
+	return mcp.NewTool("tab_new",
+		pageChangeHints.option(),
+		timeoutParam(TimeoutNavigation),
+		mcp.WithDescription("Open a new tab in an existing browser session, sharing its cookies and storage, optionally load a URL in it, and return the new tab's tabId and url. "+
+			"The new tab does not become the active tab: the session's other tools keep acting on the tab they acted on before. "+
+			fmt.Sprintf("A session holds at most %d tabs; a url the server refuses returns [-32602] before the tab opens, and one that fails to load returns [-32004] and closes the new tab.", session.MaxTabs)),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID to open the tab in"),
+		),
+		mcp.WithString("url",
+			mcp.Description("URL to load in the new tab, waiting for its load event; omit to open a blank tab. Accepts an "+browserURLParamDescription),
+		),
+	)
+}
+
+// TabNewHandler returns the handler function for tab_new. policy decides
+// which URLs it may load; nil applies the scheme rules only.
+func TabNewHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, policy *URLPolicy) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "tab_new")
+
+		args := req.GetArguments()
+		ctx, cancel := ApplyTimeout(ctx, args, TimeoutNavigation, timeoutConfig)
+		defer cancel()
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			slog.Error("missing required sessionId", "tool", "tab_new")
+			return requiredParamResult("sessionId"), nil
+		}
+
+		url := ""
+		if raw, ok := args["url"]; ok && raw != nil {
+			if url, ok = raw.(string); !ok {
+				return paramErrorResult("url", "url must be a string"), nil
+			}
+		}
+		if url != "" {
+			if _, err := policy.checkURL(ctx, url, useBrowser); err != nil {
+				slog.Debug("url refused", "tool", "tab_new", "sessionID", session.LogID(sessionID), "error", err)
+				return errorResult(err), nil
+			}
+		}
+
+		sess, ok := mgr.GetSession(ctx, sessionID)
+		if !ok {
+			slog.Error("session not found", "tool", "tab_new", "sessionID", session.LogID(sessionID))
+			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+		}
+
+		tabID, page, err := sess.NewTab(ctx)
+		if err != nil {
+			return newTabErrorResult(ctx, sessionID, err), nil
+		}
+
+		if url != "" {
+			if result := loadNewTab(ctx, sess, tabID, page, url); result != nil {
+				return result, nil
+			}
+		}
+
+		result := TabNewResult{TabID: tabID, URL: page.URL()}
+		slog.Info("tab opened", "tool", "tab_new", "sessionID", session.LogID(sessionID), "tabID", tabID)
+		line := fmt.Sprintf("Opened tab %s", tabID)
+		data, err := json.Marshal(result)
+		if err != nil {
+			return internalErrorResult("failed to serialize tab_new result: %v", err), nil
+		}
+		return mcp.NewToolResultStructured(result, line+"\n"+string(data)), nil
+	}
+}
+
+// newTabErrorResult renders a failure of sess.NewTab: the tab limit, the
+// call's deadline, or the browser refusing to open the page.
+func newTabErrorResult(ctx context.Context, sessionID string, err error) *mcp.CallToolResult {
+	if stderrors.Is(err, session.ErrTabLimit) {
+		slog.Warn("tab limit reached", "tool", "tab_new", "sessionID", session.LogID(sessionID))
+		return internalErrorResult("Tab limit reached: %v. Open the page in a new session with session_create instead.", err)
+	}
+	if ctxErr := HandleContextError(ctx, openTabOperation); ctxErr != nil {
+		slog.Error("opening tab timed out", "tool", "tab_new", "sessionID", session.LogID(sessionID), "error", err)
+		return errorResult(ctxErr)
+	}
+	slog.Error("failed to open tab", "tool", "tab_new", "sessionID", session.LogID(sessionID), "error", err)
+	return internalErrorResult("%v", err)
+}
+
+// loadNewTab loads url in the new tab page, and returns nil when it loads.
+// When it fails, the tab leaves the session and is closed in the background,
+// since the browser may not be answering, and the error result is returned:
+// [-32004] for a navigation the session's host policy refused or that failed,
+// [-32003] for one that ran out of time.
+func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string, page playwright.Page, url string) *mcp.CallToolResult {
+	sess.TakeRefusedNavigation(page)
+	_, err := page.Goto(url, playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(ctx)})
+	if err == nil {
+		return nil
+	}
+
+	var result *mcp.CallToolResult
+	if refused, ok := navigationRefusedResult(sess, page, url); ok {
+		result = refused
+	} else if ctxErr := HandleContextError(ctx, fmt.Sprintf("navigation to %s", url)); ctxErr != nil {
+		slog.Error("navigation context error", "tool", "tab_new", "sessionID", session.LogID(sess.ID), "url", url, "error", ctxErr)
+		result = errorResult(ctxErr)
+	} else {
+		slog.Error("navigation failed", "tool", "tab_new", "sessionID", session.LogID(sess.ID), "url", url, "error", err)
+		result = handleNavigationError(err, url)
+	}
+
+	sess.RemovePage(tabID)
+	go func() {
+		if err := page.Close(); err != nil {
+			slog.Debug("failed to close tab after its navigation failed", "tool", "tab_new", "sessionID", session.LogID(sess.ID), "tabID", tabID, "error", err)
+		}
+	}()
+	return result
+}
