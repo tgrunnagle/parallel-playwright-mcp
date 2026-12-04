@@ -35,6 +35,7 @@ type mockLocator struct {
 	filterFunc            func(opts playwright.LocatorFilterOptions)
 	scrollIntoViewFunc    func(opts playwright.LocatorScrollIntoViewIfNeededOptions) error
 	firstFunc             func() playwright.Locator
+	isVisibleFunc         func() (bool, error)
 }
 
 func (m *mockLocator) Click(opts ...playwright.LocatorClickOptions) error {
@@ -233,6 +234,9 @@ func (m *mockLocator) IsHidden(options ...playwright.LocatorIsHiddenOptions) (bo
 	return false, nil
 }
 func (m *mockLocator) IsVisible(options ...playwright.LocatorIsVisibleOptions) (bool, error) {
+	if m.isVisibleFunc != nil {
+		return m.isVisibleFunc()
+	}
 	return false, nil
 }
 func (m *mockLocator) Last() playwright.Locator { return m }

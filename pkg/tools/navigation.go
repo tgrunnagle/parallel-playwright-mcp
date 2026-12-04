@@ -3,6 +3,7 @@ package tools
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -20,7 +21,7 @@ func NavigateTool() mcp.Tool {
 	return mcp.NewTool("navigate",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, including the HTTP status of the document the tab shows and, when the page looks like a bot challenge or block page, a suspectedBlock reason; any other scheme, or a private network address the server refuses, returns [-32602]. "+
+		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, including the HTTP status of the document the tab shows and, when the page looks like a bot challenge or block page, a suspectedBlock reason; any other scheme, or a private network address the server refuses, returns [-32602]; a URL that starts a download, or a PDF the browser shows in its viewer, returns [-32004] pointing to fetch; and a load that times out after the page's document arrived returns [-32003] saying the page can be read as it is. "+
 			"Use go_back, go_forward, or reload to move through history instead, or navigate_and_extract_text for a one-off read with no session. "+
 			"Set includeSnapshot to get element refs for the next action without another call."+
 			" "+openedTabDescription),
@@ -96,8 +97,17 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		rec := startAction(ctx, sess, page, "navigate", "", args, timeoutConfig, responseConfig)
 
-		if opts.Timeout == nil {
-			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
+		// Mark the document the tab shows, so a timeout can tell whether the
+		// navigation brought a new one. A page that does not answer delays the
+		// navigation by at most documentCheckTimeout, and is left unmarked.
+		markCtx, cancelMark := context.WithTimeout(ctx, documentCheckTimeout)
+		marked := markShownDocument(markCtx, page)
+		cancelMark()
+
+		// The navigation gets what is left of the call's timeout after the
+		// mark, even when the caller set one.
+		if remaining := PlaywrightTimeoutFromContext(ctx); remaining != nil && (opts.Timeout == nil || *remaining < *opts.Timeout) {
+			opts.Timeout = remaining
 		}
 
 		// Execute navigation
@@ -107,14 +117,34 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			if result, ok := navigationRefusedResult(sess, page, url); ok {
 				return result, nil
 			}
-			if ctxErr := HandleContextError(ctx, fmt.Sprintf("navigation to %s", url)); ctxErr != nil {
+			operation := fmt.Sprintf("navigation to %s", url)
+			if ctxErr := HandleContextError(ctx, operation); ctxErr != nil {
 				slog.Error("navigation context error", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", ctxErr)
+				var timeoutErr *errors.TimeoutError
+				if stderrors.As(ctxErr, &timeoutErr) {
+					addReadableHint(ctx, page, marked, timeoutErr)
+				}
 				return errorResult(ctxErr), nil
+			}
+			if result, ok := downloadStartedResult(err, url); ok {
+				return result, nil
+			}
+			if isTimeoutError(err) {
+				slog.Error("navigation timeout", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", err)
+				timeoutErr := errors.WrapTimeoutError(operation, 0, err)
+				addReadableHint(ctx, page, marked, timeoutErr)
+				return errorResult(timeoutErr), nil
 			}
 			slog.Error("navigation failed", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", err)
 			return handleNavigationError(err, url), nil
 		}
 		rec.navigated(resp)
+
+		// A PDF the browser shows in its viewer, rather than downloading, has
+		// no text to read, so it is pointed to fetch like a download.
+		if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+			return result, nil
+		}
 
 		slog.Info("navigation completed", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)
 		return rec.finish(ctx, fmt.Sprintf("Navigated to %s", url)), nil

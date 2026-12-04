@@ -910,16 +910,19 @@ func (m *mockResponse) HeadersArray() ([]playwright.NameValue, error) {
 }
 
 // TestSetupNetworkLogging_ResponseRightAfterRequest checks that a response
-// delivered right after its request is paired with it and logged with
-// Duration > 0, even when reading the request (PostDataBuffer) is slow.
+// delivered right after its request is paired with it, even when reading the
+// request (PostDataBuffer) is slow. Only a paired response carries the
+// request's size. Duration is not the signal: the response follows the
+// request so closely that a coarse clock, as on Windows, can measure 0.
 func TestSetupNetworkLogging_ResponseRightAfterRequest(t *testing.T) {
 	page := &mockNetworkPage{}
 	buffer := NewNetworkLogBuffer(10)
 	SetupNetworkLogging(page, buffer)
 
 	req := &mockRequest{
-		method:        "GET",
+		method:        "POST",
 		url:           "https://example.com/",
+		postData:      []byte("q=paired"),
 		resourceType:  "document",
 		postDataDelay: 20 * time.Millisecond,
 	}
@@ -928,8 +931,11 @@ func TestSetupNetworkLogging_ResponseRightAfterRequest(t *testing.T) {
 
 	waitForEntries(t, buffer, 1)
 	entry := buffer.Entries(0)[0]
-	if entry.Duration <= 0 {
-		t.Errorf("Duration = %v, want > 0: response was not paired with its request", entry.Duration)
+	if want := int64(len(req.postData)); entry.RequestSize != want {
+		t.Errorf("RequestSize = %d, want %d: response was not paired with its request", entry.RequestSize, want)
+	}
+	if entry.Duration < 0 {
+		t.Errorf("Duration = %v, want >= 0", entry.Duration)
 	}
 }
 

@@ -75,6 +75,14 @@ func InteractionFailedSuggestion() string {
 	return baseInteractionFailed + ToolClause("get_accessibility_tree", ", or take a new snapshot with get_accessibility_tree")
 }
 
+// LoadTimedOutReadableSuggestion returns the suggestion for a navigation that
+// timed out waiting for its load event after the new document arrived, so the
+// page can be read as it is.
+func LoadTimedOutReadableSuggestion() string {
+	return "The page loaded far enough to read" + ToolClause("extract_text", "; extract_text reads it as it is") +
+		"; waitUntil domcontentloaded avoids the wait"
+}
+
 // SessionLimitSuggestion returns the advice for a session creation a session
 // limit refused: the caller's own limit when perPrincipal is true, otherwise
 // the server-wide limit, which other clients may hold.

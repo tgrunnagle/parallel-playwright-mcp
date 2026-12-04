@@ -1332,6 +1332,13 @@ func TestNavigateAndExtractTextTool(t *testing.T) {
 	if _, ok := props["browserType"]; !ok {
 		t.Error("Expected 'browserType' property in input schema")
 	}
+	wait, ok := props["waitForSelector"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected 'waitForSelector' property in input schema")
+	}
+	if desc, _ := wait["description"].(string); !strings.Contains(desc, "text=") || !strings.Contains(desc, selectorSyntaxDescription) {
+		t.Errorf("waitForSelector description = %q, want text=... and the selector syntax", desc)
+	}
 }
 
 // TestNavigateAndExtractTextHandler tests the navigate_and_extract_text handler.
@@ -1390,6 +1397,32 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 			},
 			expectError:    true,
 			expectedResult: "[-32602] Invalid parameters (parameter: waitUntil)",
+		},
+		{
+			name: "empty waitForSelector",
+			arguments: map[string]any{
+				"url":             "https://example.com",
+				"waitForSelector": "",
+			},
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+				t.Error("CreateSession called for an empty waitForSelector")
+				return nil, context.Canceled
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: waitForSelector)",
+		},
+		{
+			name: "non-string waitForSelector",
+			arguments: map[string]any{
+				"url":             "https://example.com",
+				"waitForSelector": float64(3),
+			},
+			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+				t.Error("CreateSession called for a non-string waitForSelector")
+				return nil, context.Canceled
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: waitForSelector)",
 		},
 		{
 			name: "default browserType is chromium",

@@ -192,7 +192,7 @@ func formatInteractionError(e *InteractionError) *ErrorResponse {
 // formatTimeoutError formats a TimeoutError into an ErrorResponse.
 func formatTimeoutError(e *TimeoutError) *ErrorResponse {
 	data := &ErrorData{
-		Suggestion: SuggestTimeout,
+		Suggestion: e.suggestion(),
 	}
 
 	if e.Operation != "" {
