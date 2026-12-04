@@ -674,8 +674,10 @@ func WaitForHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 				return errorResult(errors.WrapTimeoutError("waiting for "+condition, timeoutMs, err)), nil
 			}
 			slog.Error("wait_for failed", "tool", "wait_for", "sessionID", session.LogID(sessionID), "condition", condition, "error", err)
-			if paramErr := selectorSyntaxError(err); paramErr != nil {
-				return errorResult(paramErr), nil
+			if text == "" {
+				if paramErr := selectorSyntaxError(err, target.Selector); paramErr != nil {
+					return errorResult(paramErr), nil
+				}
 			}
 			return errorResult(errors.WrapInteractionError("wait_for", label, err)), nil
 		}
@@ -1145,7 +1147,7 @@ func handleInteractionError(err error, tool, target string, locator playwright.L
 	// from a locator call can say so; without a locator the error came from
 	// elsewhere, such as the keyboard.
 	if locator != nil {
-		if paramErr := selectorSyntaxError(err); paramErr != nil {
+		if paramErr := selectorSyntaxError(err, target); paramErr != nil {
 			slog.Error("malformed selector", "tool", tool, "target", target, "error", err)
 			return errorResult(paramErr)
 		}

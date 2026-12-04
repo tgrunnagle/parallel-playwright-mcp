@@ -2013,6 +2013,22 @@ func TestHandleInteractionError(t *testing.T) {
 			locator:      &mockLocator{},
 		},
 		{
+			name:         "strict mode violation on a selector naming a parse marker",
+			err:          errors.New("playwright: strict mode violation: locator('text=Unknown engine') resolved to 2 elements:"),
+			operation:    "click",
+			selector:     "text=Unknown engine",
+			expectedCode: "[-32002] Selector matched 2 elements",
+			locator:      &mockLocator{},
+		},
+		{
+			name:         "timeout on a selector naming a parse marker",
+			err:          errors.New("playwright: timeout: Timeout 5000ms exceeded."),
+			operation:    "click",
+			selector:     "text=Malformed selector",
+			expectedCode: "[-32003]",
+			locator:      &mockLocator{},
+		},
+		{
 			name:         "page script error is not a malformed selector",
 			err:          errors.New("playwright: SyntaxError: Unexpected token '}'"),
 			operation:    "scroll",

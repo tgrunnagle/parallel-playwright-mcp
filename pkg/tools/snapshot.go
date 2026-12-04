@@ -73,7 +73,7 @@ func takeSnapshot(page playwright.Page, selector string, depth int, timeout *flo
 		loc := page.Locator(selector)
 		count, countErr := loc.Count()
 		if countErr != nil {
-			if paramErr := selectorSyntaxError(countErr); paramErr != nil {
+			if paramErr := selectorSyntaxError(countErr, selector); paramErr != nil {
 				return "", paramErr
 			}
 			return "", errors.WrapElementNotFoundError(selector, 0, countErr)

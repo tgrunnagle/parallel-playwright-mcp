@@ -349,3 +349,43 @@ func TestFirstMatch(t *testing.T) {
 		}
 	})
 }
+
+// TestSelectorSyntaxError checks that only Playwright's parse failures count
+// as a malformed selector, not a message that echoes a well-formed selector
+// whose text contains a parse marker.
+func TestSelectorSyntaxError(t *testing.T) {
+	tests := []struct {
+		name       string
+		msg        string
+		selector   string
+		wantReason string // empty: not a parse error
+	}{
+		{"css parse error", "playwright: Unexpected token \"\" while parsing css selector \"div[[\". Did you mean to CSS.escape it?\nCall log:\n  - waiting for div[[",
+			"div[[", `Unexpected token "" while parsing css selector "div[[". Did you mean to CSS.escape it?`},
+		{"unknown engine", `playwright: Unknown engine "nope" while parsing selector nope=foo >> visible=true >> nth=0`,
+			"nope=foo", `Unknown engine "nope" while parsing selector nope=foo >> visible=true >> nth=0`},
+		{"invalid xpath", "playwright: SyntaxError: Failed to execute 'evaluate' on 'Document': The string '//div[' is not a valid XPath expression.\n    at Object.queryAll",
+			"//div[", "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '//div[' is not a valid XPath expression."},
+		{"strict mode violation echoing a marker", "playwright: strict mode violation: locator('text=Unknown engine') resolved to 2 elements:",
+			"text=Unknown engine", ""},
+		{"timeout whose call log names a marker", "playwright: timeout: Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator('text=Malformed selector')",
+			"text=Malformed selector", ""},
+		{"other error echoing the selector", "playwright: Element is not attached to the DOM: text=while parsing selector",
+			"text=while parsing selector", ""},
+		{"page script error", "playwright: SyntaxError: Unexpected token '}'", "#feed", ""},
+		{"closed page", "playwright: Target page, context or browser has been closed", "#go", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := selectorSyntaxError(errors.New(tt.msg), tt.selector)
+			switch {
+			case tt.wantReason == "" && got != nil:
+				t.Errorf("selectorSyntaxError = %v, want nil", got)
+			case tt.wantReason != "" && got == nil:
+				t.Errorf("selectorSyntaxError = nil, want reason %q", tt.wantReason)
+			case got != nil && (got.Param != "selector" || got.Reason != tt.wantReason):
+				t.Errorf("selectorSyntaxError = %q / %q, want selector / %q", got.Param, got.Reason, tt.wantReason)
+			}
+		})
+	}
+}

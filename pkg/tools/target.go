@@ -140,7 +140,7 @@ func firstMatchLocator(page playwright.Page, selector string) (playwright.Locato
 	loc := page.Locator(selector)
 	count, err := loc.Count()
 	if err != nil {
-		if paramErr := selectorSyntaxError(err); paramErr != nil {
+		if paramErr := selectorSyntaxError(err, selector); paramErr != nil {
 			return nil, 0, paramErr
 		}
 		return nil, 0, errors.WrapElementNotFoundError("", 0, err)
@@ -214,16 +214,30 @@ var selectorParseMarkers = []string{
 }
 
 // selectorSyntaxError returns the [-32602] error naming selector, with the
-// parser's message as the reason, when err says Playwright could not parse the
+// parser's message as the reason, when err says Playwright could not parse
 // selector, and nil otherwise. Pass it only errors returned by locator calls:
 // an error from a script evaluated in the page carries the script's message,
 // which may mention a selector the script built.
-func selectorSyntaxError(err error) *errors.InvalidParamsError {
-	msg := err.Error()
+//
+// Playwright's messages echo the selector, so a well-formed selector whose text
+// contains a marker, such as text=Unknown engine, must not count: only the
+// first line is read (the call log follows it), a strict mode violation or a
+// timeout is never a parse error, and the selector's own text is removed
+// before the markers are matched.
+func selectorSyntaxError(err error, selector string) *errors.InvalidParamsError {
+	reason, _, _ := strings.Cut(err.Error(), "\n")
+	reason = strings.TrimSpace(strings.TrimPrefix(reason, "playwright: "))
+	lower := strings.ToLower(reason)
+	if strings.HasPrefix(lower, "strict mode violation") || strings.HasPrefix(lower, "timeout") {
+		return nil
+	}
+	scan := reason
+	if selector != "" {
+		scan = strings.ReplaceAll(scan, selector, "")
+	}
 	for _, marker := range selectorParseMarkers {
-		if strings.Contains(msg, marker) {
-			reason, _, _ := strings.Cut(msg, "\n")
-			return errors.NewInvalidParamsError("selector", strings.TrimSpace(strings.TrimPrefix(reason, "playwright: ")))
+		if strings.Contains(scan, marker) {
+			return errors.NewInvalidParamsError("selector", reason)
 		}
 	}
 	return nil
