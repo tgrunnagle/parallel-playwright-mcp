@@ -1678,11 +1678,32 @@ func TestPDFPagesParam(t *testing.T) {
 			t.Errorf("pdfPagesParam(%q) = %+v, %v; want %+v", tc.value, got, err, tc.want)
 		}
 	}
-	for _, value := range []string{"abc", "0", "5-2", "99999999999999999999", "1-99999999999999999999", "1.5"} {
-		if _, err := pdfPagesParam(map[string]any{"pages": value}); err == nil {
-			t.Errorf("pdfPagesParam(%q) returned no error", value)
-		} else if !strings.HasPrefix(errorResultText(err), "[-32602]") {
-			t.Errorf("pdfPagesParam(%q) = %q, want [-32602]", value, errorResultText(err))
+	const form = `pages must be one page, such as "57", or one range of pages, such as "57-60"`
+	for _, tc := range []struct {
+		value any
+		// reason is the error's reason.
+		reason string
+	}{
+		{"abc", form},
+		{"1.5", form},
+		{"99999999999999999999", form},
+		{"1-99999999999999999999", form},
+		{"0", "pages are counted from 1"},
+		{"5-2", "the range 5-2 starts after it ends"},
+		{"1-0", "the range 1-0 starts after it ends"},
+		// Values that are not strings.
+		{true, form},
+		{float64(2), form},
+		{[]any{"1"}, form},
+	} {
+		_, err := pdfPagesParam(map[string]any{"pages": tc.value})
+		if err == nil {
+			t.Errorf("pdfPagesParam(%#v) returned no error", tc.value)
+			continue
+		}
+		text := errorResultText(err)
+		if !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "pages") || !strings.Contains(text, tc.reason) {
+			t.Errorf("pdfPagesParam(%#v) = %q, want [-32602] naming pages with reason %q", tc.value, text, tc.reason)
 		}
 	}
 }
