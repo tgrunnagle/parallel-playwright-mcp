@@ -289,7 +289,12 @@ func TabSwitchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 			return tabNotFoundResult(sessionID, tabID), nil
 		}
 
-		url, title, _ := sess.TabPageInfo(ctx, tabID, tabListTitleWait)
+		// The tab can still close before its info is read, which moves the
+		// active tab elsewhere; report that as tab-not-found, not a switch.
+		url, title, ok := sess.TabPageInfo(ctx, tabID, tabListTitleWait)
+		if !ok {
+			return tabNotFoundResult(sessionID, tabID), nil
+		}
 		result := TabSwitchResult{TabID: tabID, URL: url, Title: title}
 		data, err := json.Marshal(result)
 		if err != nil {
