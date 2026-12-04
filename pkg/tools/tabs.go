@@ -33,7 +33,7 @@ func TabNewTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a new tab in an existing browser session, sharing its cookies and storage, optionally load a URL in it, and return the new tab's tabId and url. "+
 			"The new tab does not become the active tab: the session's other tools keep acting on the tab they acted on before. "+
-			fmt.Sprintf("A session holds at most %d tabs; a url the server refuses returns [-32602] before the tab opens, and one that fails to load returns [-32004] and closes the new tab.", session.MaxTabs)),
+			fmt.Sprintf("A session holds at most %d tabs; a url the server refuses returns [-32602] before the tab opens, and one that fails to load returns [-32004], or [-32003] when it runs out of time, and closes the new tab.", session.MaxTabs)),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID to open the tab in"),

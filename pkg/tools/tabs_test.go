@@ -342,3 +342,40 @@ func TestTabNewHandlerTabLimit(t *testing.T) {
 		t.Errorf("NewPage called %d times at the limit, want 0", bctx.calls)
 	}
 }
+
+// blockingTabContext never opens its page until release is closed.
+type blockingTabContext struct {
+	playwright.BrowserContext
+	release chan struct{}
+	page    playwright.Page
+}
+
+func (c *blockingTabContext) NewPage() (playwright.Page, error) {
+	<-c.release
+	return c.page, nil
+}
+
+// TestTabNewHandlerOpenTimeout checks that a browser that does not open the
+// page within the call's timeout gets [-32003], and the late page is closed.
+func TestTabNewHandlerOpenTimeout(t *testing.T) {
+	page := newTabMockPage()
+	sess, _, mgr := tabSession(page, nil)
+	bctx := &blockingTabContext{release: make(chan struct{}), page: page}
+	sess.Context = bctx
+
+	result := callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "timeout": float64(50)})
+	text := extractTextContent(result.Content)
+	if !result.IsError || !strings.HasPrefix(text, "[-32003]") || !strings.Contains(text, openTabOperation) {
+		t.Errorf("result = %q, want a [-32003] error naming %q", text, openTabOperation)
+	}
+
+	close(bctx.release)
+	select {
+	case <-page.closeCh:
+	case <-time.After(2 * time.Second):
+		t.Error("the page that opened after the timeout was not closed")
+	}
+	if n := sess.PageCount(); n != 1 {
+		t.Errorf("PageCount = %d, want 1", n)
+	}
+}
