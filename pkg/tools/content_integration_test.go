@@ -96,6 +96,8 @@ var linkFixtures = map[string]string{
 <div style="height: 5000px"></div>
 <a href="/below">Below</a>`,
 	"script": `<a href="javascript:void(0)">Menu</a> <a href=" JavaScript:open()">Open</a> <a href="">Empty</a> <a href="/real">Real</a>`,
+	// svg has an SVG link, whose href property is not a string.
+	"svg": `<svg width="40" height="40"><a href="/svg-logo"><rect width="40" height="40"/></a></svg> <a href="/plain">Plain</a>`,
 	"duplicates": `<a href="/dup">Same</a> <a href="/other">Other</a> <a href="/dup">Same</a>
 <a href="/dup">Different label</a> <a href="/dup"> Same </a>`,
 }
@@ -396,6 +398,17 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 		links, meta := linksAt(t, "script", nil)
 		if got := strings.Join(hrefs(links), " "); got != "/real" || meta.Total != 1 {
 			t.Errorf("links = %s (total %d), want only /real", got, meta.Total)
+		}
+	})
+
+	t.Run("svg links", func(t *testing.T) {
+		links, meta := linksAt(t, "svg", nil)
+		if got, want := strings.Join(hrefs(links), " "), "/svg-logo /plain"; got != want || meta.Total != 2 {
+			t.Errorf("links = %s (total %d), want %s", got, meta.Total, want)
+		}
+		links, meta = linksAt(t, "svg", map[string]any{"filter": "LOGO"})
+		if got := strings.Join(hrefs(links), " "); got != "/svg-logo" || meta.Total != 1 {
+			t.Errorf("filtered links = %s (total %d), want only /svg-logo", got, meta.Total)
 		}
 	})
 

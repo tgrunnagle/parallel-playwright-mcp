@@ -2086,8 +2086,8 @@ const getLinksJS = `(filter) => (` + collectLinksJS + `)(document, filter)`
 //
 // Only links a reader can see are listed, once each. A link is left out when
 // it or an ancestor has computed display: none, when its own computed
-// visibility is hidden or collapse, when its href attribute is empty or its
-// address uses the javascript: scheme, or when an earlier link has the same
+// visibility is hidden or collapse, when its href attribute is empty, does not
+// parse, or uses the javascript: scheme, or when an earlier link has the same
 // href and label. A link that is off screen, fixed in place, or laid out with
 // display: contents is kept. Whether an element is under display: none is
 // cached, so each ancestor's style is read once.
@@ -2126,8 +2126,19 @@ const collectLinksJS = `(root, filter) => {
 		for (const e of walked) undisplayed.set(e, none);
 		return none;
 	};
+	// An SVG link's href is an SVGAnimatedString, so every link's address is
+	// resolved from its attribute; one that does not parse is left out.
+	const address = (a) => {
+		const raw = (a.getAttribute('href') || '').trim();
+		if (!raw) return '';
+		try {
+			const url = new URL(raw, a.baseURI);
+			return url.protocol === 'javascript:' ? '' : url.href;
+		} catch (e) {
+			return '';
+		}
+	};
 	const shown = (a) => {
-		if ((a.getAttribute('href') || '').trim() === '' || a.protocol === 'javascript:') return false;
 		const visibility = getComputedStyle(a).visibility;
 		if (visibility === 'hidden' || visibility === 'collapse') return false;
 		return !inDisplayNone(a);
@@ -2138,9 +2149,9 @@ const collectLinksJS = `(root, filter) => {
 	const seen = new Set();
 	const links = [];
 	for (const a of anchors) {
-		if (!shown(a)) continue;
-		const link = {id: a.id || undefined, href: a.href, label: label(a)};
-		if (!link.href) continue;
+		const href = address(a);
+		if (!href || !shown(a)) continue;
+		const link = {id: a.id || undefined, href, label: label(a)};
 		if (needle && !link.href.toLowerCase().includes(needle) && !link.label.toLowerCase().includes(needle)) continue;
 		// A serialized URL holds no spaces, so the key is unambiguous.
 		const key = link.href + ' ' + link.label;
