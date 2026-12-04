@@ -166,6 +166,7 @@ A URL the browser downloads instead of rendering, such as a PDF, makes every nav
 | Tool | Description |
 |------|-------------|
 | `tab_new` | Open a new tab in a session, optionally loading `url` in it, and return `{"tabId": ..., "url": ...}`. The tab shares the session's cookies and storage and does not become the active tab, so the other tools keep acting on the tab they acted on before. A `url` that fails to load returns `[-32004]` (`[-32003]` when it runs out of time) and closes the tab; a session already holding 20 tabs returns `[-32603]` |
+| `tab_list` | List a session's tabs, oldest first, as a JSON array of `{"tabId": ..., "url": ..., "title": ..., "isActive": ...}`; `isActive` is `true` for the one tab the other tools act on. A title the page does not give within 2 seconds, or before the call's `timeout`, is left empty. An unknown `sessionId` returns `[-32001]` |
 
 ### Interaction
 

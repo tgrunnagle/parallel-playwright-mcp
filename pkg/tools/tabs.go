@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -149,4 +150,59 @@ func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string,
 		}
 	}()
 	return result
+}
+
+// tabListTitleWait caps how long tab_list waits for the tabs' titles, which
+// are read at once. A page busy running script answers late, and its title is
+// then left empty rather than holding up the list. tab_list's description
+// derives its wait from this value; the README and the design doc state it too.
+const tabListTitleWait = 2 * time.Second
+
+// TabListTool returns the tab_list MCP tool definition.
+func TabListTool() mcp.Tool {
+	return mcp.NewTool("tab_list",
+		readOnlyLocalHints.option(),
+		timeoutParam(TimeoutDefault),
+		mcp.WithDescription("List the tabs open in a browser session, oldest first, as a JSON array: each tab's tabId, url, title, and isActive, which is true for the one tab the session's other tools act on. "+
+			fmt.Sprintf("A title the page does not give within %d seconds, or before the call's timeout, is left empty. ", int(tabListTitleWait.Seconds()))+
+			"Listing does not change the tabs or the active tab. An unknown sessionId returns [-32001]."),
+		mcp.WithString("sessionId",
+			mcp.Required(),
+			mcp.Description("Browser session ID whose tabs to list"),
+		),
+	)
+}
+
+// TabListHandler returns the handler function for tab_list.
+func TabListHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "tab_list")
+
+		ctx, cancel := ApplyTimeout(ctx, req.GetArguments(), TimeoutDefault, timeoutConfig)
+		defer cancel()
+
+		sessionID := req.GetString("sessionId", "")
+		if sessionID == "" {
+			slog.Error("missing required sessionId", "tool", "tab_list")
+			return requiredParamResult("sessionId"), nil
+		}
+
+		sess, ok := mgr.GetSession(ctx, sessionID)
+		if !ok {
+			slog.Error("session not found", "tool", "tab_list", "sessionID", session.LogID(sessionID))
+			return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+		}
+
+		tabs := sess.ListPages(ctx, tabListTitleWait)
+		if tabs == nil {
+			tabs = []session.TabInfo{}
+		}
+		data, err := json.Marshal(tabs)
+		if err != nil {
+			slog.Error("failed to serialize result", "tool", "tab_list", "sessionID", session.LogID(sessionID), "error", err)
+			return internalErrorResult("failed to serialize tab_list result: %v", err), nil
+		}
+		slog.Debug("tabs listed", "tool", "tab_list", "sessionID", session.LogID(sessionID), "count", len(tabs))
+		return mcp.NewToolResultText(string(data)), nil
+	}
 }

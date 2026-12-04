@@ -34,6 +34,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"go_forward":                GoForwardHandler(mgr, tc, rc),
 		"reload":                    ReloadHandler(mgr, tc, rc),
 		"tab_new":                   TabNewHandler(mgr, tc, nil),
+		"tab_list":                  TabListHandler(mgr, tc),
 		"click":                     ClickHandler(mgr, tc, rc),
 		"type":                      TypeHandler(mgr, tc, rc),
 		"fill":                      FillHandler(mgr, tc, rc),
@@ -87,6 +88,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"get_accessibility_tree", map[string]any{}},
 		{"get_links", map[string]any{}},
 		{"tab_new", map[string]any{}},
+		{"tab_list", map[string]any{}},
 
 		// Other missing or invalid parameters.
 		{"navigate", map[string]any{"sessionId": sid}},
@@ -116,6 +118,7 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		{"click", map[string]any{"sessionId": "sess-unknown", "selector": "#b"}},
 		{"get_html", map[string]any{"sessionId": "sess-unknown"}},
 		{"tab_new", map[string]any{"sessionId": "sess-unknown"}},
+		{"tab_list", map[string]any{"sessionId": "sess-unknown"}},
 
 		// Session with no active page.
 		{"navigate", map[string]any{"sessionId": sid, "url": "https://example.com"}},
