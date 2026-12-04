@@ -172,7 +172,7 @@ func TestListPages(t *testing.T) {
 		inFlight := func() int {
 			sess.mu.RLock()
 			defer sess.mu.RUnlock()
-			return len(sess.tabTitleReads)
+			return len(sess.titleReads)
 		}
 		const listings = 5
 		for range listings {
@@ -213,6 +213,82 @@ func TestListPages(t *testing.T) {
 			t.Errorf("ListPages() = %+v, want one tab with an empty title", got)
 		}
 	})
+
+	t.Run("a nil page entry is listed without a URL or title", func(t *testing.T) {
+		sess := &BrowserSession{Pages: map[string]playwright.Page{"tab-nil": nil}}
+
+		want := []TabInfo{{TabID: "tab-nil"}}
+		if got := sess.ListPages(context.Background(), testTitleWait); !slices.Equal(got, want) {
+			t.Errorf("ListPages() = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("a tab removed during its title read is cleared once the read ends", func(t *testing.T) {
+		busy := &mockPage{title: "busy", titleBlock: make(chan struct{})}
+		sess := &BrowserSession{}
+		sess.AddPage("tab-busy", busy)
+
+		sess.ListPages(context.Background(), time.Millisecond)
+		sess.RemovePage("tab-busy")
+		if got := sess.ListPages(context.Background(), testTitleWait); len(got) != 0 {
+			t.Errorf("ListPages() after RemovePage = %+v, want no tabs", got)
+		}
+
+		close(busy.titleBlock)
+		waitFor(t, func() bool {
+			sess.mu.RLock()
+			defer sess.mu.RUnlock()
+			return len(sess.titleReads) == 0
+		})
+	})
+
+	t.Run("ListPages and activePageInfo share a page's title read", func(t *testing.T) {
+		busy := &mockPage{url: "http://h/busy", title: "busy", titleBlock: make(chan struct{})}
+		sess := &BrowserSession{}
+		sess.AddPage("tab-busy", busy)
+		sess.SetActiveTab("tab-busy")
+
+		sess.ListPages(context.Background(), time.Millisecond)
+		if url, title := sess.activePageInfo(context.Background(), time.Millisecond); url != "http://h/busy" || title != "" {
+			t.Errorf("activePageInfo() = %q, %q; want the URL and no title", url, title)
+		}
+		if got := busy.titleCalls.Load(); got != 1 {
+			t.Errorf("busy page Title called %d times, want 1 shared read", got)
+		}
+
+		close(busy.titleBlock)
+		if _, title := sess.activePageInfo(context.Background(), testTitleWait); title != "busy" {
+			t.Errorf("activePageInfo() title after the read finished = %q, want busy", title)
+		}
+	})
+}
+
+func TestNewTabIDLockedSkipsTakenIDs(t *testing.T) {
+	sess := &BrowserSession{}
+	sess.AddPage("tab-taken", &mockPage{})
+	ids := []string{"tab-taken", "tab-taken", "tab-free"}
+	calls := 0
+	generate := func() string {
+		calls++
+		return ids[calls-1]
+	}
+
+	if got := sess.newTabIDLocked(generate); got != "tab-free" {
+		t.Errorf("newTabIDLocked() = %q, want tab-free", got)
+	}
+	if calls != 3 {
+		t.Errorf("generator called %d times, want 3", calls)
+	}
+}
+
+func TestActivePageInfoEmptyTitleOnError(t *testing.T) {
+	sess := &BrowserSession{}
+	sess.AddPage("tab-1", &mockPage{url: "http://h/1", title: "ignored", titleErr: errors.New("page closed")})
+	sess.SetActiveTab("tab-1")
+
+	if url, title := sess.activePageInfo(context.Background(), testTitleWait); url != "http://h/1" || title != "" {
+		t.Errorf("activePageInfo() = %q, %q; want the URL and an empty title", url, title)
+	}
 }
 
 // testTitleWait bounds title reads in tests whose pages answer at once.
