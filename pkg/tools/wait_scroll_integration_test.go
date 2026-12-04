@@ -51,11 +51,13 @@ func waitScrollTestPages(t *testing.T) *httptest.Server {
 			if (n < 90 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 200) add(30);
 		});
 		</script>`)
-	// The late feed appends 30 rows two seconds after a scroll reaches the
-	// bottom, after scroll's one-second growth wait, up to 90 rows.
+	// The late feed appends 30 rows three seconds after a scroll reaches the
+	// bottom, well after scroll's one-second growth wait, up to 90 rows, and
+	// counts the batches it has appended in window.landed.
 	page("/late", "Late", `<div id="rows"></div>
 		<script>
 		let n = 0, pending = false;
+		window.landed = 0;
 		const rows = document.getElementById('rows');
 		function add(k) {
 			for (let i = 0; i < k; i++) {
@@ -69,7 +71,7 @@ func waitScrollTestPages(t *testing.T) *httptest.Server {
 		window.addEventListener('scroll', () => {
 			if (pending || n >= 90 || window.scrollY + window.innerHeight < document.documentElement.scrollHeight - 200) return;
 			pending = true;
-			setTimeout(() => { add(30); pending = false; }, 2000);
+			setTimeout(() => { add(30); pending = false; window.landed++; }, 3000);
 		});
 		</script>`)
 	// The inner pages scroll main#list, not the document: html and body fill
@@ -331,7 +333,13 @@ func TestScrollIntegration(t *testing.T) {
 		if first.HeightGrew {
 			t.Fatalf("first scroll to bottom = %+v, want heightGrew false: the rows arrive after the wait", first)
 		}
-		time.Sleep(3 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
+		for toFloat(h.eval(`window.landed`)) < 1 {
+			if time.Now().After(deadline) {
+				t.Fatal("the late rows never landed")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 		second := scrollResultOf(t, h, map[string]any{"to": "bottom"})
 		if second.ScrollHeight <= first.ScrollHeight {
 			t.Errorf("second scroll height %d, want more than the first call's %d", second.ScrollHeight, first.ScrollHeight)

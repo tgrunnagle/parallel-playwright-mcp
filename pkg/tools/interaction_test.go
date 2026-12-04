@@ -34,6 +34,7 @@ type mockLocator struct {
 	waitForFunc           func(opts playwright.LocatorWaitForOptions) error
 	filterFunc            func(opts playwright.LocatorFilterOptions)
 	scrollIntoViewFunc    func(opts playwright.LocatorScrollIntoViewIfNeededOptions) error
+	firstFunc             func() playwright.Locator
 }
 
 func (m *mockLocator) Click(opts ...playwright.LocatorClickOptions) error {
@@ -175,7 +176,12 @@ func (m *mockLocator) Filter(options ...playwright.LocatorFilterOptions) playwri
 	}
 	return m
 }
-func (m *mockLocator) First() playwright.Locator                             { return m }
+func (m *mockLocator) First() playwright.Locator {
+	if m.firstFunc != nil {
+		return m.firstFunc()
+	}
+	return m
+}
 func (m *mockLocator) Focus(options ...playwright.LocatorFocusOptions) error { return nil }
 func (m *mockLocator) FrameLocator(selector string) playwright.FrameLocator  { return nil }
 func (m *mockLocator) GetAttribute(name string, options ...playwright.LocatorGetAttributeOptions) (string, error) {
@@ -2475,11 +2481,18 @@ func TestScrollHandler(t *testing.T) {
 			if matches == 0 && !tt.noMatch {
 				matches = 1
 			}
+			// Only the first match scrolls into view; scrolling the whole
+			// selector would show as "unnarrowed".
+			first := &mockLocator{scrollIntoViewFunc: func(playwright.LocatorScrollIntoViewIfNeededOptions) error {
+				scrolled = "into view"
+				return tt.scrollIntoView
+			}}
 			loc := &mockLocator{
 				countFunc: func() (int, error) { return matches, nil },
+				firstFunc: func() playwright.Locator { return first },
 				scrollIntoViewFunc: func(playwright.LocatorScrollIntoViewIfNeededOptions) error {
-					scrolled = "into view"
-					return tt.scrollIntoView
+					scrolled = "unnarrowed"
+					return nil
 				},
 			}
 			page := &mockInteractionPage{
