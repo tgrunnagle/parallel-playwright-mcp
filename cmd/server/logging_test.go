@@ -50,8 +50,8 @@ func TestLogHandlerRedactsURLs(t *testing.T) {
 	}{
 		{name: "attribute", msg: "navigating", attrs: []any{"url", secretURL}, want: want},
 		{name: "error text", msg: "navigation failed", attrs: []any{"error", fmt.Errorf(`Get "%s": dial tcp: refused`, secretURL)}, want: `Get \"` + want + `\": dial tcp: refused`},
-		{name: "playwright error", msg: "navigation failed", attrs: []any{"error", errors.New("playwright: net::ERR_CONNECTION_REFUSED at " + secretURL + "\nCall log:")}, want: "at " + want + `\nCall log:`},
-		{name: "message", msg: "loading " + secretURL + " now", want: "loading " + want + " now"},
+		{name: "playwright error", msg: "navigation failed", attrs: []any{"error", errors.New("playwright: net::ERR_CONNECTION_REFUSED at " + secretURL + "\nCall log:")}, want: "net::ERR_CONNECTION_REFUSED at " + want},
+		{name: "message", msg: "loading " + secretURL, want: "loading " + want},
 		{name: "stringer", msg: "parsed", attrs: []any{"url", stringer}, want: want},
 		{name: "grouped attribute", msg: "grouped", attrs: []any{slog.Group("req", "url", secretURL)}, want: want},
 	}
@@ -87,25 +87,39 @@ func TestRedactLogValue(t *testing.T) {
 		{"query and fragment", "https://h/p?x=1#y", "https://h/p?[redacted]"},
 		{"empty query", "https://h/p?", "https://h/p?[redacted]"},
 		{"userinfo only", "ftp://user:pw@h/f", "ftp://h/f"},
-		{"two URLs", "from http://a/?k=1 to http://b/c?k=2", "from http://a/?[redacted] to http://b/c?[redacted]"},
+		{"two URLs", "from http://a/?k=1 to http://b/c?k=2", "from http://a/?[redacted] http://b/c?[redacted]"},
 		{"quoted", `navigating to "http://h/p?t=1", waiting`, `navigating to "http://h/p?[redacted]", waiting`},
 		{"angle brackets", "<http://h/p?t=1>", "<http://h/p?[redacted]>"},
 		{"backslash", `{\"u\":\"http://h/p?t=1\"}`, `{\"u\":\"http://h/p?[redacted]\"}`},
-		{"unparseable", "see http://h/%zz?t=1 tail", "see http://[redacted] tail"},
+		{"unparseable", "see http://h/%zz?t=1 tail", "see http://[redacted]"},
+		{"unparseable path, no query", "see http://h/%zz tail", "see http://[redacted] tail"},
 		{"value is a URL with a space in its query", "https://h/p?q=a b&token=SECRET", "https://h/p?[redacted]"},
-		{"value is a URL, then a line", "https://h/p?q=a b\nnext line", "https://h/p?[redacted]\nnext line"},
-		{"space in a query inside text", "Frame.Goto https://h/p?q=a b&token=SECRET playwright: net::ERR_FAILED", "Frame.Goto https://h/p?[redacted] playwright: net::ERR_FAILED"},
-		{"several spaces in a query inside text", "Frame.Goto https://h/p?q=a b c&token=SECRET playwright: net::ERR_FAILED", "Frame.Goto https://h/p?[redacted] playwright: net::ERR_FAILED"},
+		{"value is a URL, then a line", "https://h/p?q=a b\nnext line", "https://h/p?[redacted]"},
+		{"value is a URL with a line break in its query", "http://h/p?a=1\n&token=SECRET", "http://h/p?[redacted]"},
+		{"value is a URL with a line break before its query", "http://h/p\r\n?token=SECRET", "http://h/p?[redacted]"},
+		{"line break in a query inside text", "navigation to http://h/p?a=1\n&token=SECRET", "navigation to http://h/p?[redacted]"},
+		{"line break before a query inside text", "navigation to http://h/p\n?token=SECRET", "navigation to http://h/p?[redacted]"},
+		{"space in a path before a query", "navigation to http://nx.invalid/a b?token=SECRET", "navigation to http://nx.invalid/a%20b?[redacted]"},
+		{"space in a quoted path before a query", `navigating to "http://h/a b?token=SECRET", waiting until "load"`, `navigating to "http://h/a%20b?[redacted]", waiting until "load"`},
+		{"space in the last value inside text", "navigation to http://nx.invalid/s?q=my secret phrase", "navigation to http://nx.invalid/s?[redacted]"},
+		{"space in the last value of a quoted query", `Get "http://h/s?q=a secret phrase": EOF`, `Get "http://h/s?[redacted]": EOF`},
+		{"quoted URL inside a query", `at http://h/?u="http://x/"&k=SECRET`, "at http://h/?[redacted]"},
+		{"Go-quoted URL inside a query", `at http://h/?u=\"http://x/\"&k=SECRET`, "at http://h/?[redacted]"},
+		{"bracketed URL inside a query", "at http://h/?u=<http://x/>&k=SECRET", "at http://h/?[redacted]"},
+		{"query, then a quoted URL", `see http://a/?k=1 then "http://b/?k=2"`, `see http://a/?[redacted] "http://b/?[redacted]"`},
+		{"later URL inside the stretch", `at "http://a/p" x(http://b/?t=SECRET) end`, `at "http://a/p" x(http://b/?[redacted]`},
+		{"space in a query inside text", "Frame.Goto https://h/p?q=a b&token=SECRET playwright: net::ERR_FAILED", "Frame.Goto https://h/p?[redacted]"},
+		{"several spaces in a query inside text", "Frame.Goto https://h/p?q=a b c&token=SECRET playwright: net::ERR_FAILED", "Frame.Goto https://h/p?[redacted]"},
 		{"double space in a query", "see https://h/p?q=a  b&token=SECRET", "see https://h/p?[redacted]"},
 		{"no-break space in a query", "see https://h/p?q=a b&token=SECRET", "see https://h/p?[redacted]"},
 		{"quoted call log", `navigating to "https://h/p?q=hello world foo&token=SECRET", waiting until "load"`, `navigating to "https://h/p?[redacted]", waiting until "load"`},
-		{"query, then text, then another URL", "Frame.Goto http://h/fail?token=SECRET playwright: net::ERR_EMPTY_RESPONSE at http://h/fail?token=SECRET\nCall log:", "Frame.Goto http://h/fail?[redacted] playwright: net::ERR_EMPTY_RESPONSE at http://h/fail?[redacted]\nCall log:"},
-		{"space after a query inside text", "at https://h/p?x=1 now", "at https://h/p?[redacted] now"},
+		{"query, then text, then another URL", "Frame.Goto http://h/fail?token=SECRET playwright: net::ERR_EMPTY_RESPONSE at http://h/fail?token=SECRET\nCall log:", "Frame.Goto http://h/fail?[redacted] http://h/fail?[redacted]"},
+		{"space after a query inside text", "at https://h/p?x=1 now", "at https://h/p?[redacted]"},
 		{"quote in a query inside text", `at http://h/p?f={"a":1}&k=SECRET`, "at http://h/p?[redacted]"},
 		{"escaped quote in a quoted query", `Get "http://h/p?f={\"a\":1}&k=SECRET": x`, `Get "http://h/p?[redacted]": x`},
 		{"single quotes in a query", "at http://h/p?q='x'&k=SECRET", "at http://h/p?[redacted]"},
 		{"angle brackets in a query", "at http://h/p?q=<b>&k=SECRET", "at http://h/p?[redacted]"},
-		{"backtick and backslash in a query", "at http://h/p?q=`a\\b`&k=SECRET now", "at http://h/p?[redacted] now"},
+		{"backtick and backslash in a query", "at http://h/p?q=`a\\b`&k=SECRET now", "at http://h/p?[redacted]"},
 		{"URL inside a query", "at http://h/p?next=http://x/y a&k=SECRET", "at http://h/p?[redacted]"},
 		{"quoted URL with no query, then a query", `see "http://a/p", then http://b/?k=SECRET`, `see "http://a/p", then http://b/?[redacted]`},
 		{"space in a path inside text", "at https://h/a b=c", "at https://h/a b=c"},
@@ -152,6 +166,23 @@ func TestRedactLogValueCut(t *testing.T) {
 		t.Errorf("cut data URL = %q, want data:[redacted]%s", got, logCutMarker)
 	}
 
+	// A URL that crosses the cut is redacted as one that may go on: a cut
+	// inside its userinfo, which would parse as a host and port, redacts its
+	// authority, and a cut between two words of a query redacts both.
+	for _, tt := range []struct{ name, url, want string }{
+		{"userinfo", " https://user:12345@h/p?t=1", " https://[redacted]"},
+		{"spaced query", " https://h/p?q=hello world&token=SECRET", " https://h/p?[redacted]"},
+	} {
+		keep := strings.Index(tt.url, "12345") + len("12345")
+		if tt.name == "spaced query" {
+			keep = strings.Index(tt.url, " wor") + len(" wor")
+		}
+		pad := strings.Repeat("x", maxLogValueBytes-keep)
+		if got, want := redactLogValue(pad+tt.url), pad+tt.want+logCutMarker; got != want {
+			t.Errorf("cut inside the %s: value ends %q, want %q", tt.name, got[len(pad):], want[len(pad):])
+		}
+	}
+
 	// Every "a://h?" grows by the rewrite; the result is still bounded.
 	grown := redactLogValue(strings.Repeat("a://h? ", maxLogValueBytes/7))
 	if len(grown) > maxLogValueBytes+len(logCutMarker) {
@@ -173,13 +204,40 @@ func TestRedactLogValueLinear(t *testing.T) {
 	if allocs := testing.AllocsPerRun(10, func() { redactLogValue(spacedQuery) }); allocs > 20 {
 		t.Errorf("redactLogValue allocated %v times, want at most 20", allocs)
 	}
+
+	// The scan reads each byte a bounded number of times, however many URLs
+	// share a line, and whether a later URL starts a new stretch or falls
+	// inside the earlier one (after "(", which does not begin a word).
+	for _, tt := range []struct{ name, in string }{
+		{"spaced query", spacedQuery},
+		{"many URLs that begin words", manyURLs},
+		{"many URLs inside one stretch", "x " + strings.Repeat(`"a://h/p" (a://h/?k=1) `, 300)},
+		{"many paths that meet a space", "x " + strings.Repeat("(a://h/p q", 800)},
+	} {
+		q := newQueryScan()
+		q.redact(tt.in, false)
+		if q.scanned > 2*len(tt.in) {
+			t.Errorf("%s: the scan read %d bytes of a %d-byte value, want at most twice its length", tt.name, q.scanned, len(tt.in))
+		}
+	}
 }
+
+// manyURLs is a value of short URLs with queries, each beginning a word.
+var manyURLs = "x " + strings.Repeat("a://h? ", 1100)
 
 // BenchmarkRedactLogValueSpacedQuery measures the worst case for finding where
 // a query ends.
 func BenchmarkRedactLogValueSpacedQuery(b *testing.B) {
 	for b.Loop() {
 		redactLogValue(spacedQuery)
+	}
+}
+
+// BenchmarkRedactLogValueManyURLs measures a value of many short URLs with
+// queries on one line.
+func BenchmarkRedactLogValueManyURLs(b *testing.B) {
+	for b.Loop() {
+		redactLogValue(manyURLs)
 	}
 }
 
@@ -255,7 +313,9 @@ func TestRejectedTokenLogLineBounded(t *testing.T) {
 	if line.Level != "DEBUG" || line.Msg != "auth: rejected bearer token" || line.Reason != "issuer not configured" {
 		t.Errorf("line = %+v, want the debug rejection for an unconfigured issuer", line)
 	}
-	if !strings.HasPrefix(line.Iss, "https://evil.example/\n") || !strings.HasSuffix(line.Iss, logCutMarker) {
+	// The issuer is a URL, so the redaction drops its line break, as the
+	// browser would.
+	if !strings.HasPrefix(line.Iss, "https://evil.example/iii") || !strings.HasSuffix(line.Iss, logCutMarker) {
 		t.Errorf("iss = %.60q...%q, want the claimed issuer cut with %q", line.Iss, line.Iss[max(0, len(line.Iss)-20):], logCutMarker)
 	}
 }
