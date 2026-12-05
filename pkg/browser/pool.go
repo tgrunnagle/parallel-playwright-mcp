@@ -543,6 +543,8 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	// ended is closed once the creation's work has ended, after it closed a
 	// context its caller abandoned.
 	ended := make(chan struct{})
+	// The real clock, not p.now: start sets a real timer in
+	// probeIfUnanswered.
 	start := time.Now()
 	go func() {
 		defer close(ended)

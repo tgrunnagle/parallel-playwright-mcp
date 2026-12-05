@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/mxschmitt/playwright-go"
@@ -27,8 +28,8 @@ type engineHealth struct {
 	probing bool
 	// outstanding is set while a probe's context creation has not returned.
 	// It can outlast the probe that made it, which stops waiting at
-	// probeTimeout.
-	outstanding bool
+	// probeTimeout. Unlike the other fields it is not guarded by p.mu.
+	outstanding atomic.Bool
 	// reprobe starts the next probe while the engine is unresponsive.
 	reprobe *time.Timer
 }
@@ -147,10 +148,9 @@ func (p *browserPool) disconnected(browserType BrowserType, browser playwright.B
 // engineLost removes browser's engine from the pool, if it still serves
 // browserType, so the next NewContext launches a new one. It drops the
 // engine's user agent, probe state and reprobes, and its contexts without
-// closing them, and
-// reports the contexts to the lost handler. A late event from a browser the
-// pool has already replaced, or one arriving while or after Stop runs,
-// changes nothing.
+// closing them, and reports the contexts to the lost handler. A late event
+// from a browser the pool has already replaced, or one arriving while or
+// after Stop runs, changes nothing.
 func (p *browserPool) engineLost(browserType BrowserType, browser playwright.Browser) {
 	p.mu.Lock()
 	if !p.runningWith(browserType, browser) {
@@ -276,20 +276,17 @@ func (p *browserPool) probe(browserType BrowserType, browser playwright.Browser,
 // probe makes no browser call and fails at once, so at most one probe
 // creation is outstanding per engine.
 func (p *browserPool) probeContext(browserType BrowserType, browser playwright.Browser, h *engineHealth) error {
-	p.mu.Lock()
-	if h.outstanding {
-		p.mu.Unlock()
+	// outstanding is not guarded by p.mu: the answer must not wait on the
+	// pool lock, which prepareContext holds across a launch of another
+	// engine, or that launch would fail this engine's probe.
+	if !h.outstanding.CompareAndSwap(false, true) {
 		return errors.New("the previous probe's context creation has not returned")
 	}
-	h.outstanding = true
-	p.mu.Unlock()
 
 	answered := make(chan error, 1)
 	go func() {
 		browserContext, err := browser.NewContext()
-		p.mu.Lock()
-		h.outstanding = false
-		p.mu.Unlock()
+		h.outstanding.Store(false)
 		answered <- err
 		if err == nil {
 			if closeErr := browserContext.Close(); closeErr != nil {
