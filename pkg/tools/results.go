@@ -75,7 +75,7 @@ func engineErrorResult(err error) (*mcp.CallToolResult, bool) {
 	var unresponsive *browser.EngineUnresponsiveError
 	if stderrors.As(err, &unresponsive) {
 		return mcp.NewToolResultError(fmt.Sprintf("[%d] Failed to create session: %s. A longer timeout will not help: "+
-			"retry later; /health reports the engine as unresponsive until it answers again.",
+			"retry later; /health answers 503 until the engine answers again.",
 			errors.CodeTimeout, unresponsive)), true
 	}
 	if stderrors.Is(err, browser.ErrEngineLost) {

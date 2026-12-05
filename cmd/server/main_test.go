@@ -402,17 +402,26 @@ func TestSetupSignalHandler_ForcesExitOnSecondSignal(t *testing.T) {
 }
 
 // TestHealthHandler_ReportsEngines checks the engines object and the status
-// /health answers with, for a stub engine report.
+// code: engines are named only to a loopback caller, judged by the
+// connection's address and never by a header, while the status code and
+// status follow the engines for every caller.
 func TestHealthHandler_ReportsEngines(t *testing.T) {
+	ok := map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineOK}
+	unresponsive := map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineUnresponsive}
 	tests := []struct {
 		name       string
+		remoteAddr string
+		header     map[string]string
 		engines    map[browser.BrowserType]browser.EngineStatus
 		wantCode   int
 		wantStatus string
-		wantBody   string
+		// wantBody is a fragment the body must contain; "" requires no
+		// engines key at all.
+		wantBody string
 	}{
 		{
 			name:       "no engine launched",
+			remoteAddr: "127.0.0.1:50000",
 			engines:    map[browser.BrowserType]browser.EngineStatus{},
 			wantCode:   http.StatusOK,
 			wantStatus: "ok",
@@ -420,31 +429,83 @@ func TestHealthHandler_ReportsEngines(t *testing.T) {
 		},
 		{
 			name:       "engine ok",
-			engines:    map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineOK},
+			remoteAddr: "127.0.0.1:50000",
+			engines:    ok,
 			wantCode:   http.StatusOK,
 			wantStatus: "ok",
 			wantBody:   `"engines":{"chromium":"ok"}`,
 		},
 		{
-			name:       "engine unresponsive",
-			engines:    map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineUnresponsive},
+			name:       "engine unresponsive from 127.0.0.1",
+			remoteAddr: "127.0.0.1:50000",
+			engines:    unresponsive,
 			wantCode:   http.StatusServiceUnavailable,
 			wantStatus: "unhealthy",
 			wantBody:   `"engines":{"chromium":"unresponsive"}`,
+		},
+		{
+			name:       "engine unresponsive from [::1]",
+			remoteAddr: "[::1]:50000",
+			engines:    unresponsive,
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+			wantBody:   `"engines":{"chromium":"unresponsive"}`,
+		},
+		{
+			name:       "engine unresponsive from IPv4-mapped loopback",
+			remoteAddr: "[::ffff:127.0.0.1]:50000",
+			engines:    unresponsive,
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+			wantBody:   `"engines":{"chromium":"unresponsive"}`,
+		},
+		{
+			name:       "engine unresponsive from 192.0.2.1",
+			remoteAddr: "192.0.2.1:50000",
+			engines:    unresponsive,
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+		},
+		{
+			name:       "engine unresponsive from 192.0.2.1 claiming loopback",
+			remoteAddr: "192.0.2.1:50000",
+			header:     map[string]string{"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1", "Forwarded": "for=127.0.0.1"},
+			engines:    unresponsive,
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+		},
+		{
+			name:       "engine ok from 192.0.2.1",
+			remoteAddr: "192.0.2.1:50000",
+			engines:    ok,
+			wantCode:   http.StatusOK,
+			wantStatus: "ok",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			handler := healthHandler("0.1.0", func() map[browser.BrowserType]browser.EngineStatus { return tt.engines })
+			req := httptest.NewRequest(http.MethodGet, "/health", nil)
+			req.RemoteAddr = tt.remoteAddr
+			for k, v := range tt.header {
+				req.Header.Set(k, v)
+			}
 			rec := httptest.NewRecorder()
-			handler(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+			handler(rec, req)
 
 			if rec.Code != tt.wantCode {
 				t.Errorf("code = %d, want %d", rec.Code, tt.wantCode)
 			}
 			body := rec.Body.String()
-			if !strings.Contains(body, `"status":"`+tt.wantStatus+`"`) || !strings.Contains(body, tt.wantBody) {
-				t.Errorf("body = %s, want status %q and %s", body, tt.wantStatus, tt.wantBody)
+			if !strings.Contains(body, `"status":"`+tt.wantStatus+`"`) || !strings.Contains(body, `"version":"0.1.0"`) {
+				t.Errorf("body = %s, want status %q and the version", body, tt.wantStatus)
+			}
+			if tt.wantBody == "" {
+				if strings.Contains(body, `"engines"`) {
+					t.Errorf("body = %s, want no engines key for a remote caller", body)
+				}
+			} else if !strings.Contains(body, tt.wantBody) {
+				t.Errorf("body = %s, want %s", body, tt.wantBody)
 			}
 		})
 	}
