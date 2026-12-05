@@ -105,6 +105,18 @@ type ElementNotFoundError struct {
 	Suggestion string
 	// Err is the optional underlying error for error wrapping.
 	Err error
+	// Matches describes the first elements a selector matched, for a
+	// selector that matched several. Their text is page content, so it never
+	// goes into Error's sentence: a tool result carries Matches as a second
+	// content block, a JSON array.
+	Matches []Match
+}
+
+// Match describes one element a selector matched: its tag name in lower case
+// and its text.
+type Match struct {
+	Tag  string `json:"tag"`
+	Text string `json:"text"`
 }
 
 // Error implements the error interface.
@@ -186,18 +198,17 @@ func NewStaleRefError(ref string) *ElementNotFoundError {
 }
 
 // NewMultipleMatchError creates the ElementNotFoundError returned when a selector
-// matches more than one element. described lists the first matches, already formatted.
-func NewMultipleMatchError(selector string, count int, described []string, err error) *ElementNotFoundError {
-	e := &ElementNotFoundError{
+// matches more than one element. matches describes the first matches; its
+// error text ends at the count and the suggestion, and the matches go in
+// Matches.
+func NewMultipleMatchError(selector string, count int, matches []Match, err error) *ElementNotFoundError {
+	return &ElementNotFoundError{
 		Selector:   selector,
 		Message:    fmt.Sprintf("Selector matched %d elements", count),
 		Suggestion: MultipleMatchSuggestion(),
 		Err:        err,
+		Matches:    matches,
 	}
-	if len(described) > 0 {
-		e.Reason = "first matches: " + strings.Join(described, "; ")
-	}
-	return e
 }
 
 // NewElementNotFoundError creates a new ElementNotFoundError with the given selector and timeout.

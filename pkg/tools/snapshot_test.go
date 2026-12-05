@@ -455,8 +455,11 @@ func TestTakeSnapshotScopedSelector(t *testing.T) {
 		}}
 		_, err := takeSnapshot(page, "li", 0, nil)
 		text := errorResultText(err)
-		if !strings.HasPrefix(text, "[-32002] Selector matched 4 elements") || !strings.Contains(text, `<li> "One"`) {
-			t.Errorf("takeSnapshot() error = %q", text)
+		if !strings.HasPrefix(text, "[-32002] Selector matched 4 elements") || strings.Contains(text, "One") {
+			t.Errorf("takeSnapshot() error = %q, want the multi-match error without element text", text)
+		}
+		if blocks := textBlocks(t, errorResult(err)); len(blocks) != 2 || blocks[1] != `[{"tag":"li","text":"One"},{"tag":"li","text":"One"},{"tag":"li","text":"One"}]` {
+			t.Errorf("error blocks = %q, want the line and the three matches", blocks)
 		}
 	})
 

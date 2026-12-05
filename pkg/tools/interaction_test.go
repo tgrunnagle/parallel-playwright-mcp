@@ -12,6 +12,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
+	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -2589,21 +2590,25 @@ func TestHandleInteractionErrorMultipleMatch(t *testing.T) {
 	}
 	loc := &mockLocator{elementHandlesFunc: func() ([]playwright.ElementHandle, error) { return described, nil }}
 
-	text := extractTextContent(handleInteractionError(strictErr, "click", "button", loc).Content)
-	for _, part := range []string{
-		"[-32002] Selector matched 4 elements (selector: button)",
-		`<button> "Alpha"; <button> "` + strings.Repeat("b", 79) + `…"; <a> ""`,
-		"target the element by ref",
-	} {
-		if !strings.Contains(text, part) {
-			t.Errorf("error = %q, want it to contain %q", text, part)
-		}
+	result := handleInteractionError(strictErr, "click", "button", loc)
+	blocks := textBlocks(t, result)
+	if len(blocks) != 2 {
+		t.Fatalf("got %d blocks, want the error line and the matches: %q", len(blocks), blocks)
 	}
-	if strings.Contains(text, "strict mode violation") {
-		t.Errorf("described matches should replace the raw Playwright cause: %q", text)
+	if want := "[-32002] Selector matched 4 elements (selector: button). " + mcperrors.MultipleMatchSuggestion(); blocks[0] != want {
+		t.Errorf("error line = %q, want %q", blocks[0], want)
 	}
-	if strings.Contains(text, "never read") {
-		t.Errorf("only the first %d matches should be described: %q", maxDescribedMatches, text)
+	var matches []map[string]string
+	if err := json.Unmarshal([]byte(blocks[1]), &matches); err != nil {
+		t.Fatalf("second block %q: %v", blocks[1], err)
+	}
+	want := []map[string]string{
+		{"tag": "button", "text": "Alpha"},
+		{"tag": "button", "text": strings.Repeat("b", 79) + "…"},
+		{"tag": "a", "text": ""},
+	}
+	if fmt.Sprint(matches) != fmt.Sprint(want) {
+		t.Errorf("matches = %v, want %v; only the first %d, cut to %d characters", matches, want, maxDescribedMatches, maxMatchTextChars)
 	}
 
 	t.Run("count from the locator when the message has none", func(t *testing.T) {

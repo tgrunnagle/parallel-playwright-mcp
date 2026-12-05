@@ -31,7 +31,7 @@ type networkLogOutput struct {
 // GetNetworkLogsTool returns the get_network_logs MCP tool definition.
 func GetNetworkLogsTool() mcp.Tool {
 	return mcp.NewTool("get_network_logs",
-		readOnlyLocalHints.option(),
+		readOnlyPageHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return the session's captured network requests and responses as a JSON array with method, URL, status, and resource type, optionally filtered by URL or status; a request the session's blockResources aborted has status 0 and blocked: true. "+
 			"Use it to debug failed or unexpected requests"+

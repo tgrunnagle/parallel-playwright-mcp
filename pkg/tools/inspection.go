@@ -26,7 +26,7 @@ import (
 // GetConsoleLogsTool returns the get_console_logs MCP tool definition.
 func GetConsoleLogsTool() mcp.Tool {
 	return mcp.NewTool("get_console_logs",
-		readOnlyLocalHints.option(),
+		readOnlyPageHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return console messages logged by the session's pages as a JSON array of level, text, and timestamp, optionally filtered by level. "+
 			"Use it to debug script errors and log output"+
@@ -1729,8 +1729,9 @@ func EvaluateTool() mcp.Tool {
 		timeoutParam(TimeoutScript),
 		mcp.WithDescription("Run a JavaScript expression in the page and return its result as JSON written by the page's JSON.stringify (undefined, NaN, and Infinity as null, a Date as its ISO string, a DOM node as {}); a value JSON cannot hold, such as a BigInt or a cyclic object, returns [-32602]. "+
 			"Use it as a last resort, when no other tool can do what you need"+evaluateReadersClause()+". "+
-			"The expression can change the page, and a result over the response budget is cut, not paged. "+
-			"A syntax or reference error in the expression returns [-32602], any other error it throws returns [-32603], and running past the timeout returns [-32003]."),
+			"The expression can change the page, and a result over the response budget is cut, not paged; "+
+			"a syntax or reference error in the expression returns [-32602], any other error it throws returns [-32603], and running past the timeout returns [-32003]. "+
+			"A page can alter the result."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),

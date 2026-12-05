@@ -64,6 +64,9 @@ var AllToolNames = []string{
 // fetch's user agent and its fetch slots; nil sets no limit on them.
 // callLimits bounds the tool calls in flight; nil sets no limit.
 //
+// Every tool whose openWorld hint is true, because its result can carry page
+// content, has pageContentNotice appended to its description.
+//
 // withRecovery wraps every handler outermost: a panic anywhere in the call
 // returns the fixed panicResultText error, never the panic value. Inside it,
 // withTimeoutCheck rejects a timeout outside 1 to MaxTimeoutMs before the
@@ -117,6 +120,9 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 	}
 	calls := newCallLimiter(callLimits)
 	for i := range tools {
+		if hint := tools[i].Tool.Annotations.OpenWorldHint; hint != nil && *hint {
+			tools[i].Tool.Description += " " + pageContentNotice
+		}
 		tools[i].Handler = wrapHandler(tools[i].Tool.Name, tools[i].Handler, withTimeoutCheck, calls.wrap)
 	}
 	return tools

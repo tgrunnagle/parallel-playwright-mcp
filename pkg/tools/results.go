@@ -3,6 +3,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"unicode/utf8"
@@ -14,9 +15,19 @@ import (
 )
 
 // errorResult renders any error as a tool error result through FormatErrorForTool,
-// so every tool error string starts with its [<code>].
+// so every tool error string starts with its [<code>]. A multi-match error
+// that describes its matches gets them as a second content block, a JSON array
+// of {"tag", "text"}: their text is page content, so it stays out of the
+// error's sentence.
 func errorResult(err error) *mcp.CallToolResult {
-	return mcp.NewToolResultError(errors.FormatErrorForTool(err))
+	result := mcp.NewToolResultError(errors.FormatErrorForTool(err))
+	var notFound *errors.ElementNotFoundError
+	if stderrors.As(err, &notFound) && len(notFound.Matches) > 0 {
+		if raw, jsonErr := json.Marshal(notFound.Matches); jsonErr == nil {
+			result.Content = append(result.Content, mcp.NewTextContent(string(raw)))
+		}
+	}
+	return result
 }
 
 // requiredParamResult is the -32602 error for a missing required parameter.

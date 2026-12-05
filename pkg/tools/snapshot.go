@@ -600,26 +600,25 @@ func regexNameEnd(rest string) (int, bool) {
 }
 
 // multipleMatchError builds the -32002 error for a selector that matched count
-// elements, describing the first maxDescribedMatches by tag and text. The
-// Playwright cause is kept only when the matches cannot be described, since it
-// repeats them at length.
+// elements, describing the first maxDescribedMatches by tag and text, each
+// text cut to maxMatchTextChars, in its Matches; errorResult puts them in a
+// second content block. The Playwright cause is kept only when the matches
+// cannot be described, since it repeats them at length.
 func multipleMatchError(loc playwright.Locator, selector string, count int, cause error) error {
-	var described []string
+	var described []errors.Match
 	if loc != nil {
 		n := maxDescribedMatches
 		if count > 0 {
 			n = min(count, n)
 		}
 		for i := range n {
-			var m struct {
-				Tag  string `json:"tag"`
-				Text string `json:"text"`
-			}
+			var m errors.Match
 			if err := readIsolated(onLocator(loc.Nth(i)), scriptDescribe, nil, playwright.Float(passwordCheckTimeout), "describing a selector match", &m); err != nil {
 				slog.Debug("could not describe selector matches", "selector", selector, "error", err)
 				break
 			}
-			described = append(described, fmt.Sprintf("<%s> %q", m.Tag, cutRunes(m.Text, maxMatchTextChars)))
+			m.Text = cutRunes(m.Text, maxMatchTextChars)
+			described = append(described, m)
 		}
 	}
 	if len(described) > 0 {

@@ -215,7 +215,7 @@ type TabListResult struct {
 // TabListTool returns the tab_list MCP tool definition.
 func TabListTool() mcp.Tool {
 	return mcp.NewTool("tab_list",
-		readOnlyLocalHints.option(),
+		readOnlyPageHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription(`List the tabs open in a browser session, oldest first, as {"tabs": [...]}: each tab's tabId, url, title, and isActive, which is true for the one tab the session's other tools act on. `+
 			fmt.Sprintf("A title the page does not give within %d seconds, or before the call's timeout, is left empty. ", int(tabTitleWait.Seconds()))+

@@ -71,10 +71,10 @@ func TestToolAnnotations(t *testing.T) {
 		pageAction    = hints{destructive: true, openWorld: true}
 	)
 	want := map[string]hints{
-		"get_console_logs":          readOnlyLocal,
-		"get_network_logs":          readOnlyLocal,
-		"session_list":              readOnlyLocal,
-		"tab_list":                  readOnlyLocal,
+		"get_console_logs":          readOnlyPage,
+		"get_network_logs":          readOnlyPage,
+		"session_list":              readOnlyPage,
+		"tab_list":                  readOnlyPage,
 		"screenshot":                readOnlyPage,
 		"extract_text":              readOnlyPage,
 		"get_html":                  readOnlyPage,
@@ -92,7 +92,7 @@ func TestToolAnnotations(t *testing.T) {
 		"hover":                     pageChange,
 		"scroll":                    pageChange,
 		"tab_new":                   pageChange,
-		"tab_switch":                {idempotent: true},
+		"tab_switch":                {idempotent: true, openWorld: true},
 		"tab_close":                 {destructive: true, idempotent: true},
 		"click":                     pageAction,
 		"type":                      pageAction,
@@ -138,6 +138,35 @@ func TestToolAnnotations(t *testing.T) {
 	}
 }
 
+// TestPageContentNotice checks that every tool whose openWorld hint is true
+// ends its description with pageContentNotice, and no other tool has it.
+func TestPageContentNotice(t *testing.T) {
+	openWorld := 0
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+		hint := st.Tool.Annotations.OpenWorldHint
+		desc := st.Tool.Description
+		switch {
+		case hint == nil:
+			t.Errorf("%s has no openWorldHint", st.Tool.Name)
+		case *hint:
+			openWorld++
+			if !strings.HasSuffix(desc, ". "+pageContentNotice) {
+				t.Errorf("%s is open-world but its description does not end with the notice: %q", st.Tool.Name, desc)
+			}
+			if strings.Count(desc, pageContentNotice) != 1 {
+				t.Errorf("%s has the notice %d times", st.Tool.Name, strings.Count(desc, pageContentNotice))
+			}
+		default:
+			if strings.Contains(desc, pageContentNotice) {
+				t.Errorf("%s is not open-world but its description has the notice: %q", st.Tool.Name, desc)
+			}
+		}
+	}
+	if openWorld == 0 {
+		t.Error("no tool is open-world")
+	}
+}
+
 // sentenceBreak matches the end of one sentence and the start of the next,
 // whatever the next one starts with: a capital, a tool name, or a backtick.
 var sentenceBreak = regexp.MustCompile(`[.!?]\s+\S`)
@@ -174,7 +203,9 @@ func TestCountSentences(t *testing.T) {
 func TestToolDescriptions(t *testing.T) {
 	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
-			desc := st.Tool.Description
+			// pageContentNotice is a fixed suffix, not part of the tool's
+			// own description.
+			desc := strings.TrimSuffix(st.Tool.Description, " "+pageContentNotice)
 			sentences := countSentences(desc)
 			if sentences < 2 || sentences > 4 || strings.TrimRight(desc, ".!?") == desc {
 				t.Errorf("description is %d sentences, want two to four: %q", sentences, desc)
@@ -403,7 +434,7 @@ func TestDescriptionsNameOnlyEnabledTools(t *testing.T) {
 				}
 			}
 			for _, st := range served {
-				desc := st.Tool.Description
+				desc := strings.TrimSuffix(st.Tool.Description, " "+pageContentNotice)
 				if n := countSentences(desc); n < 2 || n > 4 || strings.TrimRight(desc, ".!?") == desc {
 					t.Errorf("%s description is %d sentences, want two to four: %q", st.Tool.Name, n, desc)
 				}
