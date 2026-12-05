@@ -57,11 +57,27 @@ type LimitError struct {
 	Limit string
 	// Value is the configured value of the limit.
 	Value int
+	// Finishing is how many of the slots the limit counts are held by
+	// session creations that timed out and are still finishing.
+	Finishing int
 }
 
 // Error implements error.
 func (e *LimitError) Error() string {
-	return fmt.Sprintf("%s: %s is %d", ErrSessionLimit, e.Limit, e.Value)
+	msg := fmt.Sprintf("%s: %s is %d", ErrSessionLimit, e.Limit, e.Value)
+	if note := e.FinishingNote(); note != "" {
+		msg += "; " + note
+	}
+	return msg
+}
+
+// FinishingNote returns the sentence a limit error ends with while
+// abandoned creations hold some of the limit's slots, or "" when none do.
+func (e *LimitError) FinishingNote() string {
+	if e.Finishing == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d of them are session creations that timed out and are still finishing; retry shortly.", e.Finishing)
 }
 
 // Is reports whether target is ErrSessionLimit.
@@ -192,11 +208,17 @@ type manager struct {
 	opts ManagerOptions
 	// sessions maps browser session ID to BrowserSession.
 	sessions map[string]*BrowserSession
-	// total counts the sessions held plus the slots reserved by creates in flight.
+	// total counts the sessions held plus the slots reserved by creates in
+	// flight, abandoned ones included.
 	total int
 	// perPrincipal counts the same per owner, with ownership enforced. An
 	// owner with no sessions has no entry.
 	perPrincipal map[auth.Principal]int
+	// finishing counts the slots held by abandoned creations still finishing
+	// in the background, and finishingPer the same per owner, with ownership
+	// enforced. They are part of total and perPrincipal.
+	finishing    int
+	finishingPer map[auth.Principal]int
 	// closeWait bounds how long a close path waits for one session to close.
 	closeWait time.Duration
 	// titleWait bounds how long ListSessions waits for one page's title.
@@ -204,7 +226,8 @@ type manager struct {
 	// afterCleanupScan, when set, runs between Cleanup's scan and its closes.
 	// Tests use it to touch a session in that window.
 	afterCleanupScan func()
-	// mu protects sessions, total, and perPrincipal.
+	// mu protects sessions, total, perPrincipal, finishing, and
+	// finishingPer.
 	mu sync.RWMutex
 }
 
@@ -225,6 +248,7 @@ func NewManagerWithOptions(pool browser.BrowserPool, opts ManagerOptions) Browse
 		titleWait:    listTitleWait,
 		sessions:     make(map[string]*BrowserSession),
 		perPrincipal: make(map[auth.Principal]int),
+		finishingPer: make(map[auth.Principal]int),
 	}
 	if pool != nil {
 		pool.SetContextsLostHandler(m.dropLostContexts)
@@ -271,10 +295,10 @@ func (m *manager) reserve(owner auth.Principal) error {
 	defer m.mu.Unlock()
 
 	if m.opts.EnforceOwnership && m.opts.MaxPerPrincipal > 0 && m.perPrincipal[owner] >= m.opts.MaxPerPrincipal {
-		return &LimitError{Limit: LimitMaxPerPrincipal, Value: m.opts.MaxPerPrincipal}
+		return &LimitError{Limit: LimitMaxPerPrincipal, Value: m.opts.MaxPerPrincipal, Finishing: m.finishingPer[owner]}
 	}
 	if m.opts.MaxTotal > 0 && m.total >= m.opts.MaxTotal {
-		return &LimitError{Limit: LimitMaxTotal, Value: m.opts.MaxTotal}
+		return &LimitError{Limit: LimitMaxTotal, Value: m.opts.MaxTotal, Finishing: m.finishing}
 	}
 	m.total++
 	if m.opts.EnforceOwnership {
@@ -305,11 +329,69 @@ func (m *manager) release(owner auth.Principal) {
 	m.releaseLocked(owner)
 }
 
+// releaseWhenDone keeps the slot owner reserved for an abandoned creation,
+// counted as finishing, until done closes, and then releases it. A caller
+// whose creations time out on a stalled engine thereby keeps holding the
+// slots, rather than queueing work on it without limit.
+func (m *manager) releaseWhenDone(owner auth.Principal, done <-chan struct{}) {
+	if done == nil {
+		m.release(owner)
+		return
+	}
+	m.mu.Lock()
+	m.finishing++
+	if m.opts.EnforceOwnership {
+		m.finishingPer[owner]++
+	}
+	m.mu.Unlock()
+	go func() {
+		<-done
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.finishing--
+		if m.opts.EnforceOwnership {
+			if m.finishingPer[owner] <= 1 {
+				delete(m.finishingPer, owner)
+			} else {
+				m.finishingPer[owner]--
+			}
+		}
+		m.releaseLocked(owner)
+	}()
+}
+
+// abandonedCreation is a session creation whose caller's context ended
+// first. Its work goes on in the background until done closes.
+type abandonedCreation struct {
+	// err is the error CreateSession returns; it wraps the context's error.
+	err error
+	// browserType is the session's browser type.
+	browserType browser.BrowserType
+	// stage is "context" when the browser context was not created in time
+	// and "page" when the first page was not.
+	stage string
+	// done is closed once the background work has ended.
+	done <-chan struct{}
+}
+
+// Error implements error.
+func (e *abandonedCreation) Error() string {
+	return e.err.Error()
+}
+
+// Unwrap returns the wrapped error.
+func (e *abandonedCreation) Unwrap() error {
+	return e.err
+}
+
 // CreateSession creates a new browser session. It reserves a slot under the
 // session limit, generates a unique session ID, and creates an isolated
-// browser context via the pool. The slot is released if creation fails.
+// browser context via the pool. The slot is released if creation fails, or,
+// when the call's context ended first, once the creation's background work
+// has ended.
 func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*BrowserSession, error) {
 	slog.Debug("creating browser session", "browserType", opts.BrowserType)
+	start := time.Now()
 
 	owner, ok := m.caller(ctx)
 	if !ok {
@@ -324,7 +406,17 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 
 	session, err := m.newSession(ctx, opts)
 	if err != nil {
-		m.release(owner)
+		var abandoned *abandonedCreation
+		if !errors.As(err, &abandoned) {
+			m.release(owner)
+			return nil, err
+		}
+		attrs := []any{"browserType", abandoned.browserType, "stage", abandoned.stage, "waited", time.Since(start), "error", ctx.Err()}
+		if owner != (auth.Principal{}) {
+			attrs = append(attrs, "ownerIssuer", owner.Issuer, "ownerSubject", owner.Subject)
+		}
+		slog.Warn("abandoned session creation: the call's deadline passed before the browser answered; it finishes in the background and holds its slot until then", attrs...)
+		m.releaseWhenDone(owner, abandoned.done)
 		return nil, err
 	}
 	session.Owner = owner
@@ -380,10 +472,19 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 	}
 
 	// Create browser context via pool (may trigger lazy browser launch). The
-	// pool returns ctx's error, and logs the abandoned creation, when ctx ends
+	// pool returns an *AbandonedError wrapping ctx's error when ctx ends
 	// first.
 	browserContext, err := m.pool.NewContext(ctx, browserType, contextOpts)
 	if err != nil {
+		var abandoned *browser.AbandonedError
+		if errors.As(err, &abandoned) {
+			return nil, &abandonedCreation{
+				err:         fmt.Errorf("failed to create browser context: %w", err),
+				browserType: browserType,
+				stage:       "context",
+				done:        abandoned.Done,
+			}
+		}
 		switch {
 		case ctx.Err() != nil:
 		case errors.Is(err, browser.ErrEngineUnresponsive):
@@ -405,7 +506,7 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 	}
 	page, err := m.openInitialPage(ctx, browserType, browserContext, opts.BlockResources, guard, networkLogs)
 	if err != nil {
-		// openInitialPage logs the abandoned creation when ctx ended.
+		// CreateSession logs an abandoned creation.
 		if ctx.Err() == nil {
 			slog.Error("failed to set up session page", "sessionID", LogID(sessionID), "error", err)
 		}
@@ -447,9 +548,10 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 // openInitialPage registers the session's route, when blockResources or guard
 // is set, and opens the session's first page in browserContext. As in the
 // pool's NewContext, the calls run in their own goroutine and openInitialPage
-// returns ctx's error as soon as ctx ends. On any failure the context is
-// closed through the pool, in the background when ctx ended, since the browser
-// may not be answering.
+// returns an *abandonedCreation wrapping ctx's error as soon as ctx ends. On
+// any failure the context is closed through the pool, in the background when
+// ctx ended, since the browser may not be answering; the abandoned creation
+// is done once that close returns.
 func (m *manager) openInitialPage(ctx context.Context, browserType browser.BrowserType, browserContext playwright.BrowserContext, blockResources []string, guard *hostGuard, networkLogs *NetworkLogBuffer) (playwright.Page, error) {
 	type result struct {
 		page playwright.Page
@@ -493,10 +595,17 @@ func (m *manager) openInitialPage(ctx context.Context, browserType browser.Brows
 		}
 		return r.page, r.err
 	case <-ctx.Done():
-		slog.Warn("abandoned session creation: the call's deadline passed before the browser opened the first page; closing its context in the background",
-			"browserType", browserType, "error", ctx.Err())
-		go func() { _ = m.pool.CloseContext(detached, browserContext) }()
-		return nil, fmt.Errorf("failed to create initial page: %w", ctx.Err())
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			_ = m.pool.CloseContext(detached, browserContext)
+		}()
+		return nil, &abandonedCreation{
+			err:         fmt.Errorf("failed to create initial page: %w", ctx.Err()),
+			browserType: browserType,
+			stage:       "page",
+			done:        closed,
+		}
 	}
 }
 

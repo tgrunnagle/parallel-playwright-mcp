@@ -1,17 +1,29 @@
 package tools
 
 import (
+	"bytes"
+	"context"
+	stderrors "errors"
+	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
 // registeredTools returns the tools the server registers. Handlers are built
 // without dependencies; the tests only read the definitions.
 func registeredTools() []string {
 	var names []string
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		names = append(names, st.Tool.Name)
 	}
 	return names
@@ -89,7 +101,7 @@ func TestToolAnnotations(t *testing.T) {
 		"evaluate":                  pageAction,
 	}
 
-	tools := Registry(nil, nil, nil, nil, true, nil, nil)
+	tools := Registry(nil, nil, nil, nil, true, nil, nil, nil)
 	if len(tools) != len(want) {
 		t.Errorf("Registry has %d tools, table has %d", len(tools), len(want))
 	}
@@ -155,7 +167,7 @@ func TestCountSentences(t *testing.T) {
 // TestToolDescriptions checks that every description is two to four sentences
 // and that every selector parameter documents the shared selector syntax.
 func TestToolDescriptions(t *testing.T) {
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
 			desc := st.Tool.Description
 			sentences := countSentences(desc)
@@ -192,7 +204,7 @@ func TestToolErrorCodesDescribed(t *testing.T) {
 		"query_selector":         {"httpStatus", "suspectedBlock"},
 	}
 	descriptions := map[string]string{}
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		descriptions[st.Tool.Name] = st.Tool.Description
 	}
 	for name, codes := range want {
@@ -213,7 +225,7 @@ func TestToolErrorCodesDescribed(t *testing.T) {
 // parameter. Every handler calls ApplyTimeout, which reads timeout from the
 // arguments, so a tool added without it accepts an argument it does not declare.
 func TestToolsDeclareTimeout(t *testing.T) {
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
 			prop, ok := st.Tool.InputSchema.Properties["timeout"].(map[string]any)
 			if !ok {
@@ -228,4 +240,366 @@ func TestToolsDeclareTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+// blockingTool is a stub tool handler for the call limit tests. Each call
+// reports on started, then waits for a value on release or for its context
+// to end; ran counts the calls that reached it.
+type blockingTool struct {
+	started chan struct{}
+	release chan struct{}
+	ran     atomic.Int64
+}
+
+func newBlockingTool() *blockingTool {
+	return &blockingTool{started: make(chan struct{}, 100), release: make(chan struct{}, 100)}
+}
+
+func (b *blockingTool) handle(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	b.ran.Add(1)
+	b.started <- struct{}{}
+	select {
+	case <-b.release:
+		return mcp.NewToolResultText("done"), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// TestCallLimit checks the call limit Registry wraps every handler with: a
+// call over a principal's share or over the server-wide limit is refused at
+// once without running the handler, another principal still runs, and a slot
+// is given back however the handler ends.
+func TestCallLimit(t *testing.T) {
+	alice := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "alice"})
+	bob := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "bob"})
+
+	const shareText = "[-32603] Call limit reached: you have your limit of tools.maxConcurrentCallsPerPrincipal (2) tool calls in flight. Wait for one to finish, then retry."
+	const totalText = "[-32603] Call limit reached: the server-wide limit of tools.maxConcurrentCalls (3) tool calls is in flight. Retry shortly; the calls may belong to other clients."
+
+	// wrapped returns handler wrapped as Registry wraps it.
+	wrapped := func(c *callLimiter, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return withTimeoutCheck(c.wrap(handler))
+	}
+	request := func(args map[string]any) mcp.CallToolRequest {
+		return mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "wait_for", Arguments: args}}
+	}
+	// hold starts a call in the background and waits until its handler runs.
+	hold := func(t *testing.T, ctx context.Context, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), b *blockingTool) chan *mcp.CallToolResult {
+		t.Helper()
+		done := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			r, _ := handler(ctx, request(nil))
+			done <- r
+		}()
+		select {
+		case <-b.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("held call did not reach its handler")
+		}
+		return done
+	}
+	wantRefused := func(t *testing.T, r *mcp.CallToolResult, err error, want string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("handler error: %v", err)
+		}
+		if got := extractTextContent(r.Content); !r.IsError || got != want {
+			t.Fatalf("result = %q (error %v), want %q", got, r.IsError, want)
+		}
+	}
+	wantDone := func(t *testing.T, done chan *mcp.CallToolResult) {
+		t.Helper()
+		select {
+		case r := <-done:
+			if r == nil || r.IsError {
+				t.Fatalf("held call result = %+v, want done", r)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("held call did not return")
+		}
+	}
+
+	t.Run("over the share", func(t *testing.T) {
+		c := newCallLimiter(&CallLimits{Total: 10, PerPrincipal: 2})
+		b := newBlockingTool()
+		h := wrapped(c, b.handle)
+		d1 := hold(t, alice, h, b)
+		d2 := hold(t, alice, h, b)
+		r, err := h(alice, request(nil))
+		wantRefused(t, r, err, shareText)
+		if n := b.ran.Load(); n != 2 {
+			t.Errorf("handler ran %d times, want 2: the refused call must not run it", n)
+		}
+		b.release <- struct{}{}
+		b.release <- struct{}{}
+		wantDone(t, d1)
+		wantDone(t, d2)
+	})
+
+	t.Run("another principal is not refused", func(t *testing.T) {
+		// Two tools behind one limiter, so each principal's calls can be
+		// released on their own.
+		c := newCallLimiter(&CallLimits{Total: 10, PerPrincipal: 2})
+		aliceTool, bobTool := newBlockingTool(), newBlockingTool()
+		hAlice, hBob := wrapped(c, aliceTool.handle), wrapped(c, bobTool.handle)
+		d1 := hold(t, alice, hAlice, aliceTool)
+		d2 := hold(t, alice, hAlice, aliceTool)
+		dBob := hold(t, bob, hBob, bobTool)
+
+		aliceTool.release <- struct{}{}
+		var rest chan *mcp.CallToolResult
+		select {
+		case r := <-d1:
+			if r == nil || r.IsError {
+				t.Fatalf("alice's call result = %+v, want done", r)
+			}
+			rest = d2
+		case r := <-d2:
+			if r == nil || r.IsError {
+				t.Fatalf("alice's call result = %+v, want done", r)
+			}
+			rest = d1
+		case <-time.After(5 * time.Second):
+			t.Fatal("alice's released call did not return")
+		}
+		d3 := hold(t, alice, hAlice, aliceTool)
+
+		aliceTool.release <- struct{}{}
+		aliceTool.release <- struct{}{}
+		bobTool.release <- struct{}{}
+		wantDone(t, rest)
+		wantDone(t, d3)
+		wantDone(t, dBob)
+	})
+
+	t.Run("server-wide", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			share int
+		}{{"no share", 0}, {"with a share", 2}} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newCallLimiter(&CallLimits{Total: 3, PerPrincipal: tc.share})
+				b := newBlockingTool()
+				h := wrapped(c, b.handle)
+				carol := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "carol"})
+				var held []chan *mcp.CallToolResult
+				held = append(held, hold(t, alice, h, b), hold(t, bob, h, b), hold(t, context.Background(), h, b))
+				for _, ctx := range []context.Context{alice, carol, context.Background()} {
+					r, err := h(ctx, request(nil))
+					wantRefused(t, r, err, totalText)
+				}
+				if n := b.ran.Load(); n != 3 {
+					t.Errorf("handler ran %d times, want 3", n)
+				}
+				// carol, refused by the total, holds no share.
+				if total, n, _ := c.slots.counts(principalOf(carol)); total != 3 || n != 0 {
+					t.Errorf("after the refusals: total %d, carol %d; want 3 and 0", total, n)
+				}
+				for range held {
+					b.release <- struct{}{}
+				}
+				for _, d := range held {
+					wantDone(t, d)
+				}
+				if total, _, entries := c.slots.counts(principalOf(carol)); total != 0 || entries != 0 {
+					t.Errorf("after every call: total %d, entries %d; want 0 and 0", total, entries)
+				}
+			})
+		}
+	})
+
+	t.Run("released on every exit", func(t *testing.T) {
+		c := newCallLimiter(&CallLimits{Total: 1, PerPrincipal: 1})
+		var mode atomic.Value
+		h := wrapped(c, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			switch mode.Load() {
+			case "error":
+				return nil, stderrors.New("handler failed")
+			case "cancelled":
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case "panic":
+				panic("handler panicked")
+			}
+			return mcp.NewToolResultText("ok"), nil
+		})
+		// call runs one call, recovering a panic the handler raises.
+		call := func(ctx context.Context, args map[string]any) (r *mcp.CallToolResult, err error) {
+			defer func() {
+				if v := recover(); v != nil {
+					err = fmt.Errorf("panic: %v", v)
+				}
+			}()
+			return h(ctx, request(args))
+		}
+		wantFree := func(t *testing.T) {
+			t.Helper()
+			mode.Store("ok")
+			r, err := call(alice, nil)
+			if err != nil || r.IsError {
+				t.Fatalf("next call = %+v, %v; want it admitted", r, err)
+			}
+		}
+
+		mode.Store("error")
+		if _, err := call(alice, nil); err == nil {
+			t.Fatal("want the handler's error")
+		}
+		wantFree(t)
+
+		mode.Store("cancelled")
+		ctx, cancel := context.WithCancel(alice)
+		cancel()
+		if _, err := call(ctx, nil); !stderrors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled call error = %v, want context.Canceled", err)
+		}
+		wantFree(t)
+
+		mode.Store("panic")
+		if _, err := call(alice, nil); err == nil || !strings.Contains(err.Error(), "panic") {
+			t.Fatalf("panicking call error = %v, want the recovered panic", err)
+		}
+		wantFree(t)
+	})
+
+	t.Run("through Registry", func(t *testing.T) {
+		// tab_list on sess-hold holds the only call slot, parked in
+		// GetSession, while other tools are called.
+		entered := make(chan struct{}, 1)
+		unblock := make(chan struct{})
+		mgr := &mockSessionManager{getSessionFunc: func(id string) (*session.BrowserSession, bool) {
+			if id == "sess-hold" {
+				entered <- struct{}{}
+				<-unblock
+			}
+			return nil, false
+		}}
+		handlers := map[string]func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){}
+		for _, st := range Registry(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, true, nil, nil, &CallLimits{Total: 1}) {
+			handlers[st.Tool.Name] = st.Handler
+		}
+		// callTool returns a handler error as error text, so it can run off
+		// the test goroutine.
+		callTool := func(name string, args map[string]any) (string, bool) {
+			r, err := handlers[name](context.Background(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: name, Arguments: args}})
+			if err != nil {
+				return "handler error: " + err.Error(), true
+			}
+			return extractTextContent(r.Content), r.IsError
+		}
+		held := make(chan string, 1)
+		go func() {
+			text, _ := callTool("tab_list", map[string]any{"sessionId": "sess-hold"})
+			held <- text
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("tab_list did not reach GetSession")
+		}
+
+		// One limiter serves every tool: another tool is refused.
+		const oneText = "[-32603] Call limit reached: the server-wide limit of tools.maxConcurrentCalls (1) tool calls is in flight. Retry shortly; the calls may belong to other clients."
+		if text, isErr := callTool("click", map[string]any{"sessionId": "sess-other", "selector": "#x"}); !isErr || text != oneText {
+			t.Fatalf("click while the slot is held = %q (error %v), want %q", text, isErr, oneText)
+		}
+		// The timeout check is outside the call limit: with the only slot
+		// held, a bad timeout still gets [-32602], not the refusal.
+		if text, isErr := callTool("get_html", map[string]any{"sessionId": "sess-other", "timeout": float64(0)}); !isErr || !strings.HasPrefix(text, "[-32602]") {
+			t.Fatalf("timeout 0 while the slot is held = %q (error %v), want [-32602]", text, isErr)
+		}
+
+		close(unblock)
+		select {
+		case text := <-held:
+			if strings.Contains(text, "Call limit reached") {
+				t.Fatalf("held tab_list = %q, want it admitted", text)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("held tab_list did not return")
+		}
+		// The slot is free again.
+		if text, _ := callTool("click", map[string]any{"sessionId": "sess-other", "selector": "#x"}); strings.Contains(text, "Call limit reached") {
+			t.Fatalf("click after the slot was freed = %q, want it admitted", text)
+		}
+	})
+
+	t.Run("warning is rate limited", func(t *testing.T) {
+		var mu sync.Mutex
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &mu, w: &logs}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		c := newCallLimiter(&CallLimits{Total: 2, PerPrincipal: 1})
+		c.warner.logger = logger
+		c.warner.now = func() time.Time { return now }
+		b := newBlockingTool()
+		h := wrapped(c, b.handle)
+		dAlice := hold(t, alice, h, b)
+		dBob := hold(t, bob, h, b)
+		carol := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "carol"})
+
+		// 50 refusals in 9.8 seconds: 25 by alice's share, 25 by the total.
+		for i := range 50 {
+			ctx := alice
+			if i%2 == 1 {
+				ctx = carol
+			}
+			if r, _ := h(ctx, request(nil)); !r.IsError {
+				t.Fatalf("call %d was admitted", i)
+			}
+			now = now.Add(200 * time.Millisecond)
+		}
+		mu.Lock()
+		out := logs.String()
+		mu.Unlock()
+		warnings := 0
+		for line := range strings.Lines(out) {
+			if strings.Contains(line, "level=WARN") {
+				warnings++
+			}
+		}
+		if warnings != 2 {
+			t.Errorf("warnings = %d, want one per limit (2):\n%s", warnings, out)
+		}
+		if n := strings.Count(out, "level=DEBUG"); n != 50 {
+			t.Errorf("debug lines = %d, want one per refusal (50)", n)
+		}
+		for _, want := range []string{
+			"limit=tools.maxConcurrentCallsPerPrincipal value=1 refused=1 ownerIssuer=https://idp.example ownerSubject=alice",
+			"limit=tools.maxConcurrentCalls value=2 refused=1 ownerIssuer=https://idp.example ownerSubject=carol",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("logs lack %q:\n%s", want, out)
+			}
+		}
+
+		// Past 10 seconds, the next refusal warns with the count since the
+		// last warning.
+		now = now.Add(time.Second)
+		h(alice, request(nil))
+		mu.Lock()
+		out = logs.String()
+		mu.Unlock()
+		if want := "limit=tools.maxConcurrentCallsPerPrincipal value=1 refused=25"; !strings.Contains(out, want) {
+			t.Errorf("logs lack %q:\n%s", want, out)
+		}
+
+		b.release <- struct{}{}
+		b.release <- struct{}{}
+		wantDone(t, dAlice)
+		wantDone(t, dBob)
+	})
+}
+
+// lockedWriter serializes writes to w.
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

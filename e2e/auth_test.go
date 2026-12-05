@@ -32,6 +32,13 @@ func startAuthServer(ctx context.Context, t *testing.T, issuers ...*authtest.Iss
 // for the server, such as MCP_PROFILE_DIR.
 func startAuthServerWithEnv(ctx context.Context, t *testing.T, env []string, issuers ...*authtest.Issuer) (*helpers.TestServer, string) {
 	t.Helper()
+	return startAuthServerWithConfig(ctx, t, env, "", issuers...)
+}
+
+// startAuthServerWithConfig is startAuthServerWithEnv with extraYAML appended
+// to the config file it writes, for sections other than auth, such as tools.
+func startAuthServerWithConfig(ctx context.Context, t *testing.T, env []string, extraYAML string, issuers ...*authtest.Issuer) (*helpers.TestServer, string) {
+	t.Helper()
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	server := helpers.NewTestServer(t, helpers.WithEnv(append([]string{"MCP_CONFIG_PATH=" + cfgPath}, env...)...))
 	resource := server.MCPURL()
@@ -41,6 +48,7 @@ func startAuthServerWithEnv(ctx context.Context, t *testing.T, env []string, iss
 	for _, iss := range issuers {
 		fmt.Fprintf(&b, "    - issuer: %q\n", iss.URL())
 	}
+	b.WriteString(extraYAML)
 	if err := os.WriteFile(cfgPath, []byte(b.String()), 0o600); err != nil {
 		t.Fatalf("writing config: %v", err)
 	}
@@ -558,6 +566,101 @@ func TestProfilePerPrincipal(t *testing.T) {
 		t.Errorf("alice's profiles after her delete = %v, want none", got)
 	}
 	carolEmpty("at the end")
+}
+
+// TestCallLimitPerPrincipal verifies tools.maxConcurrentCallsPerPrincipal
+// against the real server: while alice holds two wait_for calls on a selector
+// that never appears, her third call is refused with the per-principal text,
+// and bob's session_create succeeds meanwhile.
+func TestCallLimitPerPrincipal(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	iss := authtest.NewIssuer(t)
+	server, resource := startAuthServerWithConfig(ctx, t, nil, "tools:\n  maxConcurrentCallsPerPrincipal: 2\n", iss)
+
+	fixture := helpers.NewInlineFixtureServer("<html><head><title>Call limit</title></head><body><p>nothing to wait for</p></body></html>")
+	defer fixture.Close()
+
+	aliceToken := iss.Token(t, "alice", resource)
+	alice := modernAuthClient(ctx, t, server, aliceToken)
+	bob := modernAuthClient(ctx, t, server, iss.Token(t, "bob", resource))
+
+	sessionID, err := alice.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("alice's session_create: %v", err)
+	}
+	if err := alice.Navigate(ctx, sessionID, fixture.URL()); err != nil {
+		t.Fatalf("alice's navigate: %v", err)
+	}
+
+	// Two wait_for calls that run to their timeout, each on its own client.
+	// The clients are built here: they can call t.Fatalf, which must run on
+	// the test goroutine.
+	const want = "[-32603] Call limit reached: you have your limit of tools.maxConcurrentCallsPerPrincipal (2) tool calls in flight. Wait for one to finish, then retry."
+	const holdMs = 15000
+	var held sync.WaitGroup
+	for i := range 2 {
+		client := modernAuthClient(ctx, t, server, aliceToken)
+		held.Add(1)
+		go func() {
+			defer held.Done()
+			for {
+				text, isErr := callTextNoFatal(ctx, client, "wait_for", map[string]any{
+					"sessionId": sessionID, "selector": "#never-appears", "timeout": float64(holdMs),
+				})
+				// The probe below may hold alice's other slot for a moment;
+				// a wait_for refused then tries again.
+				if isErr && text == want && ctx.Err() == nil {
+					time.Sleep(20 * time.Millisecond)
+					continue
+				}
+				if !isErr || !strings.HasPrefix(text, "[-32003]") {
+					t.Errorf("held wait_for %d = %q (error %v), want its [-32003] timeout", i, text, isErr)
+				}
+				return
+			}
+		}()
+	}
+	defer held.Wait()
+
+	// The held calls reach the server in their own time, so alice's third
+	// call is retried until it is refused. The probes run one at a time, so
+	// a refused probe means both wait_for calls are in flight.
+	deadline := time.Now().Add(holdMs / 2 * time.Millisecond)
+	var text string
+	var isErr bool
+	for time.Now().Before(deadline) {
+		text, isErr = callText(ctx, t, alice, "tab_list", map[string]any{"sessionId": sessionID})
+		if isErr {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !isErr || text != want {
+		t.Fatalf("alice's third call = %q (error %v), want %q", text, isErr, want)
+	}
+
+	// bob is not held up by alice's calls.
+	bobSession, err := bob.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("bob's session_create while alice is at her limit: %v", err)
+	}
+	if err := bob.CloseSession(ctx, bobSession); err != nil {
+		t.Errorf("bob's session_close: %v", err)
+	}
+}
+
+// callTextNoFatal is callText for goroutines other than the test's: a
+// transport error is returned as error text rather than failing the test.
+func callTextNoFatal(ctx context.Context, client *helpers.MCPClient, tool string, args map[string]any) (string, bool) {
+	result, err := client.CallTool(ctx, tool, args)
+	if err != nil {
+		return tool + ": " + err.Error(), false
+	}
+	return extractTextContent(result), result.IsError
 }
 
 // newBlockingServer serves a page that signals reached on its first request,

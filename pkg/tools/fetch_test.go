@@ -26,6 +26,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 	"golang.org/x/text/encoding/japanese"
@@ -883,9 +884,10 @@ func (b countingBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// TestFetchConcurrencyLimit checks that session-less fetches over the limit
-// wait for a place within their timeout, that a place is freed however a
-// fetch ends, and that a limit of 0 is no limit.
+// TestFetchConcurrencyLimit checks that fetches over the limit, with a session
+// or without, wait for a fetch slot within their timeout, that one principal
+// cannot take more than its share, that a slot is freed however a fetch ends,
+// and that a limit of 0 is no limit.
 func TestFetchConcurrencyLimit(t *testing.T) {
 	// /hold answers once a value arrives on release, and reports each
 	// request on started.
@@ -931,14 +933,27 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	call := func(handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) *mcp.CallToolResult {
-		result, err := handler(context.Background(), mcp.CallToolRequest{
+	callCtx := func(ctx context.Context, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) *mcp.CallToolResult {
+		result, err := handler(ctx, mcp.CallToolRequest{
 			Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
 		})
 		if err != nil {
 			return mcp.NewToolResultError("handler returned error: " + err.Error())
 		}
 		return result
+	}
+	call := func(handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) *mcp.CallToolResult {
+		return callCtx(context.Background(), handler, args)
+	}
+	// noneStarted fails when a request reached the fixture that the test did
+	// not wait for.
+	noneStarted := func(t *testing.T) {
+		t.Helper()
+		select {
+		case <-started:
+			t.Fatal("a fetch over the limit reached the server")
+		default:
+		}
 	}
 	newHandler := func(limit int) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: limit})
@@ -1010,14 +1025,143 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 		wantOK(t, call(handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(1000)}), "fast")
 	})
 
-	t.Run("fetches with a session are not counted", func(t *testing.T) {
-		handler := FetchHandler(fetchMockManager("", nil), DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 1})
+	t.Run("fetches with a session are counted", func(t *testing.T) {
+		handler := FetchHandler(fetchMockManager("", nil), DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 2})
+		held := make(chan *mcp.CallToolResult, 2)
+		for range 2 {
+			go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold", "sessionId": "sess-fetch"}) }()
+		}
+		for range 2 {
+			<-started
+		}
+		begin := time.Now()
+		wantSlotTimeout(t, call(handler, map[string]any{"url": ts.URL + "/hold", "sessionId": "sess-fetch", "timeout": float64(500)}))
+		if waited := time.Since(begin); waited < 400*time.Millisecond {
+			t.Errorf("third fetch returned after %v, want it to wait for its timeout", waited)
+		}
+		noneStarted(t)
+		release <- struct{}{}
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+		wantOK(t, <-held, "held")
+	})
+
+	t.Run("session closed while waiting", func(t *testing.T) {
+		mgr := fetchMockManager("", nil)
+		var closed atomic.Bool
+		lookup := mgr.getSessionFunc
+		mgr.getSessionFunc = func(id string) (*session.BrowserSession, bool) {
+			if closed.Load() {
+				return nil, false
+			}
+			return lookup(id)
+		}
+		handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 1})
 		held := make(chan *mcp.CallToolResult, 1)
 		go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
 		<-started
-		wantOK(t, call(handler, map[string]any{"url": ts.URL + "/fast", "sessionId": "sess-fetch", "timeout": float64(1000)}), "fast")
+		waiting := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			waiting <- call(handler, map[string]any{"url": ts.URL + "/hold", "sessionId": "sess-fetch", "timeout": float64(10000)})
+		}()
+		time.Sleep(100 * time.Millisecond)
+		closed.Store(true)
 		release <- struct{}{}
 		wantOK(t, <-held, "held")
+		select {
+		case r := <-waiting:
+			if text := extractTextContent(r.Content); !r.IsError || !strings.HasPrefix(text, "[-32001]") {
+				t.Fatalf("fetch for a session closed while it waited = %q (error %v), want [-32001] session not found", text, r.IsError)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the waiting fetch did not return")
+		}
+		noneStarted(t)
+	})
+
+	t.Run("one principal cannot take every slot", func(t *testing.T) {
+		handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 5, MaxConcurrentPerPrincipal: 2})
+		a := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "alice"})
+		b := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "bob"})
+		held := make(chan *mcp.CallToolResult, 3)
+		for range 2 {
+			go func() { held <- callCtx(a, handler, map[string]any{"url": ts.URL + "/hold"}) }()
+		}
+		for range 2 {
+			<-started
+		}
+		// alice's third waits on her share.
+		go func() {
+			held <- callCtx(a, handler, map[string]any{"url": ts.URL + "/hold", "timeout": float64(10000)})
+		}()
+		select {
+		case <-started:
+			t.Fatal("alice's third fetch ran while she held her share")
+		case <-time.After(200 * time.Millisecond):
+		}
+		// bob's fetch is not held up by alice's.
+		wantOK(t, callCtx(b, handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(2000)}), "fast")
+
+		// Releasing one of alice's lets her third run.
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("alice's third fetch did not run after one of hers returned")
+		}
+		release <- struct{}{}
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+		wantOK(t, <-held, "held")
+	})
+
+	t.Run("cancelled while waiting", func(t *testing.T) {
+		handler := newHandler(1)
+		held := make(chan *mcp.CallToolResult, 1)
+		go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
+		<-started
+		ctx, cancel := context.WithCancel(context.Background())
+		waiting := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			waiting <- callCtx(ctx, handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(10000)})
+		}()
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+		select {
+		case r := <-waiting:
+			wantSlotTimeout(t, r)
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancelled fetch did not return")
+		}
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+		// The cancelled waiter took nothing, so the one slot is free.
+		wantOK(t, call(handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(1000)}), "fast")
+	})
+
+	t.Run("no share with auth off", func(t *testing.T) {
+		// With auth off there is no principal and no share: one caller may
+		// hold every slot of the server-wide limit.
+		handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 3})
+		held := make(chan *mcp.CallToolResult, 3)
+		for range 3 {
+			go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
+		}
+		for range 3 {
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("a fetch within the server-wide limit did not run")
+			}
+		}
+		wantSlotTimeout(t, call(handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(300)}))
+		for range 3 {
+			release <- struct{}{}
+		}
+		for range 3 {
+			wantOK(t, <-held, "held")
+		}
 	})
 
 	t.Run("unlimited", func(t *testing.T) {
@@ -1032,6 +1176,61 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 			wantOK(t, <-results, "together")
 		}
 	})
+}
+
+// TestFetchSlotWarning checks what a fetch-slot timeout logs: the setting of
+// the tier the call waited on and its value, the tool on both lines, and the
+// waiting caller's issuer and subject only when it has a principal.
+func TestFetchSlotWarning(t *testing.T) {
+	alice := auth.Principal{Issuer: "https://idp.example", Subject: "alice"}
+	bob := auth.Principal{Issuer: "https://idp.example", Subject: "bob"}
+	carol := auth.Principal{Issuer: "https://idp.example", Subject: "carol"}
+	for _, tc := range []struct {
+		name   string
+		holder auth.Principal
+		waiter context.Context
+		want   string
+	}{
+		{"share", alice, auth.WithPrincipal(context.Background(), alice),
+			"tool=fetch limit=session.maxPerPrincipal value=1 refused=1 ownerIssuer=https://idp.example ownerSubject=alice"},
+		{"total", bob, auth.WithPrincipal(context.Background(), carol),
+			"tool=fetch limit=session.maxTotal value=1 refused=1 ownerIssuer=https://idp.example ownerSubject=carol"},
+		{"no principal", bob, context.Background(),
+			"tool=fetch limit=session.maxTotal value=1 refused=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			s := newFetchSlots(&FetchOptions{MaxConcurrent: 1, MaxConcurrentPerPrincipal: 1})
+			s.warner.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			s.warner.now = func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) }
+			release, tier := s.slots.tryAcquire(tc.holder)
+			if tier != tierNone {
+				t.Fatalf("holder refused with tier %v", tier)
+			}
+			defer release()
+
+			ctx, cancel := context.WithTimeout(tc.waiter, 50*time.Millisecond)
+			defer cancel()
+			if _, err := s.acquire(ctx); err == nil {
+				t.Fatal("acquire got a slot, want a timeout")
+			}
+			var warn, debug string
+			for line := range strings.Lines(logs.String()) {
+				switch {
+				case strings.Contains(line, "level=WARN"):
+					warn = line
+				case strings.Contains(line, "level=DEBUG"):
+					debug = line
+				}
+			}
+			if !strings.HasSuffix(strings.TrimSpace(warn), tc.want) {
+				t.Errorf("warning = %q, want it to end with %q", warn, tc.want)
+			}
+			if !strings.Contains(debug, "tool=fetch") {
+				t.Errorf("debug line = %q, want tool=fetch", debug)
+			}
+		})
+	}
 }
 
 // TestFetchBodyLimit checks that bodies over the limit fail with [-32004]
@@ -1542,6 +1741,10 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		"http://[64:ff9b::7f00:1]/",
 		"http://127.0.0.1:8080/",
 		"http://192.0.0.192/",
+		"http://168.63.129.16/",
+		"http://[2001::1]/",
+		"http://240.0.0.1/",
+		"http://[ff02::1]/",
 	} {
 		t.Run(target, func(t *testing.T) {
 			policy := NewURLPolicy(false)
@@ -1594,6 +1797,70 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		}
 	})
 
+	t.Run("proxy not allowed", func(t *testing.T) {
+		proxy, proxyHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprintf(w, "proxied %s", r.URL.Host)
+		})
+		proxyURL, _ := url.Parse(proxy.URL)
+		policy := NewURLPolicy(false)
+		policy.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+		var lookups atomic.Int32
+		policy.lookup = func(context.Context, string) ([]netip.Addr, error) {
+			lookups.Add(1)
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+
+		// Neither a plain request nor an https CONNECT reaches the proxy,
+		// and the host is not looked up.
+		for _, target := range []string{"http://public.test/", "https://public.test/"} {
+			result := callFetchWithPolicy(t, mgr, policy, map[string]any{"url": target, "sessionId": "sess-fetch"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, upstreamProxyReason) {
+				t.Fatalf("fetch of %s through a proxy = %q, want [-32602] naming tools.allowUpstreamProxy", target, text)
+			}
+		}
+		if n := proxyHits.Load(); n != 0 {
+			t.Errorf("proxy received %d requests, want 0", n)
+		}
+		if n := lookups.Load(); n != 0 {
+			t.Errorf("policy made %d lookups, want 0", n)
+		}
+	})
+
+	t.Run("redirect into the proxy", func(t *testing.T) {
+		proxy, proxyHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprintf(w, "proxied %s", r.URL.Host)
+		})
+		public, publicHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://proxied.test/next", http.StatusFound)
+		})
+		proxyURL, _ := url.Parse(proxy.URL)
+		policy := NewURLPolicy(false)
+		// The loopback server stands for a public site and is reached
+		// directly; only proxied.test goes through the proxy.
+		policy.PrivateAddr = func(netip.Addr, int) bool { return false }
+		policy.proxy = func(r *http.Request) (*url.URL, error) {
+			if r.URL.Hostname() == "proxied.test" {
+				return proxyURL, nil
+			}
+			return nil, nil
+		}
+
+		result := callFetchWithPolicy(t, mgr, policy, map[string]any{"url": public.URL + "/", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, upstreamProxyReason) {
+			t.Fatalf("fetch redirected into the proxy = %q, want [-32602] naming tools.allowUpstreamProxy", text)
+		}
+		if n := publicHits.Load(); n != 1 {
+			t.Errorf("direct server received %d requests, want 1", n)
+		}
+		if n := proxyHits.Load(); n != 0 {
+			t.Errorf("proxy received %d requests, want 0", n)
+		}
+	})
+
 	t.Run("through a proxy", func(t *testing.T) {
 		proxy, proxyHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
 			// A forward proxy gets the absolute URL; answer for it.
@@ -1602,6 +1869,7 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		})
 		proxyURL, _ := url.Parse(proxy.URL)
 		policy := NewURLPolicy(false)
+		policy.AllowUpstreamProxy = true
 		policy.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
 		policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
 			switch host {
@@ -1655,6 +1923,25 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 			t.Errorf("proxy received %d requests, want still 1", n)
 		}
 	})
+}
+
+// TestFetchTransportAllowsProxyWithoutPolicy checks that tools.allowUpstreamProxy
+// has no effect while private addresses are allowed or there is no policy:
+// fetch uses Go's transport, which honours the environment proxy, rather than
+// the policy transport that refuses proxied requests.
+func TestFetchTransportAllowsProxyWithoutPolicy(t *testing.T) {
+	for name, p := range map[string]*URLPolicy{"nil policy": nil, "private network allowed": NewURLPolicy(true)} {
+		t.Run(name, func(t *testing.T) {
+			rt := p.fetchTransport()
+			tr, ok := rt.(*http.Transport)
+			if !ok {
+				t.Fatalf("fetchTransport() = %T, want *http.Transport", rt)
+			}
+			if tr.Proxy == nil {
+				t.Error("transport has no Proxy function; the environment proxy would be ignored")
+			}
+		})
+	}
 }
 
 func TestPDFPagesParam(t *testing.T) {

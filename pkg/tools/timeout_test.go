@@ -380,7 +380,7 @@ func TestApplyTimeout(t *testing.T) {
 // absent timeout reaches the handler.
 func TestTimeoutParamValidation(t *testing.T) {
 	handlers := make(map[string]server.ToolHandlerFunc)
-	for _, st := range Registry(&mockSessionManager{}, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, true, nil, nil) {
+	for _, st := range Registry(&mockSessionManager{}, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, true, nil, nil, nil) {
 		handlers[st.Tool.Name] = st.Handler
 	}
 	// One tool per timeout category, with the arguments it needs past timeout.
@@ -437,7 +437,7 @@ func TestTimeoutParamValidation(t *testing.T) {
 	}
 
 	t.Run("schema declares the range", func(t *testing.T) {
-		for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+		for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 			prop, _ := st.Tool.InputSchema.Properties["timeout"].(map[string]any)
 			if fmt.Sprint(prop["minimum"]) != "1" || fmt.Sprint(prop["maximum"]) != fmt.Sprint(MaxTimeoutMs) {
 				t.Errorf("%s timeout schema: minimum %v, maximum %v, want 1 and %d", st.Tool.Name, prop["minimum"], prop["maximum"], MaxTimeoutMs)
@@ -457,7 +457,7 @@ func TestTimeoutParamValidation(t *testing.T) {
 // description names.
 func toolTimeoutCategory(t *testing.T, name string) TimeoutCategory {
 	t.Helper()
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		if st.Tool.Name != name {
 			continue
 		}
