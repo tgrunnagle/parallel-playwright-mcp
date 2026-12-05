@@ -303,6 +303,7 @@ func TestPrincipalOwnership(t *testing.T) {
 		{"tab_new", func(id string) map[string]any { return map[string]any{"sessionId": id} }},
 		{"tab_list", func(id string) map[string]any { return map[string]any{"sessionId": id} }},
 		{"tab_switch", func(id string) map[string]any { return map[string]any{"sessionId": id, "tabId": "tab-1"} }},
+		{"tab_close", func(id string) map[string]any { return map[string]any{"sessionId": id, "tabId": "tab-1"} }},
 		{"fetch", func(id string) map[string]any { return map[string]any{"sessionId": id, "url": fixture.URL()} }},
 		{"session_save_profile", func(id string) map[string]any { return map[string]any{"sessionId": id, "profile": "probe"} }},
 		{"session_close", func(id string) map[string]any { return map[string]any{"sessionId": id} }},

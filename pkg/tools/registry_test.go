@@ -76,6 +76,7 @@ func TestToolAnnotations(t *testing.T) {
 		"scroll":                    pageChange,
 		"tab_new":                   pageChange,
 		"tab_switch":                {idempotent: true},
+		"tab_close":                 {destructive: true, idempotent: true},
 		"click":                     pageAction,
 		"type":                      pageAction,
 		"fill":                      pageAction,
