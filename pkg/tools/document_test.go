@@ -461,3 +461,34 @@ func TestWaitForContent(t *testing.T) {
 		}
 	})
 }
+
+// TestHistoryToolsLoadTimeout checks what go_back, go_forward, and reload
+// return when their navigation times out: [-32003], with the readable-page
+// hint only when a new document arrived, as for navigate.
+func TestHistoryToolsLoadTimeout(t *testing.T) {
+	for _, tool := range historyTools {
+		for _, tc := range []struct {
+			name     string
+			markErr  error
+			arrived  bool
+			readable bool
+		}{
+			{"document arrived", nil, true, true},
+			{"no new document", nil, false, false},
+			{"mark failed", stderrors.New("page closed"), true, false},
+		} {
+			t.Run(tool.name+" "+tc.name, func(t *testing.T) {
+				page := &documentNavPage{mockPage: tool.page(nil, errGotoTimeout), eval: arrivalEval(tc.markErr, tc.arrived)}
+				handler := tool.handler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+				result := callTool(t, handler, tool.name, map[string]any{"sessionId": "sess-test"})
+				text := extractTextContent(result.Content)
+				if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+					t.Fatalf("result = %q, want [-32003]", text)
+				}
+				if got := strings.Contains(text, "loaded far enough to read"); got != tc.readable {
+					t.Errorf("result = %q, readable-page hint present = %v, want %v", text, got, tc.readable)
+				}
+			})
+		}
+	}
+}

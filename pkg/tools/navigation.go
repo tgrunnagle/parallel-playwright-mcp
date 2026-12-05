@@ -186,19 +186,14 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "go_back", "", args, timeoutConfig, responseConfig)
 
-		if opts.Timeout == nil {
-			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-		}
+		marked := markBeforeNavigation(ctx, page)
+		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute back navigation
 		resp, err := page.GoBack(opts)
 		if err != nil {
-			if ctxErr := HandleContextError(ctx, "go_back"); ctxErr != nil {
-				slog.Error("go_back context error", "tool", "go_back", "sessionID", session.LogID(sessionID), "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
 			slog.Error("go_back failed", "tool", "go_back", "sessionID", session.LogID(sessionID), "error", err)
-			return handleNavigationError(err, "back"), nil
+			return navigationErrorResult(ctx, page, marked, "go_back", "back", err), nil
 		}
 		rec.navigated(resp)
 
@@ -206,6 +201,10 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		if resp == nil {
 			slog.Debug("no previous page in history", "tool", "go_back", "sessionID", session.LogID(sessionID))
 			return rec.finish(ctx, "No previous page in history"), nil
+		}
+
+		if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+			return result, nil
 		}
 
 		slog.Debug("navigated back", "tool", "go_back", "sessionID", session.LogID(sessionID), "url", resp.URL())
@@ -277,19 +276,14 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 
 		rec := startAction(ctx, sess, page, "go_forward", "", args, timeoutConfig, responseConfig)
 
-		if opts.Timeout == nil {
-			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-		}
+		marked := markBeforeNavigation(ctx, page)
+		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute forward navigation
 		resp, err := page.GoForward(opts)
 		if err != nil {
-			if ctxErr := HandleContextError(ctx, "go_forward"); ctxErr != nil {
-				slog.Error("go_forward context error", "tool", "go_forward", "sessionID", session.LogID(sessionID), "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
 			slog.Error("go_forward failed", "tool", "go_forward", "sessionID", session.LogID(sessionID), "error", err)
-			return handleNavigationError(err, "forward"), nil
+			return navigationErrorResult(ctx, page, marked, "go_forward", "forward", err), nil
 		}
 		rec.navigated(resp)
 
@@ -297,6 +291,10 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 		if resp == nil {
 			slog.Debug("no forward page in history", "tool", "go_forward", "sessionID", session.LogID(sessionID))
 			return rec.finish(ctx, "No forward page in history"), nil
+		}
+
+		if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+			return result, nil
 		}
 
 		slog.Debug("navigated forward", "tool", "go_forward", "sessionID", session.LogID(sessionID), "url", resp.URL())
@@ -368,21 +366,24 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "reload", "", args, timeoutConfig, responseConfig)
 
-		if opts.Timeout == nil {
-			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-		}
+		marked := markBeforeNavigation(ctx, page)
+		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute reload
 		resp, err := page.Reload(opts)
 		if err != nil {
-			if ctxErr := HandleContextError(ctx, "reload"); ctxErr != nil {
-				slog.Error("reload context error", "tool", "reload", "sessionID", session.LogID(sessionID), "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
 			slog.Error("reload failed", "tool", "reload", "sessionID", session.LogID(sessionID), "error", err)
-			return handleNavigationError(err, "reload"), nil
+			return navigationErrorResult(ctx, page, marked, "reload", "reload", err), nil
 		}
 		rec.navigated(resp)
+
+		// A PDF the browser shows in its viewer has no text to read, so it is
+		// pointed to fetch, as navigate does.
+		if resp != nil {
+			if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+				return result, nil
+			}
+		}
 
 		slog.Debug("page reloaded", "tool", "reload", "sessionID", session.LogID(sessionID), "url", page.URL())
 		return rec.finish(ctx, fmt.Sprintf("Reloaded page: %s", page.URL())), nil
