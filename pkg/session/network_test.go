@@ -1,9 +1,11 @@
 package session
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mxschmitt/playwright-go"
 )
@@ -429,6 +431,32 @@ func TestNetworkLogBuffer_Concurrency(t *testing.T) {
 		}
 	})
 
+	t.Run("concurrent adds of very long URLs are cut", func(t *testing.T) {
+		buf := NewNetworkLogBuffer(100)
+		longURL := "https://example.com/" + strings.Repeat("u", 1000*1000)
+		var wg sync.WaitGroup
+		for i := 0; i < 10; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 10; j++ {
+					buf.Add(NetworkLogEntry{Timestamp: time.Now(), Method: "GET", URL: longURL})
+				}
+			}()
+		}
+		wg.Wait()
+
+		entries := buf.Entries(0)
+		if len(entries) != 100 {
+			t.Fatalf("got %d entries, want 100", len(entries))
+		}
+		for i, e := range entries {
+			if n := utf8.RuneCountInString(e.URL); n != MaxLogURLChars || !strings.HasSuffix(e.URL, "…") {
+				t.Fatalf("entry %d URL has %d characters, want %d ending with …", i, n, MaxLogURLChars)
+			}
+		}
+	})
+
 	t.Run("concurrent entries reads are thread-safe", func(t *testing.T) {
 		buf := NewNetworkLogBuffer(100)
 
@@ -550,6 +578,32 @@ func TestNetworkLogBuffer_EdgeCases(t *testing.T) {
 		expectedFirst := "https://example.com/" + string(rune('a'+5))
 		if entries[0].URL != expectedFirst {
 			t.Errorf("First entry URL = %q, want %q", entries[0].URL, expectedFirst)
+		}
+	})
+
+	t.Run("very long URL", func(t *testing.T) {
+		buf := NewNetworkLogBuffer(10)
+		longURL := "https://example.com/" + strings.Repeat("u", 1000*1000)
+		buf.Add(NetworkLogEntry{Method: strings.Repeat("M", 100), URL: longURL})
+		entry := buf.Entries(0)[0]
+		if n := utf8.RuneCountInString(entry.URL); n != MaxLogURLChars {
+			t.Errorf("URL has %d characters, want %d", n, MaxLogURLChars)
+		}
+		if want := longURL[:MaxLogURLChars-1] + "…"; entry.URL != want {
+			t.Errorf("URL is not the first %d characters followed by …", MaxLogURLChars-1)
+		}
+		if want := strings.Repeat("M", MaxNetworkMethodChars-1) + "…"; entry.Method != want {
+			t.Errorf("Method = %q, want %q", entry.Method, want)
+		}
+	})
+
+	t.Run("URL at the limit is unchanged", func(t *testing.T) {
+		buf := NewNetworkLogBuffer(10)
+		atLimit := "https://example.com/" + strings.Repeat("u", MaxLogURLChars-len("https://example.com/"))
+		buf.Add(NetworkLogEntry{Method: "GET", URL: atLimit})
+		entry := buf.Entries(0)[0]
+		if entry.URL != atLimit || entry.Method != "GET" {
+			t.Errorf("entry at the limits was changed: method %q, URL of %d characters", entry.Method, len(entry.URL))
 		}
 	})
 

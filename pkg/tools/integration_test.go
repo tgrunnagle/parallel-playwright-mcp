@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -2744,6 +2745,71 @@ func TestGetConsoleLogsToolIntegration(t *testing.T) {
 		for _, log := range logs {
 			if log.Level != session.ConsoleLogLevelError {
 				t.Errorf("Expected error level, got %s", log.Level)
+			}
+		}
+	})
+
+	t.Run("long entries are cut", func(t *testing.T) {
+		result, err := evaluateHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "evaluate",
+				Arguments: map[string]any{
+					"sessionId":  sessionID,
+					"expression": "(() => { const s = 'x'.repeat(8*1024*1024); for (let i = 0; i < 100; i++) console.log(s); return 1; })()",
+					"timeout":    float64(120000),
+				},
+			},
+		})
+		if err != nil || result.IsError {
+			t.Fatalf("evaluate failed: %v %s", err, extractTextContent(result.Content))
+		}
+
+		sess, ok := mgr.GetSession(ctx, sessionID)
+		if !ok {
+			t.Fatal("session not found")
+		}
+		// Console events arrive after evaluate returns; wait for the last one.
+		cutEntries := func() (cut, chars int) {
+			for _, e := range sess.ConsoleLogs.Get(0, "") {
+				chars += utf8.RuneCountInString(e.Text)
+				if strings.HasSuffix(e.Text, "…") {
+					cut++
+				}
+			}
+			return cut, chars
+		}
+		deadline := time.Now().Add(60 * time.Second)
+		cut, chars := cutEntries()
+		for cut < session.DefaultConsoleLogBufferSize && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+			cut, chars = cutEntries()
+		}
+		if cut != session.DefaultConsoleLogBufferSize {
+			t.Fatalf("buffer holds %d cut entries, want %d", cut, session.DefaultConsoleLogBufferSize)
+		}
+		if chars > 1000000 {
+			t.Errorf("buffer holds %d characters of text, want at most 1000000", chars)
+		}
+
+		logsResult, err := consoleLogsHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "get_console_logs",
+				Arguments: map[string]any{"sessionId": sessionID},
+			},
+		})
+		if err != nil || logsResult.IsError {
+			t.Fatalf("get_console_logs failed: %v %s", err, extractTextContent(logsResult.Content))
+		}
+		var logs []session.ConsoleLogEntry
+		if err := json.Unmarshal([]byte(extractTextContent(logsResult.Content)), &logs); err != nil {
+			t.Fatalf("Failed to parse console logs: %v", err)
+		}
+		if len(logs) == 0 {
+			t.Fatal("get_console_logs returned no entries")
+		}
+		for i, log := range logs {
+			if !strings.HasSuffix(log.Text, "…") {
+				t.Errorf("entry %d does not end with …", i)
 			}
 		}
 	})

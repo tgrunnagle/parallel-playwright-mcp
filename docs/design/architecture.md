@@ -325,6 +325,8 @@ type ManagerOptions struct {
 }
 ```
 
+**Log entry caps.** The console and network buffers hold text the page controls, so `Add` cuts each value when it is stored: a console entry's `Text` to 10,000 characters and its `URL` to 2,000, and a network entry's `URL` to 2,000 and its `Method` to 32. A cut value ends with `…`, so it keeps exactly the limit in characters (Unicode code points). The cut is in `Add`, so it covers every writer of the buffers; the network request handler also cuts the URL it keeps for a request in flight. A full console buffer of 100 entries therefore holds at most 1,000,000 characters of text. `get_network_logs` filters match the stored, cut URL. The driver still delivers the whole value to the Go event handler before it is cut.
+
 ### 4.4 Browser Pool
 
 Manages browser instances for all three browser types. Browsers are lazily started on first use.

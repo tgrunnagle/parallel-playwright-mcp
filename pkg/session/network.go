@@ -67,8 +67,13 @@ func NewNetworkLogBuffer(maxSize int) *NetworkLogBuffer {
 }
 
 // Add appends a network log entry to the buffer.
-// If the buffer is full, the oldest entry is overwritten.
+// If the buffer is full, the oldest entry is overwritten. URL is cut to
+// MaxLogURLChars characters and Method to MaxNetworkMethodChars, a cut value
+// ending with "…".
 func (b *NetworkLogBuffer) Add(entry NetworkLogEntry) {
+	entry.URL = cutLogValue(entry.URL, MaxLogURLChars)
+	entry.Method = cutLogValue(entry.Method, MaxNetworkMethodChars)
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -200,7 +205,7 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		pending[request] = &pendingRequest{
 			StartTime:    time.Now(),
 			Method:       request.Method(),
-			URL:          request.URL(),
+			URL:          cutLogValue(request.URL(), MaxLogURLChars),
 			RequestSize:  requestSize,
 			ResourceType: request.ResourceType(),
 		}

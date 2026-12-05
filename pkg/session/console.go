@@ -66,8 +66,13 @@ func NewConsoleLogBuffer(maxSize int) *ConsoleLogBuffer {
 }
 
 // Add appends a console log entry to the buffer.
-// If the buffer is at capacity, the oldest entry is evicted.
+// If the buffer is at capacity, the oldest entry is evicted. Text is cut to
+// MaxConsoleTextChars characters and URL to MaxLogURLChars, a cut value
+// ending with "…".
 func (b *ConsoleLogBuffer) Add(entry ConsoleLogEntry) {
+	entry.Text = cutLogValue(entry.Text, MaxConsoleTextChars)
+	entry.URL = cutLogValue(entry.URL, MaxLogURLChars)
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
