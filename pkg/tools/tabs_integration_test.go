@@ -21,12 +21,16 @@ import (
 func tabTestPages(t *testing.T) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
-	page := func(path, title, body string) {
+	statusPage := func(path string, status int, title, body string) {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(status)
 			fmt.Fprintf(w, "<!DOCTYPE html><html><head><title>%s</title></head><body>%s</body></html>", title, body)
 		})
 	}
+	page := func(path, title, body string) { statusPage(path, http.StatusOK, title, body) }
+	statusPage("/missing", http.StatusNotFound, "Not Found", "<h1>No such filing</h1>")
+	statusPage("/challenge", http.StatusForbidden, "Just a moment...", "<p>Checking your browser before accessing the site.</p>")
 	page("/opener", "Opener", `<h1>Filing index</h1>
 		<a id="report" href="/report" target="_blank">Open report</a>
 		<a id="selfclose" href="/selfclose" target="_blank">Open closing tab</a>

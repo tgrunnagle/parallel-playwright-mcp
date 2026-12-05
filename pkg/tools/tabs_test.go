@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -31,10 +32,21 @@ type tabMockPage struct {
 	gotoURLs []string
 	gotoOpts []playwright.PageGotoOptions
 	gotoErr  error
+	// gotoResp is the response a successful Goto returns.
+	gotoResp playwright.Response
 	// gotoHook, when set, runs as Goto starts.
 	gotoHook func()
 	// gotoDelay makes Goto take that long before it returns.
 	gotoDelay time.Duration
+	// evaluate, when set, answers Evaluate; otherwise mockPage's does.
+	evaluate func(expression string) (any, error)
+}
+
+func (p *tabMockPage) Evaluate(expression string, arg ...any) (any, error) {
+	if p.evaluate != nil {
+		return p.evaluate(expression)
+	}
+	return p.mockPage.Evaluate(expression, arg...)
 }
 
 func newTabMockPage() *tabMockPage {
@@ -62,7 +74,7 @@ func (p *tabMockPage) Goto(url string, opts ...playwright.PageGotoOptions) (play
 		return nil, p.gotoErr
 	}
 	p.current = url + "#loaded"
-	return nil, nil
+	return p.gotoResp, nil
 }
 
 func (p *tabMockPage) OnClose(func(playwright.Page)) {}
@@ -137,10 +149,23 @@ func TestTabNewTool(t *testing.T) {
 	if tool.Name != "tab_new" {
 		t.Errorf("Name = %q, want tab_new", tool.Name)
 	}
-	if !strings.Contains(tool.Description, "new tab") || !strings.Contains(tool.Description, "tabId") {
-		t.Errorf("Description = %q, want it to explain opening a new tab and returning its tabId", tool.Description)
+	for _, want := range []string{"new tab", "tabId", "[-32001]", "[-32602]", "[-32004]", "[-32003]", "[-32603]", "httpStatus", "suspectedBlock", "tab_switch", "fetch"} {
+		if !strings.Contains(tool.Description, want) {
+			t.Errorf("Description = %q, want it to contain %q", tool.Description, want)
+		}
+	}
+	if n := countSentences(tool.Description); n < 2 || n > 4 {
+		t.Errorf("Description is %d sentences, want two to four", n)
 	}
 	props := tool.InputSchema.Properties
+	waitUntil, ok := props["waitUntil"].(map[string]any)
+	if !ok {
+		t.Fatal("no waitUntil property in the input schema")
+	}
+	navWaitUntil := NavigateTool().InputSchema.Properties["waitUntil"].(map[string]any)
+	if !reflect.DeepEqual(waitUntil, navWaitUntil) {
+		t.Errorf("waitUntil = %v, want navigate's %v", waitUntil, navWaitUntil)
+	}
 	for _, name := range []string{"sessionId", "url", "timeout"} {
 		prop, ok := props[name].(map[string]any)
 		if !ok {
@@ -171,6 +196,10 @@ func TestTabNewHandlerValidation(t *testing.T) {
 		{"non-string url", map[string]any{"sessionId": "sess-123", "url": true}, "[-32602] Invalid parameters (parameter: url) (reason: url must be a string)"},
 		{"refused scheme", map[string]any{"sessionId": "sess-123", "url": "file:///etc/passwd"}, "[-32602]"},
 		{"timeout out of range", map[string]any{"sessionId": "sess-123", "timeout": float64(0)}, "[-32602]"},
+		{"bad waitUntil", map[string]any{"sessionId": "sess-123", "url": "https://example.com/", "waitUntil": "commit"},
+			`[-32602] Invalid parameters (parameter: waitUntil) (reason: invalid waitUntil "commit": must be one of load, domcontentloaded, networkidle)`},
+		{"bad waitUntil without url", map[string]any{"sessionId": "sess-123", "waitUntil": "commit"}, "[-32602] Invalid parameters (parameter: waitUntil)"},
+		{"non-string waitUntil", map[string]any{"sessionId": "sess-123", "waitUntil": float64(1)}, "[-32602] Invalid parameters (parameter: waitUntil)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -212,9 +241,9 @@ func TestTabNewHandlerSessionNotFound(t *testing.T) {
 	}
 }
 
-// tabNewResult decodes a successful result's JSON line and checks it matches
-// the structured content.
-func tabNewResult(t *testing.T, result *mcp.CallToolResult) TabNewResult {
+// tabNewResult decodes a successful result's JSON line, checks it matches the
+// structured content, and returns it decoded and as a raw map.
+func tabNewResult(t *testing.T, result *mcp.CallToolResult) (TabNewResult, map[string]any) {
 	t.Helper()
 	text := extractTextContent(result.Content)
 	if result.IsError {
@@ -231,7 +260,7 @@ func tabNewResult(t *testing.T, result *mcp.CallToolResult) TabNewResult {
 	if line != "Opened tab "+got.TabID {
 		t.Errorf("first line = %q, want %q", line, "Opened tab "+got.TabID)
 	}
-	if structured, ok := result.StructuredContent.(TabNewResult); !ok || structured != got {
+	if structured, ok := result.StructuredContent.(TabNewResult); !ok || !reflect.DeepEqual(structured, got) {
 		t.Errorf("StructuredContent = %#v, want %#v", result.StructuredContent, got)
 	}
 	var raw map[string]any
@@ -239,19 +268,24 @@ func tabNewResult(t *testing.T, result *mcp.CallToolResult) TabNewResult {
 	if _, ok := raw["tabId"]; !ok {
 		t.Errorf("result JSON %s has no tabId field", data)
 	}
-	return got
+	return got, raw
 }
 
 func TestTabNewHandlerWithoutURL(t *testing.T) {
 	page := newTabMockPage()
 	sess, bctx, mgr := tabSession(page, nil)
 
-	got := tabNewResult(t, callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": ""}))
+	got, raw := tabNewResult(t, callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": ""}))
 	if !tabIDPattern.MatchString(got.TabID) {
 		t.Errorf("tabId = %q, want it to match %s", got.TabID, tabIDPattern)
 	}
 	if got.URL != "about:blank" {
 		t.Errorf("url = %q, want about:blank", got.URL)
+	}
+	for _, key := range []string{"httpStatus", "suspectedBlock"} {
+		if _, ok := raw[key]; ok {
+			t.Errorf("result %v has %s, want it omitted without a url", raw, key)
+		}
 	}
 	if bctx.calls != 1 {
 		t.Errorf("NewPage called %d times, want 1", bctx.calls)
@@ -269,17 +303,27 @@ func TestTabNewHandlerWithoutURL(t *testing.T) {
 
 func TestTabNewHandlerWithURL(t *testing.T) {
 	page := newTabMockPage()
+	page.gotoResp = &mockResponse{statusFunc: func() int { return 200 }}
 	sess, _, mgr := tabSession(page, nil)
 
-	got := tabNewResult(t, callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": "https://example.com/report"}))
+	got, raw := tabNewResult(t, callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": "https://example.com/report", "waitUntil": "domcontentloaded"}))
 	if len(page.gotoURLs) != 1 || page.gotoURLs[0] != "https://example.com/report" {
 		t.Fatalf("Goto calls = %v, want one to https://example.com/report", page.gotoURLs)
 	}
 	if page.gotoOpts[0].Timeout == nil || *page.gotoOpts[0].Timeout <= 0 {
 		t.Errorf("Goto timeout = %v, want the call's remaining time", page.gotoOpts[0].Timeout)
 	}
+	if ws := page.gotoOpts[0].WaitUntil; ws == nil || *ws != *playwright.WaitUntilStateDomcontentloaded {
+		t.Errorf("Goto WaitUntil = %v, want domcontentloaded", ws)
+	}
 	if got.URL != "https://example.com/report#loaded" {
 		t.Errorf("url = %q, want the page's URL after loading", got.URL)
+	}
+	if got.HTTPStatus == nil || *got.HTTPStatus != 200 {
+		t.Errorf("httpStatus = %v, want 200", got.HTTPStatus)
+	}
+	if _, ok := raw["suspectedBlock"]; ok {
+		t.Errorf("result %v has suspectedBlock, want it omitted for an ordinary page", raw)
 	}
 	if _, ok := sess.GetPage(got.TabID); !ok {
 		t.Errorf("tab %q is not tracked", got.TabID)
@@ -319,6 +363,60 @@ func TestTabNewHandlerNavigationFailure(t *testing.T) {
 				t.Error("the tab whose navigation failed was not closed")
 			}
 		})
+	}
+}
+
+// TestTabNewHandlerNonHTMLDocument loads a page the browser shows as a PDF in
+// its viewer: [-32004] naming application/pdf and fetch, and the tab leaves
+// the session and closes, as on any other failed load.
+func TestTabNewHandlerNonHTMLDocument(t *testing.T) {
+	page := newTabMockPage()
+	page.evaluate = func(expression string) (any, error) {
+		if expression == documentInfoJS {
+			return map[string]any{"contentType": pdfContentType, "hasBody": true}, nil
+		}
+		return map[string]any{"reason": ""}, nil
+	}
+	sess, _, mgr := tabSession(page, nil)
+	before := sess.PageCount()
+
+	result := callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": "https://example.com/report.pdf"})
+	text := extractTextContent(result.Content)
+	if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "application/pdf") || !strings.Contains(text, "fetch") {
+		t.Errorf("result = %q, want a [-32004] error naming application/pdf and fetch", text)
+	}
+	if n := sess.PageCount(); n != before {
+		t.Errorf("PageCount = %d, want %d: the PDF tab must leave the session", n, before)
+	}
+	select {
+	case <-page.closeCh:
+	case <-time.After(2 * time.Second):
+		t.Error("the tab showing a PDF was not closed")
+	}
+}
+
+// TestTabNewHandlerSuspectedBlock loads a page the block check flags: the
+// result carries the reason with the status, and the tab stays open.
+func TestTabNewHandlerSuspectedBlock(t *testing.T) {
+	page := newTabMockPage()
+	page.gotoResp = &mockResponse{statusFunc: func() int { return 403 }}
+	page.evaluate = func(expression string) (any, error) {
+		if expression == detectSuspectedBlockJS {
+			return map[string]any{"reason": "challenge title"}, nil
+		}
+		return map[string]any{}, nil
+	}
+	sess, _, mgr := tabSession(page, nil)
+
+	got, _ := tabNewResult(t, callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": "https://example.com/"}))
+	if got.SuspectedBlock != "challenge title" {
+		t.Errorf("suspectedBlock = %q, want the check's reason", got.SuspectedBlock)
+	}
+	if got.HTTPStatus == nil || *got.HTTPStatus != 403 {
+		t.Errorf("httpStatus = %v, want 403", got.HTTPStatus)
+	}
+	if _, ok := sess.GetPage(got.TabID); !ok {
+		t.Errorf("tab %q is not tracked: a flagged page is returned, not refused", got.TabID)
 	}
 }
 
