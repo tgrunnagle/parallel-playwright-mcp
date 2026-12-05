@@ -116,9 +116,14 @@ func readDocumentInfo(ctx context.Context, page playwright.Page) (contentType st
 // shows a document the browser tools cannot read: a PDF, or, when needBody is
 // set, any document with no body element. JSON and plain text, which the
 // browser wraps in a body, pass. It returns false when the document passes, and
-// when the check fails or ctx ends first, so the page is read as before.
+// when the check fails or ctx ends first, so the page is read as before. A page
+// that altered the built-ins the check reads its result with gets the
+// [-32603] errPageAltered error.
 func nonHTMLDocumentResult(ctx context.Context, page playwright.Page, needBody bool) (*mcp.CallToolResult, bool) {
 	contentType, hasBody, err := readDocumentInfo(ctx, page)
+	if stderrors.Is(err, errPageAltered) {
+		return errorResult(err), true
+	}
 	if err != nil {
 		slog.Debug("document type check failed", "error", err)
 		return nil, false

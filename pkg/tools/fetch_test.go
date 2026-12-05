@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -40,6 +41,8 @@ type fetchMockPage struct {
 	block chan struct{}
 	// err, when set, is returned by Evaluate.
 	err error
+	// raw, when set, is returned by Evaluate as is, in place of the user agent.
+	raw string
 }
 
 func (p *fetchMockPage) Evaluate(expression string, arg ...any) (any, error) {
@@ -48,6 +51,9 @@ func (p *fetchMockPage) Evaluate(expression string, arg ...any) (any, error) {
 	}
 	if p.err != nil {
 		return nil, p.err
+	}
+	if p.raw != "" {
+		return p.raw, nil
 	}
 	return boundedText(p.userAgent), nil
 }
@@ -73,14 +79,19 @@ func TestSessionUserAgent(t *testing.T) {
 		wantWarn bool
 	}{
 		{"read", context.Background(), &fetchMockPage{userAgent: "UA/1"}, "UA/1", false},
+		{"page altered", context.Background(), &fetchMockPage{raw: pageAlteredMarker}, "", false},
 		{"evaluate error", context.Background(), &fetchMockPage{err: fmt.Errorf("page crashed")}, "", true},
 		{"cancelled call", cancelled, &fetchMockPage{block: block}, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs.Reset()
 			sess := &session.BrowserSession{ID: "s", ActiveTabID: "t", Pages: map[string]playwright.Page{"t": tc.page}}
-			if got := sessionUserAgent(tc.ctx, sess); got != tc.want {
+			got, err := sessionUserAgent(tc.ctx, sess)
+			if got != tc.want {
 				t.Errorf("user agent = %q, want %q", got, tc.want)
+			}
+			if wantAltered := tc.page.raw == pageAlteredMarker; stderrors.Is(err, errPageAltered) != wantAltered || (!wantAltered && err != nil) {
+				t.Errorf("err = %v, want errPageAltered only for the marker", err)
 			}
 			if warned := strings.Contains(logs.String(), "could not read session user agent"); warned != tc.wantWarn {
 				t.Errorf("warning logged = %v, want %v; logs: %q", warned, tc.wantWarn, logs.String())

@@ -181,7 +181,11 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 				slog.Error("session not found", "tool", "fetch", "sessionID", session.LogID(sessionID))
 				return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
 			}
-			fr.userAgent = sessionUserAgent(ctx, sess)
+			ua, err := sessionUserAgent(ctx, sess)
+			if err != nil {
+				return errorResult(err), nil
+			}
+			fr.userAgent = ua
 			fr.headers = sess.ExtraHeaders
 			fr.cookies = sess.Context
 			bctx = sess.Context
@@ -354,11 +358,12 @@ const sessionUserAgentJS = `(cap) => (` + boundedReturnJS + `)(navigator.userAge
 // active page, so a fetch looks like the session's own requests. The read is
 // bounded by sessionUserAgentTimeout as well as ctx. When it fails or times
 // out it returns the empty string, logged at Warn, and the request goes out
-// with Go's default user agent.
-func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) string {
+// with Go's default user agent. A page that altered the built-ins the read
+// returns its result with gives errPageAltered, which fails the fetch.
+func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) (string, error) {
 	page := sess.ActivePage()
 	if page == nil {
-		return ""
+		return "", nil
 	}
 	uaCtx, cancel := context.WithTimeout(ctx, sessionUserAgentTimeout)
 	defer cancel()
@@ -366,13 +371,16 @@ func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) string 
 	if err == nil {
 		var ua string
 		if ua, _, err = readBounded(v, "fetch", sess.ID); err == nil {
-			return ua
+			return ua, nil
+		}
+		if stderrors.Is(err, errPageAltered) {
+			return "", err
 		}
 	}
 	if ctx.Err() == nil {
 		slog.Warn("could not read session user agent; fetching with Go's default user agent", "tool", "fetch", "sessionID", session.LogID(sess.ID), "error", err)
 	}
-	return ""
+	return "", nil
 }
 
 // fetchRequest is one fetch: the URL, the transport it goes through, and what
