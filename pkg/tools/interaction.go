@@ -27,7 +27,7 @@ func ClickTool() mcp.Tool {
 	return mcp.NewTool("click",
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Click an element and return a state summary of the page afterwards: URL, title, whether it navigated, and new console errors and failed requests. "+
+		mcp.WithDescription("Click an element and return "+stateSummaryDescription+". "+
 			"Use hover to reveal a menu without activating anything, and select_option for <select> dropdowns. "+
 			targetDescription+
 			" "+openedTabDescription),
@@ -91,11 +91,7 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		}
 
 		if err := locator.Click(opts); err != nil {
-			if ctxErr := HandleContextError(ctx, fmt.Sprintf("click on %s", label)); ctxErr != nil {
-				slog.Error("click context error", "tool", "click", "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
-			return handleInteractionError(err, "click", label, locator), nil
+			return elementActionError(ctx, err, "click", sessionID, label, locator), nil
 		}
 
 		slog.Debug("element clicked", "tool", "click", "sessionID", session.LogID(sessionID), "target", label)
@@ -109,7 +105,7 @@ func TypeTool() mcp.Tool {
 	return mcp.NewTool("type",
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Type text into an element one key at a time, firing key and input events for each character, and return a state summary. "+
+		mcp.WithDescription("Type text into an element one key at a time, firing key and input events for each character, and return "+stateSummaryDescription+". "+
 			"Use it only when the page needs keystroke events, such as autocomplete or key handlers; fill is faster for ordinary inputs. "+
 			targetDescription+
 			" "+openedTabDescription),
@@ -174,11 +170,7 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 		opts := buildTypeOptions(args)
 
 		if err := locator.PressSequentially(text, opts); err != nil {
-			if ctxErr := HandleContextError(ctx, fmt.Sprintf("type on %s", label)); ctxErr != nil {
-				slog.Error("type context error", "tool", "type", "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
-			return handleInteractionError(err, "type", label, locator), nil
+			return elementActionError(ctx, err, "type", sessionID, label, locator), nil
 		}
 
 		slog.Debug("typed into element", "tool", "type", "sessionID", session.LogID(sessionID), "target", label)
@@ -192,7 +184,7 @@ func FillTool() mcp.Tool {
 	return mcp.NewTool("fill",
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Set the value of an input, textarea, or contenteditable element in one step and return a state summary. "+
+		mcp.WithDescription("Set the value of an input, textarea, or contenteditable element in one step and return "+stateSummaryDescription+". "+
 			"Prefer it to type for ordinary inputs; use type only when the page reacts to individual keystrokes. "+
 			targetDescription+
 			" "+openedTabDescription),
@@ -251,11 +243,7 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 		opts := buildFillOptions(args)
 
 		if err := locator.Fill(value, opts); err != nil {
-			if ctxErr := HandleContextError(ctx, fmt.Sprintf("fill on %s", label)); ctxErr != nil {
-				slog.Error("fill context error", "tool", "fill", "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
-			return handleInteractionError(err, "fill", label, locator), nil
+			return elementActionError(ctx, err, "fill", sessionID, label, locator), nil
 		}
 
 		slog.Debug("element filled", "tool", "fill", "sessionID", session.LogID(sessionID), "target", label)
@@ -269,7 +257,7 @@ func SelectOptionTool() mcp.Tool {
 	return mcp.NewTool("select_option",
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Choose an option in a <select> element by value, label, or index, and return a state summary. "+
+		mcp.WithDescription("Choose an option in a <select> element by value, label, or index, and return "+stateSummaryDescription+". "+
 			"Use click instead for custom dropdowns that are not <select> elements. "+
 			targetDescription+
 			" "+openedTabDescription),
@@ -359,10 +347,7 @@ func SelectOptionHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeo
 		}
 
 		if err != nil {
-			if ctxErr := HandleContextError(ctx, fmt.Sprintf("select_option on %s", label)); ctxErr != nil {
-				return errorResult(ctxErr), nil
-			}
-			return handleInteractionError(err, "select_option", label, locator), nil
+			return elementActionError(ctx, err, "select_option", sessionID, label, locator), nil
 		}
 
 		if len(selectedValues) == 0 {
@@ -378,7 +363,7 @@ func HoverTool() mcp.Tool {
 	return mcp.NewTool("hover",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Move the mouse over an element, for example to open a menu or show a tooltip, and return a state summary. "+
+		mcp.WithDescription("Move the mouse over an element, for example to open a menu or show a tooltip, and return "+stateSummaryDescription+". "+
 			"Use click to activate the element instead. "+
 			targetDescription+
 			" "+openedTabDescription),
@@ -430,11 +415,7 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		opts := buildHoverOptions(args)
 
 		if err := locator.Hover(opts); err != nil {
-			if ctxErr := HandleContextError(ctx, fmt.Sprintf("hover on %s", label)); ctxErr != nil {
-				slog.Error("hover context error", "tool", "hover", "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
-			return handleInteractionError(err, "hover", label, locator), nil
+			return elementActionError(ctx, err, "hover", sessionID, label, locator), nil
 		}
 
 		slog.Debug("hovered over element", "tool", "hover", "sessionID", session.LogID(sessionID), "target", label)
@@ -448,9 +429,10 @@ func PressKeyTool() mcp.Tool {
 	return mcp.NewTool("press_key",
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
-		mcp.WithDescription("Press a key such as Enter, Tab, Escape, or ArrowDown, optionally holding modifiers, and return a state summary. "+
+		mcp.WithDescription("Press a key such as Enter, Tab, Escape, or ArrowDown, optionally holding modifiers, and return "+stateSummaryDescription+". "+
 			"Use type to enter text and fill to set a field's value. "+
-			"Focus an element first with at most one of selector or ref; with neither, the key goes to the focused element of the page."+
+			"Focus an element first with at most one of selector or ref; with neither, the key goes to the focused element of the page; "+
+			interactionOutcomesDescription+"."+
 			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -464,7 +446,7 @@ func PressKeyTool() mcp.Tool {
 			mcp.Description("Optional element to focus before pressing key. Give at most one of selector or ref; with neither, the key goes to the page. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
-			mcp.Description("Optional element ref from get_accessibility_tree to focus before pressing key, such as e3 or f1e2"),
+			mcp.Description("Optional element to focus before pressing key; give at most one of selector or ref. "+refParamDescription),
 		),
 		mcp.WithArray("modifiers",
 			mcp.Description("Modifier keys to hold during press"),
@@ -523,11 +505,7 @@ func PressKeyHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			opts := buildPressOptions(args)
 
 			if err := locator.Press(keyWithModifiers, opts); err != nil {
-				if ctxErr := HandleContextError(ctx, fmt.Sprintf("press_key on %s", label)); ctxErr != nil {
-					slog.Error("press_key context error", "tool", "press_key", "sessionID", session.LogID(sessionID), "key", keyWithModifiers, "error", ctxErr)
-					return errorResult(ctxErr), nil
-				}
-				return handleInteractionError(err, "press_key", label, locator), nil
+				return elementActionError(ctx, err, "press_key", sessionID, label, locator), nil
 			}
 
 			slog.Debug("key pressed on element", "tool", "press_key", "sessionID", session.LogID(sessionID), "key", keyWithModifiers, "target", label)
@@ -1163,14 +1141,7 @@ func handleInteractionError(err error, tool, target string, locator playwright.L
 	}
 
 	// Check for element not found or not actionable errors
-	if strings.Contains(errMsg, "resolved to") ||
-		strings.Contains(errMsg, "no element matches") ||
-		strings.Contains(errMsg, "element is not attached") ||
-		strings.Contains(errMsg, "element is not visible") ||
-		strings.Contains(errMsg, "element is outside of the viewport") ||
-		strings.Contains(errMsg, "element is not stable") ||
-		strings.Contains(errMsg, "element is not editable") ||
-		strings.Contains(errMsg, "element is disabled") {
+	if isElementStateError(err) {
 		slog.Error("element not found or not actionable", "tool", tool, "target", target, "error", err)
 		return mcp.NewToolResultError(errors.FormatErrorForTool(
 			errors.WrapElementNotFoundError(target, 0, err)))
@@ -1186,6 +1157,48 @@ func handleInteractionError(err error, tool, target string, locator playwright.L
 	// Return generic interaction error for unclassified errors
 	slog.Error("interaction failed", "tool", tool, "target", target, "error", err)
 	return errorResult(errors.WrapInteractionError(tool, target, err))
+}
+
+// elementStateMarkers are in the lower-cased message of an element action that
+// failed because of the element's state: the locator resolved to an element
+// that never became actionable, or matched nothing it could act on.
+var elementStateMarkers = []string{
+	"resolved to",
+	"no element matches",
+	"element is not attached",
+	"element is not visible",
+	"element is outside of the viewport",
+	"element is not stable",
+	"element is not editable",
+	"element is disabled",
+}
+
+// isElementStateError reports whether err is an element action failure that
+// handleInteractionError classifies as [-32002].
+func isElementStateError(err error) bool {
+	errMsg := strings.ToLower(err.Error())
+	for _, marker := range elementStateMarkers {
+		if strings.Contains(errMsg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// elementActionError returns the error result for an element action that
+// failed. An action on an element that matched but never became actionable,
+// such as a disabled button, runs until Playwright's timeout, by which time the
+// call's deadline has passed too; it is still classified by
+// handleInteractionError, as [-32002], so the caller learns what blocked it.
+// Any other failure after the deadline is a timeout.
+func elementActionError(ctx context.Context, err error, tool, sessionID, label string, locator playwright.Locator) *mcp.CallToolResult {
+	if !isElementStateError(err) {
+		if ctxErr := HandleContextError(ctx, fmt.Sprintf("%s on %s", tool, label)); ctxErr != nil {
+			slog.Error("element action context error", "tool", tool, "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
+			return errorResult(ctxErr)
+		}
+	}
+	return handleInteractionError(err, tool, label, locator)
 }
 
 // strictModeCountRe reads the match count from a Playwright strict mode violation.

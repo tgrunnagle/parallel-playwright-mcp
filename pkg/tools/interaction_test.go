@@ -395,6 +395,31 @@ func createInteractionSessionWithMockPage(page *mockInteractionPage) *session.Br
 }
 
 // TestClickTool tests the click tool definition.
+// TestInteractionToolDescriptions checks that each targeted interaction tool's
+// description names every error code it can return and the state summary's
+// fields, in two to four sentences with the summary fields in the first.
+func TestInteractionToolDescriptions(t *testing.T) {
+	for _, tool := range []mcp.Tool{ClickTool(), TypeTool(), FillTool(), SelectOptionTool(), HoverTool(), PressKeyTool()} {
+		t.Run(tool.Name, func(t *testing.T) {
+			desc := tool.Description
+			for _, want := range []string{"[-32001]", "[-32602]", "[-32002]", "[-32003]", "[-32005]", "newConsoleErrors", "failedRequests"} {
+				if !strings.Contains(desc, want) {
+					t.Errorf("description does not contain %q: %q", want, desc)
+				}
+			}
+			if n := countSentences(desc); n < 2 || n > 4 {
+				t.Errorf("description is %d sentences, want two to four: %q", n, desc)
+			}
+			if first, _, _ := strings.Cut(desc, ". "); !strings.Contains(first, stateSummaryDescription) {
+				t.Errorf("first sentence %q does not list the state summary fields", first)
+			}
+			if !strings.HasSuffix(desc, openedTabDescription) {
+				t.Errorf("description does not end with openedTabDescription: %q", desc)
+			}
+		})
+	}
+}
+
 func TestClickTool(t *testing.T) {
 	tool := ClickTool()
 
@@ -2226,6 +2251,33 @@ func TestBuildKeyWithModifiers(t *testing.T) {
 
 // TestHandleInteractionErrorMultipleMatch checks a strict mode violation becomes
 // the multi-match error describing the first matches.
+// TestElementActionError checks that an action on an element that matched but
+// never became actionable is classified as [-32002] even after the call's
+// deadline, while any other failure after the deadline is a timeout.
+func TestElementActionError(t *testing.T) {
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want string
+	}{
+		{"disabled element after the deadline", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button disabled>Off</button>\n  - element is not enabled"), "[-32002]"},
+		{"missing element after the deadline", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#missing')"), "[-32003]"},
+		{"other failure before the deadline", context.Background(), errors.New("target crashed"), "[-32005]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := elementActionError(tc.ctx, tc.err, "click", "sess-123", "#off", &mockLocator{})
+			if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, tc.want) {
+				t.Errorf("elementActionError = %q, want an error starting with %s", text, tc.want)
+			}
+		})
+	}
+}
+
 func TestHandleInteractionErrorMultipleMatch(t *testing.T) {
 	strictErr := errors.New("playwright: Error: strict mode violation: locator('button') resolved to 4 elements:\n    1) <button>A</button>")
 	loc := &mockLocator{evaluateAllFunc: func(_ string, arg ...any) (any, error) {

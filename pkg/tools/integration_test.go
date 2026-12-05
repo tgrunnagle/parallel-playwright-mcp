@@ -2866,6 +2866,69 @@ func TestClickToolIntegration(t *testing.T) {
 	})
 }
 
+// TestInteractionErrorCodesIntegration checks that click returns the error
+// codes its description states: [-32003] for a selector that matches nothing
+// before the timeout, and [-32002] for an element that matched but cannot take
+// the action.
+func TestInteractionErrorCodesIntegration(t *testing.T) {
+	pool, mgr := setupPoolAndManager(t)
+	defer pool.Stop(context.Background())
+
+	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)
+	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
+	clickHandler := ClickHandler(mgr, DefaultTimeoutConfig(), nil)
+	ctx := context.Background()
+
+	createResult, err := createHandler(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
+	})
+	if err != nil {
+		t.Fatalf("Create handler returned error: %v", err)
+	}
+	if createResult.IsError {
+		skipIfPlaywrightNotInstalled(t, extractErrorFromResult(createResult))
+		t.Fatalf("Create failed: %s", extractTextContent(createResult.Content))
+	}
+	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
+	defer mgr.CloseSession(ctx, sessionID)
+
+	navResult, err := navigateHandler(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{
+			"sessionId": sessionID,
+			"url":       `data:text/html,<html><body><button id="off" disabled>Off</button></body></html>`,
+		}},
+	})
+	if err != nil || navResult.IsError {
+		t.Fatalf("Navigation failed: %v %s", err, extractTextContent(navResult.Content))
+	}
+
+	for _, tc := range []struct {
+		name     string
+		selector string
+		wantCode string
+	}{
+		{"missing element", "#missing", "[-32003]"},
+		{"disabled element", "#off", "[-32002]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := clickHandler(ctx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: "click", Arguments: map[string]any{
+					"sessionId": sessionID,
+					"selector":  tc.selector,
+					"timeout":   float64(500),
+				}},
+			})
+			if err != nil {
+				t.Fatalf("Handler returned error: %v", err)
+			}
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, tc.wantCode) {
+				t.Errorf("click on %s = %q, want an error starting with %s", tc.selector, text, tc.wantCode)
+			}
+		})
+	}
+}
+
 // TestTypeToolIntegration tests the type tool with real browser instances.
 func TestTypeToolIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
