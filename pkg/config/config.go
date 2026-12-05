@@ -40,6 +40,18 @@ const (
 	DefaultJitter           = 0.1
 	DefaultMaxResponseChars = tools.DefaultMaxResponseChars
 	DefaultMaxConnections   = 1024
+
+	DefaultMaxConcurrentCalls             = 100
+	DefaultMaxConcurrentCallsPerPrincipal = 20
+)
+
+// Default profile limits.
+const (
+	// DefaultMaxProfileBytes caps a saved profile at 5 MiB.
+	DefaultMaxProfileBytes = 5 << 20
+	// DefaultMaxProfilesPerPrincipal caps the profiles one profile directory
+	// holds.
+	DefaultMaxProfilesPerPrincipal = 20
 )
 
 // DefaultExitWhenUnresponsive leaves the server running when a browser engine
@@ -182,11 +194,11 @@ type BrowserLaunchConfig struct {
 type SessionConfig struct {
 	// MaxTotal caps the browser sessions the server holds at once, across all
 	// clients. It is the hard bound on browser resources. It also caps the
-	// fetch calls without a sessionId that run at once.
+	// fetch calls that run at once, with or without a sessionId.
 	MaxTotal int `yaml:"maxTotal"`
 	// MaxPerPrincipal caps the browser sessions one principal (iss, sub)
-	// holds at once, temporary sessions included. It applies, and is
-	// validated, only with auth enabled.
+	// holds at once, temporary sessions included, and the fetch calls it runs
+	// at once. It applies, and is validated, only with auth enabled.
 	MaxPerPrincipal int             `yaml:"maxPerPrincipal"`
 	DefaultTimeout  time.Duration   `yaml:"defaultTimeout"`
 	IdleTimeout     time.Duration   `yaml:"idleTimeout"`
@@ -194,12 +206,23 @@ type SessionConfig struct {
 	// ProfileDir is the directory saved sign-ins (profiles) are kept in.
 	// Empty, the default, disables profiles.
 	ProfileDir string `yaml:"profileDir"`
+	// MaxProfileBytes caps the size of a saved profile, on save and on load.
+	MaxProfileBytes int64 `yaml:"maxProfileBytes"`
+	// MaxProfilesPerPrincipal caps the profiles one principal keeps with auth
+	// enabled, or the server keeps in total with auth off. Replacing a
+	// profile is always allowed.
+	MaxProfilesPerPrincipal int `yaml:"maxProfilesPerPrincipal"`
 }
 
 // ToProfileConfig converts the session settings to tools.ProfileConfig for the
 // profile tools. With auth enabled, each principal's profiles are kept apart.
 func (c *Config) ToProfileConfig() *tools.ProfileConfig {
-	return &tools.ProfileConfig{Dir: c.Session.ProfileDir, PerPrincipal: c.Auth.Enabled}
+	return &tools.ProfileConfig{
+		Dir:          c.Session.ProfileDir,
+		PerPrincipal: c.Auth.Enabled,
+		MaxBytes:     c.Session.MaxProfileBytes,
+		MaxCount:     c.Session.MaxProfilesPerPrincipal,
+	}
 }
 
 // ToolsConfig contains settings shared by MCP tools.
@@ -209,19 +232,37 @@ func (c *Config) ToProfileConfig() *tools.ProfileConfig {
 //	tools:
 //	  maxResponseChars: 40000  # Response budget for content tools, in characters
 //	  allowPrivateNetwork: false  # Let tools and pages reach private network addresses
+//	  allowUpstreamProxy: false  # Let URL-policy requests go through an upstream proxy
+//	  maxConcurrentCalls: 100  # Tool calls in flight at once, server-wide
+//	  maxConcurrentCallsPerPrincipal: 20  # With auth on only: tool calls one principal has in flight
 type ToolsConfig struct {
 	MaxResponseChars int `yaml:"maxResponseChars"`
+	// MaxConcurrentCalls caps the tool calls in flight at once, across all
+	// clients; a call over it is refused at once. It must be at least 1.
+	MaxConcurrentCalls int `yaml:"maxConcurrentCalls"`
+	// MaxConcurrentCallsPerPrincipal caps the tool calls one principal (iss,
+	// sub) has in flight at once. It applies, and is validated, only with auth
+	// enabled.
+	MaxConcurrentCallsPerPrincipal int `yaml:"maxConcurrentCallsPerPrincipal"`
 	// AllowPrivateNetwork lets the tools, and the pages of browser sessions,
 	// reach private network addresses: loopback, RFC 1918, link-local,
 	// carrier-grade NAT, and unique local addresses. Off by default; while
 	// off, every browser session routes its requests to refuse them, which
 	// turns off the browser's HTTP cache.
 	AllowPrivateNetwork bool `yaml:"allowPrivateNetwork"`
+	// AllowUpstreamProxy lets outbound requests the URL policy governs go
+	// through an upstream proxy, which resolves host names itself and must
+	// deny private destinations. Off by default; while off and
+	// AllowPrivateNetwork is off, fetch refuses a request the environment
+	// (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) would send through a proxy.
+	AllowUpstreamProxy bool `yaml:"allowUpstreamProxy"`
 }
 
 // ToURLPolicy builds the URL policy the tools and the session manager share.
 func (tc *ToolsConfig) ToURLPolicy() *tools.URLPolicy {
-	return tools.NewURLPolicy(tc.AllowPrivateNetwork)
+	p := tools.NewURLPolicy(tc.AllowPrivateNetwork)
+	p.AllowUpstreamProxy = tc.AllowUpstreamProxy
+	return p
 }
 
 // ToResponseConfig converts ToolsConfig to tools.ResponseConfig for use by content tools.
@@ -344,6 +385,9 @@ func LoadWithDefaults() *Config {
 			MaxPerPrincipal: DefaultMaxPerPrincipal,
 			DefaultTimeout:  DefaultTimeout,
 			IdleTimeout:     DefaultIdleTimeout,
+
+			MaxProfileBytes:         DefaultMaxProfileBytes,
+			MaxProfilesPerPrincipal: DefaultMaxProfilesPerPrincipal,
 			Timeout: TimeoutSettings{
 				DefaultMs:    30000, // 30 seconds
 				NavigationMs: 30000, // 30 seconds
@@ -364,7 +408,9 @@ func LoadWithDefaults() *Config {
 			RetryableErrors: []int{-32002, -32003}, // CodeElementNotFound, CodeTimeout
 		},
 		Tools: ToolsConfig{
-			MaxResponseChars: DefaultMaxResponseChars,
+			MaxResponseChars:               DefaultMaxResponseChars,
+			MaxConcurrentCalls:             DefaultMaxConcurrentCalls,
+			MaxConcurrentCallsPerPrincipal: DefaultMaxConcurrentCallsPerPrincipal,
 		},
 	}
 }
@@ -430,7 +476,8 @@ var removedSessionKeys = map[string]string{
 // authOnlyTools are tool names that are valid in enabled_tools but served only
 // with auth enabled. With auth off each is skipped with a warning saying why.
 var authOnlyTools = map[string]string{
-	"session_list": "session_list needs auth (auth.enabled): with no owner to scope it to, it would hand out every session handle; skipping it",
+	"session_list":          "session_list needs auth (auth.enabled): with no owner to scope it to, it would hand out every session handle; skipping it",
+	"session_list_profiles": "session_list_profiles needs auth (auth.enabled): with no principal to scope it to, it would list every saved profile name; skipping it",
 }
 
 // warnRemovedKeys logs one warning for each removed setting the config file
@@ -609,6 +656,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if allow := os.Getenv("MCP_ALLOW_UPSTREAM_PROXY"); allow != "" {
+		val, ok := parseBool(allow)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_ALLOW_UPSTREAM_PROXY %q: must be true/false, 1/0, yes/no, or on/off", allow))
+		} else {
+			c.Tools.AllowUpstreamProxy = val
+		}
+	}
+
 	if enabledTools := os.Getenv("MCP_ENABLED_TOOLS"); enabledTools != "" {
 		var parsed []string
 		for _, name := range strings.Split(enabledTools, ",") {
@@ -689,6 +745,23 @@ func (c *Config) Validate() []error {
 	// lower maxTotal below its default still load.
 	if c.Auth.Enabled && (c.Session.MaxPerPrincipal < 1 || c.Session.MaxPerPrincipal > c.Session.MaxTotal) {
 		errs = append(errs, fmt.Errorf("invalid maxPerPrincipal %d: must be at least 1 and at most maxTotal (%d)", c.Session.MaxPerPrincipal, c.Session.MaxTotal))
+	}
+
+	// Validate the profile limits
+	if c.Session.MaxProfileBytes < 1 {
+		errs = append(errs, fmt.Errorf("invalid maxProfileBytes %d: must be at least 1", c.Session.MaxProfileBytes))
+	}
+	if c.Session.MaxProfilesPerPrincipal < 1 {
+		errs = append(errs, fmt.Errorf("invalid maxProfilesPerPrincipal %d: must be at least 1", c.Session.MaxProfilesPerPrincipal))
+	}
+
+	// Validate the call limits. The share, like maxPerPrincipal, applies only
+	// with auth.
+	if c.Tools.MaxConcurrentCalls < 1 {
+		errs = append(errs, fmt.Errorf("invalid tools.maxConcurrentCalls %d: must be at least 1", c.Tools.MaxConcurrentCalls))
+	}
+	if c.Auth.Enabled && (c.Tools.MaxConcurrentCallsPerPrincipal < 1 || c.Tools.MaxConcurrentCallsPerPrincipal > c.Tools.MaxConcurrentCalls) {
+		errs = append(errs, fmt.Errorf("invalid tools.maxConcurrentCallsPerPrincipal %d: must be at least 1 and at most tools.maxConcurrentCalls (%d)", c.Tools.MaxConcurrentCallsPerPrincipal, c.Tools.MaxConcurrentCalls))
 	}
 
 	// Validate timeout values

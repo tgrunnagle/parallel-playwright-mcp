@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -26,13 +27,14 @@ func GetConsoleLogsTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return console messages logged by the session's pages as a JSON array of level, text, and timestamp, optionally filtered by level. "+
 			"Use it to debug script errors and log output; get_network_logs covers requests and responses. "+
-			"Only the most recent 100 messages are kept."),
+			"Only the most recent 100 messages are kept. "+
+			"An unknown session returns [-32001], and a bad limit, offset, or level returns [-32602]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
 		),
 		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of entries to return (default: 50)"),
+			mcp.Description("Maximum number of entries to return (default: 50). It has no upper bound; output stops at the response budget"),
 		),
 		mcp.WithNumber("offset",
 			mcp.Description("Number of newest matching entries to skip (default: 0). Entries are selected newest first and returned oldest first; the buffer is live, so offsets and total shift as new entries arrive. Continue with offset + returned from the second content block while hasMore is true; fewer than limit items may be returned when the response budget is reached"),
@@ -108,39 +110,43 @@ func ScreenshotTool() mcp.Tool {
 	return mcp.NewTool("screenshot",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("Capture a PNG image of the viewport, the full page, a clip region, or one element. "+
+		mcp.WithDescription("Capture a PNG image of the viewport, the full page with fullPage, a clip region of the page with viewport, or one element with selector. "+
 			"Use it when layout or visuals matter; extract_text and get_accessibility_tree read content in far fewer tokens. "+
-			"A selector matching nothing fails at once with [-32002]."),
+			"selector cannot be combined with fullPage or viewport, and doing so, or giving a viewport without all four of x, y, width, and height or with a width or height not above zero, returns [-32602]. "+
+			"An unknown session returns [-32001], a selector matching nothing returns [-32002] at once, a selector whose element is not ready in time returns [-32003], and a capture that fails, such as a clip outside the page, returns [-32603]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
 		),
 		mcp.WithBoolean("fullPage",
-			mcp.Description("Capture full scrollable page (default: false)"),
+			mcp.Description("Capture the full scrollable page (default: false); not with selector"),
 		),
 		mcp.WithString("selector",
-			mcp.Description("Element to capture instead of the page; the first match is used. "+selectorSyntaxDescription),
+			mcp.Description("Element to capture instead of the page; the first match is used. Not with fullPage or viewport. "+selectorSyntaxDescription),
 		),
 		mcp.WithObject("viewport",
-			mcp.Description("Clip region to capture (x, y, width, height in pixels)"),
+			mcp.Description("Clip region to capture, in CSS pixels of the page: x, y, width, and height, all required, with width and height above zero. It is not the browser window size, which session_create sets; not with selector"),
 			mcp.Properties(map[string]any{
 				"x": map[string]any{
 					"type":        "number",
-					"description": "X coordinate of clip region",
+					"description": "X coordinate of the clip region's left edge, in CSS pixels from the page's left",
 				},
 				"y": map[string]any{
 					"type":        "number",
-					"description": "Y coordinate of clip region",
+					"description": "Y coordinate of the clip region's top edge, in CSS pixels from the page's top",
 				},
 				"width": map[string]any{
-					"type":        "number",
-					"description": "Width of clip region in pixels",
+					"type":             "number",
+					"description":      "Width of the clip region in CSS pixels, above zero",
+					"exclusiveMinimum": 0,
 				},
 				"height": map[string]any{
-					"type":        "number",
-					"description": "Height of clip region in pixels",
+					"type":             "number",
+					"description":      "Height of the clip region in CSS pixels, above zero",
+					"exclusiveMinimum": 0,
 				},
 			}),
+			requiredFields("x", "y", "width", "height"),
 		),
 	)
 }
@@ -162,6 +168,20 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 			return requiredParamResult("sessionId"), nil
 		}
 
+		selector := req.GetString("selector", "")
+		fullPage, _ := args["fullPage"].(bool)
+		clip, err := parseClipRegion(args["viewport"])
+		if err != nil {
+			return errorResult(err), nil
+		}
+		if selector != "" && (fullPage || clip != nil) {
+			other := "fullPage"
+			if clip != nil {
+				other = "viewport"
+			}
+			return paramErrorResult("selector", fmt.Sprintf("selector captures one element and cannot be combined with %s; drop one of selector and %s", other, other)), nil
+		}
+
 		// Get session by its handle
 		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
@@ -176,18 +196,19 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 			return noActivePageResult(), nil
 		}
 
-		// Check for selector parameter - element screenshot
-		selector := req.GetString("selector", "")
+		// Element screenshot
 		if selector != "" {
-			// Element-specific screenshot
 			element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
 			if err != nil {
 				return errorResult(err), nil
 			}
 			defer element.Dispose()
 
-			screenshotBytes, err := element.Screenshot()
+			screenshotBytes, err := element.Screenshot(playwright.ElementHandleScreenshotOptions{Timeout: PlaywrightTimeoutFromContext(ctx)})
 			if err != nil {
+				if ctx.Err() != nil || stderrors.Is(err, playwright.ErrTimeout) {
+					return errorResult(errors.WrapTimeoutError("screenshot of "+selector, 0, err)), nil
+				}
 				return internalErrorResult("Failed to capture element screenshot: %v", err), nil
 			}
 
@@ -196,23 +217,9 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 		}
 
 		// Page screenshot
-		opts := playwright.PageScreenshotOptions{}
-
-		// Parse fullPage option
-		if fullPageVal, ok := args["fullPage"]; ok && fullPageVal != nil {
-			if fullPage, ok := fullPageVal.(bool); ok && fullPage {
-				opts.FullPage = playwright.Bool(true)
-			}
-		}
-
-		// Parse viewport/clip option
-		if vpArg, ok := args["viewport"]; ok && vpArg != nil {
-			if vpMap, ok := vpArg.(map[string]any); ok {
-				clip := parseClipRegion(vpMap)
-				if clip != nil {
-					opts.Clip = clip
-				}
-			}
+		opts := playwright.PageScreenshotOptions{Clip: clip}
+		if fullPage {
+			opts.FullPage = playwright.Bool(true)
 		}
 
 		screenshotBytes, err := page.Screenshot(opts)
@@ -227,66 +234,45 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 	}
 }
 
-// parseClipRegion extracts x, y, width, height from a viewport/clip parameter object.
-// Returns nil if the clip region cannot be parsed or is invalid.
-func parseClipRegion(vp map[string]any) *playwright.Rect {
-	var x, y, width, height float64
-	var hasX, hasY, hasWidth, hasHeight bool
+// requiredFields marks the named properties of an object parameter as required
+// in its JSON schema.
+func requiredFields(names ...string) mcp.PropertyOption {
+	return func(schema map[string]any) {
+		schema["required"] = names
+	}
+}
 
-	// Parse x
-	switch v := vp["x"].(type) {
-	case float64:
-		x = v
-		hasX = true
-	case int:
-		x = float64(v)
-		hasX = true
-	}
+// clipRegionReason is the reason of the [-32602] error for a viewport that is
+// not a usable clip region.
+const clipRegionReason = "viewport must be an object with numbers x, y, width, and height, with width and height above zero"
 
-	// Parse y
-	switch v := vp["y"].(type) {
-	case float64:
-		y = v
-		hasY = true
-	case int:
-		y = float64(v)
-		hasY = true
+// parseClipRegion reads screenshot's viewport argument, a clip region. It
+// returns nil when the argument is absent or null, and an InvalidParamsError
+// naming viewport when it is not an object holding all four numbers, or its
+// width or height is not above zero.
+func parseClipRegion(raw any) (*playwright.Rect, error) {
+	if raw == nil {
+		return nil, nil
 	}
-
-	// Parse width
-	switch v := vp["width"].(type) {
-	case float64:
-		width = v
-		hasWidth = true
-	case int:
-		width = float64(v)
-		hasWidth = true
+	vp, ok := raw.(map[string]any)
+	if !ok {
+		return nil, errors.NewInvalidParamsError("viewport", clipRegionReason)
 	}
-
-	// Parse height
-	switch v := vp["height"].(type) {
-	case float64:
-		height = v
-		hasHeight = true
-	case int:
-		height = float64(v)
-		hasHeight = true
+	var values [4]float64
+	for i, name := range []string{"x", "y", "width", "height"} {
+		switch v := vp[name].(type) {
+		case float64:
+			values[i] = v
+		case int:
+			values[i] = float64(v)
+		default:
+			return nil, errors.NewInvalidParamsError("viewport", clipRegionReason)
+		}
 	}
-
-	// Require all four parameters and positive dimensions
-	if !hasX || !hasY || !hasWidth || !hasHeight {
-		return nil
+	if values[2] <= 0 || values[3] <= 0 {
+		return nil, errors.NewInvalidParamsError("viewport", clipRegionReason)
 	}
-	if width <= 0 || height <= 0 {
-		return nil
-	}
-
-	return &playwright.Rect{
-		X:      x,
-		Y:      y,
-		Width:  width,
-		Height: height,
-	}
+	return &playwright.Rect{X: values[0], Y: values[1], Width: values[2], Height: values[3]}, nil
 }
 
 // sourceBlockDescription describes the source block in the text tools' descriptions.
@@ -1445,7 +1431,8 @@ func GetHTMLTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the HTML of the page, or of the first element a selector matches (innerHTML, or outerHTML with outer). "+
 			"Use it when markup or attributes matter; extract_text is far shorter for reading content. "+
-			"Output over the response budget is cut; read the rest with offset."),
+			"Output over the response budget is cut, and the rest is read with offset; without a selector, a PDF shown in the browser's viewer returns [-32004] pointing to fetch. "+
+			"The last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full HTML, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and matchedElements, given only when the selector matched more than one element, of which only the first is read."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1503,6 +1490,18 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 
 		selector := req.GetString("selector", "")
 
+		// Check the whole page for block-page markers before reading it
+		status := shownStatus(sess, page, nil)
+		suspected := detectSuspectedBlock(ctx, page, status)
+
+		// A PDF in the viewer has no markup worth reading. A document with
+		// no body, such as XML, still has its markup, so it is read.
+		if selector == "" {
+			if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+				return result, nil
+			}
+		}
+
 		// Check outer parameter
 		outer := false
 		if outerVal, ok := args["outer"]; ok && outerVal != nil {
@@ -1512,6 +1511,7 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 		}
 
 		var html string
+		matched := 0
 
 		if selector == "" {
 			// Get entire page content
@@ -1521,11 +1521,12 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		} else {
 			// Get element HTML
-			element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
+			element, count, err := firstMatchCounted(page, selector, PlaywrightTimeoutFromContext(ctx))
 			if err != nil {
 				return errorResult(err), nil
 			}
 			defer element.Dispose()
+			matched = count
 
 			if outer {
 				// Get outerHTML
@@ -1543,7 +1544,12 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		}
 
-		return textPageResult(html, offset, maxChars), nil
+		// The source block goes last, after any pagination notice.
+		src := newSourceBlock(page, html, status, suspected)
+		if matched > 1 {
+			src.MatchedElements = matched
+		}
+		return withSourceBlock(textPageResult(html, offset, maxChars), src), nil
 	}
 }
 
@@ -1554,7 +1560,8 @@ func EvaluateTool() mcp.Tool {
 		timeoutParam(TimeoutScript),
 		mcp.WithDescription("Run a JavaScript expression in the page and return its result as JSON. "+
 			"Use it as a last resort, when no other tool can do what you need: extract_text, get_html, and query_selector cover most reads, and the interaction tools cover actions. "+
-			"The expression can change the page, and a result over the response budget is cut, not paged."),
+			"The expression can change the page, and a result over the response budget is cut, not paged. "+
+			"A syntax or reference error in the expression returns [-32602], any other error it throws returns [-32603], and running past the timeout returns [-32003]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1686,7 +1693,8 @@ func QuerySelectorTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the tag, attributes, text (first 500 characters), and bounding box of the first element a selector matches, or of every match with all. "+
 			"Use it to inspect particular elements' attributes or positions; use get_accessibility_tree to find elements to act on, or extract_text to read content. "+
-			"Without all, a selector matching nothing fails at once with [-32002]."),
+			"Without all, a selector matching nothing fails at once with [-32002]. "+
+			"The second content block says which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; with all, it also holds the pagination fields."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1792,6 +1800,10 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			if err != nil {
 				return internalErrorResult("Failed to serialize element info: %v", err), nil
 			}
+			result, err = withPageListMeta(result, readPageRef(ctx, sess, page))
+			if err != nil {
+				return internalErrorResult("Failed to serialize element info: %v", err), nil
+			}
 			return result, nil
 		}
 
@@ -1818,8 +1830,15 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			}
 		}
 
-		return mcp.NewToolResultText(string(jsonBytes)), nil
+		return withPageRef(mcp.NewToolResultText(string(jsonBytes)), readPageRef(ctx, sess, page)), nil
 	}
+}
+
+// readPageRef describes the page a list or element result was read from,
+// checking it for block-page markers within ctx.
+func readPageRef(ctx context.Context, sess *session.BrowserSession, page playwright.Page) pageRef {
+	status := shownStatus(sess, page, nil)
+	return newPageRef(page, status, detectSuspectedBlock(ctx, page, status))
 }
 
 // extractElementInfo extracts information from a DOM element.
@@ -1884,7 +1903,8 @@ func GetAccessibilityTreeTool() mcp.Tool {
 		mcp.WithDescription("Get an ARIA snapshot of the page: a compact YAML tree of roles, accessible names, states such as [checked], and form values (password values show as •••), "+
 			"leaving out content hidden with display:none or visibility:hidden but keeping on-screen aria-hidden content. "+
 			"Use it to find elements to act on; use extract_text to read the page's content, and screenshot when visuals matter. "+
-			snapshotRefsDescription),
+			snapshotRefsDescription+" "+
+			"Output over the response budget is cut and read with offset, a PDF shown in the browser's viewer returns [-32004] pointing to fetch when no selector is given, and the last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full snapshot, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1945,6 +1965,19 @@ func GetAccessibilityTreeHandler(mgr session.BrowserSessionManager, timeoutConfi
 		}
 
 		selector := req.GetString("selector", "")
+
+		// Check the whole page for block-page markers before the snapshot
+		status := shownStatus(sess, page, nil)
+		suspected := detectSuspectedBlock(ctx, page, status)
+
+		// A PDF in the viewer has no tree worth reading. An empty snapshot
+		// of any other document already says so below.
+		if selector == "" {
+			if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+				return result, nil
+			}
+		}
+
 		snapshot, err := takeSnapshot(page, selector, depth, PlaywrightTimeoutFromContext(ctx))
 		if err != nil {
 			if ctxErr := HandleContextError(ctx, "get_accessibility_tree"); ctxErr != nil {
@@ -1954,10 +1987,12 @@ func GetAccessibilityTreeHandler(mgr session.BrowserSessionManager, timeoutConfi
 			return errorResult(err), nil
 		}
 
-		if strings.TrimSpace(snapshot) == "" && offset == 0 {
-			return mcp.NewToolResultText("No accessible elements found."), nil
+		result := mcp.NewToolResultText("No accessible elements found.")
+		if strings.TrimSpace(snapshot) != "" || offset != 0 {
+			result = textPageResult(snapshot, offset, maxChars)
 		}
-		return textPageResult(snapshot, offset, maxChars), nil
+		// The source block goes last, after any pagination notice.
+		return withSourceBlock(result, newSourceBlock(page, snapshot, status, suspected)), nil
 	}
 }
 
@@ -2084,7 +2119,7 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}
 		status := shownStatus(sess, page, resp)
-		linksPage, err = withLinksPageMeta(linksPage, page, status, detectSuspectedBlock(ctx, page, status))
+		linksPage, err = withPageListMeta(linksPage, newPageRef(page, status, detectSuspectedBlock(ctx, page, status)))
 		if err != nil {
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}

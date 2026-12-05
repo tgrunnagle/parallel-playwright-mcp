@@ -40,7 +40,7 @@ func SessionCreateTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Create an isolated browser session, with its own cookies and storage, and return 'Created session: <id>'. "+
 			"Pass the ID as sessionId to the other tools and close the session with session_close when done; a session unused for the server's idle timeout (15 minutes by default) is closed, a session ends if its browser engine crashes and is restarted, and either way its ID then returns a session-not-found error. "+
-			"The server holds a limited number of sessions across all clients, and, when it requires sign-in tokens, per caller; over a limit this returns an error naming the limit. "+
+			"The server holds a limited number of sessions across all clients, and, when it requires sign-in tokens, per caller; over a limit this returns [-32603] naming the limit, as does a creation that fails otherwise, such as when the browser engine is lost, an invalid option returns [-32602], and a creation that times out or finds the browser engine unresponsive returns [-32003]. "+
 			"For a one-off read of a single URL, navigate_and_extract_text needs no session."),
 		mcp.WithString("browserType",
 			mcp.Description("Browser engine to use (chromium, firefox, or webkit)"),
@@ -164,6 +164,12 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 				slog.Debug("browser engine refused session creation", "tool", "session_create", "error", err)
 				return result, nil
 			}
+			if stderrors.Is(err, browser.ErrStorageState) {
+				profile, _ := optionalString(args, "profile")
+				slog.Error("failed to load profile", "tool", "session_create", "profile", profile, "error", err)
+				return profileErrorResult("Failed to load profile %s: the saved profile could not be read; save it again%s",
+					profile, errors.ToolClause("session_delete_profile", " or delete it with session_delete_profile")), nil
+			}
 			if result, ok := sessionCreateTimeoutResult(err); ok {
 				slog.Debug("session creation timed out", "tool", "session_create", "error", err)
 				return result, nil
@@ -186,7 +192,7 @@ func SessionCloseTool() mcp.Tool {
 		sessionCloseHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Close a browser session and release its browser context, pages, and logs. "+
-			"The session ID stops working afterwards, and closing it again returns a session-not-found error; when the browser is slow to clean up, the result says so, but the session is already closed. "+
+			"The session ID stops working afterwards, and closing it again, or closing an unknown ID, returns [-32001]; when the browser is slow to clean up, the result says so, but the session is already closed. "+
 			"Use it when done with a session; navigate_and_extract_text closes its temporary session itself."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -312,7 +318,8 @@ func SessionSaveProfileTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Save a session's sign-in (cookies, local storage, and IndexedDB) as a named profile, replacing any profile saved earlier under that name, and return 'Saved profile: <name>'. "+
 			"Pass the name as profile to session_create to start a later session already signed in, from this or any other connection; when the server requires sign-in tokens, only your own credentials can load it. "+
-			"The file holds live session cookies but not sessionStorage, and saving works only when the server sets session.profileDir."),
+			"The file holds live session cookies but not sessionStorage; saving works only when the server sets session.profileDir, and the server limits a profile's size and how many are kept, though replacing a profile under an existing name is always allowed. "+
+			"An unknown session returns [-32001], a bad profile name or a server with no session.profileDir returns [-32602], and a save over a limit, naming it, or a save that fails returns [-32603]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID whose sign-in to save"),
@@ -356,13 +363,141 @@ func SessionSaveProfileHandler(mgr session.BrowserSessionManager, timeoutConfig 
 		}
 
 		if err := profiles.save(sess.Context, path); err != nil {
+			var limitErr *profileLimitError
+			if stderrors.As(err, &limitErr) {
+				slog.Debug("profile limit reached", "tool", "session_save_profile", "sessionID", session.LogID(sessionID), "profile", profile, "limit", limitErr.limit)
+				return limitErr.result(), nil
+			}
 			slog.Error("failed to save profile", "tool", "session_save_profile", "sessionID", session.LogID(sessionID), "profile", profile, "error", err)
-			return internalErrorResult("Failed to save profile %s: %v", profile, err), nil
+			return profileStorageResult("save", profile), nil
 		}
 
 		slog.Info("profile saved", "tool", "session_save_profile", "sessionID", session.LogID(sessionID), "profile", profile)
 		return mcp.NewToolResultText(fmt.Sprintf("Saved profile: %s", profile)), nil
 	}
+}
+
+// SessionDeleteProfileTool returns the session_delete_profile MCP tool
+// definition.
+func SessionDeleteProfileTool() mcp.Tool {
+	return mcp.NewTool("session_delete_profile",
+		sessionSaveProfileHints.option(),
+		timeoutParam(TimeoutDefault),
+		mcp.WithDescription("Delete a saved profile and return 'Deleted profile: <name>', or 'No profile saved as <name>' when there is none, which is not an error. "+
+			"Use it to make room when the server's profile limit refuses a save. "+
+			"When the server requires sign-in tokens, it deletes only your own profiles; otherwise profiles are shared by every connection to this server, and any connection can delete any profile by name, as any connection can overwrite it. "+
+			"A bad profile name or a server with no session.profileDir returns [-32602], and a delete that fails returns [-32603]."),
+		mcp.WithString("profile",
+			mcp.Required(),
+			mcp.Description("Profile name, 1 to 64 characters from a-z, 0-9, _ and -"),
+		),
+	)
+}
+
+// SessionDeleteProfileHandler returns the handler function for
+// session_delete_profile. profiles locates saved sign-ins; nil disables them.
+func SessionDeleteProfileHandler(timeoutConfig *TimeoutConfig, profiles *ProfileConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "session_delete_profile")
+
+		args := req.GetArguments()
+		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
+		defer cancel()
+
+		profile, bad := optionalString(args, "profile")
+		if bad != nil {
+			return bad, nil
+		}
+		if profile == "" {
+			return requiredParamResult("profile"), nil
+		}
+		path, bad := profiles.profilePath(ctx, profile)
+		if bad != nil {
+			return bad, nil
+		}
+
+		err := profiles.remove(path)
+		switch {
+		case err == nil:
+		case stderrors.Is(err, errNoProfile):
+			slog.Debug("no profile to delete", "tool", "session_delete_profile", "profile", profile)
+			return mcp.NewToolResultText(fmt.Sprintf("No profile saved as %s", profile)), nil
+		default:
+			slog.Error("failed to delete profile", "tool", "session_delete_profile", "profile", profile, "error", err)
+			return profileStorageResult("delete", profile), nil
+		}
+
+		slog.Info("profile deleted", "tool", "session_delete_profile", "profile", profile)
+		return mcp.NewToolResultText(fmt.Sprintf("Deleted profile: %s", profile)), nil
+	}
+}
+
+// SessionListProfilesTool returns the session_list_profiles MCP tool
+// definition. The server registers it only with auth enabled, since only then
+// are profiles scoped to a caller.
+func SessionListProfilesTool() mcp.Tool {
+	return mcp.NewTool("session_list_profiles",
+		readOnlyLocalHints.option(),
+		timeoutParam(TimeoutDefault),
+		mcp.WithDescription("List the profiles your credentials have saved, by name, as JSON: each profile's name, its size in bytes, and savedAt, when it was last saved; and limit, how many profiles you may keep. "+
+			"Use it to recover a profile name for session_create, or to choose one to delete with session_delete_profile when a save reaches the limit. "+
+			"Other callers' profiles are never listed. Listing works only when the server sets session.profileDir; without it, or when listing fails, this returns [-32603]."),
+	)
+}
+
+// SessionListProfilesHandler returns the handler function for
+// session_list_profiles. profiles locates saved sign-ins; nil disables them.
+func SessionListProfilesHandler(timeoutConfig *TimeoutConfig, profiles *ProfileConfig) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		slog.Debug("tool handler called", "tool", "session_list_profiles")
+
+		ctx, cancel := ApplyTimeout(ctx, req.GetArguments(), TimeoutDefault, timeoutConfig)
+		defer cancel()
+
+		if !profiles.enabled() {
+			return profileErrorResult("Failed to list profiles: %s", profilesNotConfigured), nil
+		}
+		dir, err := profiles.callerDir(ctx)
+		if err != nil {
+			slog.Error("refusing profile list", "tool", "session_list_profiles", "error", err)
+			return internalErrorResult("Failed to list profiles: %v", err), nil
+		}
+		list, err := listCallerProfiles(profiles, dir)
+		if err != nil {
+			slog.Error("failed to list profiles", "tool", "session_list_profiles", "error", err)
+			return profileErrorResult("Failed to list profiles: %s", profileStorageUnavailable), nil
+		}
+		slog.Debug("profiles listed", "tool", "session_list_profiles", "count", len(list.Profiles))
+
+		b, err := json.MarshalIndent(list, "", "  ")
+		if err != nil {
+			slog.Error("failed to format profile list", "tool", "session_list_profiles", "error", err)
+			return internalErrorResult("Failed to format profile list: %v", err), nil
+		}
+		return mcp.NewToolResultText(string(b)), nil
+	}
+}
+
+// profileListResponse is session_list_profiles' JSON result.
+type profileListResponse struct {
+	Profiles []profileEntry `json:"profiles"`
+	Limit    int            `json:"limit"`
+}
+
+// listCallerProfiles checks the profile directories and returns the profile
+// files in dir, the caller's profile directory.
+func listCallerProfiles(profiles *ProfileConfig, dir string) (profileListResponse, error) {
+	if err := profiles.checkDirs(dir); err != nil {
+		return profileListResponse{}, err
+	}
+	list, err := listProfileFiles(dir)
+	if err != nil {
+		return profileListResponse{}, err
+	}
+	if list == nil {
+		list = []profileEntry{}
+	}
+	return profileListResponse{Profiles: list, Limit: profiles.MaxCount}, nil
 }
 
 // parseContextOptions reads session_create's browser context options into

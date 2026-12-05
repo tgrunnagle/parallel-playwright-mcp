@@ -3,10 +3,13 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
+	"image/png"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -864,6 +867,81 @@ func TestSessionCreateToolIntegration(t *testing.T) {
 
 		// Clean up
 		mgr.CloseSession(ctx, sessionID)
+	})
+
+	t.Run("abandoned creations release their slots", func(t *testing.T) {
+		const maxTotal = 20
+		// A manager of its own, with a limit, on the same pool.
+		limited := session.NewManagerWithOptions(pool, session.ManagerOptions{MaxTotal: maxTotal})
+		create := SessionCreateHandler(limited, DefaultTimeoutConfig(), nil, true)
+		call := func(args map[string]any) *mcp.CallToolResult {
+			t.Helper()
+			result, err := create(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "session_create", Arguments: args}})
+			if err != nil {
+				t.Fatalf("handler returned error: %v", err)
+			}
+			return result
+		}
+
+		// Launch the engine first, so the short deadlines meet session
+		// creation rather than the launch.
+		warm := call(map[string]any{})
+		if warm.IsError {
+			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(warm))
+			t.Fatalf("session_create failed: %s", extractTextContent(warm.Content))
+		}
+		if err := limited.CloseSession(ctx, strings.TrimPrefix(extractTextContent(warm.Content), "Created session: ")); err != nil {
+			t.Fatalf("CloseSession failed: %v", err)
+		}
+
+		var created []string
+		defer func() {
+			for _, id := range created {
+				_ = limited.CloseSession(ctx, id)
+			}
+		}()
+		timedOut := 0
+		for range 20 {
+			result := call(map[string]any{"timeout": float64(1)})
+			if !result.IsError {
+				// The browser answered within the millisecond.
+				created = append(created, strings.TrimPrefix(extractTextContent(result.Content), "Created session: "))
+				continue
+			}
+			timedOut++
+		}
+		// A run where every call succeeded held no slot; say so.
+		t.Logf("%d of 20 session_create calls timed out", timedOut)
+		for _, id := range created {
+			_ = limited.CloseSession(ctx, id)
+		}
+		created = nil
+
+		// Once the abandoned creations finish, every slot is free again:
+		// maxTotal sessions fit, and the next is refused with no creation
+		// still finishing.
+		for start := time.Now(); len(created) < maxTotal; {
+			result := call(map[string]any{})
+			text := extractTextContent(result.Content)
+			if !result.IsError {
+				created = append(created, strings.TrimPrefix(text, "Created session: "))
+				continue
+			}
+			if !strings.Contains(text, "still finishing") {
+				t.Fatalf("session_create with %d sessions held = %q, want success or a slot held by a finishing creation", len(created), text)
+			}
+			if time.Since(start) > 30*time.Second {
+				t.Fatalf("abandoned creations still hold slots after 30s: %q", text)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		over := call(map[string]any{})
+		if text := extractTextContent(over.Content); !over.IsError || !strings.Contains(text, "Session limit reached") || strings.Contains(text, "still finishing") {
+			t.Errorf("session_create past the limit = %q, want the limit error with no creation finishing", text)
+		}
+		if got := openContexts(pool); got != maxTotal {
+			t.Errorf("pool has %d open contexts, want %d: one per held session and none left by the abandoned creations", got, maxTotal)
+		}
 	})
 }
 
@@ -1741,6 +1819,78 @@ func TestScreenshotToolIntegration(t *testing.T) {
 
 		if result.IsError {
 			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+	})
+
+	t.Run("captures clip region", func(t *testing.T) {
+		result, err := screenshotHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "screenshot",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"viewport":  map[string]any{"x": float64(10), "y": float64(20), "width": float64(120), "height": float64(45)},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Handler returned error: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		// The result is a caption and the image.
+		var img *mcp.ImageContent
+		for _, c := range result.Content {
+			if ic, ok := mcp.AsImageContent(c); ok {
+				img = ic
+			}
+		}
+		if img == nil || img.MIMEType != "image/png" {
+			t.Fatalf("result holds no PNG image: %+v", result.Content)
+		}
+		raw, err := base64.StdEncoding.DecodeString(img.Data)
+		if err != nil {
+			t.Fatalf("image data is not base64: %v", err)
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("image is not a PNG: %v", err)
+		}
+		if cfg.Width != 120 || cfg.Height != 45 {
+			t.Errorf("PNG is %dx%d, want the 120x45 clip region", cfg.Width, cfg.Height)
+		}
+	})
+
+	t.Run("element not ready in time returns timeout", func(t *testing.T) {
+		navigateHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "navigate",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"url":       "data:text/html,<p id=hidden style=display:none>hidden</p>",
+				},
+			},
+		})
+		start := time.Now()
+		result, err := screenshotHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "screenshot",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"selector":  "#hidden",
+					"timeout":   float64(1000),
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Handler returned error: %v", err)
+		}
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Fatalf("result = %q (error %v), want [-32003] for an element that never becomes visible", text, result.IsError)
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Errorf("screenshot took %v, want it bounded by the 1s call timeout", elapsed)
 		}
 	})
 }

@@ -36,6 +36,14 @@ func TestLoadWithDefaults(t *testing.T) {
 		t.Errorf("ToURLPolicy() = %+v, want a policy refusing private addresses", p)
 	}
 
+	// An upstream proxy is not used unless configured
+	if cfg.Tools.AllowUpstreamProxy {
+		t.Error("Tools.AllowUpstreamProxy = true, want false")
+	}
+	if p := cfg.Tools.ToURLPolicy(); p.AllowUpstreamProxy {
+		t.Error("ToURLPolicy().AllowUpstreamProxy = true, want false")
+	}
+
 	// Profiles are off unless configured
 	if cfg.Session.ProfileDir != "" {
 		t.Errorf("Session.ProfileDir = %q, want empty", cfg.Session.ProfileDir)
@@ -61,6 +69,14 @@ func TestLoadWithDefaults(t *testing.T) {
 	}
 	if cfg.Session.MaxPerPrincipal != DefaultMaxPerPrincipal {
 		t.Errorf("Session.MaxPerPrincipal = %d, want %d", cfg.Session.MaxPerPrincipal, DefaultMaxPerPrincipal)
+	}
+
+	// Call limits
+	if cfg.Tools.MaxConcurrentCalls != 100 {
+		t.Errorf("Tools.MaxConcurrentCalls = %d, want 100", cfg.Tools.MaxConcurrentCalls)
+	}
+	if cfg.Tools.MaxConcurrentCallsPerPrincipal != 20 {
+		t.Errorf("Tools.MaxConcurrentCallsPerPrincipal = %d, want 20", cfg.Tools.MaxConcurrentCallsPerPrincipal)
 	}
 	if cfg.Session.DefaultTimeout != DefaultTimeout {
 		t.Errorf("Session.DefaultTimeout = %v, want %v", cfg.Session.DefaultTimeout, DefaultTimeout)
@@ -113,6 +129,9 @@ session:
 logging:
   level: "debug"
   format: "text"
+tools:
+  maxConcurrentCalls: 40
+  maxConcurrentCallsPerPrincipal: 8
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
@@ -163,6 +182,12 @@ logging:
 	}
 	if cfg.Logging.Format != "text" {
 		t.Errorf("Logging.Format = %q, want %q", cfg.Logging.Format, "text")
+	}
+	if cfg.Tools.MaxConcurrentCalls != 40 {
+		t.Errorf("Tools.MaxConcurrentCalls = %d, want 40", cfg.Tools.MaxConcurrentCalls)
+	}
+	if cfg.Tools.MaxConcurrentCallsPerPrincipal != 8 {
+		t.Errorf("Tools.MaxConcurrentCallsPerPrincipal = %d, want 8", cfg.Tools.MaxConcurrentCallsPerPrincipal)
 	}
 }
 
@@ -383,6 +408,18 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			checkFn:  func(c *Config) bool { return !c.Tools.AllowPrivateNetwork },
 			wantDesc: "Tools.AllowPrivateNetwork = false (from 0)",
 		},
+		{
+			name:     "MCP_ALLOW_UPSTREAM_PROXY=true",
+			envVars:  map[string]string{"MCP_ALLOW_UPSTREAM_PROXY": "true"},
+			checkFn:  func(c *Config) bool { return c.Tools.AllowUpstreamProxy && c.Tools.ToURLPolicy().AllowUpstreamProxy },
+			wantDesc: "Tools.AllowUpstreamProxy = true",
+		},
+		{
+			name:     "MCP_ALLOW_UPSTREAM_PROXY=off",
+			envVars:  map[string]string{"MCP_ALLOW_UPSTREAM_PROXY": "off"},
+			checkFn:  func(c *Config) bool { return !c.Tools.AllowUpstreamProxy },
+			wantDesc: "Tools.AllowUpstreamProxy = false (from off)",
+		},
 	}
 
 	for _, tt := range tests {
@@ -461,6 +498,15 @@ func TestInvalidEnvVarHeadlessReturnsError(t *testing.T) {
 	_, err := Load("/nonexistent/path/config.yaml")
 	if err == nil {
 		t.Error("Load() expected error for invalid MCP_BROWSER_HEADLESS, got nil")
+	}
+}
+
+func TestInvalidEnvVarAllowUpstreamProxyReturnsError(t *testing.T) {
+	t.Setenv("MCP_ALLOW_UPSTREAM_PROXY", "sometimes")
+
+	_, err := Load("/nonexistent/path/config.yaml")
+	if err == nil || !strings.Contains(err.Error(), "MCP_ALLOW_UPSTREAM_PROXY") {
+		t.Errorf("Load() error = %v, want one naming MCP_ALLOW_UPSTREAM_PROXY", err)
 	}
 }
 
@@ -900,6 +946,53 @@ func TestValidateUnauthenticatedBind(t *testing.T) {
 			t.Errorf("Load() error = %v, want one naming MCP_ALLOW_UNAUTHENTICATED", err)
 		}
 	})
+}
+
+// TestValidateConcurrencyLimits checks the call limits: maxConcurrentCalls
+// must be at least 1, and maxConcurrentCallsPerPrincipal from 1 to it, but
+// only with auth on; with auth off the share is neither checked nor used.
+func TestValidateConcurrencyLimits(t *testing.T) {
+	tests := []struct {
+		name    string
+		auth    bool
+		total   int
+		share   int
+		wantErr string
+	}{
+		{name: "defaults without auth", total: 100, share: 20},
+		{name: "defaults with auth", auth: true, total: 100, share: 20},
+		{name: "share equal to total with auth", auth: true, total: 5, share: 5},
+		{name: "zero total", total: 0, share: 0, wantErr: "maxConcurrentCalls 0"},
+		{name: "negative total", total: -1, share: 0, wantErr: "maxConcurrentCalls -1"},
+		{name: "zero share with auth", auth: true, total: 100, share: 0, wantErr: "maxConcurrentCallsPerPrincipal 0"},
+		{name: "share above total with auth", auth: true, total: 10, share: 11, wantErr: "maxConcurrentCallsPerPrincipal 11"},
+		{name: "zero share without auth", total: 100, share: 0},
+		{name: "share above total without auth", total: 10, share: 11},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			if tt.auth {
+				cfg.Auth = AuthConfig{
+					Enabled:  true,
+					Resource: "https://mcp.example.com/mcp",
+					Issuers:  []AuthIssuerConfig{{Issuer: "https://idp.example.com"}},
+				}
+			}
+			cfg.Tools.MaxConcurrentCalls = tt.total
+			cfg.Tools.MaxConcurrentCallsPerPrincipal = tt.share
+			errs := cfg.Validate()
+			if tt.wantErr == "" {
+				if len(errs) != 0 {
+					t.Errorf("Validate() = %v, want no errors", errs)
+				}
+				return
+			}
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), tt.wantErr) {
+				t.Errorf("Validate() = %v, want one error naming %q", errs, tt.wantErr)
+			}
+		})
+	}
 }
 
 func TestValidateNegativeSlowMo(t *testing.T) {
@@ -1430,6 +1523,27 @@ func TestLoadConfig(t *testing.T) {
 		if !cfg.Tools.AllowPrivateNetwork || !cfg.Tools.ToURLPolicy().AllowPrivateNetwork {
 			t.Errorf("Tools.AllowPrivateNetwork = %v, want true", cfg.Tools.AllowPrivateNetwork)
 		}
+		// A file without the allowUpstreamProxy key loads with it off.
+		if cfg.Tools.AllowUpstreamProxy {
+			t.Error("Tools.AllowUpstreamProxy = true, want false when the file leaves it out")
+		}
+	})
+
+	t.Run("yaml allows upstream proxy", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("tools:\n  allowUpstreamProxy: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !cfg.Tools.AllowUpstreamProxy || !cfg.Tools.ToURLPolicy().AllowUpstreamProxy {
+			t.Errorf("Tools.AllowUpstreamProxy = %v, want true", cfg.Tools.AllowUpstreamProxy)
+		}
+		if cfg.Tools.AllowPrivateNetwork {
+			t.Error("Tools.AllowPrivateNetwork = true, want false: the settings are independent")
+		}
 	})
 
 	t.Run("env overrides response budget", func(t *testing.T) {
@@ -1949,14 +2063,61 @@ auth:
 // with auth off, even with every tool enabled, and serves it with auth on.
 func TestToolEnabledAuthOnly(t *testing.T) {
 	cfg := LoadWithDefaults()
-	if cfg.ToolEnabled("session_list") {
-		t.Error("ToolEnabled(session_list) with auth off = true, want false")
+	for _, name := range []string{"session_list", "session_list_profiles"} {
+		if cfg.ToolEnabled(name) {
+			t.Errorf("ToolEnabled(%s) with auth off = true, want false", name)
+		}
+	}
+	if !cfg.ToolEnabled("session_delete_profile") {
+		t.Error("ToolEnabled(session_delete_profile) with auth off = false, want true")
 	}
 	if !cfg.ToolEnabled("navigate") {
 		t.Error("ToolEnabled(navigate) with auth off = false, want true")
 	}
 	cfg.Auth.Enabled = true
-	if !cfg.ToolEnabled("session_list") {
-		t.Error("ToolEnabled(session_list) with auth on = false, want true")
+	for _, name := range []string{"session_list", "session_list_profiles"} {
+		if !cfg.ToolEnabled(name) {
+			t.Errorf("ToolEnabled(%s) with auth on = false, want true", name)
+		}
+	}
+}
+
+// TestValidateProfileLimits checks that a config file without the profile
+// limit keys loads with their defaults, that ToProfileConfig carries them, and
+// that either key set below 1 fails Validate.
+func TestValidateProfileLimits(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte("session:\n  profileDir: /var/lib/profiles\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Session.MaxProfileBytes != 5242880 || cfg.Session.MaxProfilesPerPrincipal != 20 {
+		t.Errorf("profile limits = %d bytes, %d profiles; want 5242880, 20", cfg.Session.MaxProfileBytes, cfg.Session.MaxProfilesPerPrincipal)
+	}
+	if errs := cfg.Validate(); len(errs) != 0 {
+		t.Errorf("Validate() = %v, want no errors", errs)
+	}
+	if pc := cfg.ToProfileConfig(); pc.MaxBytes != 5242880 || pc.MaxCount != 20 {
+		t.Errorf("ToProfileConfig limits = %d, %d; want 5242880, 20", pc.MaxBytes, pc.MaxCount)
+	}
+
+	for _, tt := range []struct {
+		key string
+		set func(*Config)
+	}{
+		{"maxProfileBytes", func(c *Config) { c.Session.MaxProfileBytes = 0 }},
+		{"maxProfilesPerPrincipal", func(c *Config) { c.Session.MaxProfilesPerPrincipal = 0 }},
+	} {
+		t.Run(tt.key+" 0", func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			tt.set(cfg)
+			errs := cfg.Validate()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), tt.key) {
+				t.Errorf("Validate() = %v, want one error naming %s", errs, tt.key)
+			}
+		})
 	}
 }

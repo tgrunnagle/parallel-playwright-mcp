@@ -37,11 +37,12 @@ browser:
   defaultType: "chromium"  # Validated but not used yet: session_create defaults to chromium
   headless: true           # Run browsers in headless mode (no visible window)
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
-  # Shut down and exit with status 1 once a browser engine has been
-  # unresponsive (failed its probe) for 60 seconds, so a supervisor that
-  # restarts the server on exit (e.g. docker run --restart on-failure)
-  # replaces the engine. Ends every session. A crashed engine needs no
-  # restart: the next session relaunches it.
+  # Shut down and exit with status 1 once a browser engine has failed five
+  # probes in a row over at least 60 seconds (an unresponsive engine is
+  # reprobed every 10 seconds; one that answers starts the count over), so a
+  # supervisor that restarts the server on exit (e.g. docker run --restart
+  # on-failure) replaces the engine. Ends every session. A crashed engine
+  # needs no restart: the next session relaunches it.
   exitWhenUnresponsive: false
 
   # Browser-specific launch arguments and user agent overrides. Without a
@@ -60,8 +61,8 @@ browser:
 
 # Session Management Configuration
 session:
-  maxTotal: 50          # Maximum browser sessions the server holds at once, across all clients (temporary sessions included); also the most fetch calls without sessionId that run at once
-  maxPerPrincipal: 10   # With auth on only: maximum sessions one principal (iss, sub) holds, temporary sessions included; 1..maxTotal
+  maxTotal: 50          # Maximum browser sessions the server holds at once, across all clients (temporary sessions included); also the most fetch calls that run at once, with or without sessionId
+  maxPerPrincipal: 10   # With auth on only: maximum sessions one principal (iss, sub) holds, temporary sessions included, and the most fetch calls it runs at once; 1..maxTotal
                         # (with auth on and maxTotal below 10, set this explicitly or startup fails)
   defaultTimeout: 30s   # Validated but not used; session.timeout.* below sets the timeouts
   idleTimeout: 15m      # Idle sessions are closed after this long without a tool call
@@ -76,6 +77,14 @@ session:
   # When a profile is loaded or saved, the server refuses a symlink or a
   # directory group or others can write to (on Windows, only the symlink and directory checks).
   profileDir: ""
+  # Profile limits. They bound the bytes each principal can keep, not the
+  # server's total: the issuer decides how many principals exist, so give
+  # profileDir a sized volume. Upgrading with these defaults, a profile over
+  # 5 MiB stops loading until maxProfileBytes is raised, and a directory
+  # already at 20 profiles refuses new names (existing ones still load and can
+  # be replaced). Nothing is deleted.
+  maxProfileBytes: 5242880      # Max bytes of one profile, on save and on load; at least 1
+  maxProfilesPerPrincipal: 20   # Max profiles one principal keeps with auth on, or the server keeps with auth off; at least 1
 
   # Fine-grained timeout settings (in milliseconds)
   timeout:
@@ -113,13 +122,30 @@ tools:
   # browse sites on this host or network.
   # Server redirects to a private address are not refused in the browser.
   allowPrivateNetwork: false
+  # Let outbound requests the URL policy governs go through an upstream proxy
+  # (HTTP_PROXY, HTTPS_PROXY, NO_PROXY), which resolves host names itself and
+  # must deny private destinations. Off by default: while allowPrivateNetwork
+  # is off, fetch refuses with [-32602] any request the environment would send
+  # through a proxy, since the proxy's lookup cannot be held to the URL policy.
+  # Turn it on only for a proxy that refuses private network addresses itself.
+  allowUpstreamProxy: false
+  # Tool calls in flight at once, every tool counted, from when a call is
+  # admitted until it returns. A call over a limit is refused at once with
+  # [-32603] naming the setting. With auth off, every client shares
+  # maxConcurrentCalls; with auth on, each principal (iss, sub) also has its
+  # share. Five principals at their share fill the total; with an issuer that
+  # mints subjects freely, lower the shares. Left unset here, so the defaults
+  # below apply.
+  # maxConcurrentCalls: 100              # Server-wide; at least 1
+  # maxConcurrentCallsPerPrincipal: 20   # With auth on only: one principal's share; 1..maxConcurrentCalls
 
 # Authentication (off by default). When enabled, every request to /mcp must
 # carry "Authorization: Bearer <jwt>" from one of the issuers, issued for one of
 # its audiences. Clients bring their own token. The RFC 9728 metadata is served
 # at /.well-known/oauth-protected-resource plus the resource's path. With auth
 # on, each browser session and saved profile belongs to the principal (iss, sub)
-# that created it, session_list is served, and session.maxPerPrincipal applies.
+# that created it, session_list and session_list_profiles are served, and
+# session.maxPerPrincipal applies.
 # No environment variable overrides; mount a config file with MCP_CONFIG_PATH.
 # auth:
 #   enabled: true
@@ -146,6 +172,7 @@ tools:
 #   MCP_TIMEOUT_SCRIPT     - Override session.timeout.script (milliseconds)
 #   MCP_MAX_RESPONSE_CHARS - Override tools.maxResponseChars (positive integer, default 40000)
 #   MCP_ALLOW_PRIVATE_NETWORK - Override tools.allowPrivateNetwork (true/false, 1/0, yes/no, on/off; default false)
+#   MCP_ALLOW_UPSTREAM_PROXY - Override tools.allowUpstreamProxy (true/false, 1/0, yes/no, on/off; default false)
 #   MCP_PROFILE_DIR        - Override session.profileDir (directory for saved sign-ins; empty disables profiles)
 #
 # Example: Enable debug logging

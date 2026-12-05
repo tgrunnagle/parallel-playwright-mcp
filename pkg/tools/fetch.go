@@ -85,6 +85,12 @@ func FetchTool() mcp.Tool {
 // fetchSlotOperation names the wait for a fetch slot in a timeout error.
 const fetchSlotOperation = "waiting for a fetch slot"
 
+// The settings the fetch slots come from, named in warnings.
+const (
+	fetchLimitTotalSetting = "session.maxTotal"
+	fetchLimitShareSetting = "session.maxPerPrincipal"
+)
+
 // FetchOptions configures the fetch tool. A nil *FetchOptions sends the
 // built-in Chromium user agent and sets no concurrency limit.
 type FetchOptions struct {
@@ -93,51 +99,64 @@ type FetchOptions struct {
 	// browser.BuiltinUserAgent(browser.BrowserChromium). The server passes
 	// browser.UserAgentFunc for Chromium.
 	UserAgent func() string
-	// MaxConcurrent is the most session-less fetches that run at once; a call
-	// over it waits for a place within its timeout. Zero or less is no limit.
-	// The server sets it to session.maxTotal.
+	// MaxConcurrent is the most fetches that run at once, with or without a
+	// sessionId; a call over it waits for a fetch slot within its timeout.
+	// Zero or less is no limit. The server sets it to session.maxTotal.
 	MaxConcurrent int
+	// MaxConcurrentPerPrincipal is the most fetches one principal runs at
+	// once, its share of MaxConcurrent; a call over it waits the same way.
+	// Zero or less is no share. The server sets it to session.maxPerPrincipal
+	// with auth on, and to 0 with auth off.
+	MaxConcurrentPerPrincipal int
 }
 
-// fetchSlots bounds the session-less fetches that run at once. A nil
-// fetchSlots is no limit.
-type fetchSlots chan struct{}
-
-// newFetchSlots returns room for n fetches at once, or nil for no limit when n
-// is zero or less.
-func newFetchSlots(n int) fetchSlots {
-	if n <= 0 {
-		return nil
-	}
-	return make(fetchSlots, n)
+// fetchSlots bounds the fetches that run at once, server-wide and per
+// principal, and logs the calls that time out waiting.
+type fetchSlots struct {
+	opts   FetchOptions
+	slots  *principalLimiter
+	warner *limitWarner
 }
 
-// acquire waits for a place and returns the function that releases it. When
-// ctx ends first it returns [-32003] naming the wait.
-func (s fetchSlots) acquire(ctx context.Context) (func(), error) {
-	if s == nil {
-		return func() {}, nil
+// newFetchSlots returns the fetch slots opts sets; nil opts set no limit.
+func newFetchSlots(opts *FetchOptions) *fetchSlots {
+	var o FetchOptions
+	if opts != nil {
+		o = *opts
 	}
-	select {
-	case s <- struct{}{}:
-		return func() { <-s }, nil
-	case <-ctx.Done():
-		slog.Warn("no fetch slot became free before the call's deadline", "tool", "fetch", "limit", cap(s))
-		return nil, errors.WrapTimeoutError(fetchSlotOperation, 0, ctx.Err())
+	return &fetchSlots{
+		opts:   o,
+		slots:  newPrincipalLimiter(o.MaxConcurrent, o.MaxConcurrentPerPrincipal),
+		warner: &limitWarner{attrs: []any{"tool", "fetch"}},
 	}
+}
+
+// acquire waits for a fetch slot for ctx's principal and returns the function
+// that releases it. When ctx ends first it returns [-32003] naming the wait.
+func (s *fetchSlots) acquire(ctx context.Context) (func(), error) {
+	release, tier, err := s.slots.acquire(ctx, principalOf(ctx))
+	if err == nil {
+		return release, nil
+	}
+	setting, value := fetchLimitTotalSetting, s.opts.MaxConcurrent
+	if tier == tierShare {
+		setting, value = fetchLimitShareSetting, s.opts.MaxConcurrentPerPrincipal
+	}
+	s.warner.refused(ctx, setting, value, "no fetch slot became free before the call's deadline", "fetch calls timed out waiting for a fetch slot")
+	return nil, errors.WrapTimeoutError(fetchSlotOperation, 0, err)
 }
 
 // FetchHandler returns the handler function for fetch.
 // policy decides which URLs and addresses it may reach; nil applies the scheme
-// and port rules only. opts sets the session-less fetch limit; nil sets none.
+// and port rules only. opts sets the user agent and the fetch slots; nil sets
+// no limit.
 func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy, opts *FetchOptions) server.ToolHandlerFunc {
 	// The transport belongs to the handler and is shared by its calls, so
 	// connections are reused.
 	transport := policy.fetchTransport()
-	var slots fetchSlots
+	slots := newFetchSlots(opts)
 	var userAgent func() string
 	if opts != nil {
-		slots = newFetchSlots(opts.MaxConcurrent)
 		userAgent = opts.UserAgent
 	}
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -175,24 +194,43 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		// opened only once the body is known to be a PDF.
 		var bctx playwright.BrowserContext
 		sessionID := req.GetString("sessionId", "")
-		if sessionID != "" {
+		getSession := func() (*session.BrowserSession, *mcp.CallToolResult) {
 			sess, ok := mgr.GetSession(ctx, sessionID)
 			if !ok {
 				slog.Error("session not found", "tool", "fetch", "sessionID", session.LogID(sessionID))
-				return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+				return nil, errorResult(errors.NewSessionNotFoundError(sessionID))
+			}
+			return sess, nil
+		}
+		// An unknown session is refused before the wait for a slot.
+		if sessionID != "" {
+			if _, notFound := getSession(); notFound != nil {
+				return notFound, nil
+			}
+		}
+
+		// Every fetch holds a slot, with a session or without, from here until
+		// the handler returns, PDF extraction included: each may hold a body
+		// and its text up to the fetch limits.
+		release, err := slots.acquire(ctx)
+		if err != nil {
+			return errorResult(err), nil
+		}
+		defer release()
+
+		if sessionID != "" {
+			// Looked up again after the wait, which can last the call's whole
+			// timeout: a session closed meanwhile is not found, rather than
+			// fetched for without its cookies.
+			sess, notFound := getSession()
+			if notFound != nil {
+				return notFound, nil
 			}
 			fr.userAgent = sessionUserAgent(ctx, sess)
 			fr.headers = sess.ExtraHeaders
 			fr.cookies = sess.Context
 			bctx = sess.Context
 		} else {
-			// Only session-less fetches are counted: one with a session is
-			// bounded by the session it runs in.
-			release, err := slots.acquire(ctx)
-			if err != nil {
-				return errorResult(err), nil
-			}
-			defer release()
 			fr.userAgent = sessionlessUserAgent(userAgent)
 		}
 
