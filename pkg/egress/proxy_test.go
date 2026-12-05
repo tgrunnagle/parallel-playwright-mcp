@@ -626,6 +626,17 @@ func TestProxyUpstream(t *testing.T) {
 		if seen := up.seen(); len(seen) != before {
 			t.Errorf("upstream received %q, want nothing more", seen[before:])
 		}
+		// An upstream that refuses connections is named in the failure.
+		closedUp := newUpstream(t)
+		closedUp.Close()
+		_, downL, downRec := startProxy(t, newPolicy(closedUp, true))
+		if status, _, _ := connect(t, downL, "public.test:443"); status != http.StatusBadGateway {
+			t.Errorf("CONNECT through an upstream that is down = %d, want 502", status)
+		}
+		if got := downRec.all(); len(got) != 1 || got[0].reason != egress.ReasonConnect || !strings.HasPrefix(got[0].err.Error(), "could not connect to public.test:443 through the upstream proxy: ") {
+			t.Errorf("recorded %+v, want a connect failure naming the upstream proxy", got)
+		}
+
 		reasons := map[string]egress.Reason{}
 		for _, r := range rec.all() {
 			reasons[r.host] = r.reason
@@ -656,5 +667,9 @@ func TestReasonOf(t *testing.T) {
 	err := &egress.ConnectError{Target: "127.0.0.1:9", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
 	if got := err.Error(); got != "could not connect to 127.0.0.1:9: connection refused" {
 		t.Errorf("ConnectError = %q", got)
+	}
+	err.Upstream = true
+	if got := err.Error(); got != "could not connect to 127.0.0.1:9 through the upstream proxy: connection refused" {
+		t.Errorf("upstream ConnectError = %q", got)
 	}
 }

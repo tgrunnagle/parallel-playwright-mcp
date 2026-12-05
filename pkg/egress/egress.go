@@ -83,20 +83,27 @@ func ReasonOf(err error) Reason {
 type ConnectError struct {
 	// Target is the host:port the connection was for.
 	Target string
+	// Upstream is set when the connection went through the upstream proxy,
+	// so the failure was reaching the proxy or its answer, not the target.
+	Upstream bool
 	// Err is the cause.
 	Err error
 }
 
-// Error returns "could not connect to <host>:<port>: <cause>", the text a
-// tool reports for a navigation that failed this way. The cause is the
-// innermost network error, without the address the dial repeated.
+// Error returns "could not connect to <host>:<port>: <cause>", or "could not
+// connect to <host>:<port> through the upstream proxy: <cause>", the text a
+// tool reports for a navigation that failed this way. A cause that is a dial
+// error is shown without the address the dial repeated.
 func (e *ConnectError) Error() string {
 	cause := e.Err
-	var opErr *net.OpError
-	if errors.As(cause, &opErr) && opErr.Err != nil {
+	if opErr, ok := cause.(*net.OpError); ok && opErr.Err != nil {
 		cause = opErr.Err
 	}
-	return fmt.Sprintf("could not connect to %s: %v", e.Target, cause)
+	via := ""
+	if e.Upstream {
+		via = " through the upstream proxy"
+	}
+	return fmt.Sprintf("could not connect to %s%s: %v", e.Target, via, cause)
 }
 
 // Unwrap returns the cause.

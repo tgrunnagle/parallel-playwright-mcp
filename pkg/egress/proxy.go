@@ -335,7 +335,7 @@ func (p *Proxy) dial(ctx context.Context, t target, rt route) (net.Conn, error) 
 	if rt.upstream != nil {
 		conn, err := p.dialUpstream(ctx, rt.upstream)
 		if err != nil {
-			return nil, &ConnectError{Target: t.hostPort(), Err: fmt.Errorf("through the upstream proxy: %w", err)}
+			return nil, &ConnectError{Target: t.hostPort(), Upstream: true, Err: err}
 		}
 		return conn, nil
 	}
@@ -521,7 +521,7 @@ func (l *Listener) tunnel(w http.ResponseWriter, t target, rt route, conn net.Co
 		tunneled, err := l.proxy.connectThrough(conn, rt.upstream, t.hostPort())
 		if err != nil {
 			conn.Close()
-			err = &ConnectError{Target: t.hostPort(), Err: fmt.Errorf("through the upstream proxy: %w", err)}
+			err = &ConnectError{Target: t.hostPort(), Upstream: true, Err: err}
 			if l.rec != nil {
 				l.rec.Refused(t.host, t.port, ReasonConnect, err)
 			}
