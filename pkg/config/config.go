@@ -368,6 +368,11 @@ func Load(path string) (*Config, error) {
 		return nil, errors.Join(errs...)
 	}
 
+	// An empty enabled_tools, such as `enabled_tools: []`, serves every tool,
+	// as an absent one does, whether or not auth is on.
+	if len(cfg.EnabledTools) == 0 {
+		cfg.EnabledTools = nil
+	}
 	if !cfg.Auth.Enabled {
 		cfg.skipAuthOnlyTools()
 	}

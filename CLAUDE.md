@@ -33,7 +33,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 | File | Tools |
 |------|-------|
-| [session.go](pkg/tools/session.go) | `session_create`, `session_close`, `session_save_profile`, `session_list` (served only with auth on) |
+| [session.go](pkg/tools/session.go) | `session_create`, `session_close`, `session_save_profile`, `session_list` (served only with auth on); profile storage and directory checks are in [profiles.go](pkg/tools/profiles.go) |
 | [navigation.go](pkg/tools/navigation.go) | `navigate`, `go_back`, `go_forward`, `reload` (the document checks `navigate`, `extract_text`, and `navigate_and_extract_text` share are in [document.go](pkg/tools/document.go): the read reserve, the `waitForSelector` wait, the non-HTML document check, and the document-arrival mark) |
 | [tabs.go](pkg/tools/tabs.go) | `tab_new` (opens the tab through `BrowserSession.NewTab`, which reuses the context's page tracking and never activates the tab), `tab_list` (`BrowserSession.ListPages`, with titles read under a bounded wait), `tab_switch` (brings the tab to the front, bounded by the call's timeout, and reads its URL and title before `SetActiveTab`, so a failure leaves the active tab unchanged), `tab_close` (`BrowserSession.CloseTab`, which refuses the last open tab, counting tabs other calls are closing, and moves the active tab by the same rule as a tab closing itself) |
 | [interaction.go](pkg/tools/interaction.go) | `click`, `type`, `fill`, `select_option`, `hover`, `press_key`, `wait_for`, `scroll` |
@@ -41,7 +41,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | [network.go](pkg/tools/network.go) | `get_network_logs` |
 | [fetch.go](pkg/tools/fetch.go) | `fetch` (PDF extraction with the embedded pdf.js in [pdf.go](pkg/tools/pdf.go); character-set decoding, the text test, and error-text cleaning in [fetch_text.go](pkg/tools/fetch_text.go)) |
 
-[registry.go](pkg/tools/registry.go) holds `Registry`, which pairs every tool with its handler and is what `main.go` registers, and `AllToolNames`, which config validation uses. A new tool goes in both; `TestAllToolNamesMatchesRegistry` checks they agree. Every tool sets all four annotation hints ([annotations.go](pkg/tools/annotations.go)) and declares `timeout` through `timeoutParam`. `Registry` wraps every handler with `withTimeoutCheck`, which rejects a `timeout` outside 1 to `MaxTimeoutMs` (600000) before the handler runs, and passes the server's `browser.headless` to `session_create`.
+[registry.go](pkg/tools/registry.go) holds `Registry`, which pairs every tool with its handler and is what `main.go` registers, and `AllToolNames`, which config validation uses. A new tool goes in both; `TestAllToolNamesMatchesRegistry` checks they agree. Every tool sets all four annotation hints ([annotations.go](pkg/tools/annotations.go)) and declares `timeout` through `timeoutParam` ([timeout.go](pkg/tools/timeout.go)). `Registry` wraps every handler with `withTimeoutCheck`, which rejects a `timeout` outside 1 to `MaxTimeoutMs` (600000) before the handler runs, and passes the server's `browser.headless` to `session_create`.
 
 ### Infrastructure
 
@@ -55,21 +55,22 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 Use `task` for all final validation. Run `task --list` to see available tasks.
 
-Draft PRs run only lint, build, and unit tests in CI, so run `task test:integration` locally or mark the PR ready for review.
+Draft PRs run only lint, build, and unit tests in CI, so run `task test:integration` and `task test:e2e` locally or mark the PR ready for review.
 
 ```bash
 # Full validation (lint + test + build)
 task check
 
 # Individual checks
-task lint          # Run go vet and go fmt
+task lint          # Run go vet and go fmt (go fmt rewrites files in place)
 task test          # Run unit tests
+task test:race     # Run concurrency-sensitive unit tests under the race detector (requires cgo)
 task test:coverage # Run tests with coverage report
 task build         # Build the server binary
 
 # Setup
 task setup         # Install deps + Playwright browsers
-task deps          # Download Go modules only
+task deps          # Download Go modules and run go mod tidy
 
 # Run
 task run           # Build and run the server
@@ -88,6 +89,7 @@ task run           # Build and run the server
 ```bash
 task test                # Unit tests
 task test:integration    # Integration tests (requires Playwright browsers installed)
+task test:e2e            # E2E tests in e2e/ against the built server binary (builds it first)
 ```
 
-Integration tests are tagged with `//go:build integration` and require browser installation via `task setup`.
+Integration tests are tagged with `//go:build integration` and require browser installation via `task setup`. E2E tests are tagged with `//go:build e2e`, start `bin/playwright-mcp-server` as a subprocess, and are described in [e2e/README.md](e2e/README.md); the helper builds the binary only when it is missing, so after changing code rerun `task build` (or use `task test:e2e`) before `go test -tags=e2e`.

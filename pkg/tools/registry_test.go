@@ -42,7 +42,7 @@ func TestAllToolNamesMatchesRegistry(t *testing.T) {
 }
 
 // TestToolAnnotations checks every tool's four annotation hints against the
-// annotation table in docs/design/mvp_design.md section 5. mcp.NewTool
+// annotation table in docs/design/architecture.md section 5. mcp.NewTool
 // defaults to destructive and open-world, so every hint, false ones included,
 // must be set explicitly.
 func TestToolAnnotations(t *testing.T) {

@@ -1561,6 +1561,27 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("empty enabled_tools enables every tool with auth on", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		content := "auth:\n  enabled: true\n  resource: \"https://mcp.example.com/mcp\"\n  issuers:\n    - issuer: \"https://idp.example.com\"\n" +
+			"enabled_tools: []\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.EnabledTools != nil {
+			t.Errorf("EnabledTools = %#v, want nil", cfg.EnabledTools)
+		}
+		for _, name := range []string{"navigate", "fetch", "session_list"} {
+			if !cfg.ToolEnabled(name) {
+				t.Errorf("ToolEnabled(%q) = false with auth on and an empty enabled_tools, want true", name)
+			}
+		}
+	})
+
 	t.Run("yaml zero budget fails validation", func(t *testing.T) {
 		cfg := LoadWithDefaults()
 		cfg.Tools.MaxResponseChars = 0
