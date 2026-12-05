@@ -26,7 +26,8 @@ func GetConsoleLogsTool() mcp.Tool {
 		readOnlyLocalHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return console messages logged by the session's pages as a JSON array of level, text, and timestamp, optionally filtered by level. "+
-			"Use it to debug script errors and log output; get_network_logs covers requests and responses. "+
+			"Use it to debug script errors and log output"+
+			errors.ToolClause("get_network_logs", "; get_network_logs covers requests and responses")+". "+
 			"Only the most recent 100 messages are kept. "+
 			"An unknown session returns [-32001], and a bad limit, offset, or level returns [-32602]."),
 		mcp.WithString("sessionId",
@@ -111,7 +112,7 @@ func ScreenshotTool() mcp.Tool {
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Capture a PNG image of the viewport, the full page with fullPage, a clip region of the page with viewport, or one element with selector. "+
-			"Use it when layout or visuals matter; extract_text and get_accessibility_tree read content in far fewer tokens. "+
+			"Use it when layout or visuals matter"+screenshotAlternativesClause()+". "+
 			"selector cannot be combined with fullPage or viewport, and doing so, or giving a viewport without all four of x, y, width, and height or with a width or height not above zero, returns [-32602]. "+
 			"An unknown session returns [-32001], a selector matching nothing returns [-32002] at once, a selector whose element is not ready in time returns [-32003], and a capture that fails, such as a clip outside the page, returns [-32603]."),
 		mcp.WithString("sessionId",
@@ -125,7 +126,8 @@ func ScreenshotTool() mcp.Tool {
 			mcp.Description("Element to capture instead of the page; the first match is used. Not with fullPage or viewport. "+selectorSyntaxDescription),
 		),
 		mcp.WithObject("viewport",
-			mcp.Description("Clip region to capture, in CSS pixels of the page: x, y, width, and height, all required, with width and height above zero. It is not the browser window size, which session_create sets; not with selector"),
+			mcp.Description("Clip region to capture, in CSS pixels of the page: x, y, width, and height, all required, with width and height above zero. It is not the browser window size"+
+				errors.ToolClause("session_create", ", which session_create sets")+"; not with selector"),
 			mcp.Properties(map[string]any{
 				"x": map[string]any{
 					"type":        "number",
@@ -275,8 +277,38 @@ func parseClipRegion(raw any) (*playwright.Rect, error) {
 	return &playwright.Rect{X: values[0], Y: values[1], Width: values[2], Height: values[3]}, nil
 }
 
-// sourceBlockDescription describes the source block in the text tools' descriptions.
-const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, matchedElements, given only when a supplied selector matched more than one element, of which only the first is read, and loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing."
+// sourceBlockDescription describes the source block in the text tools'
+// descriptions. loadTimedOut is set only by navigate_and_extract_text, so it is
+// left out when that tool is not enabled.
+func sourceBlockDescription() string {
+	return "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, " +
+		toolClauseOr("navigate_and_extract_text", "", "and ") +
+		"matchedElements, given only when a supplied selector matched more than one element, of which only the first is read" +
+		errors.ToolClause("navigate_and_extract_text", ", and loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing") +
+		"."
+}
+
+// screenshotAlternativesClause names the cheaper readers in screenshot's
+// second sentence, or is "" when neither is enabled.
+func screenshotAlternativesClause() string {
+	readers := enabledTools("extract_text", "get_accessibility_tree")
+	verb := " read"
+	if len(readers) == 1 {
+		verb = " reads"
+	}
+	return wrapClause("; ", joinList("and", readers), verb+" content in far fewer tokens")
+}
+
+// evaluateReadersClause ends evaluate's second sentence with the read tools
+// that cover most reads, or is "" when none is enabled.
+func evaluateReadersClause() string {
+	readers := enabledTools("extract_text", "get_html", "query_selector")
+	verb := " cover"
+	if len(readers) == 1 {
+		verb = " covers"
+	}
+	return wrapClause(": ", joinList("and", readers), verb+" most reads, and the interaction tools cover actions")
+}
 
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
@@ -284,9 +316,10 @@ func ExtractTextTool() mcp.Tool {
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the page's visible text as markdown, with headings, links (a link to another part of the same page as [text](#fragment)), lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), form controls as tokens such as [textbox \"Email\": a@b.c], and iframes as [iframe \"<title>\": <frame URL>] without their content; secret values such as passwords are never included. "+
-			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
-			"Output over the response budget is cut, and the rest is read with offset; without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch. "+
-			sourceBlockDescription),
+			"Use it to read content"+errors.ToolClause("get_accessibility_tree", "; use get_accessibility_tree to find elements to act on")+". "+
+			"Output over the response budget is cut, and the rest is read with offset; without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004]"+
+			errors.ToolClause("fetch", " pointing to fetch")+". "+
+			sourceBlockDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1430,8 +1463,9 @@ func GetHTMLTool() mcp.Tool {
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the HTML of the page, or of the first element a selector matches (innerHTML, or outerHTML with outer). "+
-			"Use it when markup or attributes matter; extract_text is far shorter for reading content. "+
-			"Output over the response budget is cut, and the rest is read with offset; without a selector, a PDF shown in the browser's viewer returns [-32004] pointing to fetch. "+
+			"Use it when markup or attributes matter"+errors.ToolClause("extract_text", "; extract_text is far shorter for reading content")+". "+
+			"Output over the response budget is cut, and the rest is read with offset; without a selector, a PDF shown in the browser's viewer returns [-32004]"+
+			errors.ToolClause("fetch", " pointing to fetch")+". "+
 			"The last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full HTML, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and matchedElements, given only when the selector matched more than one element, of which only the first is read."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -1559,7 +1593,7 @@ func EvaluateTool() mcp.Tool {
 		pageActionHints.option(),
 		timeoutParam(TimeoutScript),
 		mcp.WithDescription("Run a JavaScript expression in the page and return its result as JSON. "+
-			"Use it as a last resort, when no other tool can do what you need: extract_text, get_html, and query_selector cover most reads, and the interaction tools cover actions. "+
+			"Use it as a last resort, when no other tool can do what you need"+evaluateReadersClause()+". "+
 			"The expression can change the page, and a result over the response budget is cut, not paged. "+
 			"A syntax or reference error in the expression returns [-32602], any other error it throws returns [-32603], and running past the timeout returns [-32003]."),
 		mcp.WithString("sessionId",
@@ -1692,7 +1726,11 @@ func QuerySelectorTool() mcp.Tool {
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the tag, attributes, text (first 500 characters), and bounding box of the first element a selector matches, or of every match with all. "+
-			"Use it to inspect particular elements' attributes or positions; use get_accessibility_tree to find elements to act on, or extract_text to read content. "+
+			"Use it to inspect particular elements' attributes or positions"+
+			wrapClause("; use ", joinClauses(", or ",
+				errors.ToolClause("get_accessibility_tree", "get_accessibility_tree to find elements to act on"),
+				errors.ToolClause("extract_text", "extract_text to read content"),
+			), "")+". "+
 			"Without all, a selector matching nothing fails at once with [-32002]. "+
 			"The second content block says which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; with all, it also holds the pagination fields."),
 		mcp.WithString("sessionId",
@@ -1891,9 +1929,12 @@ func extractElementInfo(element playwright.ElementHandle) (*ElementInfo, error) 
 
 // snapshotRefsDescription explains element refs in one sentence; tool
 // descriptions that return or accept refs share it.
-const snapshotRefsDescription = "Each element carries a ref such as [ref=e3] ([ref=f1e2] inside an iframe or a document loaded after the first) " +
-	"to pass as the ref argument of click, type, fill, select_option, hover, press_key, wait_for, or scroll; refs stay the same while the document is unchanged " +
-	"and go stale when the page navigates, failing at once with 'Stale element ref', so take a new snapshot."
+func snapshotRefsDescription() string {
+	return "Each element carries a ref such as [ref=e3] ([ref=f1e2] inside an iframe or a document loaded after the first)" +
+		wrapClause(" to pass as the ref argument of ", toolList("or", "click", "type", "fill", "select_option", "hover", "press_key", "wait_for", "scroll"), "") +
+		"; refs stay the same while the document is unchanged " +
+		"and go stale when the page navigates, failing at once with 'Stale element ref', so take a new snapshot."
+}
 
 // GetAccessibilityTreeTool returns the get_accessibility_tree MCP tool definition.
 func GetAccessibilityTreeTool() mcp.Tool {
@@ -1902,9 +1943,13 @@ func GetAccessibilityTreeTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Get an ARIA snapshot of the page: a compact YAML tree of roles, accessible names, states such as [checked], and form values (password values show as •••), "+
 			"leaving out content hidden with display:none or visibility:hidden but keeping on-screen aria-hidden content. "+
-			"Use it to find elements to act on; use extract_text to read the page's content, and screenshot when visuals matter. "+
-			snapshotRefsDescription+" "+
-			"Output over the response budget is cut and read with offset, a PDF shown in the browser's viewer returns [-32004] pointing to fetch when no selector is given, and the last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full snapshot, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."),
+			"Use it to find elements to act on"+
+			wrapClause("; use ", joinClauses(", and ",
+				errors.ToolClause("extract_text", "extract_text to read the page's content"),
+				errors.ToolClause("screenshot", "screenshot when visuals matter"),
+			), "")+". "+
+			snapshotRefsDescription()+" "+
+			"Output over the response budget is cut and read with offset, a PDF shown in the browser's viewer returns [-32004]"+errors.ToolClause("fetch", " pointing to fetch")+" when no selector is given, and the last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full snapshot, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -2008,8 +2053,10 @@ func GetLinksTool() mcp.Tool {
 	return mcp.NewTool("get_links",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Return the page's visible hyperlinks as a JSON array of href, label (the link's visible text, else its aria-label, title, or image alt), and id, optionally navigating to url first, as navigate does and under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
-			"Links under display: none or visibility: hidden, javascript: links, links with an empty href or one that does not parse, and repeats of an earlier link's href and label are left out; selector keeps the links inside one part of the page and filter those whose address or label contains a string, and extract_text shows links in the context of their text. "+
+		mcp.WithDescription("Return the page's visible hyperlinks as a JSON array of href, label (the link's visible text, else its aria-label, title, or image alt), and id, optionally navigating to url first, "+
+			toolClauseOr("navigate", "as navigate does and under the same URL rules", "under these URL rules")+": another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
+			"Links under display: none or visibility: hidden, javascript: links, links with an empty href or one that does not parse, and repeats of an earlier link's href and label are left out; selector keeps the links inside one part of the page and filter those whose address or label contains a string"+
+			errors.ToolClause("extract_text", ", and extract_text shows links in the context of their text")+". "+
 			"The second content block holds the pagination fields, which count the narrowed list, and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -2251,12 +2298,13 @@ func NavigateAndExtractTextTool() mcp.Tool {
 	return mcp.NewTool("navigate_and_extract_text",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown in the extract_text format (cut at the response budget; read the rest with offset), and close the session; "+
-			"use it for a one-off read with no session to manage, and session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
+		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown"+errors.ToolClause("extract_text", " in the extract_text format")+" (cut at the response budget; read the rest with offset), and close the session; "+
+			"use it for a one-off read with no session to manage"+
+			wrapClause(", and ", toolList("and", "session_create", "navigate", "extract_text"), " to interact with a page, stay signed in, or read several pages")+". "+
 			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created; "+
 			"a page answering HTTP 400 or above, checked after any waitForSelector wait so that a challenge page that clears itself is read as the page it becomes, returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
-			"Without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch. "+
-			sourceBlockDescription),
+			"Without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004]"+errors.ToolClause("fetch", " pointing to fetch")+". "+
+			sourceBlockDescription()),
 		mcp.WithString("url",
 			mcp.Required(),
 			mcp.Description("URL to navigate to: "+browserURLParamDescription),

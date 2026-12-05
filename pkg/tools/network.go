@@ -34,7 +34,8 @@ func GetNetworkLogsTool() mcp.Tool {
 		readOnlyLocalHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return the session's captured network requests and responses as a JSON array with method, URL, status, and resource type, optionally filtered by URL or status; a request the session's blockResources aborted has status 0 and blocked: true. "+
-			"Use it to debug failed or unexpected requests; get_console_logs covers script errors and log output. "+
+			"Use it to debug failed or unexpected requests"+
+			errors.ToolClause("get_console_logs", "; get_console_logs covers script errors and log output")+". "+
 			"Only the most recent 100 requests are kept. "+
 			"An unknown session returns [-32001], and a bad limit, offset, or filter, including a urlPattern that is not a valid regular expression or a status that is not a whole number, returns [-32602]."),
 		mcp.WithString("sessionId",
