@@ -19,6 +19,7 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/egress"
 	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/middleware"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
@@ -188,9 +189,27 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	addr := cfg.Server.ListenAddr()
 	logStartupNotices(slog.Default(), cfg, addr)
 
+	// While private network addresses are refused, every browser connection
+	// goes through the egress proxy: each launch gets its sink listener,
+	// which refuses everything, and each session its own listener.
+	urlPolicy := cfg.Tools.ToURLPolicy()
+	var egressProxy *egress.Proxy
+	var egressSink string
+	if urlPolicy.RefusesPrivateNetwork() {
+		egressProxy = egress.New(urlPolicy)
+		defer egressProxy.Close()
+		sink, err := egressProxy.ListenSink()
+		if err != nil {
+			return fmt.Errorf("failed to start the egress proxy: %w", err)
+		}
+		egressSink = sink.URL()
+		slog.Info("egress proxy started: browser sessions connect only where the URL policy allows", "sink", sink.Addr(), "allowUpstreamProxy", cfg.Tools.AllowUpstreamProxy)
+	}
+
 	// Create and start browser pool with configured launch options
 	poolOpts := browser.PoolOptions{
 		DefaultHeadless: cfg.Browser.Headless,
+		Proxy:           egressSink,
 	}
 
 	// Pass browser-specific launch options from config
@@ -241,21 +260,15 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 
 	// Create the session manager with the configured session limit. With auth
 	// on, each session belongs to the principal that created it.
-	sessionMgr := session.NewManagerWithOptions(pool, session.ManagerOptions{
+	managerOpts := session.ManagerOptions{
 		MaxTotal:         cfg.Session.MaxTotal,
 		EnforceOwnership: cfg.Auth.Enabled,
 		MaxPerPrincipal:  cfg.Session.MaxPerPrincipal,
-		// While private network addresses are refused, every session routes
-		// its requests to refuse them.
-		HostPolicy: cfg.Tools.ToURLPolicy().HostPolicy(),
-		// A proxied browser may reach names the server cannot resolve, so
-		// its sessions refuse them.
-		ProxiedBrowsers: map[browser.BrowserType]bool{
-			browser.BrowserChromium: browser.HasProxyArg(cfg.Browser.Chromium.Args),
-			browser.BrowserFirefox:  browser.HasProxyArg(cfg.Browser.Firefox.Args),
-			browser.BrowserWebKit:   browser.HasProxyArg(cfg.Browser.WebKit.Args),
-		},
-	})
+	}
+	if egressProxy != nil {
+		managerOpts.Egress = egressProxy
+	}
+	sessionMgr := session.NewManagerWithOptions(pool, managerOpts)
 
 	// Create request tracker for connection draining
 	requestTracker := shutdown.NewRequestTracker()
@@ -368,14 +381,15 @@ func newCallLimits(cfg *config.Config) *tools.CallLimits {
 // reads a proxy from, one pair per scheme, each tried uppercase first.
 var proxyVariables = [][2]string{{"HTTPS_PROXY", "https_proxy"}, {"HTTP_PROXY", "http_proxy"}}
 
-// fetchProxyWarning returns the startup warning for a server whose fetch
-// tool will refuse every request the environment sends through a proxy: the
-// URL policy refuses private network addresses, tools.allowUpstreamProxy is
-// off, fetch is enabled, and a proxy variable is set. The warning names the
-// variables set, never their values, which may hold credentials. getenv reads
-// the environment.
+// fetchProxyWarning returns the startup warning for a server whose browser
+// sessions and fetch tool will refuse every connection the environment sends
+// through a proxy: the URL policy refuses private network addresses,
+// tools.allowUpstreamProxy is off, and a proxy variable is set. It is given
+// whether or not fetch is enabled, since the egress proxy applies the same
+// rule to browser sessions. The warning names the variables set, never their
+// values, which may hold credentials. getenv reads the environment.
 func fetchProxyWarning(cfg *config.Config, getenv func(string) string) (string, bool) {
-	if cfg.Tools.AllowPrivateNetwork || cfg.Tools.AllowUpstreamProxy || !cfg.ToolEnabled("fetch") {
+	if cfg.Tools.AllowPrivateNetwork || cfg.Tools.AllowUpstreamProxy {
 		return "", false
 	}
 	var set []string
@@ -392,7 +406,7 @@ func fetchProxyWarning(cfg *config.Config, getenv func(string) string) (string, 
 	if len(set) == 0 {
 		return "", false
 	}
-	return fmt.Sprintf("%s set, but fetch refuses requests sent through a proxy while tools.allowUpstreamProxy is off, since the proxy resolves the host again; "+
+	return fmt.Sprintf("%s set, but browser sessions and fetch refuse connections sent through a proxy while tools.allowUpstreamProxy is off, since the proxy resolves the host again; "+
 		"set tools.allowUpstreamProxy: true or MCP_ALLOW_UPSTREAM_PROXY=true if the proxy denies private destinations", strings.Join(set, ", ")), true
 }
 

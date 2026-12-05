@@ -4,11 +4,13 @@
 package e2e
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1421,5 +1424,87 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 	if got := health.Engines["chromium"]; got != "ok" {
 		t.Errorf("engines.chromium = %q, want %q (engines: %v)", got, "ok", health.Engines)
+	}
+}
+
+// TestBrowserEgressRefusesPrivateWebSocket checks, against the built server
+// with private network addresses refused, that a page cannot open a
+// WebSocket to a local listener: the egress proxy refuses the connection, so
+// the socket never opens and no handshake reaches the listener. Handshakes
+// are counted rather than accepted connections because a local process may
+// probe any new loopback port; a browser that got around the proxy would
+// send one.
+func TestBrowserEgressRefusesPrivateWebSocket(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var handshakes atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				req, err := http.ReadRequest(bufio.NewReader(c))
+				if err == nil && strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+					handshakes.Add(1)
+				}
+			}()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_ALLOW_PRIVATE_NETWORK=false"))
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	script := fmt.Sprintf(`new Promise(resolve => {
+		const ws = new WebSocket("ws://127.0.0.1:%d/socket");
+		ws.onopen = () => resolve("open");
+		ws.onerror = () => resolve("error");
+		ws.onclose = () => resolve("closed");
+		setTimeout(() => resolve("timeout"), 8000);
+	})`, port)
+	for _, browserType := range []string{"chromium", "firefox", "webkit"} {
+		t.Run(browserType, func(t *testing.T) {
+			sessionID, err := client.CreateSession(ctx, browserType, true)
+			if err != nil {
+				t.Fatalf("failed to create session: %v", err)
+			}
+			defer client.CloseSession(ctx, sessionID)
+			if err := client.Navigate(ctx, sessionID, "data:text/html,<p>egress</p>"); err != nil {
+				t.Fatalf("failed to navigate: %v", err)
+			}
+			result, err := client.CallTool(ctx, "evaluate", map[string]any{"sessionId": sessionID, "expression": script})
+			if err != nil {
+				t.Fatalf("evaluate call failed: %v", err)
+			}
+			if result.IsError || len(result.Content) == 0 {
+				t.Fatalf("evaluate returned an error: %v", result.Content)
+			}
+			if got := result.Content[0].Text; strings.Contains(got, "open") {
+				t.Errorf("WebSocket to a local listener reported %s, want it refused", got)
+			}
+			if n := handshakes.Load(); n != 0 {
+				t.Errorf("local listener received %d WebSocket handshakes, want 0", n)
+			}
+		})
 	}
 }

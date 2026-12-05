@@ -19,8 +19,25 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/egress"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
+
+// allEngines are the browser types the per-engine subtests run on.
+var allEngines = []browser.BrowserType{browser.BrowserChromium, browser.BrowserFirefox, browser.BrowserWebKit}
+
+// egressFor returns the egress proxy the server runs for policy, closed when
+// the test ends, or nil when it runs none: a nil policy, or one allowing
+// private network addresses.
+func egressFor(t *testing.T, policy *URLPolicy) session.EgressProxy {
+	t.Helper()
+	if !policy.RefusesPrivateNetwork() {
+		return nil
+	}
+	proxy := egress.New(policy)
+	t.Cleanup(func() { proxy.Close() })
+	return proxy
+}
 
 // hitServer is an httptest server on 127.0.0.1 that counts requests by path.
 type hitServer struct {
@@ -108,11 +125,18 @@ type policyHandlers struct {
 	tabNew      func(args map[string]any) *mcp.CallToolResult
 }
 
-// newPolicyHandlers builds a manager with policy's host policy on pool and
-// the handlers that use it.
+// newPolicyHandlers builds a manager on pool whose sessions connect through
+// the egress proxy for policy, and the handlers that use it.
 func newPolicyHandlers(t *testing.T, pool browser.BrowserPool, policy *URLPolicy) *policyHandlers {
 	t.Helper()
-	mgr := session.NewManagerWithOptions(pool, session.ManagerOptions{HostPolicy: policy.HostPolicy()})
+	return newPolicyHandlersWith(t, pool, policy, egressFor(t, policy))
+}
+
+// newPolicyHandlersWith is newPolicyHandlers with the sessions' egress proxy
+// given, nil for none.
+func newPolicyHandlersWith(t *testing.T, pool browser.BrowserPool, policy *URLPolicy, proxy session.EgressProxy) *policyHandlers {
+	t.Helper()
+	mgr := session.NewManagerWithOptions(pool, session.ManagerOptions{Egress: proxy})
 	t.Cleanup(func() { mgr.CloseAll(context.Background()) })
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
 	getLinks := GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
@@ -287,10 +311,29 @@ func TestURLPolicyIntegration(t *testing.T) {
 	// A second loopback server stands for a public site; only the private
 	// fixture's port is private.
 	byPort := newPolicyHandlers(t, pool, policyByPort(privatePort))
-	public := newHitServer(t, func(w http.ResponseWriter, r *http.Request) {
+	var public *hitServer
+	public = newHitServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/redirect":
 			http.Redirect(w, r, private.URL+"/redirected", http.StatusFound)
+		case "/redirect-img":
+			http.Redirect(w, r, private.URL+"/redirected-img.png", http.StatusFound)
+		case "/redirect-fetch":
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			http.Redirect(w, r, private.URL+"/redirected-fetch", http.StatusFound)
+		case "/redirecting-page":
+			// An image and a fetch, each redirected to the private fixture;
+			// the page reports how each ended in its title.
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<html><body><p>Public page</p><script>
+				const done = {};
+				const report = () => { if (done.img && done.fetch) document.title = "img:" + done.img + " fetch:" + done.fetch; };
+				const img = new Image();
+				img.onload = () => { done.img = "loaded"; report(); };
+				img.onerror = () => { done.img = "failed"; report(); };
+				img.src = "/redirect-img";
+				fetch("/redirect-fetch").then(r => r.text()).then(() => { done.fetch = "loaded"; report(); }, () => { done.fetch = "failed"; report(); });
+			</script></body></html>`)
 		case "/embeds":
 			w.Header().Set("Content-Type", "text/html")
 			fmt.Fprintf(w, `<html><body><p>Public page</p><img src="%s/x.png"></body></html>`, private.URL)
@@ -300,30 +343,78 @@ func TestURLPolicyIntegration(t *testing.T) {
 		}
 	})
 
-	for _, bt := range []browser.BrowserType{browser.BrowserChromium, browser.BrowserFirefox, browser.BrowserWebKit} {
+	for _, bt := range allEngines {
 		t.Run("redirect to a private address/"+string(bt), func(t *testing.T) {
-			// Playwright hands a redirect hop straight to the network without
-			// calling the route handler, in all three engines, so the route
-			// cannot refuse it and AC3.3 of #159 is not met. The subtest keeps
-			// the expected behaviour on record until enforcement moves where
-			// redirect hops are seen.
-			t.Skip("Playwright does not route redirect hops, so a redirect to a private address is not refused; see #159")
+			// The proxy makes every redirect hop's connection, so it judges
+			// the hop where Playwright's route never saw it.
 			id := byPort.newSession(t, bt)
-			before := private.count("/redirected")
-			wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
-			if n := private.count("/redirected") - before; n != 0 {
-				t.Errorf("private route received %d requests, want 0", n)
+			redirected := func() int {
+				return private.count("/redirected") + private.count("/redirected-img.png") + private.count("/redirected-fetch")
 			}
+			before := redirected()
+			wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
+
+			// A subresource and a page fetch redirected there fail too.
+			if r := byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirecting-page"}); r.IsError {
+				t.Fatalf("navigate to the redirecting page failed: %s", extractTextContent(r.Content))
+			}
+			sess, ok := byPort.mgr.GetSession(context.Background(), id)
+			if !ok {
+				t.Fatal("session not found")
+			}
+			var title string
+			waitFor(t, 15*time.Second, "the page to report its image and fetch", func() bool {
+				title, _ = sess.ActivePage().Title()
+				return strings.HasPrefix(title, "img:")
+			})
+			if title != "img:failed fetch:failed" {
+				t.Errorf("page reported %q, want the redirected image and fetch to fail", title)
+			}
+			if n := redirected() - before; n != 0 {
+				t.Errorf("private routes received %d requests, want 0", n)
+			}
+		})
+
+		t.Run("the proxy resolves names/"+string(bt), func(t *testing.T) {
+			// Only the policy's lookup knows the name, so the page loads
+			// only if the proxy, not the browser, resolves it.
+			policy := policyByPort(privatePort)
+			policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+				if host == "only-the-policy-resolves.test" {
+					return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+				}
+				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+			}
+			h := newPolicyHandlers(t, pool, policy)
+			id := h.newSession(t, bt)
+			before := public.count("/named")
+			r := h.navigate(map[string]any{"sessionId": id, "url": fmt.Sprintf("http://only-the-policy-resolves.test:%d/named", public.port(t))})
+			if r.IsError {
+				t.Fatalf("navigate to a name only the policy resolves failed: %s", extractTextContent(r.Content))
+			}
+			if n := public.count("/named") - before; n != 1 {
+				t.Errorf("public fixture received %d requests for /named, want 1", n)
+			}
+		})
+
+		t.Run("name that does not exist/"+string(bt), func(t *testing.T) {
+			policy := policyByPort(privatePort)
+			policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+			}
+			h := newPolicyHandlers(t, pool, policy)
+			id := h.newSession(t, bt)
+			wantError(t, h.navigate(map[string]any{"sessionId": id, "url": fmt.Sprintf("http://missing.test:%d/", public.port(t))}), "[-32004]", uncheckedNavigationReason)
 		})
 	}
 
-	t.Run("navigation aborted by the route", func(t *testing.T) {
+	t.Run("navigation refused by the proxy", func(t *testing.T) {
 		// A host whose lookup fails passes the check before page.Goto, which
-		// leaves it to the route; the route refuses it, and the tool reports
+		// leaves it to the proxy; the proxy refuses it, and the tool reports
 		// that the host could not be checked rather than a bare network
 		// error or a private address.
 		policy := NewURLPolicy(false)
-		policy.lookup = func(context.Context, string) ([]netip.Addr, error) {
+		policy.Lookup = func(context.Context, string) ([]netip.Addr, error) {
 			return nil, &net.DNSError{Err: "server misbehaving", Name: "flaky.test"}
 		}
 		h := newPolicyHandlers(t, pool, policy)
@@ -335,7 +426,7 @@ func TestURLPolicyIntegration(t *testing.T) {
 		if !ok {
 			t.Fatal("session not found")
 		}
-		if sess.TakeRefusedNavigation(sess.ActivePage()) != session.NotRefused {
+		if refusal, _ := sess.TakeRefusedNavigation(sess.ActivePage()); refusal != session.NotRefused {
 			t.Error("the refusal was still recorded after navigate reported it")
 		}
 
@@ -343,8 +434,8 @@ func TestURLPolicyIntegration(t *testing.T) {
 		wantError(t, h.getLinks(map[string]any{"sessionId": id, "url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
 		wantError(t, h.navExtract(map[string]any{"url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
 
-		// So does tab_new, whose page the route covers too; the refused tab
-		// leaves the session and closes.
+		// So does tab_new, whose page connects through the proxy too; the
+		// refused tab leaves the session and closes.
 		wantError(t, h.tabNew(map[string]any{"sessionId": id, "url": "http://flaky.test/"}), "[-32004]", uncheckedNavigationReason)
 		if n := sess.PageCount(); n != 1 {
 			t.Errorf("PageCount after the refused tab_new = %d, want 1", n)
@@ -352,10 +443,10 @@ func TestURLPolicyIntegration(t *testing.T) {
 		waitFor(t, 5*time.Second, "the refused tab to close", func() bool { return len(sess.Context.Pages()) == 1 })
 	})
 
-	t.Run("tab_new navigation the route finds private", func(t *testing.T) {
+	t.Run("tab_new navigation the proxy finds private", func(t *testing.T) {
 		var lookups atomic.Int32
 		policy := NewURLPolicy(false)
-		policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
 			if lookups.Add(1) == 1 {
 				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
 			}
@@ -377,12 +468,12 @@ func TestURLPolicyIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("navigation the route finds private", func(t *testing.T) {
-		// The check before page.Goto cannot judge the host, so the route's
+	t.Run("navigation the proxy finds private", func(t *testing.T) {
+		// The check before page.Goto cannot judge the host, so the proxy's
 		// later lookup, which finds a private address, refuses it.
 		var lookups atomic.Int32
 		policy := NewURLPolicy(false)
-		policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
 			if lookups.Add(1) == 1 {
 				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
 			}
@@ -396,7 +487,7 @@ func TestURLPolicyIntegration(t *testing.T) {
 			t.Errorf("fixture received %d requests, want 0", n)
 		}
 		if n := lookups.Load(); n < 2 {
-			t.Errorf("lookups = %d, want the check and the route to look the host up", n)
+			t.Errorf("lookups = %d, want the check and the proxy to look the host up", n)
 		}
 	})
 
@@ -422,8 +513,20 @@ func TestURLPolicyIntegration(t *testing.T) {
 		})
 	})
 
-	t.Run("allowed network keeps the cache", func(t *testing.T) {
-		cached := newHitServer(t, func(w http.ResponseWriter, r *http.Request) {
+	t.Run("connect failure names the target", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		closed := ln.Addr().String()
+		ln.Close()
+		id := byPort.newSession(t, browser.BrowserChromium)
+		wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": "http://" + closed + "/"}), "[-32004]", "could not connect to "+closed)
+	})
+
+	// newCachedServer serves a page whose image may be cached for an hour.
+	newCachedServer := func(t *testing.T) *hitServer {
+		return newHitServer(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/cached.png" {
 				w.Header().Set("Content-Type", "image/png")
 				w.Header().Set("Cache-Control", "public, max-age=3600")
@@ -433,15 +536,28 @@ func TestURLPolicyIntegration(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html")
 			fmt.Fprint(w, `<html><body><p>Cached</p><img src="/cached.png"></body></html>`)
 		})
-		allowed := newPolicyHandlers(t, pool, NewURLPolicy(true))
-		id := allowed.newSession(t, browser.BrowserChromium)
-		for _, path := range []string{"/first", "/second"} {
-			if r := allowed.navigate(map[string]any{"sessionId": id, "url": cached.URL + path}); r.IsError {
-				t.Fatalf("navigate to %s failed: %s", path, extractTextContent(r.Content))
+	}
+	for _, tc := range []struct {
+		name   string
+		policy *URLPolicy
+	}{
+		{"allowed network keeps the cache", NewURLPolicy(true)},
+		// No route is registered without blockResources, so the proxy
+		// leaves the browser's HTTP cache on.
+		{"refusing sessions keep the cache", policyByPort(privatePort)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cached := newCachedServer(t)
+			h := newPolicyHandlers(t, pool, tc.policy)
+			id := h.newSession(t, browser.BrowserChromium)
+			for _, path := range []string{"/first", "/second"} {
+				if r := h.navigate(map[string]any{"sessionId": id, "url": cached.URL + path}); r.IsError {
+					t.Fatalf("navigate to %s failed: %s", path, extractTextContent(r.Content))
+				}
 			}
-		}
-		if n := cached.count("/cached.png"); n != 1 {
-			t.Errorf("cacheable image requested %d times, want 1: a route turned off the cache", n)
-		}
-	})
+			if n := cached.count("/cached.png"); n != 1 {
+				t.Errorf("cacheable image requested %d times, want 1: the cache is off", n)
+			}
+		})
+	}
 }

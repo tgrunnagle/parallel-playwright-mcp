@@ -2121,3 +2121,87 @@ func TestValidateProfileLimits(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateBrowserProxyArgs checks that, while tools.allowPrivateNetwork
+// is off, every launch argument that would send a browser around the egress
+// proxy fails Validate naming it, in every engine's args, and that startup
+// fails naming the environment variable that does the same. With the setting
+// on, and for the shipped config.yaml, the config loads.
+func TestValidateBrowserProxyArgs(t *testing.T) {
+	engines := map[string]func(*Config) *[]string{
+		"chromium": func(c *Config) *[]string { return &c.Browser.Chromium.Args },
+		"firefox":  func(c *Config) *[]string { return &c.Browser.Firefox.Args },
+		"webkit":   func(c *Config) *[]string { return &c.Browser.WebKit.Args },
+	}
+	var args []string
+	for _, refused := range refusedLaunchArgs {
+		if refused.env {
+			continue
+		}
+		args = append(args,
+			"--"+refused.name, "-"+refused.name, "--"+refused.name+"=http://proxy:3128", "-"+refused.name+"=x", "/"+refused.name+"=x")
+	}
+	for engine, field := range engines {
+		for _, arg := range args {
+			t.Run(engine+"/"+arg, func(t *testing.T) {
+				cfg := LoadWithDefaults()
+				*field(cfg) = []string{"--disable-gpu", arg}
+				errs := cfg.Validate()
+				if len(errs) != 1 || !strings.Contains(errs[0].Error(), arg) || !strings.Contains(errs[0].Error(), "browser."+engine+".args") {
+					t.Errorf("Validate() = %v, want one error naming %q in browser.%s.args", errs, arg, engine)
+				}
+				cfg.Tools.AllowPrivateNetwork = true
+				if errs := cfg.Validate(); len(errs) != 0 {
+					t.Errorf("Validate() with allowPrivateNetwork = %v, want none", errs)
+				}
+			})
+		}
+	}
+
+	t.Run("other arguments pass", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Browser.Chromium.Args = []string{"--no-sandbox", "--disable-dev-shm-usage", "--proxy", "proxy-server", "--host-rules=MAP x 1.2.3.4"}
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("Validate() = %v, want none", errs)
+		}
+	})
+
+	t.Run("environment variable", func(t *testing.T) {
+		const name = "PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK"
+		for _, value := range []string{"1", ""} {
+			cfg := LoadWithDefaults()
+			lookup := func(key string) (string, bool) {
+				if key == name {
+					return value, true
+				}
+				return "", false
+			}
+			if err := cfg.CheckLaunchEnvironment(lookup); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("CheckLaunchEnvironment with %s=%q = %v, want an error naming it", name, value, err)
+			}
+			cfg.Tools.AllowPrivateNetwork = true
+			if err := cfg.CheckLaunchEnvironment(lookup); err != nil {
+				t.Errorf("CheckLaunchEnvironment with allowPrivateNetwork = %v, want nil", err)
+			}
+		}
+		if err := LoadWithDefaults().CheckLaunchEnvironment(func(string) (string, bool) { return "", false }); err != nil {
+			t.Errorf("CheckLaunchEnvironment with nothing set = %v, want nil", err)
+		}
+
+		t.Setenv(name, "1")
+		t.Setenv("MCP_CONFIG_PATH", "/nonexistent/path/config.yaml")
+		if _, err := Load(""); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("Load() = %v, want startup to fail naming %s", err, name)
+		}
+		t.Setenv("MCP_ALLOW_PRIVATE_NETWORK", "true")
+		if _, err := Load(""); err != nil {
+			t.Errorf("Load() with MCP_ALLOW_PRIVATE_NETWORK=true = %v, want nil", err)
+		}
+	})
+
+	t.Run("shipped config.yaml loads", func(t *testing.T) {
+		if _, err := Load(filepath.Join("..", "..", "config.yaml")); err != nil {
+			t.Errorf("Load(config.yaml) = %v", err)
+		}
+	})
+}

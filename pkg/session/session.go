@@ -14,6 +14,7 @@ import (
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/egress"
 )
 
 // MaxTabs caps the tabs a session tracks. A page opened past it is closed at
@@ -94,9 +95,13 @@ type BrowserSession struct {
 	temporary bool
 	// networkCleanups holds cleanup functions for each page's network logging.
 	networkCleanups map[string]func()
-	// guard applies the manager's HostPolicy to the session's requests; nil
-	// when there is none.
-	guard *hostGuard
+	// refusals records the targets the session's egress listener refused,
+	// and the navigations that failed for them; nil without a listener.
+	refusals *refusalRecord
+	// egress is the session's listener on the egress proxy, which its
+	// browser context sends every connection through; nil when the server
+	// runs no proxy. It is closed when the session leaves the manager.
+	egress *egress.Listener
 	// tabOrder lists the open tab IDs, oldest first.
 	tabOrder []string
 	// tabOpeners maps a tab ID to the ID of the tab that opened it.
@@ -711,16 +716,27 @@ func waitTitles(ctx context.Context, wait time.Duration, reads []*titleRead) []s
 	return titles
 }
 
-// TakeRefusedNavigation reports why the session's host policy aborted a
-// main-frame navigation of page since the last call, NotRefused when it did
-// not, and forgets it. A tool calls it before a navigation, to clear an old
-// refusal, and after the navigation fails, to tell a refusal from any other
-// failure. It is always NotRefused for a session without a host policy.
-func (s *BrowserSession) TakeRefusedNavigation(page playwright.Page) Refusal {
-	if s.guard == nil {
-		return NotRefused
+// TakeRefusedNavigation reports why a main-frame navigation of page failed
+// since the last call because the egress proxy refused its target or could
+// not connect to it, NotRefused when none did, and forgets it. For
+// RefusedConnect the string is the reason to report, "could not connect to
+// <host>:<port>: <cause>". A tool calls it before a navigation, to clear an
+// old refusal, and after the navigation fails, to tell a refusal from any
+// other failure. It is always NotRefused for a session without an egress
+// listener.
+func (s *BrowserSession) TakeRefusedNavigation(page playwright.Page) (Refusal, string) {
+	if s.refusals == nil {
+		return NotRefused, ""
 	}
-	return s.guard.takeRefusedNavigation(page)
+	return s.refusals.takeRefusedNavigation(page)
+}
+
+// closeEgress closes the session's egress listener and its connections, open
+// tunnels included.
+func (s *BrowserSession) closeEgress() {
+	if s.egress != nil {
+		s.egress.Close()
+	}
 }
 
 // UpdateLastAccess updates the LastAccess timestamp to the current time.
