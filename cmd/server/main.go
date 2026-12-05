@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"github.com/mark3labs/mcp-go/server"
@@ -237,13 +239,10 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 
 	handler := newHTTPHandler(ctx, cfg, newMCPServer(cfg, sessionMgr, pool), requestTracker, pool.Engines)
 
-	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
+	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
 
-	// Create HTTP server
-	httpServer := &http.Server{
-		Addr:    addr,
-		Handler: handler,
-	}
+	// Create the HTTP server with its time and size limits
+	httpServer := newHTTPServer(addr, handler, defaultHTTPLimits)
 
 	// Create shutdown coordinator
 	shutdownCoord := shutdown.NewCoordinator(

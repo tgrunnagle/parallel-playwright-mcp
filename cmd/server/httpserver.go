@@ -1,0 +1,50 @@
+package main
+
+import (
+	"net/http"
+	"time"
+
+)
+
+// The HTTP server's limits. A connection must send its request headers within
+// readHeaderTimeout and its whole request within readTimeout; net/http clears
+// the read deadline once the body is read, so neither ends a long tool call or
+// a stream. A keep-alive connection is closed after idleTimeout without a
+// request. There is no write timeout: a tool call may run for
+// tools.MaxTimeoutMs and a legacy GET /mcp stream has no end.
+const (
+	readHeaderTimeout = 10 * time.Second
+	readTimeout       = 30 * time.Second
+	idleTimeout       = 120 * time.Second
+	maxHeaderBytes    = 64 << 10
+)
+
+// httpLimits are the time and size limits newHTTPServer sets. Tests shorten
+// them; the server runs with defaultHTTPLimits.
+type httpLimits struct {
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	IdleTimeout       time.Duration
+	MaxHeaderBytes    int
+}
+
+// defaultHTTPLimits are the limits the server runs with.
+var defaultHTTPLimits = httpLimits{
+	ReadHeaderTimeout: readHeaderTimeout,
+	ReadTimeout:       readTimeout,
+	IdleTimeout:       idleTimeout,
+	MaxHeaderBytes:    maxHeaderBytes,
+}
+
+// newHTTPServer builds the HTTP server for handler on addr with limits, and
+// no write timeout.
+func newHTTPServer(addr string, handler http.Handler, limits httpLimits) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: limits.ReadHeaderTimeout,
+		ReadTimeout:       limits.ReadTimeout,
+		IdleTimeout:       limits.IdleTimeout,
+		MaxHeaderBytes:    limits.MaxHeaderBytes,
+	}
+}
