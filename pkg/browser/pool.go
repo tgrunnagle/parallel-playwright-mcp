@@ -31,6 +31,10 @@ var (
 	ErrEngineLost = errors.New("the browser engine was lost")
 	// ErrEngineUnresponsive matches an *EngineUnresponsiveError.
 	ErrEngineUnresponsive = errors.New("browser engine is not responding")
+	// ErrStorageState indicates the saved storage state (profile) a context
+	// was to start from could not be loaded, for example because its file is
+	// malformed.
+	ErrStorageState = errors.New("failed to load storage state")
 )
 
 // EngineUnresponsiveError reports that NewContext refused a context because
@@ -666,7 +670,7 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 				return nil, lostErr
 			}
 			slog.Error("failed to load storage state", "browserType", browserType, "error", err)
-			return nil, fmt.Errorf("failed to load storage state: %w", err)
+			return nil, fmt.Errorf("%w: %w", ErrStorageState, err)
 		}
 	}
 
@@ -747,9 +751,11 @@ func (p *browserPool) lostSince(browserType BrowserType, browser playwright.Brow
 }
 
 // prepareContext checks the pool is running, launches the browser if needed,
-// and builds the context options, all under the pool lock.
+// and builds the context options, all under the pool lock. Every context
+// refuses downloads: otherwise the driver writes each one, a page's blob
+// downloads included, to a temporary directory on the server's disk.
 func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOptions) (playwright.Browser, playwright.BrowserNewContextOptions, error) {
-	contextOpts := playwright.BrowserNewContextOptions{}
+	contextOpts := playwright.BrowserNewContextOptions{AcceptDownloads: playwright.Bool(false)}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()

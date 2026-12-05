@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1006,5 +1007,130 @@ func TestSessionListHandler(t *testing.T) {
 	empty := callTool(t, SessionListHandler(&mockSessionManager{}, DefaultTimeoutConfig()), "session_list", map[string]any{})
 	if text := extractTextContent(empty.Content); !strings.Contains(text, `"sessions": []`) {
 		t.Errorf("empty list = %s, want an empty sessions array", text)
+	}
+}
+
+// TestSessionDeleteProfileHandler checks session_delete_profile: it removes the
+// profile file, reports a name with none as a non-error, and rejects an
+// invalid name.
+func TestSessionDeleteProfileHandler(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shop.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	del := SessionDeleteProfileHandler(DefaultTimeoutConfig(), &ProfileConfig{Dir: dir})
+
+	r := callTool(t, del, "session_delete_profile", map[string]any{"profile": "shop"})
+	if text := extractTextContent(r.Content); r.IsError || text != "Deleted profile: shop" {
+		t.Errorf("first delete = %q (error %v), want Deleted profile: shop", text, r.IsError)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("profile file still present: %v", err)
+	}
+
+	r = callTool(t, del, "session_delete_profile", map[string]any{"profile": "shop"})
+	if text := extractTextContent(r.Content); r.IsError || text != "No profile saved as shop" {
+		t.Errorf("second delete = %q (error %v), want No profile saved as shop", text, r.IsError)
+	}
+
+	for _, args := range []map[string]any{{"profile": "../shop"}, {"profile": "Shop"}, {"profile": 7}, {}} {
+		r = callTool(t, del, "session_delete_profile", args)
+		if text := extractTextContent(r.Content); !r.IsError || !strings.HasPrefix(text, "[-32602]") {
+			t.Errorf("delete %v = %q, want [-32602]", args, text)
+		}
+	}
+
+	r = callTool(t, SessionDeleteProfileHandler(DefaultTimeoutConfig(), nil), "session_delete_profile", map[string]any{"profile": "shop"})
+	if text := extractTextContent(r.Content); !r.IsError || !strings.Contains(text, "profiles are not configured") {
+		t.Errorf("delete with profiles off = %q, want the not-configured error", text)
+	}
+}
+
+// TestSessionListProfilesHandler checks session_list_profiles: profile files
+// only, sorted by name, with sizes, save times, and the limit.
+func TestSessionListProfilesHandler(t *testing.T) {
+	dir := t.TempDir()
+	saved := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	for name, content := range map[string]string{
+		"shop.json":         "{}",
+		"bank.json":         `{"cookies":[]}`,
+		".shop.json-1.tmp":  "partial",
+		"notes.txt":         "x",
+		"Upper.json":        "{}",
+		"with.dot.json":     "{}",
+		"zeta-profile.json": "1234",
+	} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, saved, saved); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A <name>.json symlink is not a profile file, so it is not listed.
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join(dir, "shop.json"), filepath.Join(dir, "link.json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := SessionListProfilesHandler(DefaultTimeoutConfig(), &ProfileConfig{Dir: dir, MaxCount: 20})
+
+	r := callTool(t, list, "session_list_profiles", map[string]any{})
+	if r.IsError {
+		t.Fatalf("session_list_profiles: %s", extractTextContent(r.Content))
+	}
+	var got profileListResponse
+	if err := json.Unmarshal([]byte(extractTextContent(r.Content)), &got); err != nil {
+		t.Fatalf("result is not JSON: %v", err)
+	}
+	want := profileListResponse{Limit: 20, Profiles: []profileEntry{
+		{Name: "bank", Bytes: 14, SavedAt: "2026-03-04T05:06:07Z"},
+		{Name: "shop", Bytes: 2, SavedAt: "2026-03-04T05:06:07Z"},
+		{Name: "zeta-profile", Bytes: 4, SavedAt: "2026-03-04T05:06:07Z"},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("session_list_profiles = %+v, want %+v", got, want)
+	}
+
+	t.Run("missing directory is an empty list", func(t *testing.T) {
+		missing := SessionListProfilesHandler(DefaultTimeoutConfig(), &ProfileConfig{Dir: filepath.Join(dir, "missing"), MaxCount: 3})
+		r := callTool(t, missing, "session_list_profiles", map[string]any{})
+		var got map[string]any
+		if err := json.Unmarshal([]byte(extractTextContent(r.Content)), &got); r.IsError || err != nil {
+			t.Fatalf("session_list_profiles = %s (%v)", extractTextContent(r.Content), err)
+		}
+		if profiles, ok := got["profiles"].([]any); !ok || len(profiles) != 0 || got["limit"] != float64(3) {
+			t.Errorf("session_list_profiles = %v, want an empty profiles array and limit 3", got)
+		}
+	})
+
+	t.Run("profiles disabled", func(t *testing.T) {
+		r := callTool(t, SessionListProfilesHandler(DefaultTimeoutConfig(), &ProfileConfig{}), "session_list_profiles", map[string]any{})
+		text := extractTextContent(r.Content)
+		if !r.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "profiles are not configured") {
+			t.Errorf("session_list_profiles = %q, want [-32603] not configured", text)
+		}
+	})
+}
+
+// TestSessionCreateUnreadableProfile checks that a profile the browser cannot
+// load fails session_create with the could-not-be-read text and no cause.
+func TestSessionCreateUnreadableProfile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "shop.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+		return nil, fmt.Errorf("failed to create browser context: %w", fmt.Errorf("%w: open %s: bad json", browser.ErrStorageState, dir))
+	}}
+	r := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true), "session_create", map[string]any{"profile": "shop"})
+	want := "[-32603] Failed to load profile shop: the saved profile could not be read; save it again or delete it with session_delete_profile"
+	if text := extractTextContent(r.Content); !r.IsError || text != want {
+		t.Errorf("session_create = %q, want %q", text, want)
 	}
 }

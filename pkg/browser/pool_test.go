@@ -732,7 +732,7 @@ func TestNewContextStorageStateFailure(t *testing.T) {
 		bc := &storageBrowserContext{onLoad: func() error { return errors.New("malformed storage state") }}
 		p := newPool(bc)
 		c, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{StorageStatePath: "profile.json"})
-		if err == nil || errors.Is(err, ErrPoolNotRunning) || !strings.Contains(err.Error(), "failed to load storage state") {
+		if !errors.Is(err, ErrStorageState) || errors.Is(err, ErrPoolNotRunning) || !strings.Contains(err.Error(), "malformed storage state") {
 			t.Fatalf("NewContext error = %v, want a storage state error", err)
 		}
 		if c != nil {
@@ -806,6 +806,26 @@ func TestPrepareContextUserAgent(t *testing.T) {
 				t.Errorf("UserAgent = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestPrepareContextRefusesDownloads checks that every context is created with
+// downloads refused, whatever the session's options.
+func TestPrepareContextRefusesDownloads(t *testing.T) {
+	for _, opts := range []ContextOptions{
+		{},
+		{UserAgent: "ua", Locale: "en-US", TimezoneID: "UTC", Viewport: &Viewport{Width: 800, Height: 600}, ExtraHeaders: map[string]string{"X-Test": "1"}},
+	} {
+		p := NewBrowserPool().(*browserPool)
+		p.running = true
+		p.browsers[BrowserChromium] = &readyBrowser{}
+		_, contextOpts, err := p.prepareContext(BrowserChromium, opts)
+		if err != nil {
+			t.Fatalf("prepareContext: %v", err)
+		}
+		if contextOpts.AcceptDownloads == nil || *contextOpts.AcceptDownloads {
+			t.Errorf("AcceptDownloads = %v, want false", contextOpts.AcceptDownloads)
+		}
 	}
 }
 

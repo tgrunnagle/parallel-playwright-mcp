@@ -96,6 +96,8 @@ func TestToolAnnotations(t *testing.T) {
 		"press_key":                 pageAction,
 		"session_close":             {destructive: true, idempotent: true},
 		"session_save_profile":      {destructive: true, idempotent: true},
+		"session_delete_profile":    {destructive: true, idempotent: true},
+		"session_list_profiles":     readOnlyLocal,
 		"evaluate":                  pageAction,
 	}
 
@@ -187,13 +189,15 @@ func TestToolDescriptions(t *testing.T) {
 // error codes its failures return.
 func TestToolErrorCodesDescribed(t *testing.T) {
 	want := map[string][]string{
-		"get_console_logs":     {"[-32001]", "[-32602]"},
-		"get_network_logs":     {"[-32001]", "[-32602]"},
-		"evaluate":             {"[-32602]", "[-32603]", "[-32003]"},
-		"session_create":       {"[-32602]", "[-32603]", "[-32003]"},
-		"session_close":        {"[-32001]"},
-		"session_save_profile": {"[-32001]", "[-32602]", "[-32603]"},
-		"screenshot":           {"[-32001]", "[-32602]", "[-32002]", "[-32003]", "[-32603]"},
+		"get_console_logs":       {"[-32001]", "[-32602]"},
+		"get_network_logs":       {"[-32001]", "[-32602]"},
+		"evaluate":               {"[-32602]", "[-32603]", "[-32003]"},
+		"session_create":         {"[-32602]", "[-32603]", "[-32003]"},
+		"session_close":          {"[-32001]"},
+		"session_save_profile":   {"[-32001]", "[-32602]", "[-32603]"},
+		"session_delete_profile": {"[-32602]", "[-32603]"},
+		"session_list_profiles":  {"[-32603]"},
+		"screenshot":             {"[-32001]", "[-32602]", "[-32002]", "[-32003]", "[-32603]"},
 		// The page readers name the PDF refusal and the page fields they report.
 		"get_html":               {"[-32004]", "httpStatus", "suspectedBlock"},
 		"get_accessibility_tree": {"[-32004]", "httpStatus", "suspectedBlock"},

@@ -116,7 +116,9 @@ No scanner here reports CVEs in the browser builds: the security scans read Go m
 | `session_create` | Create a new isolated browser session; an invalid option returns `[-32602]`, a session limit or a creation that fails, such as when the browser engine is lost, `[-32603]`, and a creation that times out or finds the browser engine unresponsive `[-32003]` |
 | `session_close` | Close a browser session and release its resources; an unknown session ID returns `[-32001]` |
 | `session_save_profile` | Save a session's sign-in as a named profile (see [Profiles](#profiles)); an unknown session returns `[-32001]`, a bad profile name or a server with no `session.profileDir` `[-32602]`, and a save that fails `[-32603]` |
+| `session_delete_profile` | Delete a saved profile (see [Profiles](#profiles)); a bad profile name or a server with no `session.profileDir` returns `[-32602]`, and a delete that fails `[-32603]` |
 | `session_list` | List the sessions your token's subject owns; served only with [auth](#authentication) on |
+| `session_list_profiles` | List the profiles your token's subject has saved, with sizes and save times; served only with [auth](#authentication) on; a server with no `session.profileDir`, or a list that fails, returns `[-32603]` |
 
 `session_create` also takes `userAgent`, `extraHeaders`, `locale`, and `timezoneId`. Some research sites need them: SEC EDGAR, for one, refuses requests whose User-Agent does not name the requester with contact details (`"userAgent": "ResearchBot admin@example.com"`). `extraHeaders` go to every origin a page loads from, third-party hosts included, so never put credentials in them. `blockResources` (any of `image`, `media`, `font`, `stylesheet`) aborts those requests to load ad-heavy pages faster; blocked requests show in `get_network_logs` with `blocked: true` and are not reported as failed.
 
@@ -173,12 +175,25 @@ Each refusal, and each fetch that times out waiting for a slot, is logged at `de
 
 A **profile** is a named, saved sign-in: the Playwright storage state (cookies, local storage, and IndexedDB) of a session, kept as `<session.profileDir>/<profile>.json`, or with auth on as `<session.profileDir>/<principal>/<profile>.json`. Profiles let a sign-in to a subscription site outlive the session that made it.
 
-1. Set `session.profileDir` (or `MCP_PROFILE_DIR`) to a directory. It is empty by default, which disables profiles: `profile` on either tool then returns a `[-32602]` error naming `session.profileDir`.
+1. Set `session.profileDir` (or `MCP_PROFILE_DIR`) to a directory. It is empty by default, which disables profiles: `profile` on `session_create`, `session_save_profile`, or `session_delete_profile` then returns a `[-32602]` error naming `session.profileDir`.
 2. Create a session with `"profile": "<name>"` and sign in. A name with no saved profile starts a clean session.
 3. Call `session_save_profile` with the session's ID and the name. It writes the file with mode `0600`, replacing any earlier profile of that name atomically.
 4. Later sessions created with `"profile": "<name>"` start signed in. Each loads its own copy; live sessions never share state.
 
 Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage state, so a sign-in kept only there does not persist.
+
+`session_delete_profile` deletes a profile by name and returns `Deleted profile: <name>`, or `No profile saved as <name>` when there is none (not an error). With auth off any client can delete any profile, as any client can overwrite one. `session_list_profiles`, served only with auth on, returns `{"profiles": [{"name", "bytes", "savedAt"}], "limit": <n>}` for the caller's own profiles, sorted by name.
+
+Two limits bound the disk profiles use. They bound bytes per principal, not across the server: the identity provider decides how many principals there are, so give `profileDir` a sized volume.
+
+| Setting | Default | Counts | Over the limit |
+|---------|---------|--------|----------------|
+| `session.maxProfileBytes` | `5242880` (5 MiB) | The size of one profile file, on save and on load | `session_save_profile` returns `[-32603] Profile limit reached: this session's sign-in state is <n> bytes, ...` and keeps any earlier profile; `session_create` with a larger profile creates no session |
+| `session.maxProfilesPerPrincipal` | `20` | Profiles one principal keeps with auth on; profiles in `profileDir` in total with auth off | `session_save_profile` under a new name returns `[-32603] Profile limit reached: ...`; replacing a profile under an existing name always works. Delete one with `session_delete_profile` |
+
+Both must be at least 1. **Upgrading:** with an unchanged config, an existing profile over 5 MiB stops loading until `session.maxProfileBytes` is raised, and a directory already holding 20 profiles refuses new names (each one still loads and can be replaced). Nothing is deleted.
+
+A profile tool's storage error never names a server path: it says `profile storage is unavailable; the server's log has the cause`, and the server logs the cause. A profile file that is a symlink or anything but a regular file is refused, and a profile the browser cannot read (such as a truncated file) fails `session_create` with `the saved profile could not be read; save it again or delete it with session_delete_profile`.
 
 > **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: when `session_create` with `profile` or `session_save_profile` runs, the server refuses, with a `[-32603]` error, a `profileDir` that is a symlink, is not a directory, or that group or others can write to. Windows permission bits cannot express the last check, so on Windows only the symlink and directory checks apply and the `0600` and `0700` modes below have no effect; protect the directory with its ACL. With auth off, profiles are shared server-wide: **any client can load or overwrite any profile by name.** Enable them without auth only when every client of the server may use every saved sign-in.
 
@@ -201,7 +216,7 @@ mkdir -p -m 700 "$dir" && mv "$profileDir/shop.json" "$dir/"
 | `go_forward` | Go forward in browser history |
 | `reload` | Reload the current page |
 
-A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `tab_new`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. A PDF the browser shows in its viewer instead makes `navigate`, `go_back`, `go_forward`, `reload`, and `tab_new` return `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`. On a server that does not serve `fetch`, the reasons leave out the clause naming it; every error hint names only tools the server serves.
+Browser sessions refuse downloads: a page that starts one, a blob download included, writes nothing to the server's disk. A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `tab_new`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. A PDF the browser shows in its viewer instead makes `navigate`, `go_back`, `go_forward`, `reload`, and `tab_new` return `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`. On a server that does not serve `fetch`, the reasons leave out the clause naming it; every error hint names only tools the server serves.
 
 A `navigate`, `go_back`, `go_forward`, or `reload` that times out waiting for the page to load returns `[-32003]`. When the page's new document had already arrived, as on ad-heavy pages whose `load` event never fires, the hint says `The page loaded far enough to read; extract_text reads it as it is; waitUntil domcontentloaded avoids the wait`: the page stays usable, and `extract_text` reads what loaded.
 
@@ -343,7 +358,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
 | `MCP_TIMEOUT_SCRIPT` | Script timeout (ms) | `30000` |
-| `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` is served only with auth on, and skipped with a warning otherwise; see [Session lifecycle](#session-lifecycle)) | all tools |
+| `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` and `session_list_profiles` are served only with auth on, and skipped with a warning otherwise; see [Session lifecycle](#session-lifecycle)) | all tools |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; positive integer) | `40000` |
 | `MCP_ALLOW_PRIVATE_NETWORK` | Let tools and pages reach private network addresses (`tools.allowPrivateNetwork`); see [URL policy](#url-policy) | `false` |
 | `MCP_ALLOW_UPSTREAM_PROXY` | Let `fetch` send requests through the proxy `HTTP_PROXY`/`HTTPS_PROXY` configure, which must deny private destinations itself (`tools.allowUpstreamProxy`); see [URL policy](#url-policy) | `false` |
@@ -381,7 +396,7 @@ auth:
 - **Getting a token.** Clients bring their own; the server runs no login flow and registers no clients. An access token works when your issuer sets `aud` to `resource`. To accept an OIDC client's ID tokens, whose `aud` is the client ID, add that client ID to the issuer's `audiences`.
 - `http` URLs are accepted only on a loopback host. The `auth` section has no environment variable overrides; mount a config file with `MCP_CONFIG_PATH`.
 
-- **Ownership.** With auth on, each browser session and saved profile belongs to the principal, the token's (`iss`, `sub`), that created it. Another principal presenting its ID gets the same error as for an unknown ID, `session_list` is served and lists only the caller's sessions, and `session.maxPerPrincipal` caps each principal's sessions. See [Session lifecycle](#session-lifecycle) and [Profiles](#profiles). Turning auth on hides profiles saved while it was off until you move them.
+- **Ownership.** With auth on, each browser session and saved profile belongs to the principal, the token's (`iss`, `sub`), that created it. Another principal presenting its ID gets the same error as for an unknown ID, `session_list` is served and lists only the caller's sessions, `session_list_profiles` lists only the caller's profiles, and `session.maxPerPrincipal` caps each principal's sessions. See [Session lifecycle](#session-lifecycle) and [Profiles](#profiles). Turning auth on hides profiles saved while it was off until you move them.
 
 ## Protocol and security
 
