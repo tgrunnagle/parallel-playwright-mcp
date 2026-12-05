@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -936,7 +937,7 @@ func testEvaluateTruncation(t *testing.T) {
 
 	t.Run("a value JSON cannot hold is [-32602]", func(t *testing.T) {
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
-			return boundedText(evaluateRejectedPrefix + "Do not know how to serialize a BigInt"), nil
+			return evaluateRejectedPrefix + boundedText("Do not know how to serialize a BigInt"), nil
 		}}
 		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
 		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "10n"})
@@ -956,6 +957,36 @@ func testEvaluateTruncation(t *testing.T) {
 			t.Errorf("result = %q, want [-32603] saying the page altered the functions", text)
 		}
 	})
+
+	t.Run("a rejection message the page cut ends with an ellipsis", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return evaluateRejectedPrefix + string(boundedCut) + "Converting circular", nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "x"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "Converting circular…") {
+			t.Errorf("result = %q, want [-32602] with the cut message", text)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, thrown, wantCode string
+	}{
+		{"a syntax error the page caught is [-32602]", "SyntaxError: Unexpected token '}'", "[-32602]"},
+		{"a reference error the page caught is [-32602]", "ReferenceError: foo is not defined", "[-32602]"},
+		{"any other error the page caught is [-32603]", "Error: boom", "[-32603]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+				return string(boundedThrown) + boundedText(tc.thrown), nil
+			}}
+			handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+			result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "x"})
+			if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, tc.wantCode) || !strings.Contains(text, tc.thrown) {
+				t.Errorf("result = %q, want %s with %q", text, tc.wantCode, tc.thrown)
+			}
+		})
+	}
 
 	t.Run("a syntax error is still [-32602]", func(t *testing.T) {
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
@@ -1851,4 +1882,34 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			t.Errorf("suspectedBlock = %q", src.SuspectedBlock)
 		}
 	})
+}
+
+// TestNormalizeExpression covers the forms normalizeExpression wraps and
+// leaves alone, as Playwright does.
+func TestNormalizeExpression(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"1 + 2", "1 + 2"},
+		{"  1 + 2\n", "1 + 2"},
+		{"function f(){return 1}", "(function f(){return 1})"},
+		{"function(){return 1}", "(function(){return 1})"},
+		{"async function f(){}", "(async function f(){})"},
+		{"async  function f(){}", "(async  function f(){})"},
+		{"async\u00a0function f(){}", "(async\u00a0function f(){})"},
+		{"\ufeff\u2003function f(){}\u3000", "(function f(){})"},
+		{"functionfoo()", "functionfoo()"},
+		{"() => 1", "() => 1"},
+		{"async () => 1", "async () => 1"},
+		{" \t\n", ""},
+	}
+	for _, tt := range tests {
+		if got := normalizeExpression(tt.in); got != tt.want {
+			t.Errorf("normalizeExpression(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	space := regexp.MustCompile(`^` + jsSpaceClass + `$`)
+	for r := rune(0); r <= 0xffff; r++ {
+		if space.MatchString(string(r)) != isJSSpace(r) {
+			t.Errorf("jsSpaceClass and isJSSpace disagree on %U", r)
+		}
+	}
 }

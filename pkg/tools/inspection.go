@@ -285,25 +285,30 @@ const fullPageCutWidth = maxViewportSize
 // measures it: the largest of the body's and the document element's scroll,
 // offset, and client sizes. Each value is forced to a number and anything
 // that is not a positive number below a billion counts as 0, so a page that
-// redefines the properties cannot return anything else.
+// redefines the properties cannot return anything else; an error it throws
+// is returned through thrownReturnJS.
 const fullPageSizeJS = `() => {
-	const d = document.documentElement, b = document.body;
-	const num = (v) => { v = +v; return v > 0 && v < 1e9 ? v : 0; };
-	const largest = (names) => {
-		let m = 0;
-		for (const el of [b, d]) {
-			if (!el) continue;
-			for (const name of names) {
-				const v = num(el[name]);
-				if (v > m) m = v;
+	try {
+		const d = document.documentElement, b = document.body;
+		const num = (v) => { v = +v; return v > 0 && v < 1e9 ? v : 0; };
+		const largest = (names) => {
+			let m = 0;
+			for (const el of [b, d]) {
+				if (!el) continue;
+				for (const name of names) {
+					const v = num(el[name]);
+					if (v > m) m = v;
+				}
 			}
-		}
-		return m;
-	};
-	return {
-		width: largest(['scrollWidth', 'offsetWidth', 'clientWidth']),
-		height: largest(['scrollHeight', 'offsetHeight', 'clientHeight']),
-	};
+			return m;
+		};
+		return {
+			width: largest(['scrollWidth', 'offsetWidth', 'clientWidth']),
+			height: largest(['scrollHeight', 'offsetHeight', 'clientHeight']),
+		};
+	} catch (e) {
+		return (` + thrownReturnJS + `)(e);
+	}
 }`
 
 // fullPageSize returns the width and height, in whole pixels, a full-page
@@ -311,6 +316,13 @@ const fullPageSizeJS = `() => {
 func fullPageSize(ctx context.Context, page playwright.Page) (width, height int, err error) {
 	v, err := evaluateWithContext(ctx, page, fullPageSizeJS)
 	if err != nil {
+		return 0, 0, err
+	}
+	if s, ok := v.(string); ok {
+		_, _, err := decodeBounded(s)
+		if err == nil {
+			err = fmt.Errorf("unexpected text result")
+		}
 		return 0, 0, err
 	}
 	size, ok := v.(map[string]any)
@@ -754,7 +766,7 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 // with renderMarkdownJS and returns it through the bounded return, cut to the
 // transit cap it receives as its argument. Shared by extract_text and
 // navigate_and_extract_text through extractMarkdown.
-const extractTextAsMarkdownJS = `(el, cap) => (` + boundedReturnJS + `)((` + renderMarkdownJS + `)(el), cap, false)`
+var extractTextAsMarkdownJS = boundedScript("(el, cap)", "("+renderMarkdownJS+")(el)")
 
 // renderMarkdownJS is the JavaScript code that extracts visible text from the DOM
 // and formats it as markdown. It receives the element to extract from as its
@@ -1688,16 +1700,16 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 // pageHTMLJS returns the page's HTML as Playwright's page.Content builds it,
 // the doctype followed by the document element's outerHTML, through the
 // bounded return, cut to the transit cap it receives as its argument.
-const pageHTMLJS = `(cap) => (` + boundedReturnJS + `)((() => {
-	let html = '';
-	if (document.doctype) html = new XMLSerializer().serializeToString(document.doctype);
-	if (document.documentElement) html += document.documentElement.outerHTML;
-	return html;
-})(), cap, false)`
+var pageHTMLJS = boundedScript("(cap)", `(() => {
+		let html = '';
+		if (document.doctype) html = new XMLSerializer().serializeToString(document.doctype);
+		if (document.documentElement) html += document.documentElement.outerHTML;
+		return html;
+	})()`)
 
 // elementHTMLJS returns the element's innerHTML, or its outerHTML when outer is
 // set, through the bounded return, cut to cap.
-const elementHTMLJS = `(el, {cap, outer}) => (` + boundedReturnJS + `)(outer ? el.outerHTML : el.innerHTML, cap, false)`
+var elementHTMLJS = boundedScript("(el, {cap, outer})", "outer ? el.outerHTML : el.innerHTML")
 
 // EvaluateTool returns the evaluate MCP tool definition.
 func EvaluateTool() mcp.Tool {
@@ -1779,11 +1791,10 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			value interface{}
 			err   error
 		}
-		//
+		ch := make(chan evalResult, 1)
 		// The page writes the result as JSON itself and returns at most twice
 		// maxChars UTF-16 code units of it, which always hold maxChars
 		// characters, through the bounded return.
-		ch := make(chan evalResult, 1)
 		go func() {
 			v, evalErr := page.Evaluate(evaluateJS, map[string]any{
 				"expression": normalizeExpression(expression),
@@ -1795,13 +1806,17 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		select {
 		case r := <-ch:
 			if r.err != nil {
-				errStr := r.err.Error()
-				if strings.Contains(errStr, "SyntaxError") || strings.Contains(errStr, "ReferenceError") {
-					slog.Error("JavaScript error", "tool", "evaluate", "sessionID", session.LogID(sessionID), "error", r.err)
-					return paramErrorResult("expression", fmt.Sprintf("JavaScript error: %v", r.err)), nil
+				return evaluateErrorResult(r.err, sessionID), nil
+			}
+			if s, ok := r.value.(string); ok {
+				if rest, rejected := strings.CutPrefix(s, evaluateRejectedPrefix); rejected {
+					err := decodeThrown(rest)
+					if stderrors.Is(err, errPageAltered) {
+						return errorResult(err), nil
+					}
+					slog.Debug("result cannot be written as JSON", "tool", "evaluate", "sessionID", session.LogID(sessionID), "error", err)
+					return paramErrorResult("expression", "the result cannot be written as JSON: "+err.Error()), nil
 				}
-				slog.Error("failed to evaluate expression", "tool", "evaluate", "sessionID", session.LogID(sessionID), "error", r.err)
-				return internalErrorResult("Failed to evaluate expression: %v", r.err), nil
 			}
 
 			resultJSON, cut, err := readBounded(r.value, "evaluate", sessionID)
@@ -1809,11 +1824,11 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 				if stderrors.Is(err, errPageAltered) {
 					return errorResult(err), nil
 				}
+				var thrown *pageThrownError
+				if stderrors.As(err, &thrown) {
+					return evaluateErrorResult(thrown, sessionID), nil
+				}
 				return internalErrorResult("Failed to read the result: %v", err), nil
-			}
-			if msg, rejected := strings.CutPrefix(resultJSON, evaluateRejectedPrefix); rejected {
-				slog.Debug("result cannot be written as JSON", "tool", "evaluate", "sessionID", session.LogID(sessionID), "error", msg)
-				return paramErrorResult("expression", "the result cannot be written as JSON: "+msg), nil
 			}
 			if cut || utf8.RuneCountInString(resultJSON) > maxChars {
 				return pagedResult(runeSlice(resultJSON, 0, maxChars), evaluateTruncatedNotice), nil
@@ -1827,9 +1842,23 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 	}
 }
 
-// evaluateRejectedPrefix starts the text evaluateJS returns in place of the
-// result JSON when JSON.stringify rejects the result, followed by its error
-// message. JSON text never starts with it.
+// evaluateErrorResult is the result for err, an error the expression threw in
+// the page or one Playwright reported: [-32602] on expression for a syntax or
+// reference error, and [-32603] otherwise.
+func evaluateErrorResult(err error, sessionID string) *mcp.CallToolResult {
+	errStr := err.Error()
+	if strings.Contains(errStr, "SyntaxError") || strings.Contains(errStr, "ReferenceError") {
+		slog.Error("JavaScript error", "tool", "evaluate", "sessionID", session.LogID(sessionID), "error", cutErrorText(errStr))
+		return paramErrorResult("expression", "JavaScript error: "+errStr)
+	}
+	slog.Error("failed to evaluate expression", "tool", "evaluate", "sessionID", session.LogID(sessionID), "error", cutErrorText(errStr))
+	return internalErrorResult("Failed to evaluate expression: %s", errStr)
+}
+
+// evaluateRejectedPrefix starts what evaluateJS returns in place of the
+// bounded result JSON when JSON.stringify rejects the result: the prefix
+// followed by the bounded return of its error message, cut to
+// maxThrownChars.
 const evaluateRejectedPrefix = "#"
 
 // evaluateJS runs an evaluate call's expression as Playwright's page.Evaluate
@@ -1840,26 +1869,36 @@ const evaluateRejectedPrefix = "#"
 // it is a function, and awaits it. The result is written with JSON.stringify,
 // undefined (and a function or symbol) as null; a value JSON.stringify rejects,
 // such as a BigInt, a cycle, or text over the engine's string limit, gives
-// evaluateRejectedPrefix and the error message instead. The text goes through
-// the bounded return, cut to cap.
+// evaluateRejectedPrefix and the error message instead, and an error the
+// expression throws or rejects with is returned through thrownReturnJS. The
+// result text goes through the bounded return, cut to cap.
 const evaluateJS = `async ({expression, cap}) => {
-	let result = (0, eval)(expression);
-	if (typeof result === 'function') result = result();
-	result = await result;
-	let text;
 	try {
-		text = JSON.stringify(result);
+		let result = (0, eval)(expression);
+		if (typeof result === 'function') result = result();
+		result = await result;
+		let text;
+		try {
+			text = JSON.stringify(result);
+		} catch (e) {
+			return (` + errorReturnJS + `)(e, '` + evaluateRejectedPrefix + `');
+		}
+		if (text === undefined) text = 'null';
+		return (` + boundedReturnJS + `)(text, cap, false);
 	} catch (e) {
-		text = '` + evaluateRejectedPrefix + `' + (e && e.message);
+		return (` + thrownReturnJS + `)(e);
 	}
-	if (text === undefined) text = 'null';
-	return (` + boundedReturnJS + `)(text, cap, false);
 }`
 
+// jsSpaceClass is a regular expression class of the characters isJSSpace
+// accepts, the ones \s matches in JavaScript.
+const jsSpaceClass = `[\t\n\v\f\r \x{00a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]`
+
 // functionExpression matches an expression that starts a function
-// declaration, which normalizeExpression wraps in parentheses so that it
-// evaluates to the function.
-var functionExpression = regexp.MustCompile(`^(async)?\s*function(\s|\()`)
+// declaration, as Playwright's /^(async)?\s*function(\s|\()/ does, which
+// normalizeExpression wraps in parentheses so that it evaluates to the
+// function.
+var functionExpression = regexp.MustCompile(`^(async)?` + jsSpaceClass + `*function(` + jsSpaceClass + `|\()`)
 
 // normalizeExpression prepares an evaluate expression as Playwright does: it
 // trims JavaScript white space (isJSSpace, the set String.prototype.trim
@@ -2334,8 +2373,8 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 // collectLinks lists the links of page, or of the first element selector
 // matches when it is not empty, keeping those whose href or label contains
 // filter, ignoring case. The page returns them as JSON text of at most
-// transitCap UTF-16 code units, and truncated reports that the listing stopped
-// early to stay within it. A selector that matches nothing fails at once with
+// transitCap UTF-16 code units, and truncated reports that the listing left
+// out links to stay within it. A selector that matches nothing fails at once with
 // [-32002]. The listing runs under ctx's deadline, and running out fails with
 // [-32003]; a page that altered the built-ins the script reads its result
 // with fails with errPageAltered, and any other failure is an internal error.
@@ -2374,13 +2413,14 @@ func collectLinks(ctx context.Context, page playwright.Page, selector, filter st
 }
 
 // getLinksJS lists the links of the whole document; see collectLinksJS.
-const getLinksJS = `(arg) => (` + collectLinksJS + `)(document, arg)`
+var getLinksJS = `(arg) => (` + collectLinksJS + `)(document, arg)`
 
 // collectLinksJS lists the links inside root, and root itself when it is a
 // link, keeping those whose href or label contains filter, ignoring case; an
 // empty filter keeps every link. It returns them as a JSON array through the
-// bounded return, and stops adding links before the text would pass cap, the
-// transit cap, flagging the result as cut. Its argument is {filter, cap}.
+// bounded return, and leaves out each link that would take the text past cap,
+// the transit cap, flagging the result as cut; a script error is returned
+// through thrownReturnJS. Its argument is {filter, cap}.
 //
 // Only links a reader can see are listed, once each. A link is left out when
 // it or an ancestor has computed display: none, when its own computed
@@ -2394,81 +2434,86 @@ const getLinksJS = `(arg) => (` + collectLinksJS + `)(document, arg)`
 // separated) with runs of whitespace collapsed to one space. When that is empty
 // it is the aria-label, then the title, then the alt text of the first image
 // inside the link. Labels are cut at 200 characters.
-const collectLinksJS = `(root, {filter, cap}) => {
-	const squash = (s) => (s || '').replace(/\s+/g, ' ').trim();
-	const label = (a) => {
-		// An SVG link has no innerText, so its text comes from textContent.
-		let text = squash(typeof a.innerText === 'string' ? a.innerText : a.textContent);
-		if (!text) text = squash(a.getAttribute('aria-label'));
-		if (!text) text = squash(a.getAttribute('title'));
-		if (!text) {
-			const img = a.querySelector('img');
-			text = squash(img && img.getAttribute('alt'));
-		}
-		return text.substring(0, 200);
-	};
-	const undisplayed = new Map();
-	const inDisplayNone = (el) => {
-		const walked = [];
-		let none = false;
-		for (let e = el; e; e = e.parentElement) {
-			if (undisplayed.has(e)) {
-				none = undisplayed.get(e);
-				break;
+var collectLinksJS = `(root, {filter, cap}) => {
+	try {
+		const squash = (s) => (s || '').replace(/\s+/g, ' ').trim();
+		const label = (a) => {
+			// An SVG link has no innerText, so its text comes from textContent.
+			let text = squash(typeof a.innerText === 'string' ? a.innerText : a.textContent);
+			if (!text) text = squash(a.getAttribute('aria-label'));
+			if (!text) text = squash(a.getAttribute('title'));
+			if (!text) {
+				const img = a.querySelector('img');
+				text = squash(img && img.getAttribute('alt'));
 			}
-			walked.push(e);
-			if (getComputedStyle(e).display === 'none') {
-				none = true;
-				break;
+			return text.substring(0, 200);
+		};
+		const undisplayed = new Map();
+		const inDisplayNone = (el) => {
+			const walked = [];
+			let none = false;
+			for (let e = el; e; e = e.parentElement) {
+				if (undisplayed.has(e)) {
+					none = undisplayed.get(e);
+					break;
+				}
+				walked.push(e);
+				if (getComputedStyle(e).display === 'none') {
+					none = true;
+					break;
+				}
 			}
+			for (const e of walked) undisplayed.set(e, none);
+			return none;
+		};
+		// An SVG link's href is an SVGAnimatedString, so every link's address is
+		// resolved from its attribute; one that does not parse is left out.
+		const address = (a) => {
+			const raw = (a.getAttribute('href') || '').trim();
+			if (!raw) return '';
+			try {
+				const url = new URL(raw, a.baseURI);
+				return url.protocol === 'javascript:' ? '' : url.href;
+			} catch (e) {
+				return '';
+			}
+		};
+		const shown = (a) => {
+			const visibility = getComputedStyle(a).visibility;
+			if (visibility === 'hidden' || visibility === 'collapse') return false;
+			return !inDisplayNone(a);
+		};
+		const anchors = Array.from(root.querySelectorAll('a[href]'));
+		if (root.matches && root.matches('a[href]')) anchors.unshift(root);
+		const needle = (filter || '').toLowerCase();
+		const seen = new Set();
+		let json = '[';
+		let count = 0;
+		let cut = false;
+		for (const a of anchors) {
+			const href = address(a);
+			if (!href || !shown(a)) continue;
+			const link = {id: a.id || null, href, label: label(a)};
+			if (needle && !link.href.toLowerCase().includes(needle) && !link.label.toLowerCase().includes(needle)) continue;
+			// A serialized URL holds no newlines and squash removes them from
+			// labels, so the key is unambiguous.
+			const key = link.href + '\n' + link.label;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			const item = JSON.stringify(link);
+			// One more link, its comma, and the closing bracket must fit; a
+			// link that does not is left out and the rest still listed.
+			if (json.length + item.length + 2 > cap) {
+				cut = true;
+				continue;
+			}
+			json += (count ? ',' : '') + item;
+			count++;
 		}
-		for (const e of walked) undisplayed.set(e, none);
-		return none;
-	};
-	// An SVG link's href is an SVGAnimatedString, so every link's address is
-	// resolved from its attribute; one that does not parse is left out.
-	const address = (a) => {
-		const raw = (a.getAttribute('href') || '').trim();
-		if (!raw) return '';
-		try {
-			const url = new URL(raw, a.baseURI);
-			return url.protocol === 'javascript:' ? '' : url.href;
-		} catch (e) {
-			return '';
-		}
-	};
-	const shown = (a) => {
-		const visibility = getComputedStyle(a).visibility;
-		if (visibility === 'hidden' || visibility === 'collapse') return false;
-		return !inDisplayNone(a);
-	};
-	const anchors = Array.from(root.querySelectorAll('a[href]'));
-	if (root.matches && root.matches('a[href]')) anchors.unshift(root);
-	const needle = (filter || '').toLowerCase();
-	const seen = new Set();
-	let json = '[';
-	let count = 0;
-	let cut = false;
-	for (const a of anchors) {
-		const href = address(a);
-		if (!href || !shown(a)) continue;
-		const link = {id: a.id || null, href, label: label(a)};
-		if (needle && !link.href.toLowerCase().includes(needle) && !link.label.toLowerCase().includes(needle)) continue;
-		// A serialized URL holds no newlines and squash removes them from
-		// labels, so the key is unambiguous.
-		const key = link.href + '\n' + link.label;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		const item = JSON.stringify(link);
-		// One more link, its comma, and the closing bracket must fit.
-		if (json.length + item.length + 2 > cap) {
-			cut = true;
-			break;
-		}
-		json += (count ? ',' : '') + item;
-		count++;
+		return (` + boundedReturnJS + `)(json + ']', cap, cut);
+	} catch (e) {
+		return (` + thrownReturnJS + `)(e);
 	}
-	return (` + boundedReturnJS + `)(json + ']', cap, cut);
 }`
 
 // NavigateAndExtractTextTool returns the navigate_and_extract_text MCP tool definition.

@@ -90,7 +90,7 @@ const pdfContentType = "application/pdf"
 // transit cap it receives as its argument: '1' or '0' for the body, then the
 // content type. A document the browser does not render as HTML, such as XML
 // in Firefox, has no body.
-const documentInfoJS = `(cap) => (` + boundedReturnJS + `)((document.body ? '1' : '0') + (document.contentType || ''), cap, false)`
+var documentInfoJS = boundedScript("(cap)", "(document.body ? '1' : '0') + (document.contentType || '')")
 
 // readDocumentInfo runs documentInfoJS on page within ctx and returns the
 // document's content type and whether it has a body.

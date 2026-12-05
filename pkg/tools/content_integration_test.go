@@ -45,6 +45,10 @@ func startContentTestServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, manyLinksPage)
 	})
+	mux.HandleFunc("/big-link", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, bigLinkPage)
+	})
 	mux.HandleFunc("/links", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		var b strings.Builder
@@ -561,6 +565,19 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 			t.Errorf("meta = %+v, want truncated, more to read, and a total of the links read", meta)
 		}
 		t.Logf("listed %d of 200000 links within the transit cap", meta.Total)
+	})
+
+	t.Run("a link over the transit cap is left out", func(t *testing.T) {
+		links, meta := decode(t, callIntegrationTool(t, handler, "get_links", map[string]any{
+			"sessionId": sessionID,
+			"url":       ts.URL + "/big-link",
+		}))
+		if len(links) != 2 || links[0].Href != ts.URL+"/a" || links[1].Href != ts.URL+"/b" {
+			t.Errorf("links = %+v, want /a and /b after the big link", links)
+		}
+		if !meta.Truncated || meta.Total != 2 {
+			t.Errorf("meta = %+v, want truncated with a total of 2", meta)
+		}
 	})
 }
 

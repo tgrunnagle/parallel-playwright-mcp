@@ -2,8 +2,11 @@ package tools
 
 import (
 	"encoding/json"
+	stderrors "errors"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // boundedText is what a script ending with boundedReturnJS returns for text it
@@ -71,6 +74,12 @@ func TestDecodeBounded(t *testing.T) {
 		{"no flag", "hello", "", false, "without a flag"},
 		{"empty", "", "", false, "empty"},
 		{"not a string", 42, "", false, "unexpected result type int"},
+		{"thrown error", "?=Error: boom", "", false, "Error: boom"},
+		{"thrown error the page cut", "?+Error: bo", "", false, "Error: bo…"},
+		{"thrown error read as the marker", "?!", "", false, errPageAltered.Error()},
+		{"thrown error without a flag", "?Error", "", false, "without a flag"},
+		{"thrown error nested", "??=x", "", false, "without a flag"},
+		{"thrown error empty", "?", "", false, "empty"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -103,7 +112,7 @@ func TestTextTransitCap(t *testing.T) {
 }
 
 // TestBoundedScripts checks every script that returns page-controlled text
-// ends with the bounded return.
+// ends with the bounded return and catches what it throws.
 func TestBoundedScripts(t *testing.T) {
 	for name, script := range map[string]string{
 		"extractTextAsMarkdownJS": extractTextAsMarkdownJS,
@@ -113,9 +122,49 @@ func TestBoundedScripts(t *testing.T) {
 		"getLinksJS":              getLinksJS,
 		"documentInfoJS":          documentInfoJS,
 		"sessionUserAgentJS":      sessionUserAgentJS,
+		"evaluateJS":              evaluateJS,
 	} {
 		if !strings.Contains(script, boundedReturnJS) {
 			t.Errorf("%s does not use boundedReturnJS", name)
 		}
+		if !strings.Contains(script, thrownReturnJS) {
+			t.Errorf("%s does not catch with thrownReturnJS", name)
+		}
+	}
+	if !strings.Contains(fullPageSizeJS, thrownReturnJS) {
+		t.Error("fullPageSizeJS does not catch with thrownReturnJS")
+	}
+	if !strings.Contains(errorReturnJS, ", "+strconv.Itoa(maxThrownChars)+", false)") {
+		t.Errorf("errorReturnJS does not cut to maxThrownChars (%d)", maxThrownChars)
+	}
+}
+
+// TestPageThrownError checks the error carries the page's text and marks a
+// cut with an ellipsis.
+func TestPageThrownError(t *testing.T) {
+	var thrown *pageThrownError
+	if err := decodeThrown("=TypeError: x"); !stderrors.As(err, &thrown) || thrown.Message != "TypeError: x" || thrown.Cut {
+		t.Errorf("decodeThrown = %#v, want the whole message", err)
+	}
+	if err := decodeThrown("+TypeError"); err == nil || err.Error() != "TypeError…" {
+		t.Errorf("decodeThrown = %v, want the cut message with an ellipsis", err)
+	}
+}
+
+// TestCutErrorText checks error text is cut to maxErrorTextChars characters.
+func TestCutErrorText(t *testing.T) {
+	short := strings.Repeat("é", maxErrorTextChars)
+	if got := cutErrorText(short); got != short {
+		t.Error("text at the limit was cut")
+	}
+	got := cutErrorText(short + "x")
+	if n := utf8.RuneCountInString(got); n != maxErrorTextChars || !strings.HasSuffix(got, "é…") {
+		t.Errorf("cut text has %d characters ending %q, want %d ending with …", n, got[len(got)-8:], maxErrorTextChars)
+	}
+	result := internalErrorResult("Failed: %s", strings.Repeat("x", 3*maxErrorTextChars))
+	// The formatter adds the code and a sentence of its own to the cut text.
+	if text := extractTextContent(result.Content); utf8.RuneCountInString(text) > maxErrorTextChars+200 || !strings.HasPrefix(text, "[-32603]") ||
+		!strings.Contains(text, "Failed: x") || !strings.Contains(text, "x…") {
+		t.Errorf("internalErrorResult = %d characters starting %.30q, want the cut text", utf8.RuneCountInString(text), text)
 	}
 }

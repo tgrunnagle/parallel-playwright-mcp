@@ -840,18 +840,23 @@ func TestScreenshotHandler(t *testing.T) {
 	})
 }
 
-// mockScreenshotPage is a playwright.Page that reports a document size, lets
-// its locators match element, and counts its captures.
+// mockScreenshotPage is a playwright.Page that answers fullPageSizeJS with
+// size, or sizeErr when set, lets its locators match element, and counts its
+// captures.
 type mockScreenshotPage struct {
 	playwright.Page
-	size     map[string]any
+	size     any
+	sizeErr  error
 	element  playwright.ElementHandle
 	captures int
 	opts     playwright.PageScreenshotOptions
 }
 
 func (m *mockScreenshotPage) Evaluate(expression string, arg ...any) (any, error) {
-	return m.size, nil
+	if expression != fullPageSizeJS {
+		return nil, fmt.Errorf("unexpected script %.40q", expression)
+	}
+	return m.size, m.sizeErr
 }
 
 func (m *mockScreenshotPage) Screenshot(options ...playwright.PageScreenshotOptions) ([]byte, error) {
@@ -866,6 +871,42 @@ func (m *mockScreenshotPage) Locator(selector string, options ...playwright.Page
 	return &mockLocator{
 		countFunc:         func() (int, error) { return 1, nil },
 		elementHandleFunc: func() (playwright.ElementHandle, error) { return m.element, nil },
+	}
+}
+
+// TestFullPageSize covers the values the page can return for its size.
+func TestFullPageSize(t *testing.T) {
+	tests := []struct {
+		name          string
+		size          any
+		sizeErr       error
+		width, height int
+		wantErr       string
+	}{
+		{"whole numbers", map[string]any{"width": 1280.0, "height": 5000.0}, nil, 1280, 5000, ""},
+		{"ints", map[string]any{"width": 1280, "height": 720}, nil, 1280, 720, ""},
+		{"fractions round up", map[string]any{"width": 1280.2, "height": 719.5}, nil, 1281, 720, ""},
+		{"zero counts as 1", map[string]any{"width": 0.0, "height": 0.0}, nil, 1, 1, ""},
+		{"missing or wrong types count as 1", map[string]any{"width": "wide"}, nil, 1, 1, ""},
+		{"not an object", 42.0, nil, 0, 0, "unexpected result type float64"},
+		{"a thrown error", string(boundedThrown) + boundedText("Error: boom"), nil, 0, 0, "Error: boom"},
+		{"the marker", pageAlteredMarker, nil, 0, 0, errPageAltered.Error()},
+		{"evaluate fails", nil, fmt.Errorf("page closed"), 0, 0, "page closed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			page := &mockScreenshotPage{size: tt.size, sizeErr: tt.sizeErr}
+			width, height, err := fullPageSize(context.Background(), page)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || width != tt.width || height != tt.height {
+				t.Errorf("fullPageSize = %d, %d, %v; want %d, %d, nil", width, height, err, tt.width, tt.height)
+			}
+		})
 	}
 }
 

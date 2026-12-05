@@ -352,7 +352,7 @@ const sessionUserAgentTimeout = 2 * time.Second
 // sessionUserAgentJS reads the user agent the page's context sends and returns
 // it through the bounded return, cut to the transit cap it receives as its
 // argument.
-const sessionUserAgentJS = `(cap) => (` + boundedReturnJS + `)(navigator.userAgent, cap, false)`
+var sessionUserAgentJS = boundedScript("(cap)", "navigator.userAgent")
 
 // sessionUserAgent returns the user agent sess's browser sends, read from its
 // active page, so a fetch looks like the session's own requests. The read is

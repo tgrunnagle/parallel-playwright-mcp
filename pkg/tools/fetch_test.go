@@ -828,6 +828,23 @@ func TestFetchHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("page that altered the built-ins fails before the request", func(t *testing.T) {
+		ts, hits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "ok")
+		})
+		altered := fetchMockManager("", nil)
+		sess, _ := altered.GetSession(context.Background(), "sess-fetch")
+		sess.Pages["tab-1"] = &fetchMockPage{raw: pageAlteredMarker}
+		result := callFetch(t, altered, map[string]any{"url": ts.URL + "/data.txt", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, errPageAltered.Error()) {
+			t.Errorf("result = %q, want [-32603] saying the page altered the functions", text)
+		}
+		if n := hits.Load(); n != 0 {
+			t.Errorf("server got %d requests, want none", n)
+		}
+	})
+
 	t.Run("empty body", func(t *testing.T) {
 		result := callFetch(t, mgr, map[string]any{"url": ts.URL + "/empty", "sessionId": "sess-fetch"})
 		if got := resultTexts(result)[0]; got != emptyBodyNotice {

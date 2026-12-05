@@ -52,6 +52,20 @@ JSON.stringify = function () { return big; };
 String.prototype.slice = function () { return big; };
 </script></body></html>`
 
+// bigLinkPage has a link whose data: URL is over the transit cap, then two
+// ordinary links.
+const bigLinkPage = `<!DOCTYPE html><html><body><a id="big">big</a> <a href="/a">A</a> <a href="/b">B</a><script>
+document.getElementById('big').href = 'data:text/plain,' + 'x'.repeat(2 * 1024 * 1024);
+</script></body></html>`
+
+// throwingPage makes Element.prototype.outerHTML and getAttribute throw a
+// 50 MB string, as a hostile page could.
+const throwingPage = `<!DOCTYPE html><html><body><p>throwing</p><a href="/a">A</a><script>
+const big = 'x'.repeat(50 * 1024 * 1024);
+Object.defineProperty(Element.prototype, 'outerHTML', {get() { throw big; }});
+Element.prototype.getAttribute = function () { throw new Error(big); };
+</script></body></html>`
+
 // startSizeCapsServer serves the size-cap fixtures; /csp is served with a
 // Content-Security-Policy that forbids eval.
 func startSizeCapsServer(t *testing.T) *httptest.Server {
@@ -61,6 +75,7 @@ func startSizeCapsServer(t *testing.T) *httptest.Server {
 		"/many-links":   manyLinksPage,
 		"/altered":      alteredBuiltinsPage,
 		"/altered-json": alteredJSONPage,
+		"/throwing":     throwingPage,
 		"/csp":          `<!DOCTYPE html><html><body><p>csp</p><script>window.inlineRan = true;</script></body></html>`,
 	}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -275,6 +290,45 @@ func TestSizeCapsIntegration(t *testing.T) {
 				t.Errorf("cap %d: result = %+q, want %+q", tc.cap, v, tc.want)
 			}
 		}
+	})
+
+	t.Run("thrown values are cut in the page", func(t *testing.T) {
+		// isShortError checks result is an error with code, holding the
+		// start of the thrown text and cut within maxThrownChars.
+		isShortError := func(t *testing.T, tool string, result *mcp.CallToolResult, code, start string) {
+			t.Helper()
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, code) || !strings.Contains(text, start) ||
+				!strings.Contains(text, "x…") || len(text) > maxThrownChars+200 {
+				t.Errorf("%s = %d characters: %.200q; want %s with %q cut to %d characters", tool, len(text), text, code, start, maxThrownChars)
+			}
+		}
+
+		cspSession := openSessionAt(t, mgr, ts.URL+"/csp")
+		for _, tc := range []struct{ expression, start string }{
+			{"(() => { throw 'x'.repeat(50*1024*1024) })()", "xxx"},
+			{"Promise.reject(new Error('x'.repeat(50*1024*1024)))", "Error: xxx"},
+		} {
+			var result *mcp.CallToolResult
+			checkSysGrowth(t, "evaluate "+tc.expression, sysGrowth(func() {
+				result = callIntegrationTool(t, evaluate, "evaluate", map[string]any{"sessionId": cspSession, "expression": tc.expression})
+			}))
+			isShortError(t, "evaluate", result, "[-32603]", tc.start)
+		}
+		result := callIntegrationTool(t, evaluate, "evaluate", map[string]any{"sessionId": cspSession, "expression": "1 +"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "SyntaxError") {
+			t.Errorf("evaluate of a syntax error = %q, want [-32602] naming the SyntaxError", text)
+		}
+
+		sessionID := openSessionAt(t, mgr, ts.URL+"/throwing")
+		checkSysGrowth(t, "get_html", sysGrowth(func() {
+			result = callIntegrationTool(t, GetHTMLHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "get_html", map[string]any{"sessionId": sessionID, "selector": "p", "outer": true})
+		}))
+		isShortError(t, "get_html", result, "[-32603]", "xxx")
+		checkSysGrowth(t, "get_links", sysGrowth(func() {
+			result = callIntegrationTool(t, GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil), "get_links", map[string]any{"sessionId": sessionID})
+		}))
+		isShortError(t, "get_links", result, "[-32603]", "Error: xxx")
 	})
 
 	t.Run("altered built-ins", func(t *testing.T) {
