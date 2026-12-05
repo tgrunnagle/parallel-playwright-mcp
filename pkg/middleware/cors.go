@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"net/http"
-	"net/url"
 	"slices"
 )
 
@@ -10,47 +9,46 @@ import (
 // the allowlist is refused.
 const mcpPath = "/mcp"
 
-// loopbackHosts are the host names whose http origins, on any port, the
-// default allowlist admits.
-var loopbackHosts = []string{"localhost", "127.0.0.1", "::1"}
-
 // CORS adds Cross-Origin Resource Sharing headers for browser-based clients,
 // such as MCP Inspector, whose Origin is on the allowlist.
 //
-// allowedOrigins lists exact origins (scheme://host[:port]). When it is empty,
-// the allowlist is the loopback origins http://localhost, http://127.0.0.1,
-// and http://[::1], on any port.
+// allowedOrigins lists exact origins (scheme://host[:port]). Empty, the
+// default, allows no browser origin.
 //
 // With auth off, a browser session ID is the only authority over a session,
-// so a page from any other origin must not reach the server:
+// so a page from an origin outside the list must not reach the server, even
+// one served from loopback:
 //   - a request whose Origin is outside the allowlist gets no
-//     Access-Control-Allow-* headers, and a request to /mcp with that Origin
-//     gets 403;
-//   - a request with no Origin header comes from a non-browser client and is
-//     not subject to the allowlist.
+//     Access-Control-* headers, and a request to /mcp with that Origin gets
+//     403;
+//   - a request with no Origin header comes from a non-browser client: it is
+//     passed through with no Access-Control-* headers, and an OPTIONS request
+//     without one reaches the wrapped handler.
+//
+// Every response carries Vary: Origin, since whether it carries CORS headers
+// depends on the Origin header.
 func CORS(allowedOrigins []string, next http.Handler) http.Handler {
 	allowed := slices.Clone(allowedOrigins)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
+
 		origin := r.Header.Get("Origin")
-		switch {
-		case origin == "":
-			// A non-browser client sends no Origin and is not subject to the
-			// allowlist.
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-		case originAllowed(origin, allowed):
-			// When credentials are allowed, the CORS spec requires a specific
-			// origin, not a wildcard, so echo the allowed origin back.
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Add("Vary", "Origin")
-		default:
+		if origin == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !slices.Contains(allowed, origin) {
 			if r.URL.Path == mcpPath {
-				http.Error(w, "Forbidden: origin not allowed", http.StatusForbidden)
+				http.Error(w, "Forbidden: origin not allowed; list it in server.allowedOrigins", http.StatusForbidden)
 				return
 			}
 			next.ServeHTTP(w, r)
 			return
 		}
 
+		// When credentials are allowed, the CORS spec requires a specific
+		// origin, not a wildcard, so echo the allowed origin back.
+		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 
@@ -74,17 +72,4 @@ func CORS(allowedOrigins []string, next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
-}
-
-// originAllowed reports whether origin is on the allowlist: an exact match in
-// allowed, or, when allowed is empty, an http loopback origin on any port.
-func originAllowed(origin string, allowed []string) bool {
-	if len(allowed) > 0 {
-		return slices.Contains(allowed, origin)
-	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "http" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-	return slices.Contains(loopbackHosts, u.Hostname())
 }

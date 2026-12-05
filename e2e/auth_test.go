@@ -94,7 +94,9 @@ func TestAuthRequiredForMCP(t *testing.T) {
 	defer cancel()
 
 	iss := authtest.NewIssuer(t)
-	server, resource := startAuthServer(ctx, t, iss)
+	// The preflight check below comes from MCP Inspector's origin, which
+	// must be listed to be served.
+	server, resource := startAuthServerWithEnv(ctx, t, []string{"MCP_ALLOWED_ORIGINS=" + inspectorOrigin}, iss)
 	token := iss.Token(t, "alice", resource)
 	wantChallenge := fmt.Sprintf(`Bearer resource_metadata="http://127.0.0.1:%d/.well-known/oauth-protected-resource/mcp"`, server.Port())
 
@@ -172,7 +174,7 @@ func TestAuthRequiredForMCP(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("Origin", "http://localhost:6274")
+		req.Header.Set("Origin", inspectorOrigin)
 		req.Header.Set("Access-Control-Request-Method", "POST")
 		req.Header.Set("Access-Control-Request-Headers", "authorization, content-type")
 		resp, err = http.DefaultClient.Do(req)
@@ -182,6 +184,9 @@ func TestAuthRequiredForMCP(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusNoContent {
 			t.Errorf("OPTIONS /mcp: status = %d, want 204", resp.StatusCode)
+		}
+		if got := resp.Header.Get("Access-Control-Allow-Origin"); got != inspectorOrigin {
+			t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, inspectorOrigin)
 		}
 		if got := resp.Header.Get("Access-Control-Expose-Headers"); !strings.Contains(got, "WWW-Authenticate") {
 			t.Errorf("Access-Control-Expose-Headers = %q, want it to list WWW-Authenticate", got)

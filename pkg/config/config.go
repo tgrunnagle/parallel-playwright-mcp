@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -38,6 +39,7 @@ const (
 	DefaultBackoffFactor    = 2.0
 	DefaultJitter           = 0.1
 	DefaultMaxResponseChars = tools.DefaultMaxResponseChars
+	DefaultMaxConnections   = 1024
 
 	DefaultMaxConcurrentCalls             = 100
 	DefaultMaxConcurrentCallsPerPrincipal = 20
@@ -122,8 +124,8 @@ type ServerConfig struct {
 	Host string `yaml:"host"`
 	Port int    `yaml:"port"`
 	// AllowedOrigins lists the exact browser origins (scheme://host[:port])
-	// allowed to call the server. Empty, the default, allows the loopback
-	// origins http://localhost, http://127.0.0.1, and http://[::1] on any port.
+	// allowed to call the server. Empty, the default, allows no browser
+	// origin, loopback ones included.
 	AllowedOrigins []string `yaml:"allowedOrigins"`
 	// AllowedHosts lists the Host header values (host or host:port) /mcp
 	// accepts besides the loopback names. Empty, the default, checks the Host
@@ -132,6 +134,39 @@ type ServerConfig struct {
 	// address it arrived on, which protects a published port against DNS
 	// rebinding.
 	AllowedHosts []string `yaml:"allowedHosts"`
+	// MaxConnections caps the connections the server holds at once. A new
+	// connection over the cap waits in the kernel's accept queue until one
+	// closes. 0 means no cap; negative is invalid.
+	MaxConnections int `yaml:"maxConnections"`
+	// AllowUnauthenticated lets the server start with auth off on a
+	// non-loopback bind: Host other than localhost, a 127.0.0.0/8 address,
+	// or ::1. Set it only when every caller that can reach the address is
+	// trusted, as when a container's port is published on 127.0.0.1. It has
+	// no effect with auth on or on a loopback bind.
+	AllowUnauthenticated bool `yaml:"allowUnauthenticated"`
+}
+
+// BindHost returns Host as the address to bind, without one pair of
+// surrounding brackets, so an IPv6 host may be written either "::1" or
+// "[::1]".
+func (sc *ServerConfig) BindHost() string {
+	if len(sc.Host) >= 2 && strings.HasPrefix(sc.Host, "[") && strings.HasSuffix(sc.Host, "]") {
+		return sc.Host[1 : len(sc.Host)-1]
+	}
+	return sc.Host
+}
+
+// ListenAddr returns the host:port address to listen on, with an IPv6 host
+// bracketed, from BindHost and Port.
+func (sc *ServerConfig) ListenAddr() string {
+	return net.JoinHostPort(sc.BindHost(), strconv.Itoa(sc.Port))
+}
+
+// LoopbackBind reports whether Host binds only loopback: localhost, an IP
+// address in 127.0.0.0/8, or ::1 (bracketed or not). The empty host, 0.0.0.0,
+// ::, and any other name or address bind beyond loopback.
+func (sc *ServerConfig) LoopbackBind() bool {
+	return auth.IsLoopbackHost(sc.BindHost())
 }
 
 // BrowserConfig contains browser-related settings.
@@ -331,8 +366,9 @@ func (ts *TimeoutSettings) ToTimeoutConfig() *tools.TimeoutConfig {
 func LoadWithDefaults() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Host: DefaultHost,
-			Port: DefaultPort,
+			Host:           DefaultHost,
+			Port:           DefaultPort,
+			MaxConnections: DefaultMaxConnections,
 		},
 		Browser: BrowserConfig{
 			DefaultType: DefaultBrowserType,
@@ -512,6 +548,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if origins := os.Getenv("MCP_ALLOWED_ORIGINS"); origins != "" {
+		// Empty entries are kept so Validate refuses them.
+		var parsed []string
+		for _, origin := range strings.Split(origins, ",") {
+			parsed = append(parsed, strings.TrimSpace(origin))
+		}
+		c.Server.AllowedOrigins = parsed
+	}
+
 	if hosts := os.Getenv("MCP_ALLOWED_HOSTS"); hosts != "" {
 		// Empty entries are kept so Validate refuses them.
 		var parsed []string
@@ -527,6 +572,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 			errs = append(errs, fmt.Errorf("invalid MCP_BROWSER_HEADLESS %q: must be true/false, 1/0, yes/no, or on/off", headless))
 		} else {
 			c.Browser.Headless = val
+		}
+	}
+
+	if allow := os.Getenv("MCP_ALLOW_UNAUTHENTICATED"); allow != "" {
+		val, ok := parseBool(allow)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_ALLOW_UNAUTHENTICATED %q: must be true/false, 1/0, yes/no, or on/off", allow))
+		} else {
+			c.Server.AllowUnauthenticated = val
 		}
 	}
 
@@ -640,14 +694,23 @@ func parseBool(s string) (bool, bool) {
 }
 
 // Validate checks configuration values and returns a slice of errors for all invalid values.
-// Note: Server.Host is not validated because empty string is valid (binds to all interfaces),
-// and any other string will be validated by the network stack when the server starts.
+// Server.Host is checked only for auth: with auth off, a host that binds
+// beyond loopback needs server.allowUnauthenticated. Its form is left to the
+// network stack when the server starts.
 func (c *Config) Validate() []error {
 	var errs []error
+
+	if err := c.validateUnauthenticatedBind(); err != nil {
+		errs = append(errs, err)
+	}
 
 	// Validate server port
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		errs = append(errs, fmt.Errorf("invalid server port %d: must be between 1 and 65535", c.Server.Port))
+	}
+
+	if c.Server.MaxConnections < 0 {
+		errs = append(errs, fmt.Errorf("invalid server maxConnections %d: must be 0 (no cap) or more", c.Server.MaxConnections))
 	}
 
 	// Validate allowed origins
@@ -769,6 +832,23 @@ func (c *Config) Validate() []error {
 	errs = append(errs, c.Auth.validate()...)
 
 	return errs
+}
+
+// validateUnauthenticatedBind refuses auth off on a non-loopback bind unless
+// server.allowUnauthenticated says every caller that can reach it is trusted.
+// With auth off, any caller that can reach the server can use every tool, and
+// with session.profileDir set, every saved profile.
+func (c *Config) validateUnauthenticatedBind() error {
+	if c.Auth.Enabled || c.Server.AllowUnauthenticated || c.Server.LoopbackBind() {
+		return nil
+	}
+	reach := "use every tool"
+	if c.Session.ProfileDir != "" {
+		reach = "use every tool and load or overwrite every saved profile"
+	}
+	return fmt.Errorf("invalid server host %q with auth off: every caller that can reach this address could %s without a token. "+
+		"Bind a loopback address (127.0.0.1), turn auth on (auth.enabled), or set server.allowUnauthenticated (MCP_ALLOW_UNAUTHENTICATED=true) "+
+		"when only trusted callers can reach it, as when a container's port is published on 127.0.0.1", c.Server.Host, reach)
 }
 
 // validate checks the auth section. Nothing is checked while auth is off.

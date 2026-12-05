@@ -116,6 +116,7 @@ func TestLoadValidYAMLFile(t *testing.T) {
 server:
   host: "0.0.0.0"
   port: 8080
+  allowUnauthenticated: true
 browser:
   defaultType: "firefox"
   headless: false
@@ -151,6 +152,9 @@ tools:
 
 	if cfg.Server.Host != "0.0.0.0" {
 		t.Errorf("Server.Host = %q, want %q", cfg.Server.Host, "0.0.0.0")
+	}
+	if !cfg.Server.AllowUnauthenticated {
+		t.Error("Server.AllowUnauthenticated = false, want true")
 	}
 	if cfg.Server.Port != 8080 {
 		t.Errorf("Server.Port = %d, want %d", cfg.Server.Port, 8080)
@@ -238,6 +242,10 @@ server:
 	if cfg.Browser.DefaultType != DefaultBrowserType {
 		t.Errorf("Browser.DefaultType = %q, want %q (default)", cfg.Browser.DefaultType, DefaultBrowserType)
 	}
+	// A config file without server.maxConnections gets the default cap.
+	if cfg.Server.MaxConnections != DefaultMaxConnections {
+		t.Errorf("Server.MaxConnections = %d, want %d (default)", cfg.Server.MaxConnections, DefaultMaxConnections)
+	}
 }
 
 func TestLoadEmptyYAMLUsesDefaults(t *testing.T) {
@@ -308,15 +316,35 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 	}{
 		{
 			name:     "MCP_HOST override",
-			envVars:  map[string]string{"MCP_HOST": "192.168.1.100"},
+			envVars:  map[string]string{"MCP_HOST": "192.168.1.100", "MCP_ALLOW_UNAUTHENTICATED": "true"},
 			checkFn:  func(c *Config) bool { return c.Server.Host == "192.168.1.100" },
 			wantDesc: "Server.Host = 192.168.1.100",
+		},
+		{
+			name:     "MCP_ALLOW_UNAUTHENTICATED=true lets auth off bind 0.0.0.0",
+			envVars:  map[string]string{"MCP_HOST": "0.0.0.0", "MCP_ALLOW_UNAUTHENTICATED": "true"},
+			checkFn:  func(c *Config) bool { return c.Server.AllowUnauthenticated },
+			wantDesc: "Server.AllowUnauthenticated = true",
+		},
+		{
+			name:     "MCP_ALLOW_UNAUTHENTICATED=0",
+			envVars:  map[string]string{"MCP_ALLOW_UNAUTHENTICATED": "0"},
+			checkFn:  func(c *Config) bool { return !c.Server.AllowUnauthenticated },
+			wantDesc: "Server.AllowUnauthenticated = false",
 		},
 		{
 			name:     "MCP_PORT override",
 			envVars:  map[string]string{"MCP_PORT": "9999"},
 			checkFn:  func(c *Config) bool { return c.Server.Port == 9999 },
 			wantDesc: "Server.Port = 9999",
+		},
+		{
+			name:    "MCP_ALLOWED_ORIGINS override",
+			envVars: map[string]string{"MCP_ALLOWED_ORIGINS": " http://localhost:6274 , https://app.example "},
+			checkFn: func(c *Config) bool {
+				return reflect.DeepEqual(c.Server.AllowedOrigins, []string{"http://localhost:6274", "https://app.example"})
+			},
+			wantDesc: "Server.AllowedOrigins = [http://localhost:6274 https://app.example]",
 		},
 		{
 			name:    "MCP_ALLOWED_HOSTS override",
@@ -430,6 +458,7 @@ logging:
 
 	// Set env vars to override YAML values
 	t.Setenv("MCP_HOST", "envhost")
+	t.Setenv("MCP_ALLOW_UNAUTHENTICATED", "true")
 	t.Setenv("MCP_PORT", "6000")
 	t.Setenv("MCP_BROWSER_HEADLESS", "true")
 	t.Setenv("MCP_LOG_LEVEL", "error")
@@ -522,6 +551,16 @@ func TestValidate(t *testing.T) {
 		}
 		if want := []string{"localhost", "mcp.internal:8443"}; !reflect.DeepEqual(cfg.Server.AllowedHosts, want) {
 			t.Errorf("Server.AllowedHosts = %v, want %v", cfg.Server.AllowedHosts, want)
+		}
+	})
+
+	t.Run("an empty or misspelled entry in MCP_ALLOWED_ORIGINS fails Load", func(t *testing.T) {
+		for _, origins := range []string{"http://localhost:6274,,https://app.example", "HTTP://localhost:6274"} {
+			t.Setenv("MCP_ALLOWED_ORIGINS", origins)
+			_, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
+			if err == nil || !strings.Contains(err.Error(), "invalid allowed origin") {
+				t.Errorf("MCP_ALLOWED_ORIGINS=%q: Load() error = %v, want an invalid allowed origin", origins, err)
+			}
 		}
 	})
 
@@ -755,6 +794,158 @@ func TestValidateSessionLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestValidateMaxConnections checks that server.maxConnections defaults to
+// 1024, that 0 (no cap) and a positive cap validate, and that a negative one
+// does not.
+func TestValidateMaxConnections(t *testing.T) {
+	if got := LoadWithDefaults().Server.MaxConnections; got != 1024 {
+		t.Errorf("default maxConnections = %d, want 1024", got)
+	}
+	for _, tt := range []struct {
+		maxConnections int
+		wantErr        bool
+	}{
+		{1024, false},
+		{1, false},
+		{0, false},
+		{-1, true},
+	} {
+		cfg := LoadWithDefaults()
+		cfg.Server.MaxConnections = tt.maxConnections
+		errs := cfg.Validate()
+		if tt.wantErr {
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "maxConnections") {
+				t.Errorf("maxConnections %d: Validate() = %v, want one error naming maxConnections", tt.maxConnections, errs)
+			}
+		} else if len(errs) != 0 {
+			t.Errorf("maxConnections %d: Validate() = %v, want none", tt.maxConnections, errs)
+		}
+	}
+}
+
+// TestBindHost checks that one pair of brackets around an IPv6 host is
+// dropped, so "[::1]" and "::1" bind the same address.
+func TestBindHost(t *testing.T) {
+	for host, want := range map[string]string{
+		"127.0.0.1": "127.0.0.1",
+		"::1":       "::1",
+		"[::1]":     "::1",
+		"[::]":      "::",
+		"":          "",
+		"[":         "[",
+		"[]":        "",
+		"[::1":      "[::1",
+		"::1]":      "::1]",
+		"localhost": "localhost",
+	} {
+		sc := ServerConfig{Host: host}
+		if got := sc.BindHost(); got != want {
+			t.Errorf("BindHost(%q) = %q, want %q", host, got, want)
+		}
+	}
+}
+
+// TestListenAddr checks the address the server listens on: an IPv6 host,
+// bracketed in the config or not, is bracketed once, and the empty host
+// listens on every address.
+func TestListenAddr(t *testing.T) {
+	for host, want := range map[string]string{
+		"127.0.0.1": "127.0.0.1:3000",
+		"::1":       "[::1]:3000",
+		"[::1]":     "[::1]:3000",
+		"":          ":3000",
+		"localhost": "localhost:3000",
+	} {
+		sc := ServerConfig{Host: host, Port: 3000}
+		if got := sc.ListenAddr(); got != want {
+			t.Errorf("ListenAddr() with host %q = %q, want %q", host, got, want)
+		}
+	}
+}
+
+// TestValidateUnauthenticatedBind checks that, with auth off, a host that
+// binds beyond loopback fails Validate unless server.allowUnauthenticated is
+// set, that the error names saved profiles when session.profileDir is set,
+// and that with auth on any host validates without the key.
+func TestValidateUnauthenticatedBind(t *testing.T) {
+	nonLoopback := []string{"0.0.0.0", "", "::", "192.168.1.5", "myhost"}
+	loopback := []string{"127.0.0.1", "127.0.0.2", "localhost", "::1", "[::1]"}
+
+	for _, host := range nonLoopback {
+		cfg := LoadWithDefaults()
+		cfg.Server.Host = host
+		errs := cfg.Validate()
+		if len(errs) != 1 {
+			t.Errorf("host %q with auth off: Validate() = %v, want one error", host, errs)
+			continue
+		}
+		msg := errs[0].Error()
+		for _, want := range []string{fmt.Sprintf("invalid server host %q with auth off", host), "MCP_ALLOW_UNAUTHENTICATED=true", "server.allowUnauthenticated", "auth.enabled"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("host %q: error %q does not contain %q", host, msg, want)
+			}
+		}
+		if strings.Contains(msg, "saved profile") {
+			t.Errorf("host %q without profileDir: error %q names saved profiles", host, msg)
+		}
+
+		cfg.Session.ProfileDir = "/srv/profiles"
+		errs = cfg.Validate()
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "use every tool and load or overwrite every saved profile") {
+			t.Errorf("host %q with profileDir: Validate() = %v, want one error naming saved profiles", host, errs)
+		}
+
+		cfg.Server.AllowUnauthenticated = true
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("host %q with allowUnauthenticated: Validate() = %v, want none", host, errs)
+		}
+	}
+
+	for _, host := range loopback {
+		cfg := LoadWithDefaults()
+		cfg.Server.Host = host
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("loopback host %q with auth off: Validate() = %v, want none", host, errs)
+		}
+	}
+
+	t.Run("auth on", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Server.Host = "0.0.0.0"
+		cfg.Auth = AuthConfig{
+			Enabled:  true,
+			Resource: "https://mcp.example.com/mcp",
+			Issuers:  []AuthIssuerConfig{{Issuer: "https://idp.example.com"}},
+		}
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("0.0.0.0 with auth on: Validate() = %v, want none", errs)
+		}
+	})
+
+	t.Run("the file key", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("server:\n  host: \"0.0.0.0\"\n  allowUnauthenticated: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err != nil {
+			t.Errorf("Load() with allowUnauthenticated: %v", err)
+		}
+		if err := os.WriteFile(path, []byte("server:\n  host: \"0.0.0.0\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "MCP_ALLOW_UNAUTHENTICATED") {
+			t.Errorf("Load() without allowUnauthenticated = %v, want an error naming MCP_ALLOW_UNAUTHENTICATED", err)
+		}
+	})
+
+	t.Run("an invalid MCP_ALLOW_UNAUTHENTICATED fails Load", func(t *testing.T) {
+		t.Setenv("MCP_ALLOW_UNAUTHENTICATED", "sometimes")
+		if _, err := Load(filepath.Join(t.TempDir(), "missing.yaml")); err == nil || !strings.Contains(err.Error(), "invalid MCP_ALLOW_UNAUTHENTICATED") {
+			t.Errorf("Load() error = %v, want one naming MCP_ALLOW_UNAUTHENTICATED", err)
+		}
+	})
 }
 
 // TestValidateConcurrencyLimits checks the call limits: maxConcurrentCalls

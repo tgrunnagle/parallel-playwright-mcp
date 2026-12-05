@@ -3,18 +3,34 @@
 
 # HTTP Server Configuration
 server:
-  host: "127.0.0.1"  # Server bind address (use "0.0.0.0" to accept connections from any IP)
+  # Server bind address. 127.0.0.1 (like localhost, any 127.x.y.z, or ::1) is a
+  # loopback bind. Any other host, "0.0.0.0" and "" included, accepts
+  # connections from other machines, and with auth off the server refuses to
+  # start on it unless allowUnauthenticated is true.
+  host: "127.0.0.1"
   port: 3000         # HTTP server port
-  # Browser origins (exact scheme://host[:port]) allowed to call /mcp. A browser
-  # request from any other origin gets 403. Empty (the default) allows the
-  # loopback origins http://localhost, http://127.0.0.1, and http://[::1] on any
-  # port, which covers MCP Inspector. Clients that send no Origin are unaffected.
+  # Browser origins (exact scheme://host[:port]) allowed to call /mcp
+  # (MCP_ALLOWED_ORIGINS, comma-separated). A browser request from any other
+  # origin gets 403. Empty (the default) allows no browser origin, loopback
+  # ones included; list MCP Inspector's as "http://localhost:6274" to use it.
+  # Clients that send no Origin are served without CORS headers.
   allowedOrigins: []
   # Host header values (host or host:port) /mcp accepts besides localhost and
   # loopback IPs. Empty (the default) checks Host only on loopback connections.
   # Set, any other Host gets 403 whatever address the request arrived on, which
   # protects a published port (task docker:up sets MCP_ALLOWED_HOSTS=localhost).
   allowedHosts: []
+  # Connections held at once (0 means no cap). A connection over the cap
+  # waits until one closes, /health included. Each connection must also send
+  # its headers within 10s and its request within 30s, and is closed after
+  # 120s idle; headers over 64 KiB get 431. No environment variable.
+  maxConnections: 1024
+  # With auth off, let the server bind beyond loopback (MCP_ALLOW_UNAUTHENTICATED).
+  # Every caller that can reach the address can then use every tool and, with
+  # session.profileDir set, every saved profile. Set it only when only trusted
+  # callers can reach the address, as when a container's port is published on
+  # 127.0.0.1 (task docker:up sets it). No effect with auth on or on loopback.
+  allowUnauthenticated: false
 
 # Browser Configuration
 browser:
@@ -54,8 +70,10 @@ session:
   # loaded by session_create's profile parameter. Empty (the default) disables
   # profiles. Profile files hold live session cookies, and with auth off every
   # client can load or overwrite any profile, so use a directory only the server
-  # can read. With auth on, each principal's profiles live in their own
-  # subdirectory (<profileDir>/<hex sha256(iss NUL sub)>/) and are its alone.
+  # can read, and keep the server on loopback or behind auth (with auth off, a
+  # bind beyond loopback needs server.allowUnauthenticated). With auth on, each
+  # principal's profiles live in their own subdirectory
+  # (<profileDir>/<hex sha256(iss NUL sub)>/) and are its alone.
   # When a profile is loaded or saved, the server refuses a symlink or a
   # directory group or others can write to (on Windows, only the symlink and directory checks).
   profileDir: ""
@@ -143,6 +161,8 @@ tools:
 #   MCP_HOST               - Override server.host
 #   MCP_PORT               - Override server.port
 #   MCP_ALLOWED_HOSTS      - Override server.allowedHosts (comma-separated; an empty entry is refused)
+#   MCP_ALLOWED_ORIGINS    - Override server.allowedOrigins (comma-separated; an empty entry is refused)
+#   MCP_ALLOW_UNAUTHENTICATED - Override server.allowUnauthenticated (true/false, 1/0, yes/no, on/off; default false)
 #   MCP_BROWSER_HEADLESS   - Override browser.headless (true/false, 1/0, yes/no, on/off)
 #   MCP_EXIT_WHEN_UNRESPONSIVE - Override browser.exitWhenUnresponsive (true/false, 1/0, yes/no, on/off)
 #   MCP_LOG_LEVEL          - Override logging.level (debug, info, warn, error)

@@ -185,6 +185,8 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	if warning, ok := fetchProxyWarning(cfg, os.Getenv); ok {
 		slog.Warn(warning, "setting", "tools.allowUpstreamProxy")
 	}
+	addr := cfg.Server.ListenAddr()
+	logStartupNotices(slog.Default(), cfg, addr)
 
 	// Create and start browser pool with configured launch options
 	poolOpts := browser.PoolOptions{
@@ -260,13 +262,8 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 
 	handler := newHTTPHandler(ctx, cfg, newMCPServer(cfg, sessionMgr, pool), requestTracker, pool.Engines)
 
-	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
-
-	// Create HTTP server
-	httpServer := &http.Server{
-		Addr:    addr,
-		Handler: handler,
-	}
+	// Create the HTTP server with its time and size limits
+	httpServer := newHTTPServer(addr, handler, defaultHTTPLimits)
 
 	// Create shutdown coordinator
 	shutdownCoord := shutdown.NewCoordinator(
@@ -294,11 +291,17 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	})
 	go unresponsive.run(ctx, unresponsiveCheckInterval)
 
+	// Listen, holding at most server.maxConnections connections at once
+	listener, err := listen(addr, cfg.Server.MaxConnections)
+	if err != nil {
+		return err
+	}
+
 	// Start HTTP server in goroutine
 	errChan := make(chan error, 1)
 	go func() {
 		slog.Info("server starting", "name", serverName, "version", serverVersion, "addr", addr)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errChan <- err
 		}
 		close(errChan)
