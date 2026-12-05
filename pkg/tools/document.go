@@ -199,29 +199,27 @@ func navigationTimeout(ctx context.Context, timeout *float64) *float64 {
 // go_back, go_forward, or reload that failed with err. Running out of time,
 // by the call's deadline or Playwright's timeout, returns [-32003] naming
 // operation, with the readable-page hint when marked is set and the new
-// document arrived (addReadableHint). A navigation that started a download
-// returns [-32004] pointing to fetch, and any other failure returns [-32004]
-// naming target.
-func navigationErrorResult(ctx context.Context, page playwright.Page, marked bool, operation, target string, err error) *mcp.CallToolResult {
+// document arrived (addReadableHint). Any other failure, such as a download,
+// is classified by logNavigationError, as for the other navigation tools. The
+// one log line goes to log, which names the tool and session.
+func navigationErrorResult(ctx context.Context, log *slog.Logger, page playwright.Page, marked bool, operation, target string, err error) *mcp.CallToolResult {
 	if ctxErr := HandleContextError(ctx, operation); ctxErr != nil {
-		slog.Error("navigation context error", "operation", operation, "error", ctxErr)
+		log.Error("navigation context error", "operation", operation, "error", ctxErr)
 		var timeoutErr *errors.TimeoutError
 		if stderrors.As(ctxErr, &timeoutErr) {
 			addReadableHint(ctx, page, marked, timeoutErr)
 		}
 		return errorResult(ctxErr)
 	}
-	if result, ok := downloadStartedResult(err, target); ok {
-		return result
-	}
+	// A download error never reads as a timeout, so checking for a timeout
+	// before logNavigationError checks for a download keeps navigate's order.
 	if isTimeoutError(err) {
-		slog.Error("navigation timeout", "operation", operation, "error", err)
+		log.Error("navigation timeout", "operation", operation, "error", err)
 		timeoutErr := errors.WrapTimeoutError(operation, 0, err)
 		addReadableHint(ctx, page, marked, timeoutErr)
 		return errorResult(timeoutErr)
 	}
-	slog.Error("navigation failed", "target", target, "error", err)
-	return errorResult(errors.WrapNavigationError(target, "", err))
+	return logNavigationError(log, err, target)
 }
 
 // addReadableHint sets the hint of timeoutErr, a navigation timeout, to say

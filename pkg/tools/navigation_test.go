@@ -1485,19 +1485,22 @@ type historyTool struct {
 	name    string
 	handler func(session.BrowserSessionManager, *TimeoutConfig, *ResponseConfig) server.ToolHandlerFunc
 	page    func(resp playwright.Response, err error) mockPage
+	// noResponse is in the tool's result when its navigation returns no
+	// response.
+	noResponse string
 }
 
 // historyTools lists the history navigation tools.
 var historyTools = []historyTool{
 	{"go_back", GoBackHandler, func(resp playwright.Response, err error) mockPage {
 		return mockPage{goBackFunc: func(playwright.PageGoBackOptions) (playwright.Response, error) { return resp, err }}
-	}},
+	}, "No previous page in history"},
 	{"go_forward", GoForwardHandler, func(resp playwright.Response, err error) mockPage {
 		return mockPage{goForwardFunc: func(playwright.PageGoForwardOptions) (playwright.Response, error) { return resp, err }}
-	}},
+	}, "No forward page in history"},
 	{"reload", ReloadHandler, func(resp playwright.Response, err error) mockPage {
 		return mockPage{reloadFunc: func(playwright.PageReloadOptions) (playwright.Response, error) { return resp, err }}
-	}},
+	}, "Reloaded page: "},
 }
 
 // TestHistoryToolsNonHTMLDocument checks that go_back, go_forward, and reload
@@ -1520,6 +1523,29 @@ func TestHistoryToolsNonHTMLDocument(t *testing.T) {
 		t.Run(tool.name+" html", func(t *testing.T) {
 			if result, text := run("text/html"); result.IsError || !strings.Contains(text, `"httpStatus":200`) {
 				t.Errorf("result = %q, want a state summary with httpStatus 200", text)
+			}
+		})
+		// A load with no response, as with no history entry, skips the
+		// check even on a page that reports a PDF.
+		t.Run(tool.name+" no response", func(t *testing.T) {
+			page := &documentNavPage{mockPage: tool.page(nil, nil), eval: documentEval(pdfContentType, true)}
+			result := callTool(t, tool.handler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig()), tool.name, map[string]any{"sessionId": "sess-test"})
+			if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, tool.noResponse) {
+				t.Errorf("result = %q, want a summary with %q", text, tool.noResponse)
+			}
+		})
+	}
+}
+
+// TestHistoryToolsDownload checks that go_back, go_forward, and reload point
+// a navigation that starts a download to fetch.
+func TestHistoryToolsDownload(t *testing.T) {
+	for _, tool := range historyTools {
+		t.Run(tool.name, func(t *testing.T) {
+			page := &documentNavPage{mockPage: tool.page(nil, errors.New("Download is starting")), eval: documentEval("text/html", true)}
+			result := callTool(t, tool.handler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig()), tool.name, map[string]any{"sessionId": "sess-test"})
+			if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "use fetch to read it") {
+				t.Errorf("result = %q, want [-32004] pointing to fetch", text)
 			}
 		})
 	}
