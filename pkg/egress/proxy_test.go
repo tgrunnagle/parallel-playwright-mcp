@@ -3,6 +3,7 @@ package egress_test
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,31 +24,29 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/tools"
 )
 
-// fixture is an httptest server on 127.0.0.1 that counts the connections it
-// accepts and records the headers of the last request.
+// fixture is an httptest server on 127.0.0.1 that counts the requests it
+// gets by path and records the headers of the last request. Tests count
+// requests for a path of their own rather than connections, since a local
+// process may probe any new loopback port.
 type fixture struct {
 	*httptest.Server
-	conns atomic.Int32
 	mu    sync.Mutex
+	paths map[string]int
 	last  http.Header
 	host  string
 }
 
 func newFixture(t *testing.T, useTLS bool) *fixture {
 	t.Helper()
-	f := &fixture{}
+	f := &fixture{paths: make(map[string]int)}
 	f.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
+		f.paths[r.URL.Path]++
 		f.last = r.Header.Clone()
 		f.host = r.Host
 		f.mu.Unlock()
 		fmt.Fprint(w, "fixture body")
 	}))
-	f.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateNew {
-			f.conns.Add(1)
-		}
-	}
 	if useTLS {
 		f.StartTLS()
 	} else {
@@ -58,6 +58,65 @@ func newFixture(t *testing.T, useTLS bool) *fixture {
 
 func (f *fixture) port() int {
 	return f.Listener.Addr().(*net.TCPAddr).Port
+}
+
+// hits returns how many requests for path the fixture got.
+func (f *fixture) hits(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.paths[path]
+}
+
+// sendThrough writes a GET for path on a connection a CONNECT was answered
+// on, so a tunnel the proxy should not have opened would reach the fixture.
+func sendThrough(conn net.Conn, path string) {
+	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: fixture\r\n\r\n", path)
+}
+
+// silentServer accepts connections on 127.0.0.1 and holds them open without
+// reading or writing, or, with hangUp, closes each one at once.
+func silentServer(t *testing.T, hangUp bool) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var held []net.Conn
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range held {
+			c.Close()
+		}
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if hangUp {
+				c.Close()
+				continue
+			}
+			mu.Lock()
+			held = append(held, c)
+			mu.Unlock()
+		}
+	}()
+	return ln
+}
+
+// waitFor polls cond for up to 2 seconds.
+func waitFor(cond func() bool) bool {
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if cond() {
+			return true
+		}
+	}
+	return cond()
 }
 
 // recorder is an egress.Recorder that keeps what it is told.
@@ -195,11 +254,16 @@ func TestProxyResolvesOncePerConnection(t *testing.T) {
 
 			allowed := func() bool {
 				if mode == "CONNECT" {
-					status, _, _ := connect(t, l, target)
-					return status == http.StatusOK
+					status, conn, br := connect(t, l, target)
+					if status != http.StatusOK {
+						return false
+					}
+					sendThrough(conn, "/once")
+					resp, err := http.ReadResponse(br, nil)
+					return err == nil && resp.StatusCode == http.StatusOK && body(t, resp) == "fixture body"
 				}
 				conn, br := dialProxy(t, l)
-				resp, err := get(conn, br, "http://"+target+"/")
+				resp, err := get(conn, br, "http://"+target+"/once")
 				return err == nil && resp.StatusCode == http.StatusOK && body(t, resp) == "fixture body"
 			}
 			if !allowed() {
@@ -208,13 +272,8 @@ func TestProxyResolvesOncePerConnection(t *testing.T) {
 			if n := lookups.Load(); n != 1 {
 				t.Errorf("lookups after the first connection = %d, want 1", n)
 			}
-			// The fixture counts a connection when its accept loop gets to
-			// it, which can be after the proxy has answered.
-			for deadline := time.Now().Add(2 * time.Second); f.conns.Load() < 1 && time.Now().Before(deadline); {
-				time.Sleep(time.Millisecond)
-			}
-			if n := f.conns.Load(); n != 1 {
-				t.Errorf("fixture accepted %d connections, want 1", n)
+			if n := f.hits("/once"); n != 1 {
+				t.Errorf("fixture got %d requests, want 1", n)
 			}
 			if allowed() {
 				t.Error("second connection, whose lookup answers private, was allowed")
@@ -222,8 +281,8 @@ func TestProxyResolvesOncePerConnection(t *testing.T) {
 			if n := lookups.Load(); n != 2 {
 				t.Errorf("lookups after the second connection = %d, want 2", n)
 			}
-			if n := f.conns.Load(); n != 1 {
-				t.Errorf("fixture accepted %d connections after the flip, want 1", n)
+			if n := f.hits("/once"); n != 1 {
+				t.Errorf("fixture got %d requests after the flip, want 1", n)
 			}
 			if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonPrivate || got[0].host != "flip.test" || got[0].port != f.port() {
 				t.Errorf("recorded %+v, want one private refusal of flip.test:%d", got, f.port())
@@ -274,18 +333,20 @@ func TestProxyTargets(t *testing.T) {
 		{"the proxy's own listener", publicL, publicL.Addr()},
 		{"the proxy's own listener by name", publicL, "public.test:" + publicL.Addr()[strings.LastIndex(publicL.Addr(), ":")+1:]},
 	}
-	for _, tc := range refusals {
+	for i, tc := range refusals {
 		t.Run("refused/"+tc.name, func(t *testing.T) {
-			before := f.conns.Load()
-			if status, _, _ := connect(t, tc.l, tc.target); status != http.StatusForbidden {
+			path := fmt.Sprintf("/refused%d", i)
+			status, tunnel, _ := connect(t, tc.l, tc.target)
+			if status != http.StatusForbidden {
 				t.Errorf("CONNECT %s = %d, want 403", tc.target, status)
 			}
+			sendThrough(tunnel, path)
 			conn, br := dialProxy(t, tc.l)
-			if resp, err := get(conn, br, "http://"+tc.target+"/"); err == nil {
+			if resp, err := get(conn, br, "http://"+tc.target+path); err == nil {
 				t.Errorf("plain GET of %s answered %s, want the connection closed", tc.target, resp.Status)
 			}
-			if n := f.conns.Load() - before; n != 0 {
-				t.Errorf("fixture accepted %d connections, want 0", n)
+			if n := f.hits(path); n != 0 {
+				t.Errorf("fixture got %d requests, want 0", n)
 			}
 		})
 	}
@@ -303,8 +364,8 @@ func TestProxyTargets(t *testing.T) {
 		if resp, err := get(conn, br, fmt.Sprintf("http://127.0.0.1:%d/second", private.port())); err == nil {
 			t.Errorf("second request answered %s, want the connection closed", resp.Status)
 		}
-		if n := private.conns.Load(); n != 0 {
-			t.Errorf("private fixture accepted %d connections, want 0", n)
+		if n := private.hits("/second"); n != 0 {
+			t.Errorf("private fixture got %d requests, want 0", n)
 		}
 	})
 
@@ -360,11 +421,15 @@ func TestProxyTargets(t *testing.T) {
 		fmt.Fprint(conn, "CONNECT 127.0.0.1:1 HTTP/1.1\r\n")
 		start := time.Now()
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		_, err = conn.Read(make([]byte, 1))
+		n, err := conn.Read(make([]byte, 1))
+		elapsed := time.Since(start)
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
 			t.Fatal("connection still open 5 seconds after the header timeout")
 		}
-		if elapsed := time.Since(start); elapsed > 3*time.Second {
+		if n != 0 || err == nil {
+			t.Errorf("Read = %d bytes, %v; want the connection closed with no answer", n, err)
+		}
+		if elapsed < 150*time.Millisecond || elapsed > 3*time.Second {
 			t.Errorf("dropped after %v, want about the 200ms header timeout", elapsed)
 		}
 	})
@@ -390,17 +455,18 @@ func TestProxyTargets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		before := f.conns.Load()
 		target := fmt.Sprintf("127.0.0.1:%d", port)
-		if status, _, _ := connect(t, sink, target); status != http.StatusForbidden {
+		status, tunnel, _ := connect(t, sink, target)
+		if status != http.StatusForbidden {
 			t.Errorf("CONNECT through the sink = %d, want 403", status)
 		}
+		sendThrough(tunnel, "/sink")
 		conn, br := dialProxy(t, sink)
-		if resp, err := get(conn, br, "http://"+target+"/"); err == nil {
+		if resp, err := get(conn, br, "http://"+target+"/sink"); err == nil {
 			t.Errorf("plain GET through the sink answered %s, want the connection closed", resp.Status)
 		}
-		if n := f.conns.Load() - before; n != 0 {
-			t.Errorf("fixture accepted %d connections through the sink, want 0", n)
+		if n := f.hits("/sink"); n != 0 {
+			t.Errorf("fixture got %d requests through the sink, want 0", n)
 		}
 	})
 
@@ -420,15 +486,134 @@ func TestProxyTargets(t *testing.T) {
 			t.Errorf("recorded %+v, want a connect failure naming %s", got, closed)
 		}
 	})
+
+	t.Run("browser closing a tunnel closes a silent target", func(t *testing.T) {
+		silent := silentServer(t, false)
+		_, l, _ := startProxy(t, public)
+		status, tunnel, _ := connect(t, l, silent.Addr().String())
+		if status != http.StatusOK {
+			t.Fatalf("CONNECT to a silent target = %d, want 200", status)
+		}
+		if !waitFor(func() bool { return egress.TunnelCount(l) == 2 }) {
+			t.Fatalf("listener holds %d tunnel connections, want 2", egress.TunnelCount(l))
+		}
+		tunnel.Close()
+		if !waitFor(func() bool { return egress.TunnelCount(l) == 0 }) {
+			t.Errorf("listener still holds %d tunnel connections after the browser closed its side", egress.TunnelCount(l))
+		}
+	})
+
+	t.Run("target that closes unanswered", func(t *testing.T) {
+		closer := silentServer(t, true)
+		_, l, _ := startProxy(t, public)
+		conn, br := dialProxy(t, l)
+		if resp, err := get(conn, br, "http://"+closer.Addr().String()+"/"); err == nil {
+			t.Errorf("plain GET answered %s, want the connection closed", resp.Status)
+		}
+	})
+
+	t.Run("second address used when the first refuses", func(t *testing.T) {
+		policy := tools.NewURLPolicy(false)
+		policy.PrivateAddr = func(netip.Addr, int) bool { return false }
+		policy.Lookup = func(context.Context, string) ([]netip.Addr, error) {
+			// Nothing listens on ::1 at the fixture's port.
+			return []netip.Addr{netip.MustParseAddr("::1"), netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		_, l, rec := startProxy(t, policy)
+		conn, br := dialProxy(t, l)
+		resp, err := get(conn, br, fmt.Sprintf("http://two.test:%d/fallback", port))
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET of a name whose first address refuses: %v, %v; want 200", resp, err)
+		}
+		if n := f.hits("/fallback"); n != 1 {
+			t.Errorf("fixture got %d requests, want 1", n)
+		}
+		if got := rec.all(); len(got) != 0 {
+			t.Errorf("recorded %+v, want nothing", got)
+		}
+	})
+
+	t.Run("address DialControl refuses", func(t *testing.T) {
+		proxy := egress.New(dialRefuser{public})
+		t.Cleanup(func() { proxy.Close() })
+		rec := &recorder{}
+		l, err := proxy.Listen(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := fmt.Sprintf("public.test:%d", port)
+		status, tunnel, _ := connect(t, l, target)
+		if status != http.StatusForbidden {
+			t.Errorf("CONNECT %s = %d, want 403", target, status)
+		}
+		sendThrough(tunnel, "/dialcontrol")
+		if n := f.hits("/dialcontrol"); n != 0 {
+			t.Errorf("fixture got %d requests, want 0", n)
+		}
+		if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonPrivate {
+			t.Errorf("recorded %+v, want one private refusal", got)
+		}
+	})
+
+	t.Run("browser leaving mid-lookup records nothing", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		returned := make(chan struct{})
+		policy := tools.NewURLPolicy(false)
+		policy.PrivateAddr = loopbackPublic()
+		policy.Lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			defer close(returned)
+			started <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		_, l, rec := startProxy(t, policy)
+		conn, _ := dialProxy(t, l)
+		fmt.Fprint(conn, "GET http://slow.test/ HTTP/1.1\r\nHost: slow.test\r\n\r\n")
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the proxy never looked the target up")
+		}
+		conn.Close()
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the lookup was not cancelled when the browser left")
+		}
+		time.Sleep(200 * time.Millisecond)
+		if got := rec.all(); len(got) != 0 {
+			t.Errorf("recorded %+v, want nothing for an abandoned request", got)
+		}
+	})
+
+	t.Run("listen after close", func(t *testing.T) {
+		proxy := egress.New(public)
+		proxy.Close()
+		if _, err := proxy.Listen(&recorder{}); err == nil {
+			t.Error("Listen after Close succeeded, want an error")
+		}
+		if _, err := proxy.ListenSink(); err == nil {
+			t.Error("ListenSink after Close succeeded, want an error")
+		}
+	})
+}
+
+// dialRefuser is a policy whose dialer refuses every address, though its
+// lookup allows them.
+type dialRefuser struct{ *tools.URLPolicy }
+
+func (dialRefuser) DialControl(_, address string, _ syscall.RawConn) error {
+	return fmt.Errorf("%w: %s refused at dial", egress.ErrPrivate, address)
 }
 
 // upgradeFixture is a TCP server that answers one upgrade request with 101
-// and then echoes, counting its connections and keeping the request.
+// and then echoes, counting the upgrade requests it gets and keeping the
+// last one.
 type upgradeFixture struct {
-	ln    net.Listener
-	conns atomic.Int32
-	mu    sync.Mutex
-	req   *http.Request
+	ln       net.Listener
+	upgrades atomic.Int32
+	mu       sync.Mutex
+	req      *http.Request
 }
 
 func newUpgradeFixture(t *testing.T) *upgradeFixture {
@@ -445,14 +630,14 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 			if err != nil {
 				return
 			}
-			f.conns.Add(1)
 			go func() {
 				defer c.Close()
 				br := bufio.NewReader(c)
 				req, err := http.ReadRequest(br)
-				if err != nil {
+				if err != nil || req.Header.Get("Upgrade") == "" {
 					return
 				}
+				f.upgrades.Add(1)
 				f.mu.Lock()
 				f.req = req
 				f.mu.Unlock()
@@ -487,8 +672,8 @@ func TestProxyOriginFormUpgrade(t *testing.T) {
 		if _, _, resp, err := handshake(private.port()); err == nil {
 			t.Errorf("handshake answered %s, want the connection closed", resp.Status)
 		}
-		if n := private.conns.Load(); n != 0 {
-			t.Errorf("private fixture accepted %d connections, want 0", n)
+		if n := private.upgrades.Load(); n != 0 {
+			t.Errorf("private fixture got %d upgrade requests, want 0", n)
 		}
 		if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonPrivate || got[0].port != private.port() {
 			t.Errorf("recorded %+v, want one private refusal", got)
@@ -513,22 +698,31 @@ func TestProxyOriginFormUpgrade(t *testing.T) {
 	})
 }
 
-// upstream is a stand-in for an operator's upstream proxy: it counts what
+// upstream is a stand-in for an operator's upstream proxy: it records what
 // it receives, answers plain requests itself, and tunnels CONNECTs to an
-// echo.
+// echo, or refuses them with 403 once refuseConnect is set.
 type upstream struct {
 	*httptest.Server
-	mu       sync.Mutex
-	requests []string
+	refuseConnect atomic.Bool
+	mu            sync.Mutex
+	requests      []string
+	uris          []string
+	auths         []string
 }
 
-func newUpstream(t *testing.T) *upstream {
+func newUpstream(t *testing.T, useTLS bool) *upstream {
 	t.Helper()
 	u := &upstream{}
-	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	u.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u.mu.Lock()
 		u.requests = append(u.requests, r.Method+" "+r.Host)
+		u.uris = append(u.uris, r.RequestURI)
+		u.auths = append(u.auths, r.Header.Get("Proxy-Authorization"))
 		u.mu.Unlock()
+		if r.Method == http.MethodConnect && u.refuseConnect.Load() {
+			http.Error(w, "refused", http.StatusForbidden)
+			return
+		}
 		if r.Method == http.MethodConnect {
 			conn, buf, err := http.NewResponseController(w).Hijack()
 			if err != nil {
@@ -541,8 +735,19 @@ func newUpstream(t *testing.T) *upstream {
 		}
 		fmt.Fprint(w, "from upstream")
 	}))
+	if useTLS {
+		u.StartTLS()
+	} else {
+		u.Start()
+	}
 	t.Cleanup(u.Close)
 	return u
+}
+
+func (u *upstream) record() (uris, auths []string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.uris...), append([]string(nil), u.auths...)
 }
 
 func (u *upstream) seen() []string {
@@ -557,8 +762,9 @@ func (u *upstream) seen() []string {
 // not find never reach it.
 func TestProxyUpstream(t *testing.T) {
 	const privatePort = 4444
-	newPolicy := func(up *upstream, allow bool) *tools.URLPolicy {
+	newPolicy := func(up *upstream, allow bool, user *url.Userinfo) *tools.URLPolicy {
 		upURL, _ := url.Parse(up.URL)
+		upURL.User = user
 		policy := tools.NewURLPolicy(false)
 		policy.AllowUpstreamProxy = allow
 		policy.PrivateAddr = loopbackPublic(privatePort)
@@ -578,8 +784,8 @@ func TestProxyUpstream(t *testing.T) {
 	}
 
 	t.Run("setting off", func(t *testing.T) {
-		up := newUpstream(t)
-		_, l, rec := startProxy(t, newPolicy(up, false))
+		up := newUpstream(t, false)
+		_, l, rec := startProxy(t, newPolicy(up, false, nil))
 		conn, br := dialProxy(t, l)
 		if resp, err := get(conn, br, "http://public.test/"); err == nil {
 			t.Errorf("plain GET answered %s, want the connection closed", resp.Status)
@@ -601,8 +807,8 @@ func TestProxyUpstream(t *testing.T) {
 	})
 
 	t.Run("setting on", func(t *testing.T) {
-		up := newUpstream(t)
-		_, l, rec := startProxy(t, newPolicy(up, true))
+		up := newUpstream(t, false)
+		_, l, rec := startProxy(t, newPolicy(up, true, nil))
 
 		conn, br := dialProxy(t, l)
 		resp, err := get(conn, br, "http://public.test/page")
@@ -632,9 +838,9 @@ func TestProxyUpstream(t *testing.T) {
 			t.Errorf("upstream received %q, want nothing more", seen[before:])
 		}
 		// An upstream that refuses connections is named in the failure.
-		closedUp := newUpstream(t)
+		closedUp := newUpstream(t, false)
 		closedUp.Close()
-		_, downL, downRec := startProxy(t, newPolicy(closedUp, true))
+		_, downL, downRec := startProxy(t, newPolicy(closedUp, true, nil))
 		if status, _, _ := connect(t, downL, "public.test:443"); status != http.StatusBadGateway {
 			t.Errorf("CONNECT through an upstream that is down = %d, want 502", status)
 		}
@@ -648,6 +854,89 @@ func TestProxyUpstream(t *testing.T) {
 		}
 		if reasons["127.0.0.1"] != egress.ReasonPrivate || reasons["unknown.test"] != egress.ReasonUnresolved {
 			t.Errorf("reasons = %v, want private for 127.0.0.1 and unresolved for unknown.test", reasons)
+		}
+	})
+
+	t.Run("upstream refuses the CONNECT", func(t *testing.T) {
+		up := newUpstream(t, false)
+		up.refuseConnect.Store(true)
+		_, l, rec := startProxy(t, newPolicy(up, true, nil))
+		if status, _, _ := connect(t, l, "public.test:443"); status != http.StatusBadGateway {
+			t.Errorf("CONNECT the upstream refuses = %d, want 502", status)
+		}
+		if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonConnect || !strings.Contains(got[0].err.Error(), "through the upstream proxy: the upstream proxy answered 403") {
+			t.Errorf("recorded %+v, want a connect failure naming the upstream's 403", got)
+		}
+	})
+
+	t.Run("credentials and an origin-form upgrade through the upstream", func(t *testing.T) {
+		up := newUpstream(t, false)
+		_, l, _ := startProxy(t, newPolicy(up, true, url.UserPassword("user", "pass")))
+		const wantAuth = "Basic dXNlcjpwYXNz"
+
+		conn, br := dialProxy(t, l)
+		if resp, err := get(conn, br, "http://public.test/page"); err != nil || body(t, resp) != "from upstream" {
+			t.Fatalf("plain GET: %v, %v; want the upstream's answer", resp, err)
+		}
+		if status, _, _ := connect(t, l, "public.test:443"); status != http.StatusOK {
+			t.Fatalf("CONNECT = %d, want 200", status)
+		}
+		conn, br = dialProxy(t, l)
+		fmt.Fprint(conn, "GET /ws?x=1 HTTP/1.1\r\nHost: public.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		if resp, err := http.ReadResponse(br, nil); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("upgrade through the upstream: %v, %v; want the upstream's answer", resp, err)
+		}
+		uris, auths := up.record()
+		wantURIs := []string{"http://public.test/page", "public.test:443", "http://public.test/ws?x=1"}
+		if fmt.Sprint(uris) != fmt.Sprint(wantURIs) {
+			t.Errorf("upstream got request URIs %q, want %q", uris, wantURIs)
+		}
+		for i, a := range auths {
+			if a != wantAuth {
+				t.Errorf("request %d carried Proxy-Authorization %q, want %q", i, a, wantAuth)
+			}
+		}
+	})
+
+	t.Run("https upstream", func(t *testing.T) {
+		up := newUpstream(t, true)
+		roots := x509.NewCertPool()
+		roots.AddCert(up.Certificate())
+		open := func(trusted bool) (*egress.Listener, *recorder) {
+			proxy := egress.New(newPolicy(up, true, nil))
+			t.Cleanup(func() { proxy.Close() })
+			if trusted {
+				egress.SetUpstreamRoots(proxy, roots)
+			}
+			rec := &recorder{}
+			l, err := proxy.Listen(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return l, rec
+		}
+
+		l, _ := open(true)
+		conn, br := dialProxy(t, l)
+		if resp, err := get(conn, br, "http://public.test/page"); err != nil || body(t, resp) != "from upstream" {
+			t.Fatalf("plain GET through an https upstream: %v, %v; want the upstream's answer", resp, err)
+		}
+		status, tunnel, tbr := connect(t, l, "public.test:443")
+		if status != http.StatusOK {
+			t.Fatalf("CONNECT through an https upstream = %d, want 200", status)
+		}
+		fmt.Fprint(tunnel, "ping")
+		got := make([]byte, 4)
+		if _, err := io.ReadFull(tbr, got); err != nil || string(got) != "ping" {
+			t.Errorf("tunnel through the https upstream echoed %q, %v", got, err)
+		}
+
+		untrusted, rec := open(false)
+		if status, _, _ := connect(t, untrusted, "public.test:443"); status != http.StatusBadGateway {
+			t.Errorf("CONNECT through an upstream with an untrusted certificate = %d, want 502", status)
+		}
+		if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonConnect || !strings.Contains(got[0].err.Error(), "through the upstream proxy: ") {
+			t.Errorf("recorded %+v, want a connect failure naming the upstream proxy", got)
 		}
 	})
 }

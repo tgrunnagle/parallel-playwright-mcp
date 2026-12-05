@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -59,6 +60,9 @@ type Proxy struct {
 	policy        Policy
 	headerTimeout time.Duration
 	dialTimeout   time.Duration
+	// upstreamRoots verifies an https upstream proxy's certificate; nil
+	// means the system's roots.
+	upstreamRoots *x509.CertPool
 	transport     *http.Transport
 	forwarder     *httputil.ReverseProxy
 
@@ -385,7 +389,7 @@ func (p *Proxy) dialUpstream(ctx context.Context, u *url.URL) (net.Conn, error) 
 	if u.Scheme != "https" {
 		return conn, nil
 	}
-	tlsConn := tls.Client(conn, &tls.Config{ServerName: u.Hostname()})
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: u.Hostname(), RootCAs: p.upstreamRoots})
 	hsCtx, cancel := context.WithTimeout(ctx, p.dialTimeout)
 	defer cancel()
 	if err := tlsConn.HandshakeContext(hsCtx); err != nil {
@@ -469,6 +473,13 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if r.Context().Err() != nil {
+		// The browser dropped the connection while the proxy looked the
+		// target up or dialed it, so the error is the cancellation, not a
+		// judgement of the target: nothing is recorded.
+		hangUp(w)
+		return
+	}
 	reason := ReasonOf(err)
 	if l.rec != nil {
 		l.rec.Refused(t.host, t.port, reason, err)
@@ -519,8 +530,8 @@ func httpHeaderHasToken(h http.Header, name, token string) bool {
 }
 
 // tunnel answers a CONNECT whose connection conn is made, and carries bytes
-// both ways until either side closes. The tunnel is never read by the proxy
-// and has no idle timeout.
+// both ways as splice does. The tunnel is never read by the proxy and has no
+// idle timeout.
 func (l *Listener) tunnel(w http.ResponseWriter, t target, rt route, conn net.Conn) {
 	if rt.upstream != nil {
 		tunneled, err := l.proxy.connectThrough(conn, rt.upstream, t.hostPort())
@@ -583,23 +594,29 @@ func (l *Listener) upgrade(w http.ResponseWriter, r *http.Request, t target, rt 
 	l.splice(client, buf.Reader, conn)
 }
 
-// splice copies bytes between the browser's connection and the target's
-// until both directions end, or the listener closes.
-func (l *Listener) splice(client net.Conn, fromClient io.Reader, target net.Conn) {
+// splice copies bytes between the browser's connection and the remote end,
+// the target or the upstream proxy, until both directions end, or the
+// listener closes. When the browser's side ends, the remote connection is
+// closed outright rather than half-closed: browsers do not half-close a
+// proxied connection, and a remote end that stays silent would otherwise
+// hold the tunnel open until the session ends. When the remote side ends
+// first, the browser's connection is half-closed so it still reads every
+// byte sent before.
+func (l *Listener) splice(client net.Conn, fromClient io.Reader, remote net.Conn) {
 	defer client.Close()
-	defer target.Close()
-	if !l.track(client, target) {
+	defer remote.Close()
+	if !l.track(client, remote) {
 		return
 	}
-	defer l.untrack(client, target)
+	defer l.untrack(client, remote)
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(target, fromClient)
-		closeWrite(target)
+		io.Copy(remote, fromClient)
+		remote.Close()
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(client, target)
+		io.Copy(client, remote)
 		closeWrite(client)
 		done <- struct{}{}
 	}()
