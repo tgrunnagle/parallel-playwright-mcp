@@ -371,6 +371,21 @@ func TestProxyTargets(t *testing.T) {
 		}
 	})
 
+	t.Run("plain POST refusal records its method", func(t *testing.T) {
+		_, l, rec := startProxy(t, strict)
+		conn, br := dialProxy(t, l)
+		fmt.Fprintf(conn, "POST http://127.0.0.1:%d/posted HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: 2\r\n\r\nhi", port, port)
+		if resp, err := http.ReadResponse(br, nil); err == nil {
+			t.Errorf("plain POST of a private target answered %s, want the connection closed", resp.Status)
+		}
+		if n := f.hits("/posted"); n != 0 {
+			t.Errorf("fixture got %d requests, want 0", n)
+		}
+		if got := rec.all(); len(got) != 1 || got[0].method != http.MethodPost || got[0].reason != egress.ReasonPrivate || got[0].port != port {
+			t.Errorf("recorded %+v, want one private refusal of POST 127.0.0.1:%d", got, port)
+		}
+	})
+
 	t.Run("forwarded request", func(t *testing.T) {
 		conn, br := dialProxy(t, publicL)
 		fmt.Fprintf(conn, "GET http://public.test:%d/path?q=1 HTTP/1.1\r\nHost: public.test:%d\r\nProxy-Connection: keep-alive\r\nX-Page: kept\r\n\r\n", port, port)

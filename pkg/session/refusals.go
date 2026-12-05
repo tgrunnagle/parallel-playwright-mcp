@@ -98,10 +98,22 @@ func (r *refusalRecord) Refused(method, host string, port int, reason egress.Rea
 		detail = err.Error()
 	}
 	key := targetKey(host, port)
+	if r.record(method, key, reason, detail) {
+		// Logged after the lock is released, so a slow log sink never holds
+		// up lookup on the driver's event loop.
+		slog.Debug("egress proxy refused a connection", "host", host, "port", port, "reason", reason.String(), "sessionID", LogID(r.sessionID), "error", err)
+	}
+}
+
+// record stores the refusal of the target key and, the first time in
+// reportWindow for the target, adds its connection entry to the network log.
+// It reports whether the refusal is to be logged: false once the session has
+// closed or when the target was already reported in the window.
+func (r *refusalRecord) record(method, key string, reason egress.Reason, detail string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return
+		return false
 	}
 	now := r.now()
 	for k, old := range r.targets {
@@ -118,10 +130,9 @@ func (r *refusalRecord) Refused(method, host string, port int, reason egress.Rea
 	}
 	rk := reportKey(key, reason)
 	if _, seen := r.reported[rk]; seen {
-		return
+		return false
 	}
 	r.reported[rk] = now
-	slog.Debug("egress proxy refused a connection", "host", host, "port", port, "reason", reason.String(), "sessionID", LogID(r.sessionID), "error", err)
 	if reason != egress.ReasonConnect && r.network != nil {
 		r.network.Add(NetworkLogEntry{
 			Timestamp:    now,
@@ -131,6 +142,7 @@ func (r *refusalRecord) Refused(method, host string, port int, reason egress.Rea
 			Blocked:      true,
 		})
 	}
+	return true
 }
 
 // reportKey is the reported map's key for a target: refusals and failed

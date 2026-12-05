@@ -346,14 +346,14 @@ func TestBrowserUDPIntegration(t *testing.T) {
 		})
 
 		t.Run("websocket refusal is logged/"+string(bt), func(t *testing.T) {
-			if bt == browser.BrowserWebKit && runtime.GOOS == "linux" {
-				t.Skip("WebKit on Linux sends WebSockets around the session listener, so no connection entry is recorded; see #245")
-			}
 			id := sessionOn(t, h, bt, "/")
 			if got := run(t, h, id, webSocketScript(privateWS.port())); got == "open" {
 				t.Error("WebSocket to a private address opened")
 			}
 			h.waitForEntry(t, id, "websocket", fmt.Sprintf("ws://127.0.0.1:%d/socket", privateWS.port()))
+			if bt == browser.BrowserWebKit && runtime.GOOS == "linux" {
+				t.Skip("WebKit's WebSockets on Linux fail without reaching the session listener, so no connection entry is recorded; see #245")
+			}
 			conn := h.waitForEntry(t, id, "connection", fmt.Sprintf("127.0.0.1:%d", privateWS.port()))
 			if conn["blocked"] != true || conn["status"] != float64(0) {
 				t.Errorf("connection entry = %v, want blocked: true and status 0", conn)

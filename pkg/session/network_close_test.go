@@ -60,6 +60,39 @@ func (p *webSocketPage) emit(handlers []func(playwright.WebSocket), url string) 
 	}
 }
 
+// runLoops runs body in n goroutines, each until stop closes, and returns a
+// function that closes stop and waits for them. The function is safe to call
+// more than once, and t.Cleanup calls it too, so the goroutines stop when a
+// check fails the test early.
+func runLoops(t *testing.T, n int, body func(stop <-chan struct{})) (stopAndWait func()) {
+	t.Helper()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				body(stop)
+			}
+		}()
+	}
+	var once sync.Once
+	stopAndWait = func() {
+		once.Do(func() {
+			close(stop)
+			wg.Wait()
+		})
+	}
+	t.Cleanup(stopAndWait)
+	return stopAndWait
+}
+
 // TestNetworkLoggingAfterClose checks that nothing is appended to a session's
 // network log once closing the source returns: a tab whose page keeps
 // opening WebSockets, including an event the driver was already dispatching
@@ -84,22 +117,9 @@ func TestNetworkLoggingAfterClose(t *testing.T) {
 			t.Fatalf("page has %d websocket handlers, want 1", len(late))
 		}
 
-		stop := make(chan struct{})
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					page.emit(page.snapshot(), "wss://example.com/loop")
-				}
-			}()
-		}
+		stopLoops := runLoops(t, 4, func(<-chan struct{}) {
+			page.emit(page.snapshot(), "wss://example.com/loop")
+		})
 		waitFor(t, func() bool { return sess.NetworkLogs.Total() > 0 })
 
 		if _, _, err := sess.CloseTab(context.Background(), "tab-2"); err != nil {
@@ -108,8 +128,7 @@ func TestNetworkLoggingAfterClose(t *testing.T) {
 		after := sess.NetworkLogs.Total()
 		page.emit(late, "wss://example.com/late")
 		time.Sleep(50 * time.Millisecond)
-		close(stop)
-		wg.Wait()
+		stopLoops()
 		if n := sess.NetworkLogs.Total() - after; n != 0 {
 			t.Errorf("%d entries were appended after CloseTab returned, want 0", n)
 		}
@@ -137,30 +156,22 @@ func TestNetworkLoggingAfterClose(t *testing.T) {
 
 		// Each refusal is of a new target, so none is collapsed.
 		var next atomic.Int32
-		stop := make(chan struct{})
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					conn, err := net.DialTimeout("tcp", addr, time.Second)
-					if err != nil {
-						continue
-					}
-					port := 43000 + int(next.Add(1))%ports
-					conn.SetDeadline(time.Now().Add(2 * time.Second))
-					fmt.Fprintf(conn, "CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n", port, port)
-					http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-					conn.Close()
+		stopLoops := runLoops(t, 4, func(stop <-chan struct{}) {
+			conn, err := net.DialTimeout("tcp", addr, time.Second)
+			if err != nil {
+				// The listener has closed: pause rather than spin.
+				select {
+				case <-stop:
+				case <-time.After(10 * time.Millisecond):
 				}
-			}()
-		}
+				return
+			}
+			port := 43000 + int(next.Add(1))%ports
+			conn.SetDeadline(time.Now().Add(2 * time.Second))
+			fmt.Fprintf(conn, "CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n", port, port)
+			http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+			conn.Close()
+		})
 		waitFor(t, func() bool { return sess.NetworkLogs.Total() > 0 })
 
 		if err := mgr.CloseSession(context.Background(), sess.ID); err != nil {
@@ -171,8 +182,7 @@ func TestNetworkLoggingAfterClose(t *testing.T) {
 		// closed reports its refusal late.
 		sess.refusals.Refused(http.MethodConnect, "127.0.0.1", 44000, egress.ReasonPrivate, errors.New("refused"))
 		time.Sleep(50 * time.Millisecond)
-		close(stop)
-		wg.Wait()
+		stopLoops()
 		if n := sess.NetworkLogs.Total() - after; n != 0 {
 			t.Errorf("%d entries were appended after CloseSession returned, want 0", n)
 		}
