@@ -131,11 +131,12 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 	})
 
 	t.Run("resource blocking with the URL policy", func(t *testing.T) {
-		// One route serves both rules: images are blocked on an allowed host,
-		// and the host the policy refuses gets no request at all.
+		// Both rules hold together: the route blocks images on an allowed
+		// host, and the egress proxy gives the host the policy refuses no
+		// request at all.
 		private := newPrivateFixture(t)
 		policy := policyByPort(private.port(t))
-		pmgr := session.NewManagerWithOptions(pool, session.ManagerOptions{HostPolicy: policy.HostPolicy()})
+		pmgr := session.NewManagerWithOptions(pool, session.ManagerOptions{Egress: egressFor(t, policy)})
 		defer pmgr.CloseAll(context.Background())
 		pcreate := SessionCreateHandler(pmgr, DefaultTimeoutConfig(), nil, true)
 		pnavigate := NavigateHandler(pmgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)

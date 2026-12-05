@@ -1776,7 +1776,7 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 	} {
 		t.Run(target, func(t *testing.T) {
 			policy := NewURLPolicy(false)
-			policy.proxy = noProxy
+			policy.ProxyFunc = noProxy
 			start := time.Now()
 			result := callFetchWithPolicy(t, mgr, policy, map[string]any{"url": target, "sessionId": "sess-fetch"})
 			text := extractTextContent(result.Content)
@@ -1806,7 +1806,7 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		})
 		privatePort := serverPort(t, private)
 		policy := NewURLPolicy(false)
-		policy.proxy = noProxy
+		policy.ProxyFunc = noProxy
 		policy.PrivateAddr = func(_ netip.Addr, port int) bool { return port == privatePort }
 
 		// The route the test declares public is reachable.
@@ -1832,9 +1832,9 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		})
 		proxyURL, _ := url.Parse(proxy.URL)
 		policy := NewURLPolicy(false)
-		policy.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+		policy.ProxyFunc = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
 		var lookups atomic.Int32
-		policy.lookup = func(context.Context, string) ([]netip.Addr, error) {
+		policy.Lookup = func(context.Context, string) ([]netip.Addr, error) {
 			lookups.Add(1)
 			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 		}
@@ -1869,7 +1869,7 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		// The loopback server stands for a public site and is reached
 		// directly; only proxied.test goes through the proxy.
 		policy.PrivateAddr = func(netip.Addr, int) bool { return false }
-		policy.proxy = func(r *http.Request) (*url.URL, error) {
+		policy.ProxyFunc = func(r *http.Request) (*url.URL, error) {
 			if r.URL.Hostname() == "proxied.test" {
 				return proxyURL, nil
 			}
@@ -1898,8 +1898,8 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		proxyURL, _ := url.Parse(proxy.URL)
 		policy := NewURLPolicy(false)
 		policy.AllowUpstreamProxy = true
-		policy.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
-		policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		policy.ProxyFunc = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+		policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
 			switch host {
 			case "internal.test":
 				return []netip.Addr{netip.MustParseAddr("10.0.0.7")}, nil

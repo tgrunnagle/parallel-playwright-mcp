@@ -15,6 +15,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/egress"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
@@ -41,11 +42,12 @@ type URLPolicy struct {
 	// one.
 	PrivateAddr func(addr netip.Addr, port int) bool
 
-	// lookup resolves a host name; nil uses net.DefaultResolver.
-	lookup func(ctx context.Context, host string) ([]netip.Addr, error)
-	// proxy picks the proxy for a fetch request; nil uses
-	// http.ProxyFromEnvironment.
-	proxy func(*http.Request) (*url.URL, error)
+	// Lookup resolves a host name; nil uses net.DefaultResolver. Tests
+	// replace it, as the egress proxy's tests do.
+	Lookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	// ProxyFunc picks the upstream proxy for a fetch request or an egress
+	// connection; nil uses http.ProxyFromEnvironment. Tests replace it.
+	ProxyFunc func(*http.Request) (*url.URL, error)
 }
 
 // NewURLPolicy returns the policy for the tools.allowPrivateNetwork setting.
@@ -53,24 +55,14 @@ func NewURLPolicy(allowPrivateNetwork bool) *URLPolicy {
 	return &URLPolicy{AllowPrivateNetwork: allowPrivateNetwork}
 }
 
-// HostPolicy returns p as the session manager's host policy when p refuses
-// private network addresses, and nil, which adds no route to sessions and
-// keeps the browser's HTTP cache, when it allows them.
-func (p *URLPolicy) HostPolicy() session.HostPolicy {
-	if !p.refusesPrivateNetwork() {
-		return nil
-	}
-	return p
-}
-
-// refusedNavigationReason is the [-32004] reason when a session's route
-// aborted the navigation a browser tool started, as when a redirect or the
+// refusedNavigationReason is the [-32004] reason when the egress proxy
+// refused the navigation a browser tool started, as when a redirect or the
 // page itself sends it to a private network address.
 const refusedNavigationReason = "the page tried to load a private network address, which this server refuses"
 
-// uncheckedNavigationReason is the [-32004] reason when a session's route
-// aborted the navigation a browser tool started because the host could not
-// be judged, as when its lookup failed or timed out.
+// uncheckedNavigationReason is the [-32004] reason when the egress proxy
+// refused the navigation a browser tool started because the host could not
+// be judged, as when its lookup failed, timed out, or found no such name.
 const uncheckedNavigationReason = "the page tried to load a host that could not be resolved to check it against the URL policy"
 
 // unresolvedProxyHostReason is the refusal of a fetch through a proxy whose
@@ -91,9 +83,10 @@ const privateNetworkReason = "host resolves to a private network address; the se
 // hostLookupTimeout bounds one host lookup the policy makes.
 const hostLookupTimeout = 2 * time.Second
 
-// refusesPrivateNetwork reports whether p refuses private network addresses.
-// A nil policy allows them.
-func (p *URLPolicy) refusesPrivateNetwork() bool {
+// RefusesPrivateNetwork reports whether p refuses private network
+// addresses, which is when the server runs the egress proxy. A nil policy
+// allows them.
+func (p *URLPolicy) RefusesPrivateNetwork() bool {
 	return p != nil && !p.AllowPrivateNetwork
 }
 
@@ -118,24 +111,13 @@ func (p *URLPolicy) isPrivate(addr netip.Addr, port int) bool {
 // count as loopback without a lookup, or a name, which is looked up within
 // hostLookupTimeout: it is refused when any address it resolves to is
 // private. A lookup failure is returned, a name that does not exist included
-// (a *net.DNSError with IsNotFound), and the caller decides: the session
-// guard lets a name that does not exist through unless its browser is
-// proxied, and fetch refuses it through a proxy. It is the
-// session.HostPolicy the session manager uses.
+// (a *net.DNSError with IsNotFound), and the caller decides: fetch refuses it
+// through a proxy.
 func (p *URLPolicy) RefusesHost(ctx context.Context, host string, port int) (bool, error) {
-	if !p.refusesPrivateNetwork() {
+	if !p.RefusesPrivateNetwork() {
 		return false, nil
 	}
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	if addr, ok := parseHostAddr(host); ok {
-		return p.isPrivate(addr, port), nil
-	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return p.isPrivate(netip.AddrFrom4([4]byte{127, 0, 0, 1}), port), nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, hostLookupTimeout)
-	defer cancel()
-	addrs, err := p.lookupHost(ctx, host)
+	addrs, err := p.resolveHost(ctx, host)
 	if err != nil {
 		return false, err
 	}
@@ -147,10 +129,83 @@ func (p *URLPolicy) RefusesHost(ctx context.Context, host string, port int) (boo
 	return false, nil
 }
 
-// lookupHost resolves host with p.lookup, or with net.DefaultResolver.
+// ConnectAddrs returns the addresses the egress proxy may connect to for a
+// connection to host on port. host is read as RefusesHost reads it, and a
+// name is looked up once, within hostLookupTimeout. While p refuses private
+// network addresses, the result is an error wrapping egress.ErrPrivate when
+// any address is private; a lookup failure, a name that does not exist
+// included, is an error wrapping egress.ErrUnresolved.
+func (p *URLPolicy) ConnectAddrs(ctx context.Context, host string, port int) ([]netip.Addr, error) {
+	addrs, err := p.resolveHost(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", egress.ErrUnresolved, host, err)
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("%w: %s has no address", egress.ErrUnresolved, host)
+	}
+	if p.RefusesPrivateNetwork() {
+		for _, addr := range addrs {
+			if p.isPrivate(addr, port) {
+				return nil, fmt.Errorf("%w: %s resolves to %s", egress.ErrPrivate, host, addr)
+			}
+		}
+	}
+	return addrs, nil
+}
+
+// DialControl is the egress proxy's dialer Control: it refuses a private
+// network address, with an error wrapping egress.ErrPrivate, before the
+// connection is made.
+func (p *URLPolicy) DialControl(network, address string, c syscall.RawConn) error {
+	if !p.RefusesPrivateNetwork() {
+		return nil
+	}
+	if err := p.dialControl(network, address, c); err != nil {
+		return fmt.Errorf("%w: %s", egress.ErrPrivate, address)
+	}
+	return nil
+}
+
+// UpstreamProxy returns the proxy the environment (HTTP_PROXY, HTTPS_PROXY,
+// NO_PROXY) picks for a connection to target, or nil for a direct one. While
+// p refuses private network addresses and AllowUpstreamProxy is off, a
+// connection the environment would proxy is refused with an error wrapping
+// egress.ErrUpstreamNotAllowed whose text is upstreamProxyReason.
+func (p *URLPolicy) UpstreamProxy(target *url.URL) (*url.URL, error) {
+	proxy := http.ProxyFromEnvironment
+	if p != nil && p.ProxyFunc != nil {
+		proxy = p.ProxyFunc
+	}
+	u, err := proxy(&http.Request{URL: target})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", egress.ErrUnresolved, err)
+	}
+	if u != nil && p.RefusesPrivateNetwork() && !p.AllowUpstreamProxy {
+		return nil, fmt.Errorf("%w: %s", egress.ErrUpstreamNotAllowed, upstreamProxyReason)
+	}
+	return u, nil
+}
+
+// resolveHost returns the addresses host stands for: an IP literal's own,
+// loopback for localhost and names ending .localhost, or a lookup's answer
+// within hostLookupTimeout.
+func (p *URLPolicy) resolveHost(ctx context.Context, host string) ([]netip.Addr, error) {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if addr, ok := parseHostAddr(host); ok {
+		return []netip.Addr{addr}, nil
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, hostLookupTimeout)
+	defer cancel()
+	return p.lookupHost(ctx, host)
+}
+
+// lookupHost resolves host with p.Lookup, or with net.DefaultResolver.
 func (p *URLPolicy) lookupHost(ctx context.Context, host string) ([]netip.Addr, error) {
-	if p.lookup != nil {
-		return p.lookup(ctx, host)
+	if p.Lookup != nil {
+		return p.Lookup(ctx, host)
 	}
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
@@ -304,10 +359,10 @@ func parseIPv4Number(s string) (uint64, bool) {
 // may find it. The proxy's own address is not judged.
 func (p *URLPolicy) fetchTransport() http.RoundTripper {
 	base := http.DefaultTransport.(*http.Transport).Clone()
-	if !p.refusesPrivateNetwork() {
+	if !p.RefusesPrivateNetwork() {
 		return base
 	}
-	proxy := p.proxy
+	proxy := p.ProxyFunc
 	if proxy == nil {
 		proxy = http.ProxyFromEnvironment
 	}
@@ -383,7 +438,7 @@ const (
 // browserURLParamDescription describes the url parameter of navigate,
 // get_links, navigate_and_extract_text, and tab_new: the URLs the policy
 // accepts and how the rest are refused.
-const browserURLParamDescription = "http or https URL, data: URL, or about:blank. Any other scheme, or a host that is a private network address (loopback, localhost, RFC 1918, link-local) while the server's tools.allowPrivateNetwork setting is off, returns [-32602] before the page is touched, and the requests the page makes to such an address, by script, meta refresh, or subresource, are refused"
+const browserURLParamDescription = "http or https URL, data: URL, or about:blank. Any other scheme, or a host that is a private network address (loopback, localhost, RFC 1918, link-local) while the server's tools.allowPrivateNetwork setting is off, returns [-32602] before the page is touched, and every connection the page makes to such an address, by redirect, script, WebSocket, service worker, or subresource, is refused"
 
 // aboutBlank is the one about: URL the browser tools accept.
 const aboutBlank = "about:blank"
@@ -426,11 +481,11 @@ func (p *URLPolicy) checkURL(ctx context.Context, rawURL string, use urlUse) (*u
 		if err := checkBrowserURL(u); err != nil {
 			return nil, err
 		}
-		// The session's route refuses every request to a private address;
-		// testing the host here too gives the common case a clear [-32602].
-		// A host that cannot be judged is left to the route, which refuses
-		// the request.
-		if (u.Scheme == "http" || u.Scheme == "https") && p.refusesPrivateNetwork() {
+		// The session's egress proxy refuses every connection to a private
+		// address; testing the host here too gives the common case a clear
+		// [-32602]. A host that cannot be judged is left to the proxy, which
+		// refuses the connection.
+		if (u.Scheme == "http" || u.Scheme == "https") && p.RefusesPrivateNetwork() {
 			if refused, err := p.RefusesHost(ctx, u.Hostname(), session.URLPort(u)); err == nil && refused {
 				return nil, privateNetworkError()
 			}
@@ -515,19 +570,35 @@ func checkFetchURL(u *url.URL) error {
 }
 
 // navigationRefusedResult returns the [-32004] error for a navigation of page
-// that failed because the session's host policy aborted it, and false when
-// the policy did not. Call sess.TakeRefusedNavigation(page) before the
-// navigation, so an earlier refusal is not read as this one's.
+// that failed because the session's egress proxy refused its target or could
+// not connect to it, and false when it did not. Call
+// sess.TakeRefusedNavigation(page) before the navigation, so an earlier
+// refusal is not read as this one's.
 func navigationRefusedResult(sess *session.BrowserSession, page playwright.Page, target string) (*mcp.CallToolResult, bool) {
+	refusal, detail := sess.TakeRefusedNavigation(page)
+	result, ok := refusedNavigationError(target, refusal, detail)
+	if ok {
+		slog.Warn("navigation refused by the URL policy", "target", target, "reason", refusal.String(), "sessionID", session.LogID(sess.ID))
+	}
+	return result, ok
+}
+
+// refusedNavigationError returns the [-32004] error for a navigation of
+// target the egress proxy refused for refusal, and false for
+// egress.ReasonNone. detail is the reason for egress.ReasonConnect.
+func refusedNavigationError(target string, refusal egress.Reason, detail string) (*mcp.CallToolResult, bool) {
 	var reason string
-	switch sess.TakeRefusedNavigation(page) {
-	case session.RefusedPrivate:
+	switch refusal {
+	case egress.ReasonPrivate:
 		reason = refusedNavigationReason
-	case session.RefusedUnchecked:
+	case egress.ReasonUnresolved:
 		reason = uncheckedNavigationReason
+	case egress.ReasonUpstream:
+		reason = upstreamProxyReason
+	case egress.ReasonConnect:
+		reason = detail
 	default:
 		return nil, false
 	}
-	slog.Warn("navigation refused by the URL policy", "target", target, "reason", reason, "sessionID", session.LogID(sess.ID))
 	return errorResult(errors.NewNavigationError(target, reason)), true
 }

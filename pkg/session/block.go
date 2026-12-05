@@ -9,31 +9,19 @@ import (
 // BlockableResourceTypes are the resource types a session may block.
 var BlockableResourceTypes = []string{"image", "media", "font", "stylesheet"}
 
-// routeRequests registers the session's one route on the browser context. It
-// aborts a request whose host guard refuses, then one whose resource type is
-// in types, and continues the rest. Each aborted request is marked in buffer,
-// so the network log records it as blocked rather than failed. A nil guard
-// judges no host. Routing turns off the browser's HTTP cache for the
-// context, so callers register it only when there is something to refuse.
-func routeRequests(browserContext playwright.BrowserContext, types []string, guard *hostGuard, buffer *NetworkLogBuffer) error {
+// routeRequests registers the session's resource-blocking route on the
+// browser context. It aborts a request whose resource type is in types and
+// continues the rest. Each aborted request is marked in buffer, so the network
+// log records it as blocked rather than failed. Routing turns off the
+// browser's HTTP cache for the context, so callers register it only when
+// types is not empty; the URL policy is applied by the egress proxy instead.
+func routeRequests(browserContext playwright.BrowserContext, types []string, buffer *NetworkLogBuffer) error {
 	block := make(map[string]bool, len(types))
 	for _, t := range types {
 		block[t] = true
 	}
 	return browserContext.Route("**/*", func(route playwright.Route) {
 		request := route.Request()
-		if guard != nil {
-			if refusal, host := guard.refuses(request.URL()); refusal != NotRefused {
-				msg := "refused a page request to a private network address"
-				if refusal == RefusedUnchecked {
-					msg = "refused a page request whose host could not be checked against the URL policy"
-				}
-				slog.Debug(msg, "host", host, "sessionID", LogID(guard.sessionID))
-				guard.noteRefused(request, refusal)
-				abortBlocked(route, request, buffer)
-				return
-			}
-		}
 		if !block[request.ResourceType()] {
 			if err := route.Continue(); err != nil {
 				slog.Debug("failed to continue routed request", "url", request.URL(), "error", err)
@@ -68,10 +56,14 @@ func (b *NetworkLogBuffer) watchPage(page playwright.Page) {
 	b.pages[page] = struct{}{}
 }
 
-// unwatchPage undoes watchPage and drops the page's outstanding blocked marks:
-// once its requestfailed handler is removed, nothing would consume them, and
-// a page closing mid-abort may never report the failure at all.
+// unwatchPage undoes watchPage and drops the page's outstanding blocked marks
+// and recorded refused navigation: once its requestfailed handler is removed,
+// nothing would consume them, and a page closing mid-abort may never report
+// the failure at all.
 func (b *NetworkLogBuffer) unwatchPage(page playwright.Page) {
+	if b.refusals != nil {
+		b.refusals.forgetPage(page)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.pages, page)

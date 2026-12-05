@@ -4,12 +4,15 @@ import (
 	"context"
 	stderrors "errors"
 	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/egress"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -99,10 +102,10 @@ func TestURLPolicyCheck(t *testing.T) {
 // hosts that are private network addresses, while the policy refuses them:
 // each is refused before a session is created or looked up. A host whose
 // lookup fails, or that does not exist, passes the check and is left to the
-// session's route.
+// session's egress proxy, which judges it again when the browser connects.
 func TestURLPolicyPrivateHost(t *testing.T) {
 	policy := NewURLPolicy(false)
-	policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+	policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
 		switch host {
 		case "internal.test":
 			return []netip.Addr{netip.MustParseAddr("10.0.0.5")}, nil
@@ -281,7 +284,7 @@ func TestRefusesHost(t *testing.T) {
 	lookupErr := stderrors.New("server misbehaving")
 	p := NewURLPolicy(false)
 	lookups := 0
-	p.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+	p.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
 		lookups++
 		switch host {
 		case "public.test":
@@ -350,4 +353,142 @@ func TestRefusesHost(t *testing.T) {
 			t.Error("port 8081 allowed, want refused")
 		}
 	})
+}
+
+// TestConnectAddrs checks the addresses the egress proxy may connect to: one
+// lookup per call, an IP literal or localhost with none, a refusal wrapping
+// egress.ErrPrivate when any address is private, and one wrapping
+// egress.ErrUnresolved for a failed lookup, a missing name included.
+func TestConnectAddrs(t *testing.T) {
+	p := NewURLPolicy(false)
+	lookups := 0
+	p.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		lookups++
+		switch host {
+		case "public.test":
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		case "mixed.test":
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("10.0.0.5")}, nil
+		case "empty.test":
+			return nil, nil
+		case "missing.test":
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		return nil, stderrors.New("server misbehaving")
+	}
+	for _, tc := range []struct {
+		host    string
+		want    string
+		wantErr error
+		lookups int
+	}{
+		{host: "public.test", want: "93.184.216.34", lookups: 1},
+		{host: "Public.Test.", want: "93.184.216.34", lookups: 1},
+		{host: "93.184.216.34", want: "93.184.216.34"},
+		{host: "mixed.test", wantErr: egress.ErrPrivate, lookups: 1},
+		{host: "2130706433", wantErr: egress.ErrPrivate},
+		{host: "[::ffff:127.0.0.1]", wantErr: egress.ErrPrivate},
+		{host: "localhost", wantErr: egress.ErrPrivate},
+		{host: "app.localhost", wantErr: egress.ErrPrivate},
+		{host: "missing.test", wantErr: egress.ErrUnresolved, lookups: 1},
+		{host: "empty.test", wantErr: egress.ErrUnresolved, lookups: 1},
+		{host: "flaky.test", wantErr: egress.ErrUnresolved, lookups: 1},
+	} {
+		lookups = 0
+		addrs, err := p.ConnectAddrs(context.Background(), tc.host, 80)
+		switch {
+		case tc.wantErr != nil && !stderrors.Is(err, tc.wantErr):
+			t.Errorf("ConnectAddrs(%q) = %v, %v; want an error wrapping %v", tc.host, addrs, err, tc.wantErr)
+		case tc.wantErr == nil && (err != nil || len(addrs) != 1 || addrs[0].String() != tc.want):
+			t.Errorf("ConnectAddrs(%q) = %v, %v; want [%s]", tc.host, addrs, err, tc.want)
+		}
+		if lookups != tc.lookups {
+			t.Errorf("ConnectAddrs(%q) made %d lookups, want %d", tc.host, lookups, tc.lookups)
+		}
+	}
+
+	allow := NewURLPolicy(true)
+	allow.Lookup = p.Lookup
+	if addrs, err := allow.ConnectAddrs(context.Background(), "mixed.test", 80); err != nil || len(addrs) != 2 {
+		t.Errorf("ConnectAddrs with private addresses allowed = %v, %v; want both addresses", addrs, err)
+	}
+}
+
+// TestUpstreamProxyAndDialControl checks the policy's answers to the egress
+// proxy about upstream proxies and the addresses it dials.
+func TestUpstreamProxyAndDialControl(t *testing.T) {
+	upstream, _ := url.Parse("http://proxy.internal:3128")
+	envProxy := func(r *http.Request) (*url.URL, error) {
+		if r.URL.Hostname() == "direct.test" {
+			return nil, nil
+		}
+		return upstream, nil
+	}
+	target := &url.URL{Scheme: "https", Host: "example.com:443"}
+	for _, tc := range []struct {
+		name    string
+		policy  *URLPolicy
+		want    *url.URL
+		refused bool
+	}{
+		{name: "setting off", policy: &URLPolicy{ProxyFunc: envProxy}, refused: true},
+		{name: "setting on", policy: &URLPolicy{AllowUpstreamProxy: true, ProxyFunc: envProxy}, want: upstream},
+		{name: "private network allowed", policy: &URLPolicy{AllowPrivateNetwork: true, ProxyFunc: envProxy}, want: upstream},
+	} {
+		got, err := tc.policy.UpstreamProxy(target)
+		if tc.refused {
+			if !stderrors.Is(err, egress.ErrUpstreamNotAllowed) || !strings.Contains(err.Error(), "tools.allowUpstreamProxy") {
+				t.Errorf("%s: UpstreamProxy = %v, %v; want a refusal naming tools.allowUpstreamProxy", tc.name, got, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("%s: UpstreamProxy = %v, %v; want %v", tc.name, got, err, tc.want)
+		}
+	}
+	if got, err := (&URLPolicy{ProxyFunc: envProxy}).UpstreamProxy(&url.URL{Scheme: "http", Host: "direct.test:80"}); got != nil || err != nil {
+		t.Errorf("UpstreamProxy for a direct target = %v, %v; want nil, nil", got, err)
+	}
+
+	p := NewURLPolicy(false)
+	if err := p.DialControl("tcp4", "10.0.0.1:80", nil); !stderrors.Is(err, egress.ErrPrivate) {
+		t.Errorf("DialControl(10.0.0.1) = %v, want egress.ErrPrivate", err)
+	}
+	if err := p.DialControl("tcp4", "93.184.216.34:80", nil); err != nil {
+		t.Errorf("DialControl(93.184.216.34) = %v, want nil", err)
+	}
+	if err := NewURLPolicy(true).DialControl("tcp4", "10.0.0.1:80", nil); err != nil {
+		t.Errorf("DialControl with private addresses allowed = %v, want nil", err)
+	}
+}
+
+// TestRefusedNavigationError checks the [-32004] error a navigation gets for
+// each reason the egress proxy records, and that a navigation it did not
+// refuse gets none.
+func TestRefusedNavigationError(t *testing.T) {
+	const target = "http://example.com/"
+	connectDetail := "could not connect to example.com:80: connection refused"
+	for _, tc := range []struct {
+		refusal egress.Reason
+		want    string
+	}{
+		{egress.ReasonPrivate, refusedNavigationReason},
+		{egress.ReasonUnresolved, uncheckedNavigationReason},
+		{egress.ReasonUpstream, "tools.allowUpstreamProxy"},
+		{egress.ReasonConnect, connectDetail},
+	} {
+		t.Run(tc.refusal.String(), func(t *testing.T) {
+			result, ok := refusedNavigationError(target, tc.refusal, connectDetail)
+			if !ok {
+				t.Fatal("refusedNavigationError reported no refusal")
+			}
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, tc.want) || !strings.Contains(text, target) {
+				t.Errorf("result = %q, want [-32004] naming %s with %q", text, target, tc.want)
+			}
+		})
+	}
+	if result, ok := refusedNavigationError(target, egress.ReasonNone, ""); ok || result != nil {
+		t.Errorf("refusedNavigationError(ReasonNone) = %v, %v; want nil, false", result, ok)
+	}
 }

@@ -162,6 +162,9 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
 │  │  │ └─Pages     │ │ └─Pages     │ │ └─Pages     │          │  │
 │  │  └─────────────┘ └─────────────┘ └─────────────┘          │  │
 │  └───────────────────────────────────────────────────────────┘  │
+│  each session's context connects only through its own listener  │
+│  on the egress proxy (pkg/egress), which applies the URL policy │
+│  at connect time; every launch gets the refuse-all sink (§5.4)  │
 └─────────────────────────┬───────────────────────────────────────┘
                           │
                           ▼
@@ -182,6 +185,7 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
 - Each browser session gets an isolated BrowserContext (cookies, storage, cache)
 - Sessions within same browser type share the process but are fully isolated
 - Browsers are lazily started on first session request for that type
+- While private network addresses are refused, every TCP connection a browser makes goes through the in-process egress proxy, on a listener per session, and the proxy connects only where the URL policy allows (§5.4)
 
 ---
 
@@ -232,7 +236,7 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 ### 4.3 Browser Session Manager
 
-Manages browser sessions by their handles (§3.1). No method takes an MCP session ID. Every lookup takes `ctx`, whose principal is the caller: with `ManagerOptions.EnforceOwnership` (auth on), a session is visible only to its owner, and `CreateSession` records the owner and enforces `MaxPerPrincipal` alongside `MaxTotal`. A creation whose caller's deadline passed (an abandoned creation, § 4.4 Deadlines) keeps its `MaxTotal` and `MaxPerPrincipal` slot until its background work ends, so a caller cannot queue creations on a stalled engine without holding slots for them. A caller refused while such slots count toward the limit gets a `LimitError` whose `Finishing` counts them and whose text ends with `<n> of them are session creations that timed out and are still finishing; retry shortly.`
+Manages browser sessions by their handles (§3.1). No method takes an MCP session ID. Every lookup takes `ctx`, whose principal is the caller: with `ManagerOptions.EnforceOwnership` (auth on), a session is visible only to its owner, and `CreateSession` records the owner and enforces `MaxPerPrincipal` alongside `MaxTotal`. With `ManagerOptions.Egress` set (the server sets it while private network addresses are refused), `CreateSession` opens the session's egress listener before it asks the pool for a context, passes it as the context's proxy, and closes it, with its connections and open tunnels, when the session leaves the manager (closed, swept as idle, closed at shutdown, or dropped with a lost engine) or its creation fails; a listener that cannot be opened fails the creation before any context is created (§5.4). A creation whose caller's deadline passed (an abandoned creation, § 4.4 Deadlines) keeps its `MaxTotal` and `MaxPerPrincipal` slot until its background work ends, so a caller cannot queue creations on a stalled engine without holding slots for them. A caller refused while such slots count toward the limit gets a `LimitError` whose `Finishing` counts them and whose text ends with `<n> of them are session creations that timed out and are still finishing; retry shortly.`
 
 ```go
 // pkg/session/manager.go
@@ -291,7 +295,7 @@ type NetworkLogEntry struct {
     RequestSize  int64
     ResponseSize int64
     ResourceType string // document, script, image, ...
-    Blocked      bool   // Aborted by the session's route (blockResources or host policy)
+    Blocked      bool   // Aborted by the blockResources route, or refused by the egress proxy
 }
 
 type BrowserType string
@@ -320,8 +324,7 @@ type ManagerOptions struct {
     MaxTotal         int  // Sessions held at once, server-wide
     EnforceOwnership bool // Set from auth.enabled
     MaxPerPrincipal  int  // Sessions one principal holds; only with EnforceOwnership
-    HostPolicy       HostPolicy // Judges every request's host (URL policy, §5.4); nil adds no route
-    ProxiedBrowsers  map[browser.BrowserType]bool // Browser types launched with a proxy
+    Egress           EgressProxy // Opens each session's egress listener (URL policy, §5.4); nil runs browsers without a proxy
 }
 ```
 
@@ -372,6 +375,7 @@ type ContextOptions struct {
     Permissions      []string
     ExtraHeaders     map[string]string
     StorageStatePath string // Saved profile loaded before any page opens
+    Proxy            string // The session's egress listener, http://127.0.0.1:<port>, no bypass (§5.4)
 }
 
 type PoolStats struct {
@@ -385,6 +389,8 @@ type BrowserStats struct {
     TotalClosed    int
 }
 ```
+
+**Proxies.** `PoolOptions.Proxy` is the egress proxy's sink listener, which refuses every request; `buildLaunchOptions` gives it to every launch as its proxy, with no bypass, so a context created without a proxy of its own reaches nothing. Each session's context gets its own listener as `ContextOptions.Proxy` (§4.3, §5.4). Both are empty when the server runs no egress proxy (`tools.allowPrivateNetwork` on), and browsers then connect by themselves.
 
 **Downloads.** Every context is created with `AcceptDownloads` false, with no config key. Otherwise the driver writes every download, a page's blob downloads included, under a `playwright-artifacts-*` directory in the system temporary directory until the context closes, so any page could fill the server's disk. A refused download still fires the page's `download` event, but nothing is written and `Download.Path()` returns an error; `navigate` to a URL that starts a download still returns `[-32004]` pointing to `fetch`.
 
@@ -563,14 +569,27 @@ With `includeSnapshot: true`, the result appends a second content block holding 
 - **Pages.** `pages` selects one page (`"57"`) or one inclusive range (`"57-60"`), counted from 1, and only those pages are extracted, each after its usual marker with `<total>` the document's page count; `totalChars`, `contentHash`, `offset`, and `maxChars` apply to the selected pages' text, so for a PDF with text on any page, `pages` set to the whole range gives the same text and hash as no `pages`. A selected page with no text gives its marker alone, and the no-text notice is not used, so when no page has text only a call without `pages` returns the one-line notice. A value that is not one of those forms (`"abc"`, `"1,3"`, a number), a page below 1, or a start above the end returns `[-32602]` naming `pages` before any request is made. A range starting past the last page returns `[-32602]` stating the document's page count; one ending past it is cut to it. `pages` on a body that is not a PDF returns `[-32602]` with the reason `pages applies to PDF documents`. The whole file is still downloaded on every call, up to 20 MB; nothing is cached between calls. Every PDF result's source block carries `pageCount`, so an agent reads it from a first call, or from a call with `pages: "1"`, then asks for the pages it needs.
 - **Result.** The text is paged with `maxChars` and `offset` like the other text tools, and the source block's `contentType` holds the response's media type.
 
-**URL policy.** One policy (`URLPolicy`, `pkg/tools/urlpolicy.go`) decides which URLs the tools, and the pages of browser sessions, may request. It is built from `tools.allowPrivateNetwork` (§7) and passed to `Registry` and, as its `session.HostPolicy`, to the session manager.
+**URL policy.** One policy (`URLPolicy`, `pkg/tools/urlpolicy.go`) decides which URLs the tools, and the pages of browser sessions, may request. It is built from `tools.allowPrivateNetwork` and `tools.allowUpstreamProxy` (§7) and passed to `Registry` and, while it refuses private network addresses, to the *egress proxy* (`pkg/egress`), through which every browser session connects.
 
 - **Schemes.** `navigate`, `get_links` with `url`, `navigate_and_extract_text`, and `tab_new` with `url` accept `http` and `https` URLs with a non-empty host, the exact URL `about:blank`, and `data:` URLs (an ordinary page with an opaque origin, whose requests are subject to the private-network rule). `fetch` accepts `http` and `https` only. Any other URL returns `[-32602]` naming the scheme, before `page.Goto` and before a temporary session is created; a URL with no scheme returns `URL has no scheme; start it with https://`, and an `http` form Go parses with an empty host, such as `http:127.0.0.1/`, returns `URL has no host`.
 - **Private network addresses.** Loopback (`127.0.0.0/8`, `::1`), `0.0.0.0/8`, RFC 1918, link-local (`169.254.0.0/16`, `fe80::/10`), carrier-grade NAT (`100.64.0.0/10`), IETF protocol assignments (`192.0.0.0/24`, which holds the `192.0.0.192` metadata address), benchmarking (`198.18.0.0/15`), Azure's WireServer (`168.63.129.16`), multicast, reserved, and broadcast (`224.0.0.0/3`, which takes in `240.0.0.0/4` and `255.255.255.255`), IPv6 multicast (`ff00::/8`), unique local (`fc00::/7`), deprecated site-local (`fec0::/10`), Teredo (`2001::/32`, refused whole rather than unwrapping the IPv4 addresses it embeds), and the unspecified address. An IPv4-mapped, IPv4-compatible, IPv4-translated (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`; the local-use block `64:ff9b:1::/48` is refused whole), or 6to4 (`2002::/16`) address is judged by the IPv4 address it embeds; `localhost` and names ending `.localhost` count as loopback without a lookup; and the IPv4 spellings browsers accept (`2130706433`, `0x7f.1`, `0177.0.0.1`) are read as the address they name. While `tools.allowPrivateNetwork` is off they are refused, with `[-32602]` and the reason `host resolves to a private network address; the server's tools.allowPrivateNetwork setting is off`. A handler built with no policy, as in tests that serve fixtures from `127.0.0.1`, allows them.
 - **Where `fetch` enforces it.** The fetch handler owns a transport whose dialer has a `Control` function that refuses a private address, so the first request, every redirect hop, and every address a name resolves to is judged as the connection is made, with no connection opened. The *environment proxy* is the proxy `http.ProxyFromEnvironment` picks for a request from `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` (either case). A request it sends through a proxy is out of the dialer's sight, since the dialer sees only the proxy, and the proxy resolves the host itself, so a name the server judged public may reach a private address at the proxy. By default such a request is refused, the first request or any redirect hop, before any lookup and before anything reaches the proxy, with `[-32602]` and the reason `the request would go through the server's proxy, which resolves the host again and so cannot be held to the URL policy; the server's tools.allowUpstreamProxy setting is off`. With `tools.allowUpstreamProxy` on (§7), the operator states that the proxy denies private destinations itself: the request host is resolved and judged first, before the first request and before each hop; a host the server's resolver does not find is refused there too, with `[-32602]`, since the proxy may resolve it to a private address (a client with no DNS of its own behind a proxy needs `tools.allowPrivateNetwork` on); any other lookup failure returns `[-32004]`; and the proxy's own address is not judged. A request the environment sends direct (no proxy set, or the host matches `NO_PROXY`) is judged by the dialer either way. While `tools.allowPrivateNetwork` is on, or with no policy, the transport uses the environment proxy as Go does, whatever `tools.allowUpstreamProxy` says.
-- **Where the browser enforces it.** The browser tools test the requested host before `page.Goto`, so the common case gets the `[-32602]` above. Then every session routes every request (`context.Route("**/*")`), with one handler that also does resource blocking: an `http` or `https` request whose host is private, as a literal, a `localhost` name, or by lookup, is aborted as `blockedbyclient`, recorded as blocked (so it appears in `get_network_logs` with `blocked: true` and stays out of a summary's `failedRequests`), and logged at `debug` with the host and session ID. Lookups are cached per session and host for 60 seconds; a name that does not exist continues, since the browser resolves it the same way and fails it, unless the engine was launched with a proxy (`--proxy-server` or `--proxy-pac-url` in `browser.<engine>.args`), whose resolver may find it, in which case it aborts. Any other lookup failure, or one over 2 seconds, aborts. A path, query, or fragment Go's URL parser rejects (a stray `%`, which the browser loads as is) does not matter: only the scheme and authority are read. When the route aborts the main-frame navigation a tool started, the tool returns `[-32004]` with `the page tried to load a private network address, which this server refuses`, or, when the host could not be judged, `the page tried to load a host that could not be resolved to check it against the URL policy`. This covers a page that sends itself to a private address by script or meta refresh, and its subresources.
-- **Not covered.** Playwright hands redirect hops to the network without calling the route, in Chromium, Firefox, and WebKit alike, so a server redirect from a public page to a private address is followed in a browser session (`fetch` refuses it). WebSocket connections are not routed either, nor are the connections a page opens without a request, such as WebRTC (STUN, TURN, and ICE checks) and `<link rel="preconnect">`: they return no body to the page, but their timing can still probe internal hosts and ports. A proxy the browser takes from the system settings rather than its launch arguments is not detected, so a name only that proxy can resolve gets through. The browser also resolves a name again after the policy's lookup, so DNS rebinding is not stopped in the browser.
-- **Cost.** Routing turns off the browser's HTTP cache for every session, and each new host costs a lookup. With `tools.allowPrivateNetwork` on, no route is installed for the policy and the cache works as before.
+- **Where the browser enforces it.** The browser tools test the requested host before `page.Goto`, so the common case gets the `[-32602]` above. Every TCP connection a browser session makes then goes through the egress proxy, an HTTP forward proxy inside the server process (plain requests and `CONNECT` tunnels), which makes the connection itself and connects only to an address the policy allows. It reads each request's target: a `CONNECT`'s `host:port`, an absolute URI's host and port, or, for an origin-form request such as WebKit's WebSocket upgrade, its `Host`. It asks the policy for the addresses to connect to (`URLPolicy.ConnectAddrs`, which reads the host as above, looks a name up once within 2 seconds, refuses it when any answer is private, and treats a lookup failure, a name that does not exist included, as an error), and dials only those addresses, through the same `Control` check `fetch` uses, within 30 seconds. So every redirect hop, page `fetch()`, WebSocket, service-worker request, and subresource is judged where its connection is made, and a name is resolved once, by the server, for each connection: the browser never resolves it, so a name only the server's resolver knows loads, and DNS rebinding between the check and the connection cannot happen. Every request on a kept-alive browser connection is judged; each forwarded plain request gets its own connection to the target, with no `Via` or `X-Forwarded-For` added and a `Host` that matches the target, and a `CONNECT` tunnel is never read and has no idle timeout. A target that is one of the proxy's own listeners is refused whatever the address test says. The proxy answers:
+
+  | Request | Refused | Allowed but unreachable |
+  |---|---|---|
+  | Plain (absolute URI, or origin-form judged by `Host`) | connection closed unanswered | connection closed unanswered |
+  | `CONNECT` | 403 | 502 |
+  | No host, or a port outside 1 to 65535 | 400 | |
+  | No complete header within 10 seconds | connection closed | |
+
+  *Listeners.* Each session gets its own *session listener* on `127.0.0.1` and an ephemeral port, opened before its browser context and set as the context's proxy (`ContextOptions.Proxy`), and closed with every connection it holds, open tunnels included, when the session closes, its creation fails, or its engine is lost; a listener that cannot be opened fails `session_create` as a failed context does. Every browser launch is given the *sink listener*, which refuses every request, as its proxy with no bypass (`buildLaunchOptions`), so a context created without a session listener reaches nothing. Playwright proxies Chromium's loopback connections rather than bypassing them. The listeners are unauthenticated: a local process that finds one gets only what the URL policy allows, and can add refusals to that session's record.
+
+  *What the caller sees.* Before it closes a connection it refused or could not make, the proxy writes the target and reason to the session's *refusal record*, which keeps each `host:port` for 5 seconds. When the browser reports a failed request (`requestfailed`), the session looks its `host:port` up there: a refused target is logged in `get_network_logs` with `blocked: true` and stays out of a summary's `failedRequests`; an unreachable one is logged failed. A failed main-frame navigation with a record is reported by the tool that started it (`navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`; the history tools report a generic navigation failure) as `[-32004]` with the reason for the record: `the page tried to load a private network address, which this server refuses` for a private address or the proxy's own listener; `the page tried to load a host that could not be resolved to check it against the URL policy` for a failed lookup or a name that does not exist; `fetch`'s refusal naming `tools.allowUpstreamProxy` for an upstream proxy that is not allowed; and `could not connect to <host>:<port>: <cause>` for an allowed target the proxy could not reach (`could not connect to <host>:<port> through the upstream proxy: <cause>` when the upstream could not be reached or refused the tunnel). A request that fails with no record for its `host:port` newer than 5 seconds is an ordinary failure. Each refused connection is logged at `debug` with the host, port, reason, and session ID, and the server logs one `info` when it starts the proxy.
+
+  *Upstream proxies.* The only upstream is the environment proxy, picked as for `fetch`, with a `CONNECT` target counted as an `https` URL. While `tools.allowUpstreamProxy` is off, a connection the environment would send through a proxy is refused before any lookup and nothing reaches the proxy. With it on, the target is looked up and judged first, a name that does not exist refused, and the connection then goes through the upstream, whose own address is not judged (`http` and `https` upstreams; a `CONNECT` is tunnelled with a `CONNECT` to the upstream). To use an upstream proxy, set `HTTPS_PROXY` or `HTTP_PROXY` and `tools.allowUpstreamProxy`; a proxy in `browser.<engine>.args` is refused (§7).
+- **Not covered.** An HTTP proxy carries TCP only, so UDP channels such as WebRTC's STUN, TURN, and ICE checks and WebTransport still leave the browser directly (#210), and the proxy's own connections are not in `get_network_logs`. A name is judged by the address it resolves to when the connection is made; the proxy does not intercept TLS or keep per-host lists.
+- **Cost.** One lookup per connection to a name, and one connection to the target per plain-HTTP request (`CONNECT` tunnels, which carry `https`, are reused by the browser as usual). No route is registered for the policy, so the browser's HTTP cache works as before. With `tools.allowPrivateNetwork` on, the server runs no proxy and browsers connect by themselves.
 
 **ARIA snapshot.** `get_accessibility_tree` returns Playwright's AI-mode ARIA snapshot (`Page.AriaSnapshot` with `Mode: AriaSnapshotModeAi`): a compact YAML tree with one line per element, carrying its role, accessible name, states, ref, and form value.
 
@@ -814,8 +833,8 @@ The server bounds three resources, each with a server-wide total and, with auth 
 
 Private network addresses (`tools`):
 
-- `allowPrivateNetwork` (default `false`). Off, the URL policy (§5.4) refuses private network addresses in `navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`, and `fetch`, and every browser session routes its requests to refuse them. Routing turns off the browser's HTTP cache for every session, and each new host costs one lookup per session (cached 60 seconds). On, nothing is refused for its address and no route is installed for the policy. A client that browses `localhost` sites needs it on; the refusal names the setting.
-- `allowUpstreamProxy` (default `false`). Lets outbound requests the URL policy governs go through an upstream proxy, which resolves host names itself and must deny private destinations. Off, while `allowPrivateNetwork` is off, `fetch` refuses with `[-32602]` a request the environment proxy (§5.4) would carry, before any lookup, and the server logs one `warn` at startup when `fetch` is enabled and `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, or `https_proxy` is set, naming the variable but not its value. On, a proxied `fetch` has its host looked up and judged before it is sent to the proxy, and the proxy's lookup is trusted to refuse what the server's did not see. It has no effect while `allowPrivateNetwork` is on.
+- `allowPrivateNetwork` (default `false`). Off, the URL policy (§5.4) refuses private network addresses in `navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`, and `fetch`, and every browser connection goes through the egress proxy, which refuses them (one lookup per connection to a name). While it is off, `Validate` refuses a `browser.<engine>.args` entry that would send a browser around the proxy, naming it: `proxy-server`, `proxy-pac-url`, `proxy-bypass-list`, `no-proxy-server`, or `proxy-auto-detect`, with one dash or two (or `/`), with or without a value (`refusedLaunchArgs`); and the server does not start while the environment variable `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` is set, to any value (`refusedLaunchEnv`). On, nothing is refused for its address, no proxy runs, and those arguments are accepted. A client that browses `localhost` sites needs it on; the refusal names the setting.
+- `allowUpstreamProxy` (default `false`). Lets outbound connections the URL policy governs, `fetch`'s and browser sessions', go through an upstream proxy, which resolves host names itself and must deny private destinations. Off, while `allowPrivateNetwork` is off, `fetch` refuses with `[-32602]` a request the environment proxy (§5.4) would carry, and the egress proxy refuses such a browser connection, both before any lookup; the server logs one `warn` at startup, whether or not `fetch` is enabled, when `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, or `https_proxy` is set, naming the variable but not its value. On, a proxied `fetch` or browser connection has its host looked up and judged before it is sent to the proxy, and the proxy's lookup is trusted to refuse what the server's did not see. It has no effect while `allowPrivateNetwork` is on. It is the only way to send browser sessions through a proxy while private addresses are refused: proxy launch arguments are refused (`allowPrivateNetwork` above).
 
 Binding and connections (`server`):
 
@@ -862,8 +881,8 @@ Authentication (`auth`):
 | `MCP_TIMEOUT_ELEMENT` | Default `timeout` for element tools, in ms (`session.timeout.element`; 1 to 600000) | `5000` |
 | `MCP_TIMEOUT_SCRIPT` | Default `timeout` for script tools, in ms (`session.timeout.script`; 1 to 600000) | `30000` |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; must be a positive integer) | `40000` |
-| `MCP_ALLOW_PRIVATE_NETWORK` | Let tools and pages reach private network addresses (`tools.allowPrivateNetwork`; true/false, 1/0, yes/no, on/off). Off, every browser session routes its requests to refuse them, which turns off the browser's HTTP cache | `false` |
-| `MCP_ALLOW_UPSTREAM_PROXY` | Let requests the URL policy governs go through an upstream proxy, which must deny private destinations itself (`tools.allowUpstreamProxy`; true/false, 1/0, yes/no, on/off). Off, `fetch` refuses a request the environment would send through a proxy | `false` |
+| `MCP_ALLOW_PRIVATE_NETWORK` | Let tools and pages reach private network addresses (`tools.allowPrivateNetwork`; true/false, 1/0, yes/no, on/off). Off, every browser connection goes through the egress proxy, which refuses them | `false` |
+| `MCP_ALLOW_UPSTREAM_PROXY` | Let requests the URL policy governs go through an upstream proxy, which must deny private destinations itself (`tools.allowUpstreamProxy`; true/false, 1/0, yes/no, on/off). Off, `fetch` and browser sessions refuse a connection the environment would send through a proxy | `false` |
 
 ---
 
@@ -887,7 +906,9 @@ pkg/
 ├── browser/
 │   ├── pool.go            # BrowserPool: lazy engines, contexts, stats
 │   └── engine_health.go   # Lost and unresponsive engines (§4.4)
-├── config/config.go       # YAML + MCP_* overrides, validation
+├── config/config.go       # YAML + MCP_* overrides, validation, refusedLaunchArgs/Env
+├── egress/                # Filtering proxy browser sessions connect through (§5.4)
+│   ├── egress.go  proxy.go
 ├── errors/                # Error codes and formatting (§6)
 │   ├── errors.go  formatter.go
 │   ├── hints.go           # ToolClause, SetEnabledTools
@@ -898,7 +919,7 @@ pkg/
 │   ├── session.go         # BrowserSession, tabs
 │   ├── console.go  network.go  logcut.go  # Log buffers, entry caps (§4.3)
 │   ├── block.go           # blockResources route
-│   ├── guard.go  urlhost.go           # HostPolicy enforcement in the context route
+│   ├── refusals.go  urlhost.go        # egress refusal record, read when a request fails
 │   ├── shown_document.go  # Status of the document a tab shows
 │   └── logid.go           # LogID: truncated handle for logs
 ├── shutdown/              # shutdown.go, drain.go, emergency.go, sweeper.go, config.go (§9)
