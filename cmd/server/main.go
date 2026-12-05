@@ -326,8 +326,8 @@ func newFetchOptions(cfg *config.Config, pool browser.BrowserPool) *tools.FetchO
 }
 
 // proxyVariables are the environment variables http.ProxyFromEnvironment
-// reads a proxy from.
-var proxyVariables = []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"}
+// reads a proxy from, one pair per scheme, each tried uppercase first.
+var proxyVariables = [][2]string{{"HTTPS_PROXY", "https_proxy"}, {"HTTP_PROXY", "http_proxy"}}
 
 // fetchProxyWarning returns the startup warning for a server whose fetch
 // tool will refuse every request the environment sends through a proxy: the
@@ -340,9 +340,14 @@ func fetchProxyWarning(cfg *config.Config, getenv func(string) string) (string, 
 		return "", false
 	}
 	var set []string
-	for _, name := range proxyVariables {
-		if getenv(name) != "" {
-			set = append(set, name)
+	for _, pair := range proxyVariables {
+		// Name the variable Go reads; on Windows, where names ignore case,
+		// both spellings return the same value.
+		for _, name := range pair {
+			if getenv(name) != "" {
+				set = append(set, name)
+				break
+			}
 		}
 	}
 	if len(set) == 0 {

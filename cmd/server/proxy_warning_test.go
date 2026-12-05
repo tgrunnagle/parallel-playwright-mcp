@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,9 +18,18 @@ func TestFetchProxyWarning(t *testing.T) {
 		env       map[string]string
 		configure func(*config.Config)
 		want      bool
+		unnamed   []string // variables set that the warning must not name
 	}{
 		{name: "HTTPS_PROXY set, setting off", env: map[string]string{"HTTPS_PROXY": proxy}, want: true},
 		{name: "lowercase http_proxy set", env: map[string]string{"http_proxy": proxy}, want: true},
+		{
+			// Both spellings read the same value on Windows; the warning
+			// names the one Go uses.
+			name:    "both spellings set",
+			env:     map[string]string{"HTTPS_PROXY": proxy, "https_proxy": proxy},
+			want:    true,
+			unnamed: []string{"https_proxy"},
+		},
 		{name: "proxy variable empty", env: map[string]string{"HTTPS_PROXY": ""}},
 		{name: "no proxy variable"},
 		{
@@ -51,6 +61,12 @@ func TestFetchProxyWarning(t *testing.T) {
 				return
 			}
 			for name := range tc.env {
+				if slices.Contains(tc.unnamed, name) {
+					if strings.Contains(warning, name) {
+						t.Errorf("warning %q names %s, which Go does not read when its uppercase spelling is set", warning, name)
+					}
+					continue
+				}
 				if !strings.Contains(warning, name) {
 					t.Errorf("warning %q does not name %s", warning, name)
 				}
