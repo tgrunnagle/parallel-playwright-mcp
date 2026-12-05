@@ -2076,11 +2076,13 @@ func TestListSessionsBusyPage(t *testing.T) {
 }
 
 // hangingPageContext is a mock context whose NewPage blocks until the context
-// is closed, as a browser that stopped answering would.
+// is closed, as a browser that stopped answering would. When closeRelease is
+// set, Close returns only once it is closed.
 type hangingPageContext struct {
 	mockBrowserContext
-	closeOnce sync.Once
-	closedCh  chan struct{}
+	closeOnce    sync.Once
+	closedCh     chan struct{}
+	closeRelease chan struct{}
 }
 
 func (c *hangingPageContext) NewPage() (playwright.Page, error) {
@@ -2090,6 +2092,9 @@ func (c *hangingPageContext) NewPage() (playwright.Page, error) {
 
 func (c *hangingPageContext) Close(...playwright.BrowserContextCloseOptions) error {
 	c.closeOnce.Do(func() { close(c.closedCh) })
+	if c.closeRelease != nil {
+		<-c.closeRelease
+	}
 	return nil
 }
 
@@ -2125,6 +2130,29 @@ func TestCreateSessionDeadline(t *testing.T) {
 		}
 		var once sync.Once
 		return pool, func() { once.Do(func() { close(ended) }) }
+	}
+
+	// pageHangingPool returns a pool whose first context's NewPage hangs and
+	// whose Close returns only when the returned function is called, so the
+	// creation is abandoned at the page stage and its background close runs
+	// until then; later contexts work.
+	pageHangingPool := func() (*mockBrowserPool, *hangingPageContext, func()) {
+		hanging := &hangingPageContext{closedCh: make(chan struct{}), closeRelease: make(chan struct{})}
+		var mu sync.Mutex
+		calls := 0
+		pool := &mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls++
+				if calls == 1 {
+					return hanging, nil
+				}
+				return &mockBrowserContext{}, nil
+			},
+		}
+		var once sync.Once
+		return pool, hanging, func() { once.Do(func() { close(hanging.closeRelease) }) }
 	}
 
 	// createTimesOut calls CreateSession for ctx's principal with the short
@@ -2182,20 +2210,8 @@ func TestCreateSessionDeadline(t *testing.T) {
 	})
 
 	t.Run("NewPage blocks", func(t *testing.T) {
-		hanging := &hangingPageContext{closedCh: make(chan struct{})}
-		var mu sync.Mutex
-		calls := 0
-		pool := &mockBrowserPool{
-			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
-				mu.Lock()
-				defer mu.Unlock()
-				calls++
-				if calls == 1 {
-					return hanging, nil
-				}
-				return &mockBrowserContext{}, nil
-			},
-		}
+		pool, hanging, finish := pageHangingPool()
+		t.Cleanup(finish)
 		mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1}).(*manager)
 
 		createTimesOut(t, mgr, context.Background())
@@ -2204,7 +2220,14 @@ func TestCreateSessionDeadline(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("context of the abandoned create was not closed")
 		}
+		// The close has started but not returned, so the slot is held.
+		_, err := mgr.CreateSession(context.Background(), SessionOptions{})
+		if !errors.Is(err, ErrSessionLimit) || !strings.HasSuffix(err.Error(), finishingNote) {
+			t.Fatalf("CreateSession while the close runs = %v, want a limit error ending %q", err, finishingNote)
+		}
+
 		// The slot is released once the background close returns.
+		finish()
 		waitReleased(t, mgr)
 		if _, err := mgr.CreateSession(context.Background(), SessionOptions{}); err != nil {
 			t.Errorf("CreateSession after the timed-out one failed: %v; its slot was not released", err)
@@ -2261,17 +2284,25 @@ func TestCreateSessionDeadline(t *testing.T) {
 			return got
 		}
 
+		contextStage := func() (*mockBrowserPool, func()) { return abandoningPool() }
+		pageStage := func() (*mockBrowserPool, func()) {
+			pool, _, finish := pageHangingPool()
+			return pool, finish
+		}
 		for _, tt := range []struct {
 			name      string
 			opts      ManagerOptions
 			ctx       context.Context
 			wantOwner bool
+			stage     string
+			pool      func() (*mockBrowserPool, func())
 		}{
-			{"auth on", ManagerOptions{EnforceOwnership: true}, as(alice), true},
-			{"auth off", ManagerOptions{}, context.Background(), false},
+			{"auth on", ManagerOptions{EnforceOwnership: true}, as(alice), true, "context", contextStage},
+			{"auth off", ManagerOptions{}, context.Background(), false, "context", contextStage},
+			{"page stage", ManagerOptions{EnforceOwnership: true}, as(alice), true, "page", pageStage},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				pool, finish := abandoningPool()
+				pool, finish := tt.pool()
 				t.Cleanup(finish)
 				mgr := NewManagerWithOptions(pool, tt.opts).(*manager)
 
@@ -2281,8 +2312,8 @@ func TestCreateSessionDeadline(t *testing.T) {
 					t.Fatalf("logged %d abandoned-creation warnings, want 1: %v", len(got), got)
 				}
 				rec := got[0]
-				if rec["level"] != "WARN" || rec["browserType"] != string(browser.BrowserChromium) || rec["stage"] != "context" {
-					t.Errorf("warning = %v, want level WARN, browserType chromium, stage context", rec)
+				if rec["level"] != "WARN" || rec["browserType"] != string(browser.BrowserChromium) || rec["stage"] != tt.stage {
+					t.Errorf("warning = %v, want level WARN, browserType chromium, stage %s", rec, tt.stage)
 				}
 				if _, ok := rec["waited"]; !ok {
 					t.Errorf("warning = %v, want a waited key", rec)

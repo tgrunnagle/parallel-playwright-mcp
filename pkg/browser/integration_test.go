@@ -745,15 +745,22 @@ func TestProbeIntegration(t *testing.T) {
 		t.Fatalf("CloseContext failed: %v", err)
 	}
 
+	abandoned := 0
 	for range 20 {
 		short, cancel := context.WithTimeout(ctx, time.Millisecond)
 		c, err := pool.NewContext(short, BrowserChromium, ContextOptions{})
 		cancel()
-		if err == nil {
+		var ae *AbandonedError
+		switch {
+		case err == nil:
 			// The engine answered within the millisecond.
 			_ = pool.CloseContext(ctx, c)
+		case errors.As(err, &ae):
+			abandoned++
 		}
 	}
+	// A run where no creation was abandoned exercised nothing; say so.
+	t.Logf("%d of 20 creations were abandoned", abandoned)
 	// Wait out the abandoned creations and any probe they start.
 	p.background.Wait()
 

@@ -897,13 +897,18 @@ func TestSessionCreateToolIntegration(t *testing.T) {
 				_ = limited.CloseSession(ctx, id)
 			}
 		}()
+		timedOut := 0
 		for range 20 {
 			result := call(map[string]any{"timeout": float64(1)})
 			if !result.IsError {
 				// The browser answered within the millisecond.
 				created = append(created, strings.TrimPrefix(extractTextContent(result.Content), "Created session: "))
+				continue
 			}
+			timedOut++
 		}
+		// A run where every call succeeded held no slot; say so.
+		t.Logf("%d of 20 session_create calls timed out", timedOut)
 		for _, id := range created {
 			_ = limited.CloseSession(ctx, id)
 		}

@@ -11,9 +11,8 @@ import (
 )
 
 const (
-	// unresponsiveLimit is how long ago an engine's failed-probe streak must
-	// have started before the server exits, with browser.exitWhenUnresponsive
-	// on.
+	// unresponsiveLimit is the least age of an engine's failed-probe streak
+	// at which the server exits, with browser.exitWhenUnresponsive on.
 	unresponsiveLimit = 60 * time.Second
 	// unresponsiveStreak is the least failed-probe streak that exits: one
 	// failed probe is not enough.
