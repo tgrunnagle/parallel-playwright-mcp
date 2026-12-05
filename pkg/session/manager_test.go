@@ -230,6 +230,10 @@ func (m *mockBrowserPool) Engines() map[browser.BrowserType]browser.EngineStatus
 	return nil
 }
 
+func (m *mockBrowserPool) ProbeFailures() map[browser.BrowserType]browser.ProbeFailure {
+	return nil
+}
+
 func TestNewManager(t *testing.T) {
 	t.Run("returns non-nil manager", func(t *testing.T) {
 		pool := &mockBrowserPool{}

@@ -67,9 +67,9 @@ const (
 const (
 	// probeTimeout is how long a probe waits for the engine's new context.
 	probeTimeout = 5 * time.Second
-	// reprobeInterval is the least time between two probes of an
-	// unresponsive engine, which NewContext starts as it refuses contexts.
-	reprobeInterval = 30 * time.Second
+	// reprobeInterval is how long after a failed probe's result the pool
+	// probes an unresponsive engine again, by itself, until a probe answers.
+	reprobeInterval = 10 * time.Second
 )
 
 // ContextsLostHandler is told of the contexts a lost engine took with it, by
@@ -293,6 +293,11 @@ type BrowserPool interface {
 	// before the first context is created. It never waits on a browser
 	// launch.
 	Engines() map[BrowserType]EngineStatus
+
+	// ProbeFailures reports, for each unresponsive engine, its failed-probe
+	// streak and when the streak's first probe failed. It never waits on a
+	// browser launch.
+	ProbeFailures() map[BrowserType]ProbeFailure
 }
 
 // browserPool is the concrete implementation of BrowserPool.
@@ -310,9 +315,9 @@ type browserPool struct {
 	// engine stops or is lost, and it is read without mu, so
 	// LaunchedUserAgent never waits on a launch.
 	launchedUserAgents sync.Map
-	// health holds each launched engine's probe state. An engine with no
+	// health holds each launched browser's probe state. A browser with no
 	// entry has never been probed and counts as ok.
-	health          map[BrowserType]*engineHealth
+	health          map[playwright.Browser]*engineHealth
 	defaultHeadless bool
 	running         bool
 	// lostHandler is told of the contexts a lost engine took with it.
@@ -328,14 +333,17 @@ type browserPool struct {
 	// an engine is launched, lost, marked, or cleared, so Engines does not
 	// wait on a launch either.
 	engines atomic.Pointer[map[BrowserType]EngineStatus]
+	// failures is the snapshot ProbeFailures returns, published with engines.
+	failures atomic.Pointer[map[BrowserType]ProbeFailure]
 
 	// now, probeTimeout, and reprobeInterval are time.Now and the probe
-	// timing constants; tests shorten them.
+	// timing constants; tests replace them.
 	now             func() time.Time
 	probeTimeout    time.Duration
 	reprobeInterval time.Duration
 	// background counts the goroutines the pool starts for disconnect events
-	// and probes, so tests can wait for them.
+	// and probes, so tests can wait for them. A pending reprobe timer is not
+	// counted; the probe it starts is.
 	background sync.WaitGroup
 }
 
@@ -372,7 +380,7 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		contextTypes:    make(map[playwright.BrowserContext]BrowserType),
 		launchOptions:   launchOpts,
 		userAgents:      make(map[BrowserType]string),
-		health:          make(map[BrowserType]*engineHealth),
+		health:          make(map[playwright.Browser]*engineHealth),
 		lost:            make(map[playwright.BrowserContext]struct{}),
 		defaultHeadless: opts.DefaultHeadless,
 		now:             time.Now,
@@ -460,7 +468,10 @@ func (p *browserPool) Stop(ctx context.Context) error {
 	}
 	p.browsers = make(map[BrowserType]playwright.Browser)
 	p.userAgents = make(map[BrowserType]string)
-	p.health = make(map[BrowserType]*engineHealth)
+	for _, h := range p.health {
+		h.stopReprobe()
+	}
+	p.health = make(map[playwright.Browser]*engineHealth)
 	p.publishEnginesLocked()
 	p.lostMu.Lock()
 	p.lost = make(map[playwright.BrowserContext]struct{})
@@ -675,7 +686,9 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 	}
 	p.stats[browserType].TotalCreated++
 	p.stats[browserType].ActiveContexts++
-	p.markRespondingLocked(browserType)
+	if h := p.health[browser]; h != nil {
+		p.markRespondingLocked(browserType, h)
+	}
 
 	slog.Debug("browser context created", "browserType", browserType, "activeContexts", p.stats[browserType].ActiveContexts)
 	return browserContext, nil
@@ -758,11 +771,9 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 	}
 
 	// Refuse at once while the engine is unresponsive rather than let the
-	// caller wait out its deadline, probing again now and then.
-	if h := p.health[browserType]; h != nil && h.unresponsive {
-		if p.now().Sub(h.lastProbe) >= p.reprobeInterval {
-			p.startProbeLocked(browserType)
-		}
+	// caller wait out its deadline. The pool's reprobes, not callers, find
+	// out when it answers again.
+	if p.health[browser].unresponsive() {
 		return nil, contextOpts, &EngineUnresponsiveError{BrowserType: browserType}
 	}
 
