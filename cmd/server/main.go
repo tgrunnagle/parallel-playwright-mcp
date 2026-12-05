@@ -329,18 +329,36 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 }
 
-// newFetchOptions configures fetch's session-less requests from cfg. pool
-// supplies the user agent Chromium was launched with; nil leaves the
-// configured or built-in one.
+// newFetchOptions configures fetch from cfg: the user agent of session-less
+// requests and the fetch slots. pool supplies the user agent Chromium was
+// launched with; nil leaves the configured or built-in one.
 func newFetchOptions(cfg *config.Config, pool browser.BrowserPool) *tools.FetchOptions {
-	return &tools.FetchOptions{
+	opts := &tools.FetchOptions{
 		// The user agent a new Chromium session would send, found without
 		// launching Chromium.
 		UserAgent: browser.UserAgentFunc(pool, browser.BrowserChromium, cfg.Browser.Chromium.UserAgent),
-		// Each session-less fetch may hold a body up to the fetch body limit,
-		// so session.maxTotal bounds how many run at once.
+		// Each fetch may hold a body and its text up to the fetch limits, so
+		// session.maxTotal bounds how many run at once.
 		MaxConcurrent: cfg.Session.MaxTotal,
 	}
+	// With auth on, a principal's share is session.maxPerPrincipal; with auth
+	// off there is no principal to count by.
+	if cfg.Auth.Enabled {
+		opts.MaxConcurrentPerPrincipal = cfg.Session.MaxPerPrincipal
+	}
+	return opts
+}
+
+// newCallLimits builds the tool call limits from cfg: tools.maxConcurrentCalls
+// server-wide and, with auth on, tools.maxConcurrentCallsPerPrincipal per
+// principal. With auth off there is no principal to count by, so the share is
+// 0 and every caller shares the server-wide limit.
+func newCallLimits(cfg *config.Config) *tools.CallLimits {
+	limits := &tools.CallLimits{Total: cfg.Tools.MaxConcurrentCalls}
+	if cfg.Auth.Enabled {
+		limits.PerPrincipal = cfg.Tools.MaxConcurrentCallsPerPrincipal
+	}
+	return limits
 }
 
 // proxyVariables are the environment variables http.ProxyFromEnvironment
@@ -395,7 +413,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 	// registered must stay non-nil: SetEnabledTools(nil) counts every tool as
 	// enabled, and the list is empty when the config names only auth-only tools.
 	registered := []string{}
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool)) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool), newCallLimits(cfg)) {
 		// ToolEnabled also leaves out the auth-only tools, such as
 		// session_list, when auth is off.
 		if !cfg.ToolEnabled(st.Tool.Name) {

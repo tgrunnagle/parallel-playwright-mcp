@@ -70,6 +70,14 @@ func TestLoadWithDefaults(t *testing.T) {
 	if cfg.Session.MaxPerPrincipal != DefaultMaxPerPrincipal {
 		t.Errorf("Session.MaxPerPrincipal = %d, want %d", cfg.Session.MaxPerPrincipal, DefaultMaxPerPrincipal)
 	}
+
+	// Call limits
+	if cfg.Tools.MaxConcurrentCalls != 100 {
+		t.Errorf("Tools.MaxConcurrentCalls = %d, want 100", cfg.Tools.MaxConcurrentCalls)
+	}
+	if cfg.Tools.MaxConcurrentCallsPerPrincipal != 20 {
+		t.Errorf("Tools.MaxConcurrentCallsPerPrincipal = %d, want 20", cfg.Tools.MaxConcurrentCallsPerPrincipal)
+	}
 	if cfg.Session.DefaultTimeout != DefaultTimeout {
 		t.Errorf("Session.DefaultTimeout = %v, want %v", cfg.Session.DefaultTimeout, DefaultTimeout)
 	}
@@ -120,6 +128,9 @@ session:
 logging:
   level: "debug"
   format: "text"
+tools:
+  maxConcurrentCalls: 40
+  maxConcurrentCallsPerPrincipal: 8
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
@@ -167,6 +178,12 @@ logging:
 	}
 	if cfg.Logging.Format != "text" {
 		t.Errorf("Logging.Format = %q, want %q", cfg.Logging.Format, "text")
+	}
+	if cfg.Tools.MaxConcurrentCalls != 40 {
+		t.Errorf("Tools.MaxConcurrentCalls = %d, want 40", cfg.Tools.MaxConcurrentCalls)
+	}
+	if cfg.Tools.MaxConcurrentCallsPerPrincipal != 8 {
+		t.Errorf("Tools.MaxConcurrentCallsPerPrincipal = %d, want 8", cfg.Tools.MaxConcurrentCallsPerPrincipal)
 	}
 }
 
@@ -735,6 +752,53 @@ func TestValidateSessionLimits(t *testing.T) {
 			hasErr := len(errs) > 0
 			if hasErr != tt.wantErr {
 				t.Errorf("Validate(): hasErr = %v, wantErr = %v, errs = %v", hasErr, tt.wantErr, errs)
+			}
+		})
+	}
+}
+
+// TestValidateConcurrencyLimits checks the call limits: maxConcurrentCalls
+// must be at least 1, and maxConcurrentCallsPerPrincipal from 1 to it, but
+// only with auth on; with auth off the share is neither checked nor used.
+func TestValidateConcurrencyLimits(t *testing.T) {
+	tests := []struct {
+		name    string
+		auth    bool
+		total   int
+		share   int
+		wantErr string
+	}{
+		{name: "defaults without auth", total: 100, share: 20},
+		{name: "defaults with auth", auth: true, total: 100, share: 20},
+		{name: "share equal to total with auth", auth: true, total: 5, share: 5},
+		{name: "zero total", total: 0, share: 0, wantErr: "maxConcurrentCalls 0"},
+		{name: "negative total", total: -1, share: 0, wantErr: "maxConcurrentCalls -1"},
+		{name: "zero share with auth", auth: true, total: 100, share: 0, wantErr: "maxConcurrentCallsPerPrincipal 0"},
+		{name: "share above total with auth", auth: true, total: 10, share: 11, wantErr: "maxConcurrentCallsPerPrincipal 11"},
+		{name: "zero share without auth", total: 100, share: 0},
+		{name: "share above total without auth", total: 10, share: 11},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			if tt.auth {
+				cfg.Auth = AuthConfig{
+					Enabled:  true,
+					Resource: "https://mcp.example.com/mcp",
+					Issuers:  []AuthIssuerConfig{{Issuer: "https://idp.example.com"}},
+				}
+			}
+			cfg.Tools.MaxConcurrentCalls = tt.total
+			cfg.Tools.MaxConcurrentCallsPerPrincipal = tt.share
+			errs := cfg.Validate()
+			if tt.wantErr == "" {
+				if len(errs) != 0 {
+					t.Errorf("Validate() = %v, want no errors", errs)
+				}
+				return
+			}
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), tt.wantErr) {
+				t.Errorf("Validate() = %v, want one error naming %q", errs, tt.wantErr)
 			}
 		})
 	}
