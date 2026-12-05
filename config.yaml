@@ -117,17 +117,21 @@ tools:
   # RFC 1918, link-local (169.254.0.0/16, fe80::/10), carrier-grade NAT,
   # unique local, and other reserved addresses (see docs/design §5.4). Off by
   # default: navigate, get_links, navigate_and_extract_text, and fetch refuse
-  # them with [-32602], and every browser session routes its requests to
-  # refuse them, which turns off the browser's HTTP cache. Turn it on to
+  # them with [-32602], and every browser connection goes through a filtering
+  # proxy inside the server that refuses them, redirects, WebSockets, and
+  # service workers included. While it is off, proxy launch arguments
+  # (--proxy-server, --proxy-pac-url, --proxy-bypass-list, --no-proxy-server,
+  # --proxy-auto-detect) in browser.<engine>.args are refused. Turn it on to
   # browse sites on this host or network.
-  # Server redirects to a private address are not refused in the browser.
   allowPrivateNetwork: false
-  # Let outbound requests the URL policy governs go through an upstream proxy
-  # (HTTP_PROXY, HTTPS_PROXY, NO_PROXY), which resolves host names itself and
-  # must deny private destinations. Off by default: while allowPrivateNetwork
-  # is off, fetch refuses with [-32602] any request the environment would send
-  # through a proxy, since the proxy's lookup cannot be held to the URL policy.
-  # Turn it on only for a proxy that refuses private network addresses itself.
+  # Let outbound connections the URL policy governs, fetch's and browser
+  # sessions', go through an upstream proxy (HTTP_PROXY, HTTPS_PROXY,
+  # NO_PROXY), which resolves host names itself and must deny private
+  # destinations. Off by default: while allowPrivateNetwork is off, any
+  # connection the environment would send through a proxy is refused, since
+  # the proxy's lookup cannot be held to the URL policy. To use an upstream
+  # proxy, set HTTPS_PROXY or HTTP_PROXY and turn this on, only for a proxy
+  # that refuses private network addresses itself.
   allowUpstreamProxy: false
   # Tool calls in flight at once, every tool counted, from when a call is
   # admitted until it returns. A call over a limit is refused at once with

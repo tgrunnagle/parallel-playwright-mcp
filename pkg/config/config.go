@@ -247,14 +247,16 @@ type ToolsConfig struct {
 	// AllowPrivateNetwork lets the tools, and the pages of browser sessions,
 	// reach private network addresses: loopback, RFC 1918, link-local,
 	// carrier-grade NAT, and unique local addresses. Off by default; while
-	// off, every browser session routes its requests to refuse them, which
-	// turns off the browser's HTTP cache.
+	// off, every browser connection goes through the egress proxy, which
+	// refuses them, and the proxy launch arguments in refusedLaunchArgs are
+	// refused.
 	AllowPrivateNetwork bool `yaml:"allowPrivateNetwork"`
 	// AllowUpstreamProxy lets outbound requests the URL policy governs go
 	// through an upstream proxy, which resolves host names itself and must
 	// deny private destinations. Off by default; while off and
-	// AllowPrivateNetwork is off, fetch refuses a request the environment
-	// (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) would send through a proxy.
+	// AllowPrivateNetwork is off, fetch and the egress proxy refuse a
+	// connection the environment (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) would
+	// send through a proxy.
 	AllowUpstreamProxy bool `yaml:"allowUpstreamProxy"`
 }
 
@@ -462,6 +464,9 @@ func Load(path string) (*Config, error) {
 	// Validate configuration
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return nil, errors.Join(errs...)
+	}
+	if err := cfg.CheckLaunchEnvironment(os.LookupEnv); err != nil {
+		return nil, err
 	}
 
 	return cfg, nil
@@ -831,7 +836,94 @@ func (c *Config) Validate() []error {
 
 	errs = append(errs, c.Auth.validate()...)
 
+	errs = append(errs, c.validateLaunchArgs()...)
+
 	return errs
+}
+
+// refusedLaunchArgs are the browser launch arguments and the environment
+// variable that would send a browser's connections around the egress proxy.
+// While tools.allowPrivateNetwork is off, Validate refuses an argument in
+// any engine's browser.<engine>.args, with one dash or two, with or without
+// a value, and CheckLaunchEnvironment refuses the variable set to any value.
+var refusedLaunchArgs = []struct {
+	name string
+	// env marks an environment variable rather than a launch argument.
+	env bool
+}{
+	{name: "proxy-server"},
+	{name: "proxy-pac-url"},
+	{name: "proxy-bypass-list"},
+	{name: "no-proxy-server"},
+	{name: "proxy-auto-detect"},
+	// Without it set, Playwright proxies Chromium's loopback connections
+	// rather than letting them bypass the proxy.
+	{name: "PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK", env: true},
+}
+
+// validateLaunchArgs refuses, while tools.allowPrivateNetwork is off, every
+// browser.<engine>.args entry refusedLaunchArgs lists, naming it.
+func (c *Config) validateLaunchArgs() []error {
+	if c.Tools.AllowPrivateNetwork {
+		return nil
+	}
+	var errs []error
+	for _, engine := range []struct {
+		name string
+		args []string
+	}{
+		{"chromium", c.Browser.Chromium.Args},
+		{"firefox", c.Browser.Firefox.Args},
+		{"webkit", c.Browser.WebKit.Args},
+	} {
+		for _, arg := range engine.args {
+			name, ok := launchArgName(arg)
+			if !ok {
+				continue
+			}
+			for _, refused := range refusedLaunchArgs {
+				if !refused.env && strings.EqualFold(name, refused.name) {
+					errs = append(errs, fmt.Errorf("invalid browser.%s.args entry %q: it would send the browser's connections around the egress proxy that applies the URL policy; "+
+						"remove it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy. "+
+						"To use an upstream proxy, set HTTP_PROXY or HTTPS_PROXY and tools.allowUpstreamProxy", engine.name, arg))
+				}
+			}
+		}
+	}
+	return errs
+}
+
+// launchArgName returns the switch name of a launch argument: the text after
+// its "--", "-", or, as Chromium also reads on Windows, "/" prefix, up to any
+// "=". It reports false for an argument that is not a switch.
+func launchArgName(arg string) (string, bool) {
+	name, _, _ := strings.Cut(strings.TrimSpace(arg), "=")
+	for _, prefix := range []string{"--", "-", "/"} {
+		if rest, ok := strings.CutPrefix(name, prefix); ok && rest != "" {
+			return rest, true
+		}
+	}
+	return "", false
+}
+
+// CheckLaunchEnvironment refuses, while tools.allowPrivateNetwork is off, an
+// environment variable refusedLaunchArgs lists that is set, to any value,
+// naming it. lookupEnv reads the environment; Load passes os.LookupEnv.
+func (c *Config) CheckLaunchEnvironment(lookupEnv func(string) (string, bool)) error {
+	if c.Tools.AllowPrivateNetwork {
+		return nil
+	}
+	var errs []error
+	for _, refused := range refusedLaunchArgs {
+		if !refused.env {
+			continue
+		}
+		if _, set := lookupEnv(refused.name); set {
+			errs = append(errs, fmt.Errorf("environment variable %s is set: it would let Chromium's loopback connections bypass the egress proxy that applies the URL policy; "+
+				"unset it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy", refused.name))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // validateUnauthenticatedBind refuses auth off on a non-loopback bind unless

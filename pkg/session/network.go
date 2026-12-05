@@ -31,7 +31,9 @@ type NetworkLogEntry struct {
 	// ResourceType is the type of resource (document, script, image, etc.).
 	ResourceType string `json:"resourceType,omitempty"`
 	// Blocked is true when the session's route (routeRequests) aborted the
-	// request, for a blocked resource type or a host the host policy refused.
+	// request for a blocked resource type, or the egress proxy refused its
+	// target. A target the proxy allowed but could not reach is logged
+	// failed, not blocked.
 	Blocked bool `json:"blocked,omitempty"`
 }
 
@@ -51,7 +53,11 @@ type NetworkLogBuffer struct {
 	// requests are marked blocked, since only their requestfailed handlers
 	// consume the marks.
 	pages map[playwright.Page]struct{}
-	mu    sync.RWMutex
+	// refusals is the session's egress refusal record, nil when the session
+	// has no egress listener. A failed request whose target it holds is
+	// logged as blocked.
+	refusals *refusalRecord
+	mu       sync.RWMutex
 }
 
 // NewNetworkLogBuffer creates a new NetworkLogBuffer with the specified maximum size.
@@ -271,8 +277,12 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		}()
 	}
 
-	// Handler for failed requests - dispatched in goroutine to avoid driver deadlock
+	// Handler for failed requests - dispatched in goroutine to avoid driver
+	// deadlock. The refusal record is read first, on the event loop, so a
+	// refused navigation is recorded before page.Goto returns to the tool
+	// that started it; the record needs no driver round-trip.
 	requestFailedHandler := func(request playwright.Request) {
+		refused := buffer.refusals != nil && buffer.refusals.requestFailed(request)
 		go func() {
 			mu.Lock()
 			pendingReq, found := pending[request]
@@ -304,7 +314,7 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 				RequestSize:  requestSize,
 				ResponseSize: 0,
 				ResourceType: resourceType,
-				Blocked:      buffer.takeBlocked(request),
+				Blocked:      buffer.takeBlocked(request) || refused,
 			}
 
 			buffer.Add(entry)

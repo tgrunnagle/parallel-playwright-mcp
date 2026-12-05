@@ -212,6 +212,10 @@ type ContextOptions struct {
 	// Playwright storage state file once the context is created, before any
 	// page opens. Empty starts a clean context.
 	StorageStatePath string
+	// Proxy is the proxy server the context sends every connection through,
+	// such as the session's egress listener (http://127.0.0.1:<port>), with
+	// no bypass. Empty leaves the launch's proxy, if any, in effect.
+	Proxy string
 }
 
 // BrowserStats holds statistics for a single browser type.
@@ -230,20 +234,6 @@ type BrowserStats struct {
 type PoolStats struct {
 	// Browsers maps each browser type to its statistics.
 	Browsers map[BrowserType]BrowserStats
-}
-
-// HasProxyArg reports whether args send the browser's requests through a
-// proxy: Chromium's --proxy-server or --proxy-pac-url switch, with one dash or
-// two, with or without a value. A proxy set in the system settings is not
-// seen.
-func HasProxyArg(args []string) bool {
-	for _, arg := range args {
-		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		if name == "proxy-server" || name == "proxy-pac-url" {
-			return true
-		}
-	}
-	return false
 }
 
 // BrowserLaunchOptions configures browser launch behavior per browser type.
@@ -275,6 +265,11 @@ type PoolOptions struct {
 	FirefoxOptions *BrowserLaunchOptions
 	// WebKitOptions are launch options specific to WebKit.
 	WebKitOptions *BrowserLaunchOptions
+	// Proxy is the proxy server every browser is launched with, the egress
+	// proxy's sink listener, which refuses every request, so a context
+	// created without a proxy of its own reaches nothing. Empty launches
+	// browsers with no proxy.
+	Proxy string
 }
 
 // DefaultPoolOptions returns sensible default options.
@@ -344,7 +339,9 @@ type browserPool struct {
 	// entry has never been probed and counts as ok.
 	health          map[playwright.Browser]*engineHealth
 	defaultHeadless bool
-	running         bool
+	// proxy is the proxy server every browser is launched with; "" for none.
+	proxy   string
+	running bool
 	// lostHandler is told of the contexts a lost engine took with it.
 	lostHandler ContextsLostHandler
 
@@ -408,6 +405,7 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		health:          make(map[playwright.Browser]*engineHealth),
 		lost:            make(map[playwright.BrowserContext]struct{}),
 		defaultHeadless: opts.DefaultHeadless,
+		proxy:           opts.Proxy,
 		now:             time.Now,
 		probeTimeout:    probeTimeout,
 		reprobeInterval: reprobeInterval,
@@ -838,6 +836,9 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 	if len(opts.ExtraHeaders) > 0 {
 		contextOpts.ExtraHttpHeaders = opts.ExtraHeaders
 	}
+	if opts.Proxy != "" {
+		contextOpts.Proxy = &playwright.Proxy{Server: opts.Proxy}
+	}
 
 	return browser, contextOpts, nil
 }
@@ -916,12 +917,32 @@ func (p *browserPool) Stats() PoolStats {
 
 // launchBrowser launches the specified browser type with configured options.
 func (p *browserPool) launchBrowser(browserType BrowserType) (playwright.Browser, error) {
+	launchOpts := buildLaunchOptions(browserType, p.defaultHeadless, p.launchOptions[browserType], p.proxy)
+	switch browserType {
+	case BrowserChromium:
+		return p.playwright.Chromium.Launch(launchOpts)
+	case BrowserFirefox:
+		return p.playwright.Firefox.Launch(launchOpts)
+	case BrowserWebKit:
+		return p.playwright.WebKit.Launch(launchOpts)
+	default:
+		return nil, ErrInvalidBrowserType
+	}
+}
+
+// buildLaunchOptions builds the options a browserType launch gets: the
+// pool's headless default, the configured options, and proxy, the egress
+// proxy's sink listener, with no bypass. An empty proxy sets none.
+func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *BrowserLaunchOptions, proxy string) playwright.BrowserTypeLaunchOptions {
 	launchOpts := playwright.BrowserTypeLaunchOptions{
-		Headless: playwright.Bool(p.defaultHeadless),
+		Headless: playwright.Bool(defaultHeadless),
+	}
+	if proxy != "" {
+		launchOpts.Proxy = &playwright.Proxy{Server: proxy}
 	}
 
 	// Apply browser-specific options if configured
-	if opts, ok := p.launchOptions[browserType]; ok && opts != nil {
+	if opts != nil {
 		if len(opts.Args) > 0 {
 			launchOpts.Args = opts.Args
 			slog.Info("applying browser launch args", "browserType", browserType, "args", opts.Args)
@@ -943,17 +964,7 @@ func (p *browserPool) launchBrowser(browserType BrowserType) (playwright.Browser
 			launchOpts.Timeout = opts.Timeout
 		}
 	}
-
-	switch browserType {
-	case BrowserChromium:
-		return p.playwright.Chromium.Launch(launchOpts)
-	case BrowserFirefox:
-		return p.playwright.Firefox.Launch(launchOpts)
-	case BrowserWebKit:
-		return p.playwright.WebKit.Launch(launchOpts)
-	default:
-		return nil, ErrInvalidBrowserType
-	}
+	return launchOpts
 }
 
 // isValidBrowserType checks if the given browser type is supported.
