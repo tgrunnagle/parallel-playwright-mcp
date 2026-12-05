@@ -529,6 +529,7 @@ func TestCallLimitPerPrincipal(t *testing.T) {
 	// Two wait_for calls that run to their timeout, each on its own client.
 	// The clients are built here: they can call t.Fatalf, which must run on
 	// the test goroutine.
+	const want = "[-32603] Call limit reached: you have your limit of tools.maxConcurrentCallsPerPrincipal (2) tool calls in flight. Wait for one to finish, then retry."
 	const holdMs = 15000
 	var held sync.WaitGroup
 	for i := range 2 {
@@ -536,19 +537,28 @@ func TestCallLimitPerPrincipal(t *testing.T) {
 		held.Add(1)
 		go func() {
 			defer held.Done()
-			text, isErr := callTextNoFatal(ctx, client, "wait_for", map[string]any{
-				"sessionId": sessionID, "selector": "#never-appears", "timeout": float64(holdMs),
-			})
-			if !isErr || !strings.HasPrefix(text, "[-32003]") {
-				t.Errorf("held wait_for %d = %q (error %v), want its [-32003] timeout", i, text, isErr)
+			for {
+				text, isErr := callTextNoFatal(ctx, client, "wait_for", map[string]any{
+					"sessionId": sessionID, "selector": "#never-appears", "timeout": float64(holdMs),
+				})
+				// The probe below may hold alice's other slot for a moment;
+				// a wait_for refused then tries again.
+				if isErr && text == want && ctx.Err() == nil {
+					time.Sleep(20 * time.Millisecond)
+					continue
+				}
+				if !isErr || !strings.HasPrefix(text, "[-32003]") {
+					t.Errorf("held wait_for %d = %q (error %v), want its [-32003] timeout", i, text, isErr)
+				}
+				return
 			}
 		}()
 	}
 	defer held.Wait()
 
 	// The held calls reach the server in their own time, so alice's third
-	// call is retried until it is refused.
-	const want = "[-32603] Call limit reached: you have your limit of tools.maxConcurrentCallsPerPrincipal (2) tool calls in flight. Wait for one to finish, then retry."
+	// call is retried until it is refused. The probes run one at a time, so
+	// a refused probe means both wait_for calls are in flight.
 	deadline := time.Now().Add(holdMs / 2 * time.Millisecond)
 	var text string
 	var isErr bool
