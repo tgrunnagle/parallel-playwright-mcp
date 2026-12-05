@@ -808,6 +808,26 @@ func TestPrepareContextUserAgent(t *testing.T) {
 	}
 }
 
+// TestPrepareContextRefusesDownloads checks that every context is created with
+// downloads refused, whatever the session's options.
+func TestPrepareContextRefusesDownloads(t *testing.T) {
+	for _, opts := range []ContextOptions{
+		{},
+		{UserAgent: "ua", Locale: "en-US", TimezoneID: "UTC", Viewport: &Viewport{Width: 800, Height: 600}, ExtraHeaders: map[string]string{"X-Test": "1"}},
+	} {
+		p := NewBrowserPool().(*browserPool)
+		p.running = true
+		p.browsers[BrowserChromium] = &readyBrowser{}
+		_, contextOpts, err := p.prepareContext(BrowserChromium, opts)
+		if err != nil {
+			t.Fatalf("prepareContext: %v", err)
+		}
+		if contextOpts.AcceptDownloads == nil || *contextOpts.AcceptDownloads {
+			t.Errorf("AcceptDownloads = %v, want false", contextOpts.AcceptDownloads)
+		}
+	}
+}
+
 // TestStopResetsUserAgents checks that Stop forgets the user agents built for
 // the browsers it closes, so a restarted pool builds them from the new launch.
 func TestStopResetsUserAgents(t *testing.T) {

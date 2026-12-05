@@ -679,9 +679,11 @@ func (p *browserPool) lostSince(browserType BrowserType, browser playwright.Brow
 }
 
 // prepareContext checks the pool is running, launches the browser if needed,
-// and builds the context options, all under the pool lock.
+// and builds the context options, all under the pool lock. Every context
+// refuses downloads: otherwise the driver writes each one, a page's blob
+// downloads included, to a temporary directory on the server's disk.
 func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOptions) (playwright.Browser, playwright.BrowserNewContextOptions, error) {
-	contextOpts := playwright.BrowserNewContextOptions{}
+	contextOpts := playwright.BrowserNewContextOptions{AcceptDownloads: playwright.Bool(false)}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
