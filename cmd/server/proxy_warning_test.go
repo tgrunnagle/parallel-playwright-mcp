@@ -8,11 +8,11 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
 )
 
-// TestFetchProxyWarning checks when the server warns at startup that browser
-// sessions and fetch will refuse proxied connections, whether or not fetch
-// is enabled, and that the warning names the proxy variable without its
-// value.
-func TestFetchProxyWarning(t *testing.T) {
+// TestUpstreamProxyWarning checks when the server warns at startup that
+// browser sessions and fetch will refuse proxied connections, whether or not
+// fetch is enabled, and that the warning names the proxy variable without
+// its value.
+func TestUpstreamProxyWarning(t *testing.T) {
 	const proxy = "http://user:pw@proxy:3128"
 	for _, tc := range []struct {
 		name      string
@@ -57,9 +57,9 @@ func TestFetchProxyWarning(t *testing.T) {
 			if tc.configure != nil {
 				tc.configure(cfg)
 			}
-			warning, ok := fetchProxyWarning(cfg, func(name string) string { return tc.env[name] })
+			warning, ok := upstreamProxyWarning(cfg, func(name string) string { return tc.env[name] })
 			if ok != tc.want {
-				t.Fatalf("fetchProxyWarning = %q, %v; want warning %v", warning, ok, tc.want)
+				t.Fatalf("upstreamProxyWarning = %q, %v; want warning %v", warning, ok, tc.want)
 			}
 			if !ok {
 				return

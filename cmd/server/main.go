@@ -183,7 +183,7 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 	slog.SetDefault(slog.New(logHandler))
 
-	if warning, ok := fetchProxyWarning(cfg, os.Getenv); ok {
+	if warning, ok := upstreamProxyWarning(cfg, os.Getenv); ok {
 		slog.Warn(warning, "setting", "tools.allowUpstreamProxy")
 	}
 	addr := cfg.Server.ListenAddr()
@@ -381,14 +381,13 @@ func newCallLimits(cfg *config.Config) *tools.CallLimits {
 // reads a proxy from, one pair per scheme, each tried uppercase first.
 var proxyVariables = [][2]string{{"HTTPS_PROXY", "https_proxy"}, {"HTTP_PROXY", "http_proxy"}}
 
-// fetchProxyWarning returns the startup warning for a server whose browser
+// upstreamProxyWarning returns the startup warning for a server whose browser
 // sessions and fetch tool will refuse every connection the environment sends
-// through a proxy: the URL policy refuses private network addresses,
-// tools.allowUpstreamProxy is off, and a proxy variable is set. It is given
-// whether or not fetch is enabled, since the egress proxy applies the same
-// rule to browser sessions. The warning names the variables set, never their
-// values, which may hold credentials. getenv reads the environment.
-func fetchProxyWarning(cfg *config.Config, getenv func(string) string) (string, bool) {
+// through an upstream proxy: the URL policy refuses private network
+// addresses, tools.allowUpstreamProxy is off, and a proxy variable is set.
+// The warning names the variables set, never their values, which may hold
+// credentials. getenv reads the environment.
+func upstreamProxyWarning(cfg *config.Config, getenv func(string) string) (string, bool) {
 	if cfg.Tools.AllowPrivateNetwork || cfg.Tools.AllowUpstreamProxy {
 		return "", false
 	}

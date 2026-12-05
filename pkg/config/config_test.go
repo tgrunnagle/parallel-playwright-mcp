@@ -2135,11 +2135,8 @@ func TestValidateBrowserProxyArgs(t *testing.T) {
 	}
 	var args []string
 	for _, refused := range refusedLaunchArgs {
-		if refused.env {
-			continue
-		}
 		args = append(args,
-			"--"+refused.name, "-"+refused.name, "--"+refused.name+"=http://proxy:3128", "-"+refused.name+"=x", "/"+refused.name+"=x")
+			"--"+refused, "-"+refused, "--"+refused+"=http://proxy:3128", "-"+refused+"=x", "/"+refused+"=x")
 	}
 	for engine, field := range engines {
 		for _, arg := range args {

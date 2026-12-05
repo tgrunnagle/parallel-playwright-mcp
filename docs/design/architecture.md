@@ -826,7 +826,7 @@ The server bounds three resources, each with a server-wide total and, with auth 
 
 Private network addresses (`tools`):
 
-- `allowPrivateNetwork` (default `false`). Off, the URL policy (§5.4) refuses private network addresses in `navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`, and `fetch`, and every browser connection goes through the egress proxy, which refuses them (one lookup per connection to a name). While it is off, `Validate` refuses a `browser.<engine>.args` entry that would send a browser around the proxy, naming it: `proxy-server`, `proxy-pac-url`, `proxy-bypass-list`, `no-proxy-server`, or `proxy-auto-detect`, with one dash or two (or `/`), with or without a value (`refusedLaunchArgs`); and the server does not start while the environment variable `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` is set, to any value. On, nothing is refused for its address, no proxy runs, and those arguments are accepted. A client that browses `localhost` sites needs it on; the refusal names the setting.
+- `allowPrivateNetwork` (default `false`). Off, the URL policy (§5.4) refuses private network addresses in `navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`, and `fetch`, and every browser connection goes through the egress proxy, which refuses them (one lookup per connection to a name). While it is off, `Validate` refuses a `browser.<engine>.args` entry that would send a browser around the proxy, naming it: `proxy-server`, `proxy-pac-url`, `proxy-bypass-list`, `no-proxy-server`, or `proxy-auto-detect`, with one dash or two (or `/`), with or without a value (`refusedLaunchArgs`); and the server does not start while the environment variable `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` is set, to any value (`refusedLaunchEnv`). On, nothing is refused for its address, no proxy runs, and those arguments are accepted. A client that browses `localhost` sites needs it on; the refusal names the setting.
 - `allowUpstreamProxy` (default `false`). Lets outbound connections the URL policy governs, `fetch`'s and browser sessions', go through an upstream proxy, which resolves host names itself and must deny private destinations. Off, while `allowPrivateNetwork` is off, `fetch` refuses with `[-32602]` a request the environment proxy (§5.4) would carry, and the egress proxy refuses such a browser connection, both before any lookup; the server logs one `warn` at startup, whether or not `fetch` is enabled, when `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, or `https_proxy` is set, naming the variable but not its value. On, a proxied `fetch` or browser connection has its host looked up and judged before it is sent to the proxy, and the proxy's lookup is trusted to refuse what the server's did not see. It has no effect while `allowPrivateNetwork` is on. It is the only way to send browser sessions through a proxy while private addresses are refused: proxy launch arguments are refused (`allowPrivateNetwork` above).
 
 Binding and connections (`server`):
@@ -899,7 +899,7 @@ pkg/
 ├── browser/
 │   ├── pool.go            # BrowserPool: lazy engines, contexts, stats
 │   └── engine_health.go   # Lost and unresponsive engines (§4.4)
-├── config/config.go       # YAML + MCP_* overrides, validation, refusedLaunchArgs
+├── config/config.go       # YAML + MCP_* overrides, validation, refusedLaunchArgs/Env
 ├── egress/                # Filtering proxy browser sessions connect through (§5.4)
 │   ├── egress.go  proxy.go
 ├── errors/                # Error codes and formatting (§6)

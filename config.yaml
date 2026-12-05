@@ -121,8 +121,9 @@ tools:
   # proxy inside the server that refuses them, redirects, WebSockets, and
   # service workers included. While it is off, proxy launch arguments
   # (--proxy-server, --proxy-pac-url, --proxy-bypass-list, --no-proxy-server,
-  # --proxy-auto-detect) in browser.<engine>.args are refused. Turn it on to
-  # browse sites on this host or network.
+  # --proxy-auto-detect) in browser.<engine>.args are refused, and the server
+  # does not start while PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK is
+  # set. Turn it on to browse sites on this host or network.
   allowPrivateNetwork: false
   # Let outbound connections the URL policy governs, fetch's and browser
   # sessions', go through an upstream proxy (HTTP_PROXY, HTTPS_PROXY,
