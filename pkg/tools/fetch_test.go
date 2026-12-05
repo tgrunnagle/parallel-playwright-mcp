@@ -26,6 +26,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 	"golang.org/x/text/encoding/japanese"
@@ -883,9 +884,10 @@ func (b countingBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// TestFetchConcurrencyLimit checks that session-less fetches over the limit
-// wait for a place within their timeout, that a place is freed however a
-// fetch ends, and that a limit of 0 is no limit.
+// TestFetchConcurrencyLimit checks that fetches over the limit, with a session
+// or without, wait for a fetch slot within their timeout, that one principal
+// cannot take more than its share, that a slot is freed however a fetch ends,
+// and that a limit of 0 is no limit.
 func TestFetchConcurrencyLimit(t *testing.T) {
 	// /hold answers once a value arrives on release, and reports each
 	// request on started.
@@ -931,14 +933,27 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	call := func(handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) *mcp.CallToolResult {
-		result, err := handler(context.Background(), mcp.CallToolRequest{
+	callCtx := func(ctx context.Context, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) *mcp.CallToolResult {
+		result, err := handler(ctx, mcp.CallToolRequest{
 			Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
 		})
 		if err != nil {
 			return mcp.NewToolResultError("handler returned error: " + err.Error())
 		}
 		return result
+	}
+	call := func(handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) *mcp.CallToolResult {
+		return callCtx(context.Background(), handler, args)
+	}
+	// noneStarted fails when a request reached the fixture that the test did
+	// not wait for.
+	noneStarted := func(t *testing.T) {
+		t.Helper()
+		select {
+		case <-started:
+			t.Fatal("a fetch over the limit reached the server")
+		default:
+		}
 	}
 	newHandler := func(limit int) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: limit})
@@ -1010,14 +1025,110 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 		wantOK(t, call(handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(1000)}), "fast")
 	})
 
-	t.Run("fetches with a session are not counted", func(t *testing.T) {
-		handler := FetchHandler(fetchMockManager("", nil), DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 1})
+	t.Run("fetches with a session are counted", func(t *testing.T) {
+		handler := FetchHandler(fetchMockManager("", nil), DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 2})
+		held := make(chan *mcp.CallToolResult, 2)
+		for range 2 {
+			go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold", "sessionId": "sess-fetch"}) }()
+		}
+		for range 2 {
+			<-started
+		}
+		begin := time.Now()
+		wantSlotTimeout(t, call(handler, map[string]any{"url": ts.URL + "/hold", "sessionId": "sess-fetch", "timeout": float64(500)}))
+		if waited := time.Since(begin); waited < 400*time.Millisecond {
+			t.Errorf("third fetch returned after %v, want it to wait for its timeout", waited)
+		}
+		noneStarted(t)
+		release <- struct{}{}
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+		wantOK(t, <-held, "held")
+	})
+
+	t.Run("one principal cannot take every slot", func(t *testing.T) {
+		handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 5, MaxConcurrentPerPrincipal: 2})
+		a := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "alice"})
+		b := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "bob"})
+		held := make(chan *mcp.CallToolResult, 3)
+		for range 2 {
+			go func() { held <- callCtx(a, handler, map[string]any{"url": ts.URL + "/hold"}) }()
+		}
+		for range 2 {
+			<-started
+		}
+		// alice's third waits on her share.
+		go func() {
+			held <- callCtx(a, handler, map[string]any{"url": ts.URL + "/hold", "timeout": float64(10000)})
+		}()
+		select {
+		case <-started:
+			t.Fatal("alice's third fetch ran while she held her share")
+		case <-time.After(200 * time.Millisecond):
+		}
+		// bob's fetch is not held up by alice's.
+		wantOK(t, callCtx(b, handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(2000)}), "fast")
+
+		// Releasing one of alice's lets her third run.
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("alice's third fetch did not run after one of hers returned")
+		}
+		release <- struct{}{}
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+		wantOK(t, <-held, "held")
+	})
+
+	t.Run("cancelled while waiting", func(t *testing.T) {
+		handler := newHandler(1)
 		held := make(chan *mcp.CallToolResult, 1)
 		go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
 		<-started
-		wantOK(t, call(handler, map[string]any{"url": ts.URL + "/fast", "sessionId": "sess-fetch", "timeout": float64(1000)}), "fast")
+		ctx, cancel := context.WithCancel(context.Background())
+		waiting := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			waiting <- callCtx(ctx, handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(10000)})
+		}()
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+		select {
+		case r := <-waiting:
+			wantSlotTimeout(t, r)
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancelled fetch did not return")
+		}
 		release <- struct{}{}
 		wantOK(t, <-held, "held")
+		// The cancelled waiter took nothing, so the one slot is free.
+		wantOK(t, call(handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(1000)}), "fast")
+	})
+
+	t.Run("no share with auth off", func(t *testing.T) {
+		// With auth off there is no principal and no share: one caller may
+		// hold every slot of the server-wide limit.
+		handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 3})
+		held := make(chan *mcp.CallToolResult, 3)
+		for range 3 {
+			go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
+		}
+		for range 3 {
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("a fetch within the server-wide limit did not run")
+			}
+		}
+		wantSlotTimeout(t, call(handler, map[string]any{"url": ts.URL + "/fast", "timeout": float64(300)}))
+		for range 3 {
+			release <- struct{}{}
+		}
+		for range 3 {
+			wantOK(t, <-held, "held")
+		}
 	})
 
 	t.Run("unlimited", func(t *testing.T) {

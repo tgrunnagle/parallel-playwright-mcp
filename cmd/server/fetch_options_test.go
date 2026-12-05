@@ -7,17 +7,27 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
 )
 
-// TestNewFetchOptions checks that fetch's session-less options come from the
-// configuration: the concurrency limit from session.maxTotal and the user
-// agent from browser.chromium.userAgent, falling back to the built-in one.
+// TestNewFetchOptions checks that fetch's options come from the
+// configuration: the concurrency limit from session.maxTotal, the share from
+// session.maxPerPrincipal with auth on and 0 with auth off, and the user agent
+// from browser.chromium.userAgent, falling back to the built-in one.
 func TestNewFetchOptions(t *testing.T) {
 	cfg := config.LoadWithDefaults()
 	cfg.Session.MaxTotal = 3
+	cfg.Session.MaxPerPrincipal = 2
 	cfg.Browser.Chromium.UserAgent = "Configured/1.0"
 
 	opts := newFetchOptions(cfg, nil)
 	if opts.MaxConcurrent != 3 {
 		t.Errorf("MaxConcurrent = %d, want session.maxTotal (3)", opts.MaxConcurrent)
+	}
+	if opts.MaxConcurrentPerPrincipal != 0 {
+		t.Errorf("MaxConcurrentPerPrincipal with auth off = %d, want 0", opts.MaxConcurrentPerPrincipal)
+	}
+	authCfg := *cfg
+	authCfg.Auth.Enabled = true
+	if got := newFetchOptions(&authCfg, nil).MaxConcurrentPerPrincipal; got != 2 {
+		t.Errorf("MaxConcurrentPerPrincipal with auth on = %d, want session.maxPerPrincipal (2)", got)
 	}
 	if opts.UserAgent == nil {
 		t.Fatal("UserAgent is nil")
