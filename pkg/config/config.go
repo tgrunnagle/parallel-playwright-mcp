@@ -40,6 +40,15 @@ const (
 	DefaultMaxResponseChars = tools.DefaultMaxResponseChars
 )
 
+// Default profile limits.
+const (
+	// DefaultMaxProfileBytes caps a saved profile at 5 MiB.
+	DefaultMaxProfileBytes = 5 << 20
+	// DefaultMaxProfilesPerPrincipal caps the profiles one profile directory
+	// holds.
+	DefaultMaxProfilesPerPrincipal = 20
+)
+
 // DefaultExitWhenUnresponsive leaves the server running when a browser engine
 // stops responding.
 const DefaultExitWhenUnresponsive = false
@@ -159,12 +168,23 @@ type SessionConfig struct {
 	// ProfileDir is the directory saved sign-ins (profiles) are kept in.
 	// Empty, the default, disables profiles.
 	ProfileDir string `yaml:"profileDir"`
+	// MaxProfileBytes caps the size of a saved profile, on save and on load.
+	MaxProfileBytes int64 `yaml:"maxProfileBytes"`
+	// MaxProfilesPerPrincipal caps the profiles one principal keeps with auth
+	// enabled, or the server keeps in total with auth off. Replacing a
+	// profile is always allowed.
+	MaxProfilesPerPrincipal int `yaml:"maxProfilesPerPrincipal"`
 }
 
 // ToProfileConfig converts the session settings to tools.ProfileConfig for the
 // profile tools. With auth enabled, each principal's profiles are kept apart.
 func (c *Config) ToProfileConfig() *tools.ProfileConfig {
-	return &tools.ProfileConfig{Dir: c.Session.ProfileDir, PerPrincipal: c.Auth.Enabled}
+	return &tools.ProfileConfig{
+		Dir:          c.Session.ProfileDir,
+		PerPrincipal: c.Auth.Enabled,
+		MaxBytes:     c.Session.MaxProfileBytes,
+		MaxCount:     c.Session.MaxProfilesPerPrincipal,
+	}
 }
 
 // ToolsConfig contains settings shared by MCP tools.
@@ -308,6 +328,9 @@ func LoadWithDefaults() *Config {
 			MaxPerPrincipal: DefaultMaxPerPrincipal,
 			DefaultTimeout:  DefaultTimeout,
 			IdleTimeout:     DefaultIdleTimeout,
+
+			MaxProfileBytes:         DefaultMaxProfileBytes,
+			MaxProfilesPerPrincipal: DefaultMaxProfilesPerPrincipal,
 			Timeout: TimeoutSettings{
 				DefaultMs:    30000, // 30 seconds
 				NavigationMs: 30000, // 30 seconds
@@ -394,7 +417,8 @@ var removedSessionKeys = map[string]string{
 // authOnlyTools are tool names that are valid in enabled_tools but served only
 // with auth enabled. With auth off each is skipped with a warning saying why.
 var authOnlyTools = map[string]string{
-	"session_list": "session_list needs auth (auth.enabled): with no owner to scope it to, it would hand out every session handle; skipping it",
+	"session_list":          "session_list needs auth (auth.enabled): with no owner to scope it to, it would hand out every session handle; skipping it",
+	"session_list_profiles": "session_list_profiles needs auth (auth.enabled): with no principal to scope it to, it would list every saved profile name; skipping it",
 }
 
 // warnRemovedKeys logs one warning for each removed setting the config file
@@ -626,6 +650,14 @@ func (c *Config) Validate() []error {
 	// lower maxTotal below its default still load.
 	if c.Auth.Enabled && (c.Session.MaxPerPrincipal < 1 || c.Session.MaxPerPrincipal > c.Session.MaxTotal) {
 		errs = append(errs, fmt.Errorf("invalid maxPerPrincipal %d: must be at least 1 and at most maxTotal (%d)", c.Session.MaxPerPrincipal, c.Session.MaxTotal))
+	}
+
+	// Validate the profile limits
+	if c.Session.MaxProfileBytes < 1 {
+		errs = append(errs, fmt.Errorf("invalid maxProfileBytes %d: must be at least 1", c.Session.MaxProfileBytes))
+	}
+	if c.Session.MaxProfilesPerPrincipal < 1 {
+		errs = append(errs, fmt.Errorf("invalid maxProfilesPerPrincipal %d: must be at least 1", c.Session.MaxProfilesPerPrincipal))
 	}
 
 	// Validate timeout values

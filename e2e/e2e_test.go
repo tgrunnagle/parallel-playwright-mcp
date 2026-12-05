@@ -6,6 +6,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -85,6 +86,7 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 		"session_create",
 		"session_close",
 		"session_save_profile",
+		"session_delete_profile",
 		"navigate",
 		"go_back",
 		"go_forward",
@@ -124,8 +126,10 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 			t.Errorf("expected tool '%s' not found in tools list", expected)
 		}
 	}
-	if toolNames["session_list"] {
-		t.Error("tools/list includes session_list, which is served only with auth enabled")
+	for _, authOnly := range []string{"session_list", "session_list_profiles"} {
+		if toolNames[authOnly] {
+			t.Errorf("tools/list includes %s, which is served only with auth enabled", authOnly)
+		}
 	}
 	if len(tools) != len(expectedTools) {
 		t.Errorf("tools/list returned %d tools, want %d", len(tools), len(expectedTools))
@@ -936,7 +940,8 @@ func TestSessionCreateWithUserAgent(t *testing.T) {
 }
 
 // TestProfileSharedAcrossConnections verifies that a profile saved by one MCP
-// connection loads in a session created by a second connection.
+// connection loads in a session created by a second connection, and that with
+// auth off the second connection can delete it.
 func TestProfileSharedAcrossConnections(t *testing.T) {
 	t.Parallel()
 
@@ -1017,6 +1022,31 @@ func TestProfileSharedAcrossConnections(t *testing.T) {
 		}
 	default:
 		t.Fatal("fixture saw no request for /account")
+	}
+
+	// With auth off, tools/list offers delete but not list, and any
+	// connection can delete any profile by name.
+	tools, err := second.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("tools/list: %v", err)
+	}
+	listed := map[string]bool{}
+	for _, tool := range tools {
+		listed[tool.Name] = true
+	}
+	if !listed["session_delete_profile"] || listed["session_list_profiles"] {
+		t.Errorf("tools/list has session_delete_profile %v, session_list_profiles %v; want true, false",
+			listed["session_delete_profile"], listed["session_list_profiles"])
+	}
+	deleted, err := second.CallTool(ctx, "session_delete_profile", map[string]any{"profile": "shared"})
+	if err != nil {
+		t.Fatalf("session_delete_profile: %v", err)
+	}
+	if text := extractTextContent(deleted); deleted.IsError || text != "Deleted profile: shared" {
+		t.Errorf("session_delete_profile = %q (error %v), want Deleted profile: shared", text, deleted.IsError)
+	}
+	if _, err := os.Stat(filepath.Join(profileDir, "shared.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("profile file after delete: %v, want it gone", err)
 	}
 }
 

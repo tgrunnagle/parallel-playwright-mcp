@@ -84,6 +84,8 @@ func TestToolAnnotations(t *testing.T) {
 		"press_key":                 pageAction,
 		"session_close":             {destructive: true, idempotent: true},
 		"session_save_profile":      {destructive: true, idempotent: true},
+		"session_delete_profile":    {destructive: true, idempotent: true},
+		"session_list_profiles":     readOnlyLocal,
 		"evaluate":                  pageAction,
 	}
 

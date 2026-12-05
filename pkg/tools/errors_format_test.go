@@ -29,6 +29,8 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"session_close":             SessionCloseHandler(mgr, tc),
 		"session_save_profile":      SessionSaveProfileHandler(mgr, tc, nil),
 		"session_list":              SessionListHandler(mgr, tc),
+		"session_delete_profile":    SessionDeleteProfileHandler(tc, nil),
+		"session_list_profiles":     SessionListProfilesHandler(tc, nil),
 		"navigate":                  NavigateHandler(mgr, tc, rc, nil),
 		"go_back":                   GoBackHandler(mgr, tc, rc),
 		"go_forward":                GoForwardHandler(mgr, tc, rc),
@@ -68,6 +70,9 @@ func TestToolErrorsAreFormatted(t *testing.T) {
 		// Missing sessionId on every tool that takes one.
 		{"session_close", map[string]any{}},
 		{"session_save_profile", map[string]any{}},
+		// Missing profile; and profiles not configured.
+		{"session_delete_profile", map[string]any{}},
+		{"session_list_profiles", map[string]any{}},
 		{"navigate", map[string]any{"url": "https://example.com"}},
 		{"go_back", map[string]any{}},
 		{"go_forward", map[string]any{}},

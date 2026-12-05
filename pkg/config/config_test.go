@@ -1758,14 +1758,61 @@ auth:
 // with auth off, even with every tool enabled, and serves it with auth on.
 func TestToolEnabledAuthOnly(t *testing.T) {
 	cfg := LoadWithDefaults()
-	if cfg.ToolEnabled("session_list") {
-		t.Error("ToolEnabled(session_list) with auth off = true, want false")
+	for _, name := range []string{"session_list", "session_list_profiles"} {
+		if cfg.ToolEnabled(name) {
+			t.Errorf("ToolEnabled(%s) with auth off = true, want false", name)
+		}
+	}
+	if !cfg.ToolEnabled("session_delete_profile") {
+		t.Error("ToolEnabled(session_delete_profile) with auth off = false, want true")
 	}
 	if !cfg.ToolEnabled("navigate") {
 		t.Error("ToolEnabled(navigate) with auth off = false, want true")
 	}
 	cfg.Auth.Enabled = true
-	if !cfg.ToolEnabled("session_list") {
-		t.Error("ToolEnabled(session_list) with auth on = false, want true")
+	for _, name := range []string{"session_list", "session_list_profiles"} {
+		if !cfg.ToolEnabled(name) {
+			t.Errorf("ToolEnabled(%s) with auth on = false, want true", name)
+		}
+	}
+}
+
+// TestValidateProfileLimits checks that a config file without the profile
+// limit keys loads with their defaults, that ToProfileConfig carries them, and
+// that either key set below 1 fails Validate.
+func TestValidateProfileLimits(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte("session:\n  profileDir: /var/lib/profiles\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Session.MaxProfileBytes != 5242880 || cfg.Session.MaxProfilesPerPrincipal != 20 {
+		t.Errorf("profile limits = %d bytes, %d profiles; want 5242880, 20", cfg.Session.MaxProfileBytes, cfg.Session.MaxProfilesPerPrincipal)
+	}
+	if errs := cfg.Validate(); len(errs) != 0 {
+		t.Errorf("Validate() = %v, want no errors", errs)
+	}
+	if pc := cfg.ToProfileConfig(); pc.MaxBytes != 5242880 || pc.MaxCount != 20 {
+		t.Errorf("ToProfileConfig limits = %d, %d; want 5242880, 20", pc.MaxBytes, pc.MaxCount)
+	}
+
+	for _, tt := range []struct {
+		key string
+		set func(*Config)
+	}{
+		{"maxProfileBytes", func(c *Config) { c.Session.MaxProfileBytes = 0 }},
+		{"maxProfilesPerPrincipal", func(c *Config) { c.Session.MaxProfilesPerPrincipal = 0 }},
+	} {
+		t.Run(tt.key+" 0", func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			tt.set(cfg)
+			errs := cfg.Validate()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), tt.key) {
+				t.Errorf("Validate() = %v, want one error naming %s", errs, tt.key)
+			}
+		})
 	}
 }

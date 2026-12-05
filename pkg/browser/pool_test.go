@@ -731,7 +731,7 @@ func TestNewContextStorageStateFailure(t *testing.T) {
 		bc := &storageBrowserContext{onLoad: func() error { return errors.New("malformed storage state") }}
 		p := newPool(bc)
 		c, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{StorageStatePath: "profile.json"})
-		if err == nil || errors.Is(err, ErrPoolNotRunning) || !strings.Contains(err.Error(), "failed to load storage state") {
+		if !errors.Is(err, ErrStorageState) || errors.Is(err, ErrPoolNotRunning) || !strings.Contains(err.Error(), "malformed storage state") {
 			t.Fatalf("NewContext error = %v, want a storage state error", err)
 		}
 		if c != nil {

@@ -31,6 +31,10 @@ var (
 	ErrEngineLost = errors.New("the browser engine was lost")
 	// ErrEngineUnresponsive matches an *EngineUnresponsiveError.
 	ErrEngineUnresponsive = errors.New("browser engine is not responding")
+	// ErrStorageState indicates the saved storage state (profile) a context
+	// was to start from could not be loaded, for example because its file is
+	// malformed.
+	ErrStorageState = errors.New("failed to load storage state")
 )
 
 // EngineUnresponsiveError reports that NewContext refused a context because
@@ -600,7 +604,7 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 				return nil, lostErr
 			}
 			slog.Error("failed to load storage state", "browserType", browserType, "error", err)
-			return nil, fmt.Errorf("failed to load storage state: %w", err)
+			return nil, fmt.Errorf("%w: %w", ErrStorageState, err)
 		}
 	}
 

@@ -13,7 +13,9 @@ var AllToolNames = []string{
 	"session_create",
 	"session_close",
 	"session_save_profile",
+	"session_delete_profile",
 	"session_list",
+	"session_list_profiles",
 
 	// Navigation
 	"navigate",
@@ -53,8 +55,8 @@ var AllToolNames = []string{
 
 // Registry returns every MCP tool the server offers, each paired with its
 // handler. The server registers tools from this list, so it is the one place a
-// new tool is added. session_list is in it, but the server serves it only with
-// auth enabled. profiles locates saved sign-ins; nil disables them. headless
+// new tool is added. session_list and session_list_profiles are in it, but the
+// server serves them only with auth enabled. profiles locates saved sign-ins; nil disables them. headless
 // is the server's browser.headless setting, which session_create's headless
 // argument must match. urlPolicy decides which URLs and addresses the tools
 // that load a URL may reach; nil applies the scheme rules only and allows
@@ -69,7 +71,9 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles, headless)},
 		{Tool: SessionCloseTool(), Handler: SessionCloseHandler(mgr, timeoutConfig)},
 		{Tool: SessionSaveProfileTool(), Handler: SessionSaveProfileHandler(mgr, timeoutConfig, profiles)},
+		{Tool: SessionDeleteProfileTool(), Handler: SessionDeleteProfileHandler(timeoutConfig, profiles)},
 		{Tool: SessionListTool(), Handler: SessionListHandler(mgr, timeoutConfig)},
+		{Tool: SessionListProfilesTool(), Handler: SessionListProfilesHandler(timeoutConfig, profiles)},
 
 		// Inspection
 		{Tool: GetConsoleLogsTool(), Handler: GetConsoleLogsHandler(mgr, timeoutConfig, responseConfig)},

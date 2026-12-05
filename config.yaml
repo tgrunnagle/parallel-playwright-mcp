@@ -58,6 +58,14 @@ session:
   # When a profile is loaded or saved, the server refuses a symlink or a
   # directory group or others can write to (on Windows, only the symlink and directory checks).
   profileDir: ""
+  # Profile limits. They bound the bytes each principal can keep, not the
+  # server's total: the issuer decides how many principals exist, so give
+  # profileDir a sized volume. Upgrading with these defaults, a profile over
+  # 5 MiB stops loading until maxProfileBytes is raised, and a directory
+  # already at 20 profiles refuses new names (existing ones still load and can
+  # be replaced). Nothing is deleted.
+  maxProfileBytes: 5242880      # Max bytes of one profile, on save and on load; at least 1
+  maxProfilesPerPrincipal: 20   # Max profiles one principal keeps with auth on, or the server keeps with auth off; at least 1
 
   # Fine-grained timeout settings (in milliseconds)
   timeout:

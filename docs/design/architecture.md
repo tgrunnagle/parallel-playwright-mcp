@@ -191,7 +191,7 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
 
 Uses the `mcp-go` library for protocol handling, transport, and tool registration. `cmd/server/main.go` wires it in two functions:
 
-- **`newMCPServer`** creates `server.NewMCPServer("playwright-mcp", "0.1.0", server.WithToolCapabilities(true))`, then walks `tools.Registry(...)` and calls `AddTool` for each tool `cfg.ToolEnabled` accepts. `ToolEnabled` applies `enabled_tools` (`MCP_ENABLED_TOOLS`) and leaves out auth-only tools (`session_list`) when auth is off. The names it registered go to `errors.SetEnabledTools`, so error hints name only tools the server serves.
+- **`newMCPServer`** creates `server.NewMCPServer("playwright-mcp", "0.1.0", server.WithToolCapabilities(true))`, then walks `tools.Registry(...)` and calls `AddTool` for each tool `cfg.ToolEnabled` accepts. `ToolEnabled` applies `enabled_tools` (`MCP_ENABLED_TOOLS`) and leaves out auth-only tools (`session_list`, `session_list_profiles`) when auth is off. The names it registered go to `errors.SetEnabledTools`, so error hints name only tools the server serves.
 - **`newHTTPHandler`** mounts `server.NewStreamableHTTPServer(mcpServer, server.WithAllowedHosts(...))` at `/mcp` on an `http.ServeMux`, with `/health` beside it, and with auth on wraps `/mcp` in `middleware.Auth` and mounts the protected resource metadata handler. The mux is wrapped as CORS → panic recovery → request tracking (§3.2). `main` serves the handler with its own `http.Server`.
 
 ### 4.2 Tool Registration Pattern
@@ -381,6 +381,8 @@ type BrowserStats struct {
 }
 ```
 
+**Downloads.** Every context is created with `AcceptDownloads` false, with no config key. Otherwise the driver writes every download, a page's blob downloads included, under a `playwright-artifacts-*` directory in the system temporary directory until the context closes, so any page could fill the server's disk. A refused download still fires the page's `download` event, but nothing is written and `Download.Path()` returns an error; `navigate` to a URL that starts a download still returns `[-32004]` pointing to `fetch`.
+
 **Deadlines.** Playwright's calls take no context, and a browser engine that stops answering blocks them indefinitely. `NewContext` therefore runs its steps (waiting for the pool lock, which a launch of any engine holds; `browser.NewContext`; `SetStorageState`) in a goroutine and returns `ctx`'s error as soon as `ctx` ends. The abandoned creation finishes in the background, and a context that arrives after its caller gave up is closed there and never tracked or counted. The session manager bounds `BlockResources` and the first `NewPage` the same way, closing the new context in the background, and releases the session's `maxTotal` (and `maxPerPrincipal`) slot on every such path. Each abandoned creation logs one `warn` with `browserType`. `session_create`, and the tools that open a temporary session (`navigate_and_extract_text`, and `fetch` reading a PDF without `sessionId`), report it as `[-32003]` with the operation `creating a browser session`. Each call that times out against an engine that stopped answering leaves one goroutine waiting on the browser; once the engine is marked unresponsive (below), calls fail at once instead and leave none.
 
 An **engine** is one launched browser of a browser type, shared by every session of that type.
@@ -403,14 +405,14 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 | Tools | readOnly | destructive | idempotent | openWorld |
 |---|---|---|---|---|
-| `get_console_logs`, `get_network_logs`, `session_list`, `tab_list` | true | false | false | false |
+| `get_console_logs`, `get_network_logs`, `session_list`, `session_list_profiles`, `tab_list` | true | false | false | false |
 | `screenshot`, `extract_text`, `get_html`, `query_selector`, `get_accessibility_tree`, `wait_for`, `fetch` | true | false | false | true |
 | `session_create` | false | false | false | false |
 | `tab_switch` | false | false | true | false |
 | `tab_close` | false | true | true | false |
 | `navigate`, `go_back`, `go_forward`, `reload`, `navigate_and_extract_text`, `get_links`, `hover`, `scroll`, `tab_new` | false | false | false | true |
 | `click`, `type`, `fill`, `select_option`, `press_key`, `evaluate` | false | true | false | true |
-| `session_close`, `session_save_profile` | false | true | true | false |
+| `session_close`, `session_save_profile`, `session_delete_profile` | false | true | true | false |
 
 `destructiveHint` and `idempotentHint` mean nothing for a read-only tool, so read-only tools set them to false rather than leaving mcp-go's destructive default.
 
@@ -423,7 +425,9 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 | `session_create` | Create new browser session | `browserType`, `headless`, `viewport`, `userAgent`, `extraHeaders`, `locale`, `timezoneId`, `profile`, `blockResources` (all optional), `timeout` |
 | `session_close` | Close a browser session | `sessionId`*, `timeout` |
 | `session_save_profile` | Save a session's sign-in as a named profile | `sessionId`*, `profile`*, `timeout` |
+| `session_delete_profile` | Delete a saved profile | `profile`*, `timeout` |
 | `session_list` | List the caller's own sessions (auth on only) | `timeout` |
+| `session_list_profiles` | List the caller's saved profiles (auth on only) | `timeout` |
 
 *Required parameter
 
@@ -442,6 +446,22 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 - `blockResources` is an array from `image`, `media`, `font`, `stylesheet` (anything else, `script` included, returns `[-32602]`). When it is non-empty the context registers one route that aborts requests of those resource types and continues the rest; when it is empty no route is registered. A blocked request appears in `get_network_logs` with status 0 and `blocked: true` (the field is omitted otherwise) and is left out of the state summary's `failedRequests`. Routing turns off the browser's HTTP cache for the context, so unblocked scripts and documents are refetched on every load. There is no server-wide default; each session opts in.
 
 **Profiles.** A profile is a named, saved Playwright storage state (cookies, local storage, and IndexedDB) kept as `<session.profileDir>/<profile>.json`. `session_save_profile` writes the session's state to a temporary file with mode 0600 and renames it over any earlier profile of that name. `session_create` with `profile` loads the file into the new session's context when it exists and starts a clean context when it does not, so the first sign-in can create it; the loaded state is a copy, never shared with another live session. Names match `^[a-z0-9_-]{1,64}$`; any other name, or `profile` on either tool while `session.profileDir` is empty (the default), returns `[-32602]`. Both tools refuse a `session.profileDir` that is a symlink or is writable by group or others (on Windows only the symlink check applies), since another local user could otherwise swap the temporary file for a symlink or plant a forged profile; a directory that does not exist yet is created with mode 0700. With auth off, profiles are server-wide: any client can load or overwrite any profile by name, which is what lets a sign-in outlive the connection that made it. With auth on, profiles are per principal: they resolve inside `<session.profileDir>/<hex sha256(iss NUL sub)>/`, created with mode 0700 and held to the same symlink and permission checks as `session.profileDir`, on load and on save. Names are unchanged; no principal can reach another's profiles, or the flat profiles saved with auth off (operators move those by hand). `sessionStorage` is not part of the storage state and does not persist.
+
+The *profile directory* is where a caller's profiles resolve: `session.profileDir` with auth off, the principal's hashed subdirectory with auth on. A *profile file* is a regular file there named `<name>.json` with a valid profile name; the temporary files a save writes are not profile files. A principal whose `iss` or `sub` holds a NUL byte has no profile directory: every profile tool fails for it, as for a request with no principal, and creates nothing, since `iss NUL sub` would otherwise be ambiguous.
+
+Load, save, and delete look at the final entry `<name>.json` with `Lstat`, never following it. Load and save refuse anything but a regular file (a symlink, a directory); delete removes a regular file or a symlink itself, never its target, and refuses anything else. A link swapped in after the check is still followed by the read, but planting one needs a write inside a `0700` directory.
+
+**Limits.** `session.maxProfileBytes` (default 5242880) caps a profile file's size and `session.maxProfilesPerPrincipal` (default 20) the profile files one profile directory holds: per principal with auth on, the one flat directory with auth off. Both must be at least 1. A save checks the size after `StorageState` has written the temporary file, removes it when it is over, and leaves any earlier profile unchanged; a save under a name with no profile file is refused when the directory holds the maximum, and replacing a profile is always allowed. The count, the rename, and a delete run under one in-process lock, which `StorageState` runs outside, so concurrent saves cannot pass the limit together. A load checks the size from the same `Lstat`, and `session_create` with a profile over the limit creates no session. These bound bytes per principal, not across the server: the issuer decides how many principals exist. A directory already over the count after an upgrade still loads and replaces each of its profiles. The refusals are `[-32603] Profile limit reached: ` then:
+
+- save over the size: `this session's sign-in state is <n> bytes, over session.maxProfileBytes (<m>).`
+- load over the size: `profile <name> is <n> bytes, over session.maxProfileBytes (<m>).`
+- count: `you hold your limit of session.maxProfilesPerPrincipal (<n>) saved profiles. Save under an existing name.` (auth off: `the server holds its limit of`)
+
+The last two add ` Delete a profile with session_delete_profile.` when that tool is served. Each refusal logs one `debug` line with `tool`, `profile`, and the limit.
+
+`session_delete_profile` takes `profile` and returns `Deleted profile: <name>`, or `No profile saved as <name>`, which is not an error; each deletion logs one `info` line. With auth off it acts on the flat directory: any caller can delete any profile by name, as any caller can already overwrite it. `session_list_profiles` is served only with auth on (with auth off it would list every profile name; in `enabled_tools` it is skipped with a `warn`) and returns `{"profiles":[{"name","bytes","savedAt"}],"limit":<maxProfilesPerPrincipal>}`: profile files only, sorted by name, `savedAt` the modification time in RFC 3339 UTC. A missing directory is an empty list; with profiles disabled it returns `[-32603]` saying profiles are not configured. Both tools apply the directory checks above first.
+
+**Profile errors.** No profile tool's result names a server path. A storage fault (an unsafe or unreadable directory, a directory that is a file, a profile entry that is not a regular file, a failed write) returns `[-32603] Failed to <load|save|delete> profile <name>: profile storage is unavailable; the server's log has the cause` (`Failed to list profiles: ...` for the list), and the cause, with its path, goes to one `error` log line per failed call. A profile the browser cannot load (`SetStorageState` fails, for example on truncated JSON) is wrapped in `browser.ErrStorageState`, and `session_create` returns `[-32603] Failed to load profile <name>: the saved profile could not be read; save it again`, plus ` or delete it with session_delete_profile` when that tool is served; the next `session_create` is unaffected. Limit errors, `[-32602]` name errors, and timeouts keep their own texts.
 
 ### 5.2 Navigation Tools
 
@@ -710,6 +730,8 @@ session:
   defaultTimeout: 30s      # Validated (must be positive) but unused; see session.timeout
   idleTimeout: 15m        # Auto-close sessions idle this long
   profileDir: ""          # Directory for saved sign-ins (profiles); empty disables them
+  maxProfileBytes: 5242880     # Max bytes of one profile, on save and on load; at least 1
+  maxProfilesPerPrincipal: 20  # Max profiles per principal with auth on, in total with auth off; at least 1
   timeout:                # Per-category tool call defaults, in ms; each 1..600000
     default: 30000
     navigation: 30000
@@ -784,7 +806,7 @@ Authentication (`auth`):
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Shut down and exit with status 1 once a browser engine has been unresponsive for 60 seconds (`browser.exitWhenUnresponsive`) | `false` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
 | `MCP_CONFIG_PATH` | Config file to load; without it, `config.yaml` in the working directory. A missing file logs a warning and uses the code defaults; a file that is present replaces the defaults only for the keys it sets | `config.yaml` |
-| `MCP_ENABLED_TOOLS` | Comma-separated tools to serve (`enabled_tools`); `session_list` is skipped with a warning when auth is off | all tools |
+| `MCP_ENABLED_TOOLS` | Comma-separated tools to serve (`enabled_tools`); `session_list` and `session_list_profiles` are skipped with a warning when auth is off | all tools |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); empty disables profiles | empty |
 | `MCP_TIMEOUT_DEFAULT` | Default `timeout` for tools in the default category, in ms (`session.timeout.default`; 1 to 600000) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Default `timeout` for navigation tools, in ms (`session.timeout.navigation`; 1 to 600000) | `30000` |
