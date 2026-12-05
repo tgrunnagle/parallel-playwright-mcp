@@ -243,7 +243,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 
 | Tool | Description |
 |------|-------------|
-| `screenshot` | Capture a PNG screenshot of the page or a specific element |
+| `screenshot` | Capture a PNG screenshot of the page or a specific element. A capture covers at most 16,777,216 pixels (4096x4096): a `viewport` clip or element over that returns `[-32602]`, and a full page over it is cut to its top-left part, at most 4,096 pixels wide, with a `[truncated: the page is <w>x<h> pixels; the image shows the top-left <w2>x<h2>]` block |
 | `extract_text` | Extract visible text from the page as markdown, including form controls as `[textbox "Email": a@b.c]` tokens; without a `selector`, a document that is not an HTML page (a PDF, or XML with no `body`) returns `[-32004]` naming its content type and pointing to `fetch` |
 | `get_html` | Get HTML source of the page or an element |
 | `evaluate` | Execute a JavaScript expression in the page context |

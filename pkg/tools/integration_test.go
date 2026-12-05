@@ -3,10 +3,13 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
+	"image/png"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -1742,6 +1745,57 @@ func TestScreenshotToolIntegration(t *testing.T) {
 
 		if result.IsError {
 			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+	})
+
+	t.Run("full page over the limit", func(t *testing.T) {
+		navResult, err := navigateHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "navigate",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"url":       `data:text/html,<body style="margin:0"><div style="width:1280px;height:50000px;background:linear-gradient(red,blue)"></div></body>`,
+				},
+			},
+		})
+		if err != nil || navResult.IsError {
+			t.Fatalf("navigate failed: %v %s", err, extractTextContent(navResult.Content))
+		}
+		result, err := screenshotHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "screenshot",
+				Arguments: map[string]any{"sessionId": sessionID, "fullPage": true},
+			},
+		})
+		if err != nil || result.IsError {
+			t.Fatalf("screenshot failed: %v %s", err, extractTextContent(result.Content))
+		}
+		var img *mcp.ImageContent
+		var notice string
+		for _, c := range result.Content {
+			if ic, ok := mcp.AsImageContent(c); ok {
+				img = ic
+			}
+			if tc, ok := mcp.AsTextContent(c); ok && strings.HasPrefix(tc.Text, "[truncated:") {
+				notice = tc.Text
+			}
+		}
+		if img == nil {
+			t.Fatal("result has no image")
+		}
+		raw, err := base64.StdEncoding.DecodeString(img.Data)
+		if err != nil {
+			t.Fatalf("image is not base64: %v", err)
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("image is not a PNG: %v", err)
+		}
+		if cfg.Width != 1280 || cfg.Height != 13107 {
+			t.Errorf("PNG is %dx%d, want 1280x13107", cfg.Width, cfg.Height)
+		}
+		if want := "[truncated: the page is 1280x50000 pixels; the image shows the top-left 1280x13107]"; notice != want {
+			t.Errorf("notice = %q, want %q", notice, want)
 		}
 	})
 }

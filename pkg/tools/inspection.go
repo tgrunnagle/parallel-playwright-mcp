@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -110,7 +112,8 @@ func ScreenshotTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Capture a PNG image of the viewport, the full page, a clip region, or one element. "+
 			"Use it when layout or visuals matter; extract_text and get_accessibility_tree read content in far fewer tokens. "+
-			"A selector matching nothing fails at once with [-32002]."),
+			"A selector matching nothing fails at once with [-32002]. "+
+			"A capture covers at most 16777216 pixels (4096x4096): a clip region or element over that returns [-32602], and a full page over it is cut to its top-left part, at most 4096 pixels wide, with a [truncated: ...] text block giving the page's size and the part shown."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -186,6 +189,12 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 			}
 			defer element.Dispose()
 
+			if box, err := element.BoundingBox(); err == nil && box != nil && box.Width*box.Height > maxScreenshotPixels {
+				slog.Debug("element over the screenshot limit", "tool", "screenshot", "sessionID", session.LogID(sessionID), "width", box.Width, "height", box.Height)
+				return paramErrorResult("selector", fmt.Sprintf("the element is %sx%s pixels, over the screenshot limit of %d pixels; capture a smaller element or a viewport clip",
+					formatPixels(box.Width), formatPixels(box.Height), maxScreenshotPixels)), nil
+			}
+
 			screenshotBytes, err := element.Screenshot()
 			if err != nil {
 				return internalErrorResult("Failed to capture element screenshot: %v", err), nil
@@ -215,6 +224,31 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 			}
 		}
 
+		if opts.Clip != nil && opts.Clip.Width*opts.Clip.Height > maxScreenshotPixels {
+			return paramErrorResult("viewport", fmt.Sprintf("the clip region is %sx%s pixels, over the screenshot limit of %d pixels",
+				formatPixels(opts.Clip.Width), formatPixels(opts.Clip.Height), maxScreenshotPixels)), nil
+		}
+
+		// A full-page capture always goes with a clip computed here from the
+		// document's size, so the page cannot grow the capture after the check.
+		var notice string
+		if opts.FullPage != nil && opts.Clip == nil {
+			width, height, err := fullPageSize(ctx, page)
+			if err != nil {
+				if ctxErr := HandleContextError(ctx, "reading the page size"); ctxErr != nil {
+					return errorResult(ctxErr), nil
+				}
+				slog.Error("failed to read the page size", "tool", "screenshot", "sessionID", session.LogID(sessionID), "error", err)
+				return internalErrorResult("Failed to read the page size: %v", err), nil
+			}
+			clipWidth, clipHeight := fullPageClip(width, height)
+			if clipWidth != width || clipHeight != height {
+				notice = fmt.Sprintf("[truncated: the page is %dx%d pixels; the image shows the top-left %dx%d]", width, height, clipWidth, clipHeight)
+				slog.Debug("full-page screenshot cut to the limit", "tool", "screenshot", "sessionID", session.LogID(sessionID), "width", width, "height", height)
+			}
+			opts.Clip = &playwright.Rect{X: 0, Y: 0, Width: float64(clipWidth), Height: float64(clipHeight)}
+		}
+
 		screenshotBytes, err := page.Screenshot(opts)
 		if err != nil {
 			slog.Error("failed to capture screenshot", "tool", "screenshot", "sessionID", session.LogID(sessionID), "error", err)
@@ -223,8 +257,88 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 
 		slog.Debug("screenshot captured", "tool", "screenshot", "sessionID", session.LogID(sessionID), "bytes", len(screenshotBytes))
 		base64Data := base64.StdEncoding.EncodeToString(screenshotBytes)
-		return mcp.NewToolResultImage("Page screenshot", base64Data, "image/png"), nil
+		result := mcp.NewToolResultImage("Page screenshot", base64Data, "image/png")
+		if notice != "" {
+			result.Content = append(result.Content, mcp.NewTextContent(notice))
+		}
+		return result, nil
 	}
+}
+
+// maxScreenshotPixels is the largest area, in pixels, a screenshot captures:
+// the area of the largest viewport session_create accepts, so a viewport
+// capture always fits.
+const maxScreenshotPixels = maxViewportSize * maxViewportSize
+
+// fullPageCutWidth is the width a full-page capture over maxScreenshotPixels
+// is cut to when the page is wider.
+const fullPageCutWidth = maxViewportSize
+
+// fullPageSizeJS reads the size a full-page capture covers, as Playwright
+// measures it: the largest of the body's and the document element's scroll,
+// offset, and client sizes. Each value is forced to a number and anything
+// that is not a positive number below a billion counts as 0, so a page that
+// redefines the properties cannot return anything else.
+const fullPageSizeJS = `() => {
+	const d = document.documentElement, b = document.body;
+	const num = (v) => { v = +v; return v > 0 && v < 1e9 ? v : 0; };
+	const largest = (names) => {
+		let m = 0;
+		for (const el of [b, d]) {
+			if (!el) continue;
+			for (const name of names) {
+				const v = num(el[name]);
+				if (v > m) m = v;
+			}
+		}
+		return m;
+	};
+	return {
+		width: largest(['scrollWidth', 'offsetWidth', 'clientWidth']),
+		height: largest(['scrollHeight', 'offsetHeight', 'clientHeight']),
+	};
+}`
+
+// fullPageSize returns the width and height, in whole pixels, a full-page
+// capture of page covers, read under ctx.
+func fullPageSize(ctx context.Context, page playwright.Page) (width, height int, err error) {
+	v, err := evaluateWithContext(ctx, page, fullPageSizeJS)
+	if err != nil {
+		return 0, 0, err
+	}
+	size, ok := v.(map[string]any)
+	if !ok {
+		return 0, 0, fmt.Errorf("unexpected result type %T", v)
+	}
+	dim := func(name string) int {
+		switch n := size[name].(type) {
+		case float64:
+			return int(math.Ceil(n))
+		case int:
+			return n
+		}
+		return 0
+	}
+	width, height = max(dim("width"), 1), max(dim("height"), 1)
+	return width, height, nil
+}
+
+// fullPageClip returns the size of the top-left region a full-page capture of
+// a width x height page keeps: the whole page when its area is within
+// maxScreenshotPixels, and otherwise the width cut to fullPageCutWidth when
+// larger and the height cut to fit.
+func fullPageClip(width, height int) (clipWidth, clipHeight int) {
+	if width*height <= maxScreenshotPixels {
+		return width, height
+	}
+	clipWidth = min(width, fullPageCutWidth)
+	return clipWidth, min(height, maxScreenshotPixels/clipWidth)
+}
+
+// formatPixels formats a pixel length for a message: whole numbers without a
+// fraction, others with at most one decimal.
+func formatPixels(v float64) string {
+	return strconv.FormatFloat(math.Round(v*10)/10, 'f', -1, 64)
 }
 
 // parseClipRegion extracts x, y, width, height from a viewport/clip parameter object.

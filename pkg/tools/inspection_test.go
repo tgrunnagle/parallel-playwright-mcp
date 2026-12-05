@@ -623,7 +623,143 @@ func TestScreenshotHandler(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("clip over the limit", func(t *testing.T) {
+		page := &mockScreenshotPage{}
+		handler := ScreenshotHandler(sessionWithPage(page), DefaultTimeoutConfig())
+		result := callTool(t, handler, "screenshot", map[string]any{
+			"sessionId": "sess-test",
+			"viewport":  map[string]any{"x": 0.0, "y": 0.0, "width": 5000.0, "height": 5000.0},
+		})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.Contains(text, "[-32602]") || !strings.Contains(text, "viewport") ||
+			!strings.Contains(text, "5000x5000") || !strings.Contains(text, "16777216") {
+			t.Errorf("result = %q, want [-32602] on viewport naming 5000x5000 and the limit", text)
+		}
+		if page.captures != 0 {
+			t.Errorf("%d captures made, want none", page.captures)
+		}
+	})
+
+	t.Run("element over the limit", func(t *testing.T) {
+		element := &mockScreenshotElement{box: &playwright.Rect{Width: 500, Height: 40000}}
+		page := &mockScreenshotPage{element: element}
+		handler := ScreenshotHandler(sessionWithPage(page), DefaultTimeoutConfig())
+		result := callTool(t, handler, "screenshot", map[string]any{"sessionId": "sess-test", "selector": "#tall"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.Contains(text, "[-32602]") || !strings.Contains(text, "selector") ||
+			!strings.Contains(text, "500x40000") || !strings.Contains(text, "16777216") {
+			t.Errorf("result = %q, want [-32602] on selector naming 500x40000 and the limit", text)
+		}
+		if element.captures != 0 || page.captures != 0 {
+			t.Errorf("%d captures made, want none", element.captures+page.captures)
+		}
+	})
+
+	t.Run("element under the limit is captured", func(t *testing.T) {
+		element := &mockScreenshotElement{box: &playwright.Rect{Width: 500, Height: 400}}
+		page := &mockScreenshotPage{element: element}
+		handler := ScreenshotHandler(sessionWithPage(page), DefaultTimeoutConfig())
+		result := callTool(t, handler, "screenshot", map[string]any{"sessionId": "sess-test", "selector": "#box"})
+		if result.IsError || element.captures != 1 {
+			t.Errorf("result error = %v with %d captures, want one capture", result.IsError, element.captures)
+		}
+	})
+
+	t.Run("full page is captured with a clip", func(t *testing.T) {
+		tests := []struct {
+			name             string
+			width, height    float64
+			clipW, clipH     float64
+			wantNotice string
+		}{
+			{"under the limit", 1280, 5000, 1280, 5000, ""},
+			{"at the limit", 4096, 4096, 4096, 4096, ""},
+			{"taller than the limit", 1280, 50000, 1280, 13107, "[truncated: the page is 1280x50000 pixels; the image shows the top-left 1280x13107]"},
+			{"wider than the cut width", 10000, 3000, 4096, 3000, "[truncated: the page is 10000x3000 pixels; the image shows the top-left 4096x3000]"},
+			{"wide and short within the limit", 5000, 100, 5000, 100, ""},
+			{"wide and tall", 20000, 20000, 4096, 4096, "[truncated: the page is 20000x20000 pixels; the image shows the top-left 4096x4096]"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				page := &mockScreenshotPage{size: map[string]any{"width": tt.width, "height": tt.height}}
+				handler := ScreenshotHandler(sessionWithPage(page), DefaultTimeoutConfig())
+				result := callTool(t, handler, "screenshot", map[string]any{"sessionId": "sess-test", "fullPage": true})
+				if result.IsError {
+					t.Fatalf("screenshot failed: %s", extractTextContent(result.Content))
+				}
+				if page.captures != 1 || page.opts.Clip == nil || page.opts.FullPage == nil || !*page.opts.FullPage {
+					t.Fatalf("captures = %d with options %+v, want one full-page capture with a clip", page.captures, page.opts)
+				}
+				if c := page.opts.Clip; c.X != 0 || c.Y != 0 || c.Width != tt.clipW || c.Height != tt.clipH {
+					t.Errorf("clip = %+v, want 0,0 %vx%v", *c, tt.clipW, tt.clipH)
+				}
+				// The image result is a caption and the image; a cut adds the notice.
+				if tt.wantNotice == "" {
+					if len(result.Content) != 2 {
+						t.Errorf("result has %d blocks, want the caption and the image", len(result.Content))
+					}
+					return
+				}
+				if len(result.Content) != 3 {
+					t.Fatalf("result has %d blocks, want the caption, the image, and the notice", len(result.Content))
+				}
+				if _, ok := mcp.AsImageContent(result.Content[1]); !ok {
+					t.Errorf("block 1 is %T, want the image", result.Content[1])
+				}
+				if notice, ok := mcp.AsTextContent(result.Content[2]); !ok || notice.Text != tt.wantNotice {
+					t.Errorf("notice = %+v, want %q", result.Content[2], tt.wantNotice)
+				}
+			})
+		}
+	})
 }
+
+// mockScreenshotPage is a playwright.Page that reports a document size, lets
+// its locators match element, and counts its captures.
+type mockScreenshotPage struct {
+	playwright.Page
+	size     map[string]any
+	element  playwright.ElementHandle
+	captures int
+	opts     playwright.PageScreenshotOptions
+}
+
+func (m *mockScreenshotPage) Evaluate(expression string, arg ...any) (any, error) {
+	return m.size, nil
+}
+
+func (m *mockScreenshotPage) Screenshot(options ...playwright.PageScreenshotOptions) ([]byte, error) {
+	m.captures++
+	if len(options) > 0 {
+		m.opts = options[0]
+	}
+	return []byte("png"), nil
+}
+
+func (m *mockScreenshotPage) Locator(selector string, options ...playwright.PageLocatorOptions) playwright.Locator {
+	return &mockLocator{
+		countFunc:         func() (int, error) { return 1, nil },
+		elementHandleFunc: func() (playwright.ElementHandle, error) { return m.element, nil },
+	}
+}
+
+// mockScreenshotElement is a playwright.ElementHandle with a bounding box that
+// counts its captures.
+type mockScreenshotElement struct {
+	playwright.ElementHandle
+	box      *playwright.Rect
+	captures int
+}
+
+func (m *mockScreenshotElement) BoundingBox() (*playwright.Rect, error) { return m.box, nil }
+
+func (m *mockScreenshotElement) Screenshot(options ...playwright.ElementHandleScreenshotOptions) ([]byte, error) {
+	m.captures++
+	return []byte("png"), nil
+}
+
+func (m *mockScreenshotElement) Dispose() error { return nil }
 
 // TestExtractTextTool tests the extract_text tool definition.
 func TestExtractTextTool(t *testing.T) {
