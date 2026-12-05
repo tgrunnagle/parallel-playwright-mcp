@@ -50,17 +50,26 @@ func callTabList(t *testing.T, mgr session.BrowserSessionManager, args map[strin
 	return result
 }
 
-// tabListResult decodes a successful result's JSON array, checking that its
-// objects carry exactly tabId, url, title, and isActive.
+// tabListResult decodes a successful result's {"tabs": [...]} text, checking
+// that it is the only key, that each tab object carries exactly tabId, url,
+// title, and isActive, and that the structured content equals the text.
 func tabListResult(t *testing.T, result *mcp.CallToolResult) []session.TabInfo {
 	t.Helper()
 	text := extractTextContent(result.Content)
 	if result.IsError {
 		t.Fatalf("tab_list failed: %s", text)
 	}
-	var raw []map[string]any
-	if err := json.Unmarshal([]byte(text), &raw); err != nil {
-		t.Fatalf("result %q is not a JSON array of objects: %v", text, err)
+	var wrapper map[string][]map[string]any
+	if err := json.Unmarshal([]byte(text), &wrapper); err != nil {
+		t.Fatalf(`result %q is not {"tabs": [...]}: %v`, text, err)
+	}
+	raw, ok := wrapper["tabs"]
+	if !ok || len(wrapper) != 1 || raw == nil {
+		t.Fatalf(`result %q, want only a "tabs" array`, text)
+	}
+	structured, err := json.Marshal(result.StructuredContent)
+	if err != nil || string(structured) != text {
+		t.Errorf("StructuredContent = %s (%v), want it equal to the text %s", structured, err, text)
 	}
 	for _, obj := range raw {
 		if len(obj) != 4 {
@@ -72,11 +81,11 @@ func tabListResult(t *testing.T, result *mcp.CallToolResult) []session.TabInfo {
 			}
 		}
 	}
-	var got []session.TabInfo
+	var got TabListResult
 	if err := json.Unmarshal([]byte(text), &got); err != nil {
 		t.Fatalf("result JSON %q: %v", text, err)
 	}
-	return got
+	return got.Tabs
 }
 
 func TestTabListTool(t *testing.T) {
@@ -85,7 +94,7 @@ func TestTabListTool(t *testing.T) {
 		t.Errorf("Name = %q, want tab_list", tool.Name)
 	}
 	titleWait := fmt.Sprintf("within %d seconds, or before the call's timeout", int(tabTitleWait.Seconds()))
-	for _, want := range []string{"List the tabs", "tabId", "isActive", "[-32001]", titleWait} {
+	for _, want := range []string{"List the tabs", `{"tabs": [...]}`, "tabId", "isActive", "[-32001]", titleWait} {
 		if !strings.Contains(tool.Description, want) {
 			t.Errorf("Description = %q, want it to contain %q", tool.Description, want)
 		}
@@ -246,8 +255,11 @@ func TestTabListHandler(t *testing.T) {
 func TestTabListHandlerEmptyIsArray(t *testing.T) {
 	_, mgr := listSession(nil, "")
 	result := callTabList(t, mgr, map[string]any{"sessionId": "sess-123"})
-	if text := extractTextContent(result.Content); result.IsError || text != "[]" {
-		t.Errorf("result = %q (error %v), want []", text, result.IsError)
+	if text := extractTextContent(result.Content); result.IsError || text != `{"tabs":[]}` {
+		t.Errorf(`result = %q (error %v), want {"tabs":[]}`, text, result.IsError)
+	}
+	if got := tabListResult(t, result); got == nil || len(got) != 0 {
+		t.Errorf("tabs = %#v, want an empty list", got)
 	}
 }
 

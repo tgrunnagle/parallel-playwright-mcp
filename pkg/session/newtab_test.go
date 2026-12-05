@@ -88,7 +88,7 @@ func TestNewTabDuringActionIsNotActivated(t *testing.T) {
 	if sess.ActivePage() != popup {
 		t.Errorf("active tab = %q, want the action's popup %q; the new tab is %q", sess.ActiveTabID, tabIDOf(sess, popup), tabID)
 	}
-	if opened := sess.EndTabWatch(watch); opened != popup {
+	if _, opened := sess.EndTabWatch(watch); opened != popup {
 		t.Errorf("the running action claimed %v, want its popup and not the new tab", opened)
 	}
 }
