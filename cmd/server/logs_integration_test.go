@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
@@ -21,25 +20,6 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/shutdown"
 )
-
-// lockedBuffer is a bytes.Buffer safe for the concurrent writes of a slog
-// handler shared by request goroutines.
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
 
 // mcpCall posts one JSON-RPC request to url, carrying and recording the MCP
 // session ID, and returns the decoded response.
@@ -96,13 +76,19 @@ func toolText(t *testing.T, resp map[string]any) string {
 	return text
 }
 
-// TestLogsRedactSessionIDs runs session_create, navigate, and session_close
-// through the server's handler with debug logging, and checks that no log line
-// carries the full browser session ID, only its short form.
-func TestLogsRedactSessionIDs(t *testing.T) {
-	logs := &lockedBuffer{}
+// logTestServer serves the server's handler, with debug logging through
+// newLogHandler on a buffer it returns, backed by a real browser pool. It also
+// serves an HTML fixture whose paths ending "fail" drop the connection
+// unanswered.
+// It returns the MCP endpoint's URL, the legacy MCP session it initialized,
+// and the fixture.
+func logTestServer(t *testing.T) (logs *lockedBuffer, mcpURL string, legacySession *string, fixture *httptest.Server) {
+	t.Helper()
+	cfg := config.LoadWithDefaults()
+	cfg.Logging.Level = "debug"
+	logs = &lockedBuffer{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	slog.SetDefault(slog.New(newLogHandler(logs, cfg.Logging.Format, cfg.Logging.Level)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	ctx := context.Background()
@@ -112,8 +98,6 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 	}
 	t.Cleanup(func() { pool.Stop(context.Background()) })
 
-	cfg := config.LoadWithDefaults()
-	cfg.Logging.Level = "debug"
 	// The fixture is served from 127.0.0.1, which the default policy refuses.
 	cfg.Tools.AllowPrivateNetwork = true
 	mgr := session.NewManagerWithOptions(pool, session.ManagerOptions{MaxTotal: cfg.Session.MaxTotal})
@@ -121,32 +105,52 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 
 	srv := httptest.NewServer(newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, mgr, nil), shutdown.NewRequestTracker(), nil))
 	t.Cleanup(srv.Close)
-	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	fixture = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "fail") {
+			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+				conn.Close()
+			}
+			return
+		}
 		w.Header().Set("Content-Type", "text/html")
 		io.WriteString(w, "<html><head><title>Fixture</title></head><body>hello</body></html>")
 	}))
 	t.Cleanup(fixture.Close)
 
-	url := srv.URL + "/mcp"
-	var legacySession string
-	mcpCall(t, url, &legacySession, 1, "initialize", map[string]any{
+	mcpURL = srv.URL + "/mcp"
+	legacySession = new(string)
+	mcpCall(t, mcpURL, legacySession, 1, "initialize", map[string]any{
 		"protocolVersion": "2025-11-25",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "log-test", "version": "1.0.0"},
 	})
+	return logs, mcpURL, legacySession, fixture
+}
 
-	created := toolText(t, mcpCall(t, url, &legacySession, 2, "tools/call", map[string]any{
+// createSession calls session_create and returns the new session's ID.
+func createSession(t *testing.T, mcpURL string, legacySession *string, id int) string {
+	t.Helper()
+	created := toolText(t, mcpCall(t, mcpURL, legacySession, id, "tools/call", map[string]any{
 		"name": "session_create", "arguments": map[string]any{},
 	}))
 	sessionID := strings.TrimPrefix(created, "Created session: ")
 	if !regexp.MustCompile(`^sess-[0-9a-f-]{36}$`).MatchString(sessionID) {
 		t.Fatalf("session_create returned %q, want a session ID", created)
 	}
+	return sessionID
+}
 
-	toolText(t, mcpCall(t, url, &legacySession, 3, "tools/call", map[string]any{
+// TestLogsRedactSessionIDs runs session_create, navigate, and session_close
+// through the server's handler with debug logging, and checks that no log line
+// carries the full browser session ID, only its short form.
+func TestLogsRedactSessionIDs(t *testing.T) {
+	logs, url, legacySession, fixture := logTestServer(t)
+	sessionID := createSession(t, url, legacySession, 2)
+
+	toolText(t, mcpCall(t, url, legacySession, 3, "tools/call", map[string]any{
 		"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL},
 	}))
-	closed := toolText(t, mcpCall(t, url, &legacySession, 4, "tools/call", map[string]any{
+	closed := toolText(t, mcpCall(t, url, legacySession, 4, "tools/call", map[string]any{
 		"name": "session_close", "arguments": map[string]any{"sessionId": sessionID},
 	}))
 	if closed != fmt.Sprintf("Closed session: %s", sessionID) {
@@ -161,5 +165,52 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 	}
 	if short := session.LogID(sessionID); !strings.Contains(out, short) {
 		t.Errorf("no log line carries the short session ID %s; logs:\n%s", short, out)
+	}
+}
+
+// TestLogsRedactURLs runs navigate, fetch, a navigate and a fetch that fail,
+// and a navigate to a data: URL, each carrying SECRET, through the server's
+// handler with debug logging, and checks that no log line carries SECRET while
+// the lines still name the fixture's host and paths. A fetch that succeeds
+// logs no URL, so the failing one shows fetch's lines are cut.
+func TestLogsRedactURLs(t *testing.T) {
+	logs, url, legacySession, fixture := logTestServer(t)
+	sessionID := createSession(t, url, legacySession, 2)
+
+	toolText(t, mcpCall(t, url, legacySession, 3, "tools/call", map[string]any{
+		"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/page?token=SECRET"},
+	}))
+	toolText(t, mcpCall(t, url, legacySession, 4, "tools/call", map[string]any{
+		"name": "fetch", "arguments": map[string]any{"url": fixture.URL + "/fetched?token=SECRET"},
+	}))
+	for i, call := range []map[string]any{
+		{"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/fail?token=SECRET"}},
+		{"name": "fetch", "arguments": map[string]any{"url": fixture.URL + "/fetchfail?token=SECRET"}},
+	} {
+		failed := mcpCall(t, url, legacySession, 5+i, "tools/call", call)
+		if result, _ := failed["result"].(map[string]any); result == nil || result["isError"] != true {
+			t.Fatalf("%s to a dropped connection: %v, want a tool error", call["name"], failed)
+		}
+	}
+	toolText(t, mcpCall(t, url, legacySession, 7, "tools/call", map[string]any{
+		"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": "data:text/html,<p>SECRET</p>"},
+	}))
+
+	out := logs.String()
+	for i, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "SECRET") {
+			t.Errorf("log line %d carries SECRET: %s", i+1, line)
+		}
+	}
+	host := strings.TrimPrefix(fixture.URL, "http://")
+	for _, want := range []string{
+		"http://" + host + "/page?[redacted]",
+		"http://" + host + "/fail?[redacted]",
+		"http://" + host + "/fetchfail?[redacted]",
+		"data:[redacted]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no log line names %s; logs:\n%s", want, out)
+		}
 	}
 }

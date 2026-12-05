@@ -158,29 +158,10 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
-	// Configure logging level based on config
-	var logLevel slog.Level
-	switch cfg.Logging.Level {
-	case "debug":
-		logLevel = slog.LevelDebug
-	case "info":
-		logLevel = slog.LevelInfo
-	case "warn":
-		logLevel = slog.LevelWarn
-	case "error":
-		logLevel = slog.LevelError
-	default:
-		logLevel = slog.LevelInfo
-	}
-
-	// Set up slog handler with configured level
-	var logHandler slog.Handler
-	if cfg.Logging.Format == "text" {
-		logHandler = slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel})
-	} else {
-		logHandler = slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel})
-	}
-	slog.SetDefault(slog.New(logHandler))
+	// Log at the configured level and format through the log redaction rule.
+	// This runs before anything that keeps slog.Default, mcp-go's transport
+	// among them, so every line passes through the rule.
+	slog.SetDefault(slog.New(newLogHandler(os.Stderr, cfg.Logging.Format, cfg.Logging.Level)))
 
 	if warning, ok := fetchProxyWarning(cfg, os.Getenv); ok {
 		slog.Warn(warning, "setting", "tools.allowUpstreamProxy")

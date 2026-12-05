@@ -1,0 +1,226 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth/authtest"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/shutdown"
+)
+
+// logOnce logs one record through newLogHandler at debug, in format, with
+// msg and the attributes, and returns the line written.
+func logOnce(t *testing.T, format, msg string, attrs ...any) string {
+	t.Helper()
+	var buf bytes.Buffer
+	slog.New(newLogHandler(&buf, format, "debug")).Debug(msg, attrs...)
+	line := buf.String()
+	if strings.Count(line, "\n") != 1 {
+		t.Fatalf("%s handler wrote %q, want one line", format, line)
+	}
+	return line
+}
+
+// TestLogHandlerRedactsURLs checks the log redaction rule on both handlers: a
+// URL's userinfo, query, and fragment never reach the line, whether the URL
+// is the message, an attribute, an error's text, or a fmt.Stringer, and a URL
+// without them is unchanged.
+func TestLogHandlerRedactsURLs(t *testing.T) {
+	const secretURL = "http://u:p@h:8080/a/b?token=SECRET#f"
+	const want = "http://h:8080/a/b?[redacted]"
+	stringer, err := url.Parse(secretURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name  string
+		msg   string
+		attrs []any
+		want  string
+	}{
+		{name: "attribute", msg: "navigating", attrs: []any{"url", secretURL}, want: want},
+		{name: "error text", msg: "navigation failed", attrs: []any{"error", fmt.Errorf(`Get "%s": dial tcp: refused`, secretURL)}, want: `Get \"` + want + `\": dial tcp: refused`},
+		{name: "playwright error", msg: "navigation failed", attrs: []any{"error", errors.New("playwright: net::ERR_CONNECTION_REFUSED at " + secretURL + "\nCall log:")}, want: "at " + want + `\nCall log:`},
+		{name: "message", msg: "loading " + secretURL + " now", want: "loading " + want + " now"},
+		{name: "stringer", msg: "parsed", attrs: []any{"url", stringer}, want: want},
+		{name: "grouped attribute", msg: "grouped", attrs: []any{slog.Group("req", "url", secretURL)}, want: want},
+	}
+	for _, format := range []string{"json", "text"} {
+		for _, tt := range tests {
+			t.Run(format+"/"+tt.name, func(t *testing.T) {
+				line := logOnce(t, format, tt.msg, tt.attrs...)
+				for _, leaked := range []string{"SECRET", "token", "u:p", "#f"} {
+					if strings.Contains(line, leaked) {
+						t.Errorf("line carries %q: %s", leaked, line)
+					}
+				}
+				if !strings.Contains(line, tt.want) {
+					t.Errorf("line = %s, want it to contain %s", line, tt.want)
+				}
+			})
+		}
+		t.Run(format+"/plain URL unchanged", func(t *testing.T) {
+			if line := logOnce(t, format, "plain", "url", "https://h/a"); !strings.Contains(line, "https://h/a") || strings.Contains(line, "redacted") {
+				t.Errorf("line = %s, want https://h/a unchanged", line)
+			}
+		})
+	}
+}
+
+// TestRedactLogValue checks the rule's edge cases on single values.
+func TestRedactLogValue(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{"no URL", "session created", "session created"},
+		{"https with path", "https://h/a", "https://h/a"},
+		{"query and fragment", "https://h/p?x=1#y", "https://h/p?[redacted]"},
+		{"empty query", "https://h/p?", "https://h/p?[redacted]"},
+		{"userinfo only", "ftp://user:pw@h/f", "ftp://h/f"},
+		{"two URLs", "from http://a/?k=1 to http://b/c?k=2", "from http://a/?[redacted] to http://b/c?[redacted]"},
+		{"quoted", `navigating to "http://h/p?t=1", waiting`, `navigating to "http://h/p?[redacted]", waiting`},
+		{"angle brackets", "<http://h/p?t=1>", "<http://h/p?[redacted]>"},
+		{"backslash", `{\"u\":\"http://h/p?t=1\"}`, `{\"u\":\"http://h/p?[redacted]\"}`},
+		{"unparseable", "http://h/%zz?t=1 tail", "http://[redacted] tail"},
+		{"digit before scheme", "200http://h/?t=1", "200http://h/?[redacted]"},
+		{"no letter in scheme", "12://h/?t=1", "12://[redacted]"},
+		{"upper-case scheme", "HTTP://h/p?t=1", "HTTP://h/p?[redacted]"},
+		{"value is a data URL", "data:text/html,<p>SECRET here</p>", "data:[redacted]"},
+		{"value is an upper-case data URL", "DATA:text/plain,SECRET", "data:[redacted]"},
+		{"data URL inside text", "navigating to \"data:text/html,<p class='a'>SECRET</p>\", waiting\nnext line", "navigating to \"data:[redacted]\nnext line"},
+		{"data followed by a space", "invalid data: unexpected EOF", "invalid data: unexpected EOF"},
+		{"metadata is not a data URL", "metadata:x", "metadata:x"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := redactLogValue(tt.in); got != tt.want {
+				t.Errorf("redactLogValue(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestRedactLogValueCut checks that a value over maxLogValueBytes is cut at a
+// rune boundary and marked, before and after the URL rewrite.
+func TestRedactLogValueCut(t *testing.T) {
+	long := strings.Repeat("é", maxLogValueBytes) // two bytes each
+	got := redactLogValue(long)
+	if !strings.HasSuffix(got, logCutMarker) || len(got) > maxLogValueBytes+len(logCutMarker) || !utf8.ValidString(got) {
+		t.Errorf("cut value: %d bytes, valid UTF-8 %v, suffix %q", len(got), utf8.ValidString(got), got[len(got)-10:])
+	}
+	if got := redactLogValue(strings.Repeat("a", maxLogValueBytes)); got != strings.Repeat("a", maxLogValueBytes) {
+		t.Errorf("a value of exactly %d bytes was changed", maxLogValueBytes)
+	}
+
+	// Every "a://h?" grows by the rewrite; the result is still bounded.
+	grown := redactLogValue(strings.Repeat("a://h? ", maxLogValueBytes/7))
+	if len(grown) > maxLogValueBytes+len(logCutMarker) {
+		t.Errorf("rewritten value is %d bytes, want at most %d", len(grown), maxLogValueBytes+len(logCutMarker))
+	}
+}
+
+// TestLogHandlerLevel checks that newLogHandler honors the configured level
+// and that an unknown level is info.
+func TestLogHandlerLevel(t *testing.T) {
+	for _, tt := range []struct {
+		level       string
+		debug, info bool
+	}{
+		{"debug", true, true},
+		{"info", false, true},
+		{"warn", false, false},
+		{"bogus", false, true},
+	} {
+		h := newLogHandler(&bytes.Buffer{}, "json", tt.level)
+		if got := h.Enabled(t.Context(), slog.LevelDebug); got != tt.debug {
+			t.Errorf("level %q: debug enabled = %v, want %v", tt.level, got, tt.debug)
+		}
+		if got := h.Enabled(t.Context(), slog.LevelInfo); got != tt.info {
+			t.Errorf("level %q: info enabled = %v, want %v", tt.level, got, tt.info)
+		}
+	}
+}
+
+// TestLogHandlerFormat checks that "text" selects the text handler and any
+// other format JSON.
+func TestLogHandlerFormat(t *testing.T) {
+	line := logOnce(t, "json", "hello")
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(line), &rec); err != nil || rec["msg"] != "hello" {
+		t.Errorf("json handler wrote %q (decode error %v)", line, err)
+	}
+	if line := logOnce(t, "text", "hello"); !strings.Contains(line, "msg=hello") {
+		t.Errorf("text handler wrote %q", line)
+	}
+}
+
+// TestRejectedTokenLogLineBounded sends a bearer token whose iss is 1 MB and
+// holds a newline through the server's handler with auth on and debug logging,
+// and checks that the rejection logs one line, on one line, under 9 KiB.
+func TestRejectedTokenLogLineBounded(t *testing.T) {
+	var buf lockedBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(newLogHandler(&buf, "json", "debug")))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	iss := authtest.NewIssuer(t)
+	cfg := authConfig(handlerTestResource, iss)
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+
+	claims := iss.Claims("alice", handlerTestResource)
+	claims["iss"] = "https://evil.example/\n" + strings.Repeat("i", 1<<20)
+	before := buf.String()
+	rec := serve(handler, modernToolCall("session_create", iss.Sign(t, claims)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+
+	written := strings.TrimPrefix(buf.String(), before)
+	if n := strings.Count(written, "\n"); n != 1 {
+		t.Fatalf("the rejection wrote %d lines, want 1: %.300s", n, written)
+	}
+	if len(written) >= 9<<10 {
+		t.Errorf("log line is %d bytes, want under 9 KiB", len(written))
+	}
+	var line struct {
+		Level, Msg, Reason, Iss string
+	}
+	if err := json.Unmarshal([]byte(written), &line); err != nil {
+		t.Fatalf("decoding %.300s: %v", written, err)
+	}
+	if line.Level != "DEBUG" || line.Msg != "auth: rejected bearer token" || line.Reason != "issuer not configured" {
+		t.Errorf("line = %+v, want the debug rejection for an unconfigured issuer", line)
+	}
+	if !strings.HasPrefix(line.Iss, "https://evil.example/\n") || !strings.HasSuffix(line.Iss, logCutMarker) {
+		t.Errorf("iss = %.60q...%q, want the claimed issuer cut with %q", line.Iss, line.Iss[max(0, len(line.Iss)-20):], logCutMarker)
+	}
+}
+
+// lockedBuffer is a bytes.Buffer safe for the concurrent writes of a slog
+// handler shared by request goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

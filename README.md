@@ -97,7 +97,7 @@ go build -o bin/playwright-mcp-server ./cmd/server   # add .exe to the name on W
 ./bin/playwright-mcp-server
 ```
 
-Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium `channel` or launch arguments, and log level `info`).
+Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium `channel` or launch arguments).
 
 ### Updating browsers
 
@@ -365,7 +365,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_ALLOWED_HOSTS` | Comma-separated `Host` header values (host or `host:port`) `/mcp` accepts besides the loopback names, checked on every connection (`server.allowedHosts`; an empty entry is refused); see [Host header check](#host-header-check) | empty (checked on loopback connections only) |
 | `MCP_BROWSER_HEADLESS` | Headless mode | `true` |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has failed five probes in a row over at least 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
-| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
+| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error); see [Logs](#logs) | `info` |
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
@@ -381,6 +381,14 @@ Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.sc
 Some settings have no environment variable and are set only in the config file: `logging.format` (`json` or `text`, default `json`), `browser.slowMo`, and each engine's `browser.<engine>.channel`, `args`, and `userAgent`. A few keys are accepted and validated but have no effect yet: `browser.defaultType` (`session_create` defaults to Chromium), `session.defaultTimeout` (the per-category `session.timeout.*` settings apply instead), and the `retry` section (tools do not retry).
 
 See [config.yaml](config.yaml) for the full configuration reference. A config file you supply replaces it rather than merging with it, so start from a copy.
+
+### Logs
+
+The server logs to stderr, at `info` unless `logging.level` or `MCP_LOG_LEVEL` says otherwise; the shipped `config.yaml` sets `info` too. `debug` adds lines for each request and tool call, so set it for a troubleshooting run (`MCP_LOG_LEVEL=debug`) rather than in a deployment's config file.
+
+Every line passes through one redaction rule, at every level, so `debug` shows no more of a URL or a value than `info` does. In the message and in every string and error value, a `scheme://` URL keeps only its scheme, host, port, and path: userinfo and the fragment are dropped, a query becomes `?[redacted]`, and a URL that does not parse becomes `scheme://[redacted]`. A `data:` URL becomes `data:[redacted]`. A value over 8,192 bytes is cut and ends `…[cut]`. A browser session ID is logged only as `sess-` and its next 8 characters.
+
+Logs still name the hosts and paths tools visit, and with auth on the line `browser session created` names the session's owner as `ownerIssuer` and `ownerSubject`, so an operator can tie a short session ID to a caller. Treat logs as sensitive: keep them where only operators can read them.
 
 ### URL policy
 

@@ -69,7 +69,7 @@ Tools act on the session's active tab. A tab the page opens (`target="_blank"`, 
 | **FR-5.1** | Capture and expose browser console logs |
 | **FR-5.2** | Report network request/response metadata |
 | **FR-5.3** | Provide error details with actionable context |
-| **FR-5.4** | Support structured logging for server operations |
+| **FR-5.4** | Support structured logging for server operations, through one redaction rule (§ 7) so no line carries a URL's query or an unbounded value |
 
 ---
 
@@ -760,7 +760,7 @@ session:
     script: 30000
 
 logging:
-  level: "info"           # The shipped config.yaml sets "debug"
+  level: "info"           # The shipped config.yaml sets "info" too; debug is per request, for troubleshooting
   format: "json"          # json or text
 
 retry:                    # Loaded and validated, but unused: no tool call is retried
@@ -830,6 +830,8 @@ Origins and logs:
 - `server.allowedOrigins` (`MCP_ALLOWED_ORIGINS`, comma-separated) lists the exact browser origins (`scheme://host[:port]`) that may call the server; each is checked by `validateOrigin`. Empty, the default, allows no browser origin, loopback ones included, so a page served from the host cannot drive sessions; MCP Inspector needs `http://localhost:6274` listed. A request whose `Origin` is outside the list gets no `Access-Control-*` headers, and a request to `/mcp` with that `Origin` gets 403 `Forbidden: origin not allowed; list it in server.allowedOrigins`. A request with no `Origin`, a non-browser client, passes through with no `Access-Control-*` header, and an `OPTIONS` without one reaches the mux. Every response carries `Vary: Origin`. Preflights from a listed origin get 204 and allow `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and, for legacy clients, `Mcp-Session-Id`.
 - `server.allowedHosts` lists `Host` header values (host or `host:port`) `/mcp` accepts besides `localhost` and loopback IPs; it is passed to mcp-go's `WithAllowedHosts`. Empty, the default, the `Host` header is checked only on loopback connections, so a request arriving through a container's published port is not checked. Non-empty, `/mcp` answers 403 to any other `Host` whatever address the request arrived on, which keeps the DNS-rebinding check behind a published port; `task docker:up` sets it to `localhost`. An entry without a port matches any port. `Validate` refuses an empty entry. `/health` is not checked.
 - At every log level a session handle is logged only as `sess-` and its next 8 characters. Errors returned to the caller keep the full handle, since only the caller sees them.
+- **Log redaction rule.** `newLogHandler` (`cmd/server/logging.go`) builds the JSON or text handler `run` installs, with a `ReplaceAttr` that every record passes through, mcp-go's lines included, at every level, so debug shows no more than info. It rewrites the message and every string, `error`, and `fmt.Stringer` attribute value: a value over 8,192 bytes is first cut at a rune boundary and ends `…[cut]`; a value that starts with `data:` becomes `data:[redacted]`; each `scheme://` run (up to white space, a quote, `<`, `>`, or `\`) keeps its scheme, host, port, and path, dropping userinfo and fragment, with a query becoming `?[redacted]`, and a run that does not parse becomes `scheme://[redacted]`; each `data:` run inside a value becomes `data:[redacted]` up to the end of its line, since a data URL may hold spaces, quotes, and markup. URL paths are kept, since operators need them; secrets in paths are not redacted. Debug lines are per request and per tool call, so the shipped `config.yaml` logs at `info`, the code default; `MCP_LOG_LEVEL=debug` turns them on for a run.
+- **Identity in logs.** A principal is logged only as `ownerIssuer` and `ownerSubject`: on the Info line `browser session created`, on an abandoned creation's warning, and on a limit's warning. Other lines carry only the short session ID, so `browser session created` is how an operator ties a session to a caller. A rejected token logs its claimed `iss`, cut like any value.
 
 Authentication (`auth`):
 
@@ -853,7 +855,7 @@ Authentication (`auth`):
 | `MCP_ALLOWED_HOSTS` | Comma-separated `Host` allowlist (`server.allowedHosts`); an empty entry fails validation | empty |
 | `MCP_BROWSER_HEADLESS` | Run browsers headless | `true` |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Shut down and exit with status 1 once a browser engine has failed 5 probes in a row over at least 60 seconds (`browser.exitWhenUnresponsive`) | `false` |
-| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
+| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info`, built in and in the shipped `config.yaml` |
 | `MCP_CONFIG_PATH` | Config file to load; without it, `config.yaml` in the working directory. A missing file logs a warning and uses the code defaults; a file that is present replaces the defaults only for the keys it sets | `config.yaml` |
 | `MCP_ENABLED_TOOLS` | Comma-separated tools to serve (`enabled_tools`); `session_list` and `session_list_profiles` are skipped with a warning when auth is off | all tools |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); empty disables profiles | empty |
@@ -874,7 +876,8 @@ Non-test Go files; each package also has `_test.go` unit tests, and the integrat
 ```
 cmd/
 ├── server/
-│   ├── main.go            # Config, logging, pool, session manager, newMCPServer, newHTTPHandler, /health, signals
+│   ├── main.go            # Config, pool, session manager, newMCPServer, newHTTPHandler, /health, signals
+│   ├── logging.go         # newLogHandler: level, format, and the log redaction rule (§7)
 │   └── unresponsive.go    # browser.exitWhenUnresponsive watcher
 └── devdocker/             # task docker:up / docker:down / docker:gc (§10)
     ├── main.go  up.go  down.go  gc.go
