@@ -7,7 +7,12 @@ This directory contains end-to-end tests for the Playwright MCP Server. These te
 ```
 e2e/
 ├── README.md              # This file
+├── auth_test.go           # Bearer-token auth and per-principal session ownership
 ├── e2e_test.go            # Main E2E test file with example tests
+├── error_handling_test.go # Tool error codes and recovery
+├── multitab_test.go       # Multi-tab workflows within one session
+├── parallel_sessions_test.go # Parallel sessions and their isolation
+├── workflow_test.go       # Full automation workflows and screenshots
 ├── helpers/
 │   ├── server.go          # Test server lifecycle management
 │   ├── client.go          # MCP client for test interactions
@@ -15,7 +20,8 @@ e2e/
 └── fixtures/
     ├── simple.html        # Basic HTML page for interaction tests
     ├── form.html          # Form elements for fill/submit tests
-    └── navigation.html    # Multi-page navigation test fixture
+    ├── navigation.html    # Multi-page navigation test fixture
+    └── data.json          # JSON document for non-HTML tests
 ```
 
 ## Running E2E Tests

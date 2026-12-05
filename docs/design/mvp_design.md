@@ -987,6 +987,7 @@ playwright-mcp/
 - Full automation workflow (session → navigate → interact → screenshot → close)
 - Parallel sessions with different browsers
 - Error handling and recovery
+- Multi-tab workflows within one session
 
 ### 10.4 Manual Validation
 - **MCP Inspector**: Connect and test tools interactively
