@@ -34,7 +34,29 @@ server:
 
 # Browser Configuration
 browser:
-  defaultType: "chromium"  # Validated but not used yet: session_create defaults to chromium
+  # Browser engines callers may use (MCP_ENABLED_BROWSER_TYPES,
+  # comma-separated). Any other browserType returns [-32602]. Every
+  # principal's sessions share one browser process per engine, and Firefox and
+  # WebKit isolate contexts less than Chromium does, so list them only when
+  # callers need them. At least one; defaultType must be among them.
+  enabledTypes: ["chromium"]
+  # The engine a call that names no browserType uses: session_create,
+  # navigate_and_extract_text, and the temporary session fetch reads a PDF in.
+  defaultType: "chromium"
+  # Chromium's sandbox (MCP_CHROMIUM_SANDBOX). Without it, a page that exploits
+  # the renderer runs as the server's user and can reach every session, and the
+  # server logs that at startup. On Linux the sandbox needs unprivileged user
+  # namespaces, which Docker's default seccomp profile denies; the image loads
+  # this file, so it is off here. Set it true where they are allowed, and on
+  # Windows or macOS. Unset, it is off when chromium.args has --no-sandbox and
+  # on otherwise; true with --no-sandbox, or on with a --disable-*-sandbox
+  # argument, fails to start.
+  chromiumSandbox: false
+  # Accept launch arguments that weaken isolation between sessions, such as
+  # --remote-debugging-port, --disable-web-security, or --user-data-dir. Off,
+  # the server refuses to start with one in any engine's args; on, it starts
+  # and logs a warning listing them. No environment variable.
+  allowUnsafeArgs: false
   headless: true           # Run browsers in headless mode (no visible window)
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
   # Shut down and exit with status 1 once a browser engine has failed five
@@ -50,7 +72,7 @@ browser:
   # default user agent carrying the launched browser's major version.
   chromium:
     channel: "chromium"  # Use full Chromium (new headless mode) instead of headless_shell
-    args: ["--no-sandbox", "--disable-dev-shm-usage"]  # Required for Docker/container environments
+    args: ["--disable-dev-shm-usage"]  # Required for Docker/container environments
     # userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
   firefox:
     args: []  # Additional Firefox launch arguments

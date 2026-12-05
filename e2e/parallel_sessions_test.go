@@ -15,6 +15,10 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/e2e/helpers"
 )
 
+// allBrowserTypes enables every engine; a server enables only Chromium by
+// default.
+const allBrowserTypes = "MCP_ENABLED_BROWSER_TYPES=chromium,firefox,webkit"
+
 // TestParallelSessionsWithDifferentBrowsers validates that multiple browser sessions
 // can run concurrently across Chromium, Firefox, and WebKit while maintaining isolation.
 func TestParallelSessionsWithDifferentBrowsers(t *testing.T) {
@@ -22,7 +26,7 @@ func TestParallelSessionsWithDifferentBrowsers(t *testing.T) {
 	defer cancel()
 
 	// Start test server
-	server := helpers.NewTestServer(t)
+	server := helpers.NewTestServer(t, helpers.WithEnv(allBrowserTypes))
 	require.NoError(t, server.Start(ctx), "failed to start test server")
 	t.Cleanup(func() {
 		if err := server.Stop(); err != nil {
@@ -354,7 +358,7 @@ func TestParallelSessionsConcurrentCreation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	server := helpers.NewTestServer(t)
+	server := helpers.NewTestServer(t, helpers.WithEnv(allBrowserTypes))
 	require.NoError(t, server.Start(ctx))
 	t.Cleanup(func() { server.Stop() })
 
@@ -424,7 +428,7 @@ func TestParallelSessionsResourceCleanup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	server := helpers.NewTestServer(t)
+	server := helpers.NewTestServer(t, helpers.WithEnv(allBrowserTypes))
 	require.NoError(t, server.Start(ctx))
 	t.Cleanup(func() { server.Stop() })
 

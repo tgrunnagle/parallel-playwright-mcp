@@ -18,6 +18,11 @@ jobs:
           version: 3.x
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Chromium's sandbox needs unprivileged user namespaces, which
+      # ubuntu-latest restricts through AppArmor; the tests launch it.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Install Playwright browsers
         run: task setup
 

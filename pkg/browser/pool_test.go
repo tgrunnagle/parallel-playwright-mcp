@@ -2007,3 +2007,30 @@ func TestCloseContextFailure(t *testing.T) {
 		t.Errorf("stats = %+v, want ActiveContexts 0 and TotalClosed 1", got)
 	}
 }
+
+// TestBuildLaunchOptionsSandbox checks that a Chromium launch with Sandbox
+// set asks for the sandbox, and that a Chromium launch without it, and every
+// Firefox and WebKit launch, leaves the option unset.
+func TestBuildLaunchOptionsSandbox(t *testing.T) {
+	for _, tc := range []struct {
+		browserType BrowserType
+		opts        *BrowserLaunchOptions
+		want        bool
+	}{
+		{BrowserChromium, &BrowserLaunchOptions{Sandbox: true}, true},
+		{BrowserChromium, &BrowserLaunchOptions{Sandbox: true, Args: []string{"--disable-dev-shm-usage"}}, true},
+		{BrowserChromium, &BrowserLaunchOptions{Sandbox: false}, false},
+		{BrowserChromium, nil, false},
+		{BrowserFirefox, &BrowserLaunchOptions{Sandbox: true}, false},
+		{BrowserWebKit, &BrowserLaunchOptions{Sandbox: true}, false},
+		{BrowserFirefox, &BrowserLaunchOptions{}, false},
+	} {
+		got := buildLaunchOptions(tc.browserType, true, tc.opts, "")
+		switch {
+		case tc.want && (got.ChromiumSandbox == nil || !*got.ChromiumSandbox):
+			t.Errorf("%s with %+v: ChromiumSandbox = %v, want true", tc.browserType, tc.opts, got.ChromiumSandbox)
+		case !tc.want && got.ChromiumSandbox != nil:
+			t.Errorf("%s with %+v: ChromiumSandbox = %v, want unset", tc.browserType, tc.opts, *got.ChromiumSandbox)
+		}
+	}
+}

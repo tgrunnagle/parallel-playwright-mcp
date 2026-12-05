@@ -18,7 +18,6 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
-	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
@@ -2613,7 +2612,9 @@ func NavigateAndExtractTextTool() mcp.Tool {
 
 // NavigateAndExtractTextHandler returns the handler function for navigate_and_extract_text.
 // policy decides which URLs it may load; nil applies the scheme rules only.
-func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy) server.ToolHandlerFunc {
+// engines are the browser types a call may ask for and the one it gets without
+// asking; nil allows all three, with Chromium the default.
+func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy, engines *BrowserTypes) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "navigate_and_extract_text")
 
@@ -2648,19 +2649,11 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			return paramErrorResult("waitForSelector", "must be a non-empty selector"), nil
 		}
 
-		// Parse browserType with default
-		browserType := browser.BrowserChromium
-		if btStr := req.GetString("browserType", ""); btStr != "" {
-			switch btStr {
-			case "chromium":
-				browserType = browser.BrowserChromium
-			case "firefox":
-				browserType = browser.BrowserFirefox
-			case "webkit":
-				browserType = browser.BrowserWebKit
-			default:
-				return paramErrorResult("browserType", fmt.Sprintf("Invalid browserType: %s. Must be chromium, firefox, or webkit", btStr)), nil
-			}
+		// The server's default engine unless the call names one; an engine
+		// the server has not enabled is refused before the manager is called.
+		browserType, bad := engines.resolve(req.GetString("browserType", ""))
+		if bad != nil {
+			return bad, nil
 		}
 
 		// Navigation and the wait for content end before the call's deadline,
@@ -2669,7 +2662,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		defer navCancel()
 
 		slog.Debug("navigating in a temporary session", "tool", "navigate_and_extract_text", "url", url, "browserType", browserType)
-		sess, closeSession, errResult := createTemporarySession(ctx, mgr, "navigate_and_extract_text", browserType)
+		sess, closeSession, errResult := createTemporarySession(ctx, mgr, "navigate_and_extract_text", browserType, engines)
 		if errResult != nil {
 			return errResult, nil
 		}

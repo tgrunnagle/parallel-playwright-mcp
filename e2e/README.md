@@ -81,6 +81,8 @@ Tests that don't call `t.Parallel()` still run one at a time. The free port is c
 
 Add or override variables with `helpers.WithEnv("KEY=value", ...)`, such as `MCP_LOG_LEVEL=debug`, `MCP_PROFILE_DIR`, or `MCP_CONFIG_PATH` pointing at a config file written in `t.TempDir()` (see `startAuthServer` in [auth_test.go](auth_test.go)).
 
+The server runs from the test's directory, which has no `config.yaml`, so it uses the built-in defaults: only Chromium is enabled, with its sandbox on. A test that creates Firefox or WebKit sessions passes `MCP_ENABLED_BROWSER_TYPES=chromium,firefox,webkit` (`allBrowserTypes` in [parallel_sessions_test.go](parallel_sessions_test.go)).
+
 `Start(ctx)` runs the server with `exec.CommandContext(ctx, ...)`, so the server is killed when `ctx` ends: the test's context bounds the server's whole life, not just its startup.
 
 ## Writing E2E Tests

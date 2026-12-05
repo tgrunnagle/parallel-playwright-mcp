@@ -188,6 +188,7 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 	addr := cfg.Server.ListenAddr()
 	logStartupNotices(slog.Default(), cfg, addr)
+	logLaunchNotices(slog.Default(), cfg)
 
 	// While private network addresses are refused, every browser connection
 	// goes through the egress proxy: each launch gets its sink listener,
@@ -207,52 +208,7 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 
 	// Create and start browser pool with configured launch options
-	poolOpts := browser.PoolOptions{
-		DefaultHeadless: cfg.Browser.Headless,
-		Proxy:           egressSink,
-	}
-
-	// Pass browser-specific launch options from config
-	if len(cfg.Browser.Chromium.Args) > 0 || cfg.Browser.Chromium.Channel != "" || cfg.Browser.Chromium.UserAgent != "" {
-		poolOpts.ChromiumOptions = &browser.BrowserLaunchOptions{
-			Args:      cfg.Browser.Chromium.Args,
-			Channel:   cfg.Browser.Chromium.Channel,
-			UserAgent: cfg.Browser.Chromium.UserAgent,
-		}
-	}
-	if len(cfg.Browser.Firefox.Args) > 0 || cfg.Browser.Firefox.Channel != "" || cfg.Browser.Firefox.UserAgent != "" {
-		poolOpts.FirefoxOptions = &browser.BrowserLaunchOptions{
-			Args:      cfg.Browser.Firefox.Args,
-			Channel:   cfg.Browser.Firefox.Channel,
-			UserAgent: cfg.Browser.Firefox.UserAgent,
-		}
-	}
-	if len(cfg.Browser.WebKit.Args) > 0 || cfg.Browser.WebKit.Channel != "" || cfg.Browser.WebKit.UserAgent != "" {
-		poolOpts.WebKitOptions = &browser.BrowserLaunchOptions{
-			Args:      cfg.Browser.WebKit.Args,
-			Channel:   cfg.Browser.WebKit.Channel,
-			UserAgent: cfg.Browser.WebKit.UserAgent,
-		}
-	}
-
-	// Pass slowMo if configured
-	if cfg.Browser.SlowMo > 0 {
-		slowMo := float64(cfg.Browser.SlowMo)
-		if poolOpts.ChromiumOptions == nil {
-			poolOpts.ChromiumOptions = &browser.BrowserLaunchOptions{}
-		}
-		poolOpts.ChromiumOptions.SlowMo = &slowMo
-		if poolOpts.FirefoxOptions == nil {
-			poolOpts.FirefoxOptions = &browser.BrowserLaunchOptions{}
-		}
-		poolOpts.FirefoxOptions.SlowMo = &slowMo
-		if poolOpts.WebKitOptions == nil {
-			poolOpts.WebKitOptions = &browser.BrowserLaunchOptions{}
-		}
-		poolOpts.WebKitOptions.SlowMo = &slowMo
-	}
-
-	pool := browser.NewBrowserPoolWithOptions(poolOpts)
+	pool := browser.NewBrowserPoolWithOptions(newPoolOptions(cfg, egressSink))
 
 	if err := pool.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start browser pool: %w", err)
@@ -343,6 +299,61 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 		}
 		return nil
 	}
+}
+
+// newPoolOptions builds the browser pool's options from cfg. sink is the
+// egress proxy's sink listener every browser is launched with; "" for none.
+// The pool serves only browser.enabledTypes. Chromium's options are built
+// whenever its sandbox is on, so the launch asks for the sandbox.
+func newPoolOptions(cfg *config.Config, sink string) browser.PoolOptions {
+	poolOpts := browser.PoolOptions{
+		DefaultHeadless: cfg.Browser.Headless,
+		Proxy:           sink,
+		EnabledTypes:    cfg.Browser.ToBrowserTypes().Enabled,
+	}
+
+	// Pass browser-specific launch options from config
+	sandbox := cfg.Browser.ChromiumSandboxEnabled()
+	if sandbox || len(cfg.Browser.Chromium.Args) > 0 || cfg.Browser.Chromium.Channel != "" || cfg.Browser.Chromium.UserAgent != "" {
+		poolOpts.ChromiumOptions = &browser.BrowserLaunchOptions{
+			Args:      cfg.Browser.Chromium.Args,
+			Channel:   cfg.Browser.Chromium.Channel,
+			UserAgent: cfg.Browser.Chromium.UserAgent,
+			Sandbox:   sandbox,
+		}
+	}
+	if len(cfg.Browser.Firefox.Args) > 0 || cfg.Browser.Firefox.Channel != "" || cfg.Browser.Firefox.UserAgent != "" {
+		poolOpts.FirefoxOptions = &browser.BrowserLaunchOptions{
+			Args:      cfg.Browser.Firefox.Args,
+			Channel:   cfg.Browser.Firefox.Channel,
+			UserAgent: cfg.Browser.Firefox.UserAgent,
+		}
+	}
+	if len(cfg.Browser.WebKit.Args) > 0 || cfg.Browser.WebKit.Channel != "" || cfg.Browser.WebKit.UserAgent != "" {
+		poolOpts.WebKitOptions = &browser.BrowserLaunchOptions{
+			Args:      cfg.Browser.WebKit.Args,
+			Channel:   cfg.Browser.WebKit.Channel,
+			UserAgent: cfg.Browser.WebKit.UserAgent,
+		}
+	}
+
+	// Pass slowMo if configured
+	if cfg.Browser.SlowMo > 0 {
+		slowMo := float64(cfg.Browser.SlowMo)
+		if poolOpts.ChromiumOptions == nil {
+			poolOpts.ChromiumOptions = &browser.BrowserLaunchOptions{}
+		}
+		poolOpts.ChromiumOptions.SlowMo = &slowMo
+		if poolOpts.FirefoxOptions == nil {
+			poolOpts.FirefoxOptions = &browser.BrowserLaunchOptions{}
+		}
+		poolOpts.FirefoxOptions.SlowMo = &slowMo
+		if poolOpts.WebKitOptions == nil {
+			poolOpts.WebKitOptions = &browser.BrowserLaunchOptions{}
+		}
+		poolOpts.WebKitOptions.SlowMo = &slowMo
+	}
+	return poolOpts
 }
 
 // newFetchOptions configures fetch from cfg: the user agent of session-less
@@ -442,7 +453,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 	}
 	mcperrors.SetEnabledTools(enabled)
 
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool), newCallLimits(cfg)) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool), newCallLimits(cfg), cfg.Browser.ToBrowserTypes()) {
 		if cfg.ToolEnabled(st.Tool.Name) {
 			mcpServer.AddTool(st.Tool, st.Handler)
 		}

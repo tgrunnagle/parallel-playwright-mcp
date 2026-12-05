@@ -19,6 +19,7 @@ server:
   port: 8080
 
 browser:
+  enabledTypes: ["firefox", "webkit"]
   defaultType: "firefox"
   headless: false
   slowMo: 50

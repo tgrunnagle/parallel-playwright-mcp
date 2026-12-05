@@ -520,6 +520,8 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		case errors.Is(err, browser.ErrEngineUnresponsive):
 			// The pool logs the engine's state when it changes, not per call.
 			slog.Debug("browser engine is not responding; session not created", "browserType", browserType)
+		case errors.Is(err, browser.ErrBrowserTypeDisabled):
+			slog.Debug("browser type not enabled; session not created", "browserType", browserType)
 		default:
 			slog.Error("failed to create browser context for session", "browserType", browserType, "error", err)
 		}

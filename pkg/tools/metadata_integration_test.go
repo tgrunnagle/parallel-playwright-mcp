@@ -37,7 +37,7 @@ func TestNavigateAndExtractTextTimeoutIntegration(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 	call := func(args map[string]any) *mcp.CallToolResult {
 		t.Helper()
 		result, err := handler(context.Background(), mcp.CallToolRequest{
@@ -84,7 +84,7 @@ func TestInspectionSelectorMissingIntegration(t *testing.T) {
 	timeouts.Element = 10 * time.Second
 	timeouts.Default = 10 * time.Second
 
-	created, err := SessionCreateHandler(mgr, timeouts, nil, true)(ctx, mcp.CallToolRequest{
+	created, err := SessionCreateHandler(mgr, timeouts, nil, true, nil)(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
 	})
 	if err != nil {
