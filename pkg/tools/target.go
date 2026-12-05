@@ -23,7 +23,7 @@ const refParamDescription = "Element ref from get_accessibility_tree (or an acti
 // interactionOutcomesDescription names the error codes an interaction tool
 // returns, as handleInteractionError and the target checks classify them. It
 // ends targetDescription and press_key's targeting sentence.
-const interactionOutcomesDescription = "a malformed selector or a wrong combination of selector and ref returns [-32602]; " +
+const interactionOutcomesDescription = "an invalid argument, a malformed selector, or a wrong combination of selector and ref returns [-32602]; " +
 	"a stale ref fails at once with [-32002], as does a selector matching several elements or an element that matched " +
 	"but cannot take the action (hidden, disabled, not editable, or covered by another element); " +
 	"a selector that matches nothing waits for the timeout and returns [-32003]; " +
