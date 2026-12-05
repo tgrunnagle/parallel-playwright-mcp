@@ -41,8 +41,8 @@ func TabNewTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a new tab in an existing browser session, sharing its cookies and storage, optionally load a URL in it, and return the new tab's tabId and url, plus, when a url was loaded, the httpStatus of the document the tab shows and a suspectedBlock reason when the page looks like a bot challenge or block page. "+
 			"The new tab does not become the active tab: the session's other tools keep acting on the tab they acted on before until tab_switch makes the new tab active. "+
-			"An unknown sessionId returns [-32001]; a url the server refuses or a bad waitUntil returns [-32602] before the tab opens; a url that fails to load, starts a download, or shows a PDF in the browser's viewer returns [-32004], pointing to fetch for a download or a PDF, and running out of time returns [-32003], each closing the new tab. "+
-			fmt.Sprintf("A session holds at most %d tabs, and one at the limit returns [-32603].", session.MaxTabs)),
+			fmt.Sprintf("Before any tab opens, an unknown sessionId returns [-32001], a url the server refuses or a bad waitUntil returns [-32602], and a session already holding %d tabs, the most it may, returns [-32603]. ", session.MaxTabs)+
+			"After the tab opens, a url that fails to load, starts a download, or shows a PDF in the browser's viewer returns [-32004], pointing to fetch for a download or a PDF, and running out of time returns [-32003], each closing the new tab."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID to open the tab in"),
@@ -282,7 +282,8 @@ func TabSwitchTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Make a tab the active tab of a browser session, the tab the session's other tools act on, bring it to the front, and return its tabId, url, and title, "+
 			fmt.Sprintf("the title omitted when the page does not give it within %d seconds, or before the call's timeout. ", int(tabTitleWait.Seconds()))+
-			"Element refs belong to the tab they came from, so take a new snapshot with get_accessibility_tree before acting by ref on the tab now active; switching to the tab that is already active succeeds and changes nothing. "+
+			"Element refs belong to the tab they came from, so take a new snapshot with get_accessibility_tree before acting by ref on the tab now active. "+
+			"Switching to the tab that is already active succeeds and changes nothing. "+
 			"An unknown sessionId returns [-32001]; a tabId the session does not have open returns [-32602]; running out of time returns [-32003] and any other browser failure [-32603], each leaving the active tab unchanged."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -378,9 +379,9 @@ func TabCloseTool() mcp.Tool {
 	return mcp.NewTool("tab_close",
 		tabCloseHints.option(),
 		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("Close a tab in a browser session and return its closedTabId and remainingTabs, the number of tabs still open. "+
-			"Closing the active tab makes another tab active, the tab that opened it if still open and otherwise the most recently opened one, brings it to the front, and returns it as newActiveTabId, and since element refs belong to the tab they came from, take a new snapshot with get_accessibility_tree before acting by ref on it; closing any other tab leaves the active tab unchanged. "+
-			"A session keeps at least one tab, so closing its last open tab returns [-32602] and closes nothing. "+
+		mcp.WithDescription("Close a tab in a browser session and return its closedTabId and remainingTabs, the number of tabs still open; a session keeps at least one tab, so closing its last open tab returns [-32602] and closes nothing. "+
+			"Closing the active tab makes another tab active, the tab that opened it if still open and otherwise the most recently opened one, brings it to the front, and returns it as newActiveTabId; closing any other tab leaves the active tab unchanged. "+
+			"Element refs belong to the tab they came from, so take a new snapshot with get_accessibility_tree before acting by ref on the new active tab. "+
 			"An unknown sessionId returns [-32001]; a tabId the session does not have open returns [-32602]; running out of time returns [-32003], though the tab may still close; any other browser failure returns [-32603] and leaves the tab open."),
 		mcp.WithString("sessionId",
 			mcp.Required(),

@@ -420,6 +420,54 @@ func TestTabNewHandlerSuspectedBlock(t *testing.T) {
 	}
 }
 
+// TestTabNewHandlerDocumentChecksTimeOut stalls each check after the load:
+// the call succeeds within about documentCheckTimeout, well before its own
+// timeout, a stalled PDF check leaves the tab open, and a stalled block check
+// leaves suspectedBlock out while httpStatus is still reported.
+func TestTabNewHandlerDocumentChecksTimeOut(t *testing.T) {
+	tests := []struct {
+		name  string
+		stall string
+	}{
+		{"pdf check", documentInfoJS},
+		{"block check", detectSuspectedBlockJS},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			page := newTabMockPage()
+			page.gotoResp = &mockResponse{statusFunc: func() int { return 200 }}
+			page.evaluate = func(expression string) (any, error) {
+				if expression == tt.stall {
+					<-release
+					return nil, errors.New("page closed")
+				}
+				if expression == documentInfoJS {
+					return map[string]any{"contentType": "text/html", "hasBody": true}, nil
+				}
+				return map[string]any{"reason": ""}, nil
+			}
+			sess, _, mgr := tabSession(page, nil)
+
+			start := time.Now()
+			got, raw := tabNewResult(t, callTabNew(t, mgr, map[string]any{"sessionId": "sess-123", "url": "https://example.com/", "timeout": float64(20000)}))
+			if elapsed := time.Since(start); elapsed > 5*documentCheckTimeout {
+				t.Errorf("tab_new took %v, want about documentCheckTimeout (%v): the stalled check must be bounded", elapsed, documentCheckTimeout)
+			}
+			if _, ok := sess.GetPage(got.TabID); !ok {
+				t.Errorf("tab %q is not tracked: a check that does not answer leaves the tab open", got.TabID)
+			}
+			if got.HTTPStatus == nil || *got.HTTPStatus != 200 {
+				t.Errorf("httpStatus = %v, want 200", got.HTTPStatus)
+			}
+			if _, ok := raw["suspectedBlock"]; ok {
+				t.Errorf("result %v has suspectedBlock, want it omitted", raw)
+			}
+		})
+	}
+}
+
 // TestTabNewHandlerNavigationTimeout runs the call out of time while the tab
 // loads: [-32003] naming the navigation, and the tab leaves the session.
 func TestTabNewHandlerNavigationTimeout(t *testing.T) {

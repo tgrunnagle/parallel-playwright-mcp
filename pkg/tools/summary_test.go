@@ -388,10 +388,11 @@ func TestStateSummaryOpenedTab(t *testing.T) {
 		}
 	})
 
-	// A tab that closed before the summary was built is not reported:
-	// EndTabWatch returns no tab for it (TestEndTabWatchAfterTabClosed in
-	// pkg/session), so summarize leaves opened unset and both keys out.
-	t.Run("closed tab", func(t *testing.T) {
+	// An opened tab ID with no page, as a guard, reports neither key. summarize
+	// never builds this state: for a tab that closed before the summary,
+	// EndTabWatch returns no ID and no page (TestEndTabWatchAfterTabClosed in
+	// pkg/session).
+	t.Run("ID without a page", func(t *testing.T) {
 		page := &mockInteractionPage{}
 		rec := startAction(context.Background(), summarySession(page), page, "click", "#go", nil, nil, nil)
 		rec.openedID = "tab-2" // the ID alone, with no page, is not an opened tab
