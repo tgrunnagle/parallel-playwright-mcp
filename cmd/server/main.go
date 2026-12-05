@@ -165,7 +165,7 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 	slog.SetDefault(slog.New(logHandler))
 
-	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
+	addr := net.JoinHostPort(cfg.Server.BindHost(), strconv.Itoa(cfg.Server.Port))
 	logStartupNotices(slog.Default(), cfg, addr)
 
 	// Create and start browser pool with configured launch options

@@ -779,13 +779,32 @@ func TestValidateMaxConnections(t *testing.T) {
 	}
 }
 
+// TestBindHost checks that one pair of brackets around an IPv6 host is
+// dropped, so "[::1]" and "::1" bind the same address.
+func TestBindHost(t *testing.T) {
+	for host, want := range map[string]string{
+		"127.0.0.1": "127.0.0.1",
+		"::1":       "::1",
+		"[::1]":     "::1",
+		"[::]":      "::",
+		"":          "",
+		"[":         "[",
+		"localhost": "localhost",
+	} {
+		sc := ServerConfig{Host: host}
+		if got := sc.BindHost(); got != want {
+			t.Errorf("BindHost(%q) = %q, want %q", host, got, want)
+		}
+	}
+}
+
 // TestValidateUnauthenticatedBind checks that, with auth off, a host that
 // binds beyond loopback fails Validate unless server.allowUnauthenticated is
 // set, that the error names saved profiles when session.profileDir is set,
 // and that with auth on any host validates without the key.
 func TestValidateUnauthenticatedBind(t *testing.T) {
 	nonLoopback := []string{"0.0.0.0", "", "::", "192.168.1.5", "myhost"}
-	loopback := []string{"127.0.0.1", "127.0.0.2", "localhost", "::1"}
+	loopback := []string{"127.0.0.1", "127.0.0.2", "localhost", "::1", "[::1]"}
 
 	for _, host := range nonLoopback {
 		cfg := LoadWithDefaults()

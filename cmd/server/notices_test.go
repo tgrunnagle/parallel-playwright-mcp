@@ -42,6 +42,7 @@ func TestStartupNotices(t *testing.T) {
 		{"loopback, auth off", cfg("127.0.0.1", false, ""), "", false},
 		{"loopback, auth off, key set", cfg("localhost", true, "/srv/profiles"), "", false},
 		{"IPv6 loopback, auth off, key set", cfg("::1", true, ""), "", false},
+		{"bracketed IPv6 loopback, auth off, key set", cfg("[::1]", true, ""), "", false},
 		{"loopback, auth on, http resource", withAuth(cfg("127.0.0.1", false, ""), "http://127.0.0.1:3000/mcp"), "", false},
 		{"all interfaces, auth off, key set", cfg("0.0.0.0", true, ""), unauthenticated, false},
 		{"all interfaces, auth off, key set, profiles", cfg("", true, "/srv/profiles"), unauthenticated, true},

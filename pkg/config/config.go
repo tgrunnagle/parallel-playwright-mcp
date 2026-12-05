@@ -133,11 +133,21 @@ type ServerConfig struct {
 	AllowUnauthenticated bool `yaml:"allowUnauthenticated"`
 }
 
+// BindHost returns Host as the address to bind, without one pair of
+// surrounding brackets, so an IPv6 host may be written either "::1" or
+// "[::1]".
+func (sc *ServerConfig) BindHost() string {
+	if len(sc.Host) >= 2 && strings.HasPrefix(sc.Host, "[") && strings.HasSuffix(sc.Host, "]") {
+		return sc.Host[1 : len(sc.Host)-1]
+	}
+	return sc.Host
+}
+
 // LoopbackBind reports whether Host binds only loopback: localhost, an IP
-// address in 127.0.0.0/8, or ::1. The empty host, 0.0.0.0, ::, and any other
-// name or address bind beyond loopback.
+// address in 127.0.0.0/8, or ::1 (bracketed or not). The empty host, 0.0.0.0,
+// ::, and any other name or address bind beyond loopback.
 func (sc *ServerConfig) LoopbackBind() bool {
-	return auth.IsLoopbackHost(sc.Host)
+	return auth.IsLoopbackHost(sc.BindHost())
 }
 
 // BrowserConfig contains browser-related settings.
