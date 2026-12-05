@@ -11,9 +11,13 @@ import (
 )
 
 const (
-	// unresponsiveLimit is how long an engine stays unresponsive before the
-	// server exits, with browser.exitWhenUnresponsive on.
+	// unresponsiveLimit is how long ago an engine's failed-probe streak must
+	// have started before the server exits, with browser.exitWhenUnresponsive
+	// on.
 	unresponsiveLimit = 60 * time.Second
+	// unresponsiveStreak is the least failed-probe streak that exits: one
+	// failed probe is not enough.
+	unresponsiveStreak = 5
 	// unresponsiveCheckInterval is how often the engines are checked.
 	unresponsiveCheckInterval = 5 * time.Second
 )
@@ -21,6 +25,10 @@ const (
 // enginesFunc reports each launched engine's status, as BrowserPool.Engines
 // does.
 type enginesFunc func() map[browser.BrowserType]browser.EngineStatus
+
+// probeFailuresFunc reports each unresponsive engine's failed-probe streak,
+// as BrowserPool.ProbeFailures does.
+type probeFailuresFunc func() map[browser.BrowserType]browser.ProbeFailure
 
 // exitStatusError ends run and tells main which status to exit with.
 type exitStatusError struct {
@@ -33,62 +41,52 @@ func (e *exitStatusError) Error() string {
 	return fmt.Sprintf("exiting with status %d: %s", e.code, e.reason)
 }
 
-// unresponsiveExit calls exit, once, when an engine has been unresponsive for
-// limit. Disabled, it never does. It measures from the first check that sees
-// the engine unresponsive; an engine seen responding again starts over.
+// unresponsiveExit calls exit, once, when an engine's failed-probe streak is
+// at least streak probes long and began at least limit ago. Disabled, it
+// never does. It keeps no clock of its own: the pool reports when each
+// streak began, and a probe that answers ends the streak, so the engine
+// starts over.
 type unresponsiveExit struct {
-	enabled bool
-	engines enginesFunc
-	limit   time.Duration
-	now     func() time.Time
-	exit    func(code int)
+	enabled  bool
+	failures probeFailuresFunc
+	streak   int
+	limit    time.Duration
+	now      func() time.Time
+	exit     func(code int)
 
-	since  map[browser.BrowserType]time.Time
 	exited bool
 }
 
 // newUnresponsiveExit returns the watch for browser.exitWhenUnresponsive, with
-// the real clock and unresponsiveLimit.
-func newUnresponsiveExit(enabled bool, engines enginesFunc, exit func(code int)) *unresponsiveExit {
+// the real clock, unresponsiveStreak, and unresponsiveLimit.
+func newUnresponsiveExit(enabled bool, failures probeFailuresFunc, exit func(code int)) *unresponsiveExit {
 	return &unresponsiveExit{
-		enabled: enabled,
-		engines: engines,
-		limit:   unresponsiveLimit,
-		now:     time.Now,
-		exit:    exit,
-		since:   make(map[browser.BrowserType]time.Time),
+		enabled:  enabled,
+		failures: failures,
+		streak:   unresponsiveStreak,
+		limit:    unresponsiveLimit,
+		now:      time.Now,
+		exit:     exit,
 	}
 }
 
-// check reads the engines and calls exit with status 1 if one has been
-// unresponsive for the limit. It is not safe for concurrent use.
+// check reads the engines' failed-probe streaks and calls exit with status 1
+// if one is long enough and old enough. It is not safe for concurrent use.
 func (w *unresponsiveExit) check() {
 	if !w.enabled || w.exited {
 		return
 	}
 	now := w.now()
-	engines := w.engines()
-	for browserType := range w.since {
-		if engines[browserType] != browser.EngineUnresponsive {
-			delete(w.since, browserType)
-		}
-	}
-	for browserType, status := range engines {
-		if status != browser.EngineUnresponsive {
+	for browserType, failure := range w.failures() {
+		unresponsiveFor := now.Sub(failure.Since)
+		if failure.Streak < w.streak || unresponsiveFor < w.limit {
 			continue
 		}
-		first, seen := w.since[browserType]
-		if !seen {
-			w.since[browserType] = now
-			continue
-		}
-		if unresponsiveFor := now.Sub(first); unresponsiveFor >= w.limit {
-			w.exited = true
-			slog.Error("browser engine unresponsive past the limit: shutting down so the server's supervisor restarts it",
-				"browserType", browserType, "unresponsiveFor", unresponsiveFor, "limit", w.limit)
-			w.exit(1)
-			return
-		}
+		w.exited = true
+		slog.Error("browser engine unresponsive past the limit: shutting down so the server's supervisor restarts it",
+			"browserType", browserType, "failedProbes", failure.Streak, "unresponsiveFor", unresponsiveFor, "limit", w.limit)
+		w.exit(1)
+		return
 	}
 }
 

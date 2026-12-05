@@ -263,10 +263,10 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	// Set up emergency cleanup now that we have the coordinator
 	*emergencyCleanup = shutdown.NewEmergencyCleanup(shutdownCoord, pool)
 
-	// With browser.exitWhenUnresponsive, exit once an engine has been
-	// unresponsive for unresponsiveLimit, so a supervisor restarts the server
-	// and with it the engine.
-	unresponsive := newUnresponsiveExit(cfg.Browser.ExitWhenUnresponsive, pool.Engines, func(code int) {
+	// With browser.exitWhenUnresponsive, exit once an engine has failed
+	// unresponsiveStreak probes in a row over at least unresponsiveLimit, so
+	// a supervisor restarts the server and with it the engine.
+	unresponsive := newUnresponsiveExit(cfg.Browser.ExitWhenUnresponsive, pool.ProbeFailures, func(code int) {
 		cancel(&exitStatusError{code: code, reason: "a browser engine stayed unresponsive"})
 	})
 	go unresponsive.run(ctx, unresponsiveCheckInterval)
