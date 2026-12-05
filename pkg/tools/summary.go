@@ -30,8 +30,11 @@ const maxSummaryEntries = 5
 const maxSummaryEntryChars = 200
 
 // includeSnapshotDescription describes the includeSnapshot argument of the action tools.
-const includeSnapshotDescription = "When true, append a second content block with the page's ARIA snapshot " +
-	"(the get_accessibility_tree format, with element refs) taken after the action settles, cut to the response budget"
+func includeSnapshotDescription() string {
+	return "When true, append a second content block with the page's ARIA snapshot " +
+		"(" + errors.ToolClause("get_accessibility_tree", "the get_accessibility_tree format, ") +
+		"with element refs) taken after the action settles, cut to the response budget"
+}
 
 // stateSummaryDescription names the fields every state summary has, as
 // buildStateSummary sets them. Each interaction tool's description embeds it in
@@ -40,9 +43,11 @@ const stateSummaryDescription = "a state summary of the page afterwards (url, ti
 
 // openedTabDescription ends the description of every tool that returns a state
 // summary, since a tab the action opens changes what later tools act on.
-const openedTabDescription = "If the action opens a new tab, that tab becomes the active tab that later tools act on, " +
-	"and the summary reports its URL as openedTab and its ID as openedTabId, with url and title describing it; " +
-	"the previous tab stays open, and tab_switch returns to it."
+func openedTabDescription() string {
+	return "If the action opens a new tab, that tab becomes the active tab that later tools act on, " +
+		"and the summary reports its URL as openedTab and its ID as openedTabId, with url and title describing it; " +
+		"the previous tab stays open" + errors.ToolClause("tab_switch", ", and tab_switch returns to it") + "."
+}
 
 // stateSummary describes the page after an action tool ran.
 type stateSummary struct {

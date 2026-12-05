@@ -446,12 +446,12 @@ func TestStateSummaryOpenedTab(t *testing.T) {
 // tools that return a state summary is one sentence naming openedTabId and
 // tab_switch, and that it ends the description of each of those tools.
 func TestOpenedTabDescription(t *testing.T) {
-	if n := countSentences(openedTabDescription); n != 1 {
-		t.Errorf("openedTabDescription is %d sentences, want one: %q", n, openedTabDescription)
+	if n := countSentences(openedTabDescription()); n != 1 {
+		t.Errorf("openedTabDescription() is %d sentences, want one: %q", n, openedTabDescription())
 	}
 	for _, want := range []string{"openedTabId", "tab_switch"} {
-		if !strings.Contains(openedTabDescription, want) {
-			t.Errorf("openedTabDescription = %q, want it to contain %q", openedTabDescription, want)
+		if !strings.Contains(openedTabDescription(), want) {
+			t.Errorf("openedTabDescription() = %q, want it to contain %q", openedTabDescription(), want)
 		}
 	}
 	wantEnding := map[string]bool{}
@@ -464,7 +464,7 @@ func TestOpenedTabDescription(t *testing.T) {
 		}
 		delete(wantEnding, st.Tool.Name)
 		desc := st.Tool.Description
-		if !strings.HasSuffix(desc, " "+openedTabDescription) {
+		if !strings.HasSuffix(desc, " "+openedTabDescription()) {
 			t.Errorf("%s description does not end with openedTabDescription: %q", st.Tool.Name, desc)
 		}
 		if n := countSentences(desc); n < 2 || n > 4 {
