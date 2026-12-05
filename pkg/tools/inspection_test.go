@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
@@ -1995,5 +1996,53 @@ func TestParseClipRegion(t *testing.T) {
 	}
 	if _, err = parseClipRegion(map[string]any{"x": float64(0), "y": float64(0), "width": float64(-1), "height": float64(10)}); err == nil {
 		t.Error("negative width was accepted")
+	}
+}
+
+// TestPageReadersNonHTMLDocument checks that get_html and
+// get_accessibility_tree refuse a PDF shown in the viewer, without a
+// selector, with [-32004] pointing to fetch, and read any other document.
+func TestPageReadersNonHTMLDocument(t *testing.T) {
+	readers := []struct {
+		tool    string
+		handler func(page playwright.Page) server.ToolHandlerFunc
+		page    func(contentType string) playwright.Page
+	}{
+		{
+			"get_html",
+			func(page playwright.Page) server.ToolHandlerFunc {
+				return GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+			},
+			func(contentType string) playwright.Page {
+				return &mockHTMLPage{html: "<embed>", pageInfo: pageInfo{url: "https://example.com/r.pdf", contentType: contentType}}
+			},
+		},
+		{
+			"get_accessibility_tree",
+			func(page playwright.Page) server.ToolHandlerFunc {
+				return GetAccessibilityTreeHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+			},
+			func(contentType string) playwright.Page {
+				return &mockSnapshotPage{snapshot: "- document", pageInfo: pageInfo{url: "https://example.com/r.pdf", contentType: contentType}}
+			},
+		},
+	}
+	for _, r := range readers {
+		t.Run(r.tool+" refuses a PDF", func(t *testing.T) {
+			result := callTool(t, r.handler(r.page("application/pdf")), r.tool, map[string]any{"sessionId": "sess-test"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "fetch") {
+				t.Errorf("result = %q, want [-32004] naming fetch", text)
+			}
+			if !strings.Contains(text, "the document is application/pdf, not an HTML page") {
+				t.Errorf("result = %q, want the fixed PDF reason", text)
+			}
+		})
+		t.Run(r.tool+" reads an XML document", func(t *testing.T) {
+			result := callTool(t, r.handler(r.page("application/xml")), r.tool, map[string]any{"sessionId": "sess-test"})
+			if result.IsError || len(result.Content) != 2 {
+				t.Errorf("result = %+v, want the content and the source block", result.Content)
+			}
+		})
 	}
 }

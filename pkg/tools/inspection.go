@@ -1416,7 +1416,8 @@ func GetHTMLTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the HTML of the page, or of the first element a selector matches (innerHTML, or outerHTML with outer). "+
 			"Use it when markup or attributes matter; extract_text is far shorter for reading content. "+
-			"Output over the response budget is cut; read the rest with offset."),
+			"Output over the response budget is cut, and the rest is read with offset; without a selector, a PDF shown in the browser's viewer returns [-32004] pointing to fetch. "+
+			"The last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full HTML, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and matchedElements, given only when the selector matched more than one element, of which only the first is read."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1474,6 +1475,18 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 
 		selector := req.GetString("selector", "")
 
+		// Check the whole page for block-page markers before reading it
+		status := shownStatus(sess, page, nil)
+		suspected := detectSuspectedBlock(ctx, page, status)
+
+		// A PDF in the viewer has no markup worth reading. A document with
+		// no body, such as XML, still has its markup, so it is read.
+		if selector == "" {
+			if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+				return result, nil
+			}
+		}
+
 		// Check outer parameter
 		outer := false
 		if outerVal, ok := args["outer"]; ok && outerVal != nil {
@@ -1483,6 +1496,7 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 		}
 
 		var html string
+		matched := 0
 
 		if selector == "" {
 			// Get entire page content
@@ -1492,11 +1506,12 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		} else {
 			// Get element HTML
-			element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
+			element, count, err := firstMatchCounted(page, selector, PlaywrightTimeoutFromContext(ctx))
 			if err != nil {
 				return errorResult(err), nil
 			}
 			defer element.Dispose()
+			matched = count
 
 			if outer {
 				// Get outerHTML
@@ -1514,7 +1529,12 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		}
 
-		return textPageResult(html, offset, maxChars), nil
+		// The source block goes last, after any pagination notice.
+		src := newSourceBlock(page, html, status, suspected)
+		if matched > 1 {
+			src.MatchedElements = matched
+		}
+		return withSourceBlock(textPageResult(html, offset, maxChars), src), nil
 	}
 }
 
@@ -1658,7 +1678,8 @@ func QuerySelectorTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the tag, attributes, text (first 500 characters), and bounding box of the first element a selector matches, or of every match with all. "+
 			"Use it to inspect particular elements' attributes or positions; use get_accessibility_tree to find elements to act on, or extract_text to read content. "+
-			"Without all, a selector matching nothing fails at once with [-32002]."),
+			"Without all, a selector matching nothing fails at once with [-32002]. "+
+			"The second content block says which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; with all, it also holds the pagination fields."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1764,6 +1785,10 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			if err != nil {
 				return internalErrorResult("Failed to serialize element info: %v", err), nil
 			}
+			result, err = withPageListMeta(result, readPageRef(ctx, sess, page))
+			if err != nil {
+				return internalErrorResult("Failed to serialize element info: %v", err), nil
+			}
 			return result, nil
 		}
 
@@ -1790,8 +1815,15 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			}
 		}
 
-		return mcp.NewToolResultText(string(jsonBytes)), nil
+		return withPageRef(mcp.NewToolResultText(string(jsonBytes)), readPageRef(ctx, sess, page)), nil
 	}
+}
+
+// readPageRef describes the page a list or element result was read from,
+// checking it for block-page markers within ctx.
+func readPageRef(ctx context.Context, sess *session.BrowserSession, page playwright.Page) pageRef {
+	status := shownStatus(sess, page, nil)
+	return newPageRef(page, status, detectSuspectedBlock(ctx, page, status))
 }
 
 // extractElementInfo extracts information from a DOM element.
@@ -1856,7 +1888,8 @@ func GetAccessibilityTreeTool() mcp.Tool {
 		mcp.WithDescription("Get an ARIA snapshot of the page: a compact YAML tree of roles, accessible names, states such as [checked], and form values (password values show as •••), "+
 			"leaving out content hidden with display:none or visibility:hidden but keeping on-screen aria-hidden content. "+
 			"Use it to find elements to act on; use extract_text to read the page's content, and screenshot when visuals matter. "+
-			snapshotRefsDescription),
+			snapshotRefsDescription+" "+
+			"Output over the response budget is cut and read with offset, a PDF shown in the browser's viewer returns [-32004] pointing to fetch when no selector is given, and the last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full snapshot, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1917,6 +1950,19 @@ func GetAccessibilityTreeHandler(mgr session.BrowserSessionManager, timeoutConfi
 		}
 
 		selector := req.GetString("selector", "")
+
+		// Check the whole page for block-page markers before the snapshot
+		status := shownStatus(sess, page, nil)
+		suspected := detectSuspectedBlock(ctx, page, status)
+
+		// A PDF in the viewer has no tree worth reading. An empty snapshot
+		// of any other document already says so below.
+		if selector == "" {
+			if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+				return result, nil
+			}
+		}
+
 		snapshot, err := takeSnapshot(page, selector, depth, PlaywrightTimeoutFromContext(ctx))
 		if err != nil {
 			if ctxErr := HandleContextError(ctx, "get_accessibility_tree"); ctxErr != nil {
@@ -1926,10 +1972,12 @@ func GetAccessibilityTreeHandler(mgr session.BrowserSessionManager, timeoutConfi
 			return errorResult(err), nil
 		}
 
-		if strings.TrimSpace(snapshot) == "" && offset == 0 {
-			return mcp.NewToolResultText("No accessible elements found."), nil
+		result := mcp.NewToolResultText("No accessible elements found.")
+		if strings.TrimSpace(snapshot) != "" || offset != 0 {
+			result = textPageResult(snapshot, offset, maxChars)
 		}
-		return textPageResult(snapshot, offset, maxChars), nil
+		// The source block goes last, after any pagination notice.
+		return withSourceBlock(result, newSourceBlock(page, snapshot, status, suspected)), nil
 	}
 }
 
@@ -2056,7 +2104,7 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}
 		status := shownStatus(sess, page, resp)
-		linksPage, err = withLinksPageMeta(linksPage, page, status, detectSuspectedBlock(ctx, page, status))
+		linksPage, err = withPageListMeta(linksPage, newPageRef(page, status, detectSuspectedBlock(ctx, page, status)))
 		if err != nil {
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}
