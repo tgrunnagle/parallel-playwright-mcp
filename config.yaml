@@ -70,8 +70,9 @@ session:
   # profiles. Profile files hold live session cookies, and with auth off every
   # client can load or overwrite any profile, so use a directory only the server
   # can read, and keep the server on loopback or behind auth (with auth off, a
-  # bind beyond loopback needs server.allowUnauthenticated). With auth on, each principal's profiles live in their own
-  # subdirectory (<profileDir>/<hex sha256(iss NUL sub)>/) and are its alone.
+  # bind beyond loopback needs server.allowUnauthenticated). With auth on, each
+  # principal's profiles live in their own subdirectory
+  # (<profileDir>/<hex sha256(iss NUL sub)>/) and are its alone.
   # When a profile is loaded or saved, the server refuses a symlink or a
   # directory group or others can write to (on Windows, only the symlink and directory checks).
   profileDir: ""
