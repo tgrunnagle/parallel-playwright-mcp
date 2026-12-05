@@ -526,6 +526,7 @@ func TestSessionCreateHandler(t *testing.T) {
 		err        error
 		wantNames  []string
 		wantAbsent string
+		wantSuffix string
 	}{
 		{
 			name:       "limit reached: maxTotal",
@@ -537,6 +538,12 @@ func TestSessionCreateHandler(t *testing.T) {
 			name:      "limit reached: wrapped",
 			err:       fmt.Errorf("wrapped: %w", &session.LimitError{Limit: session.LimitMaxTotal, Value: 2}),
 			wantNames: []string{"maxTotal", "(2)"},
+		},
+		{
+			name:       "limit reached: abandoned creations finishing",
+			err:        &session.LimitError{Limit: session.LimitMaxPerPrincipal, Value: 2, Finishing: 2},
+			wantNames:  []string{"maxPerPrincipal", "(2)", "session_close"},
+			wantSuffix: "2 of them are session creations that timed out and are still finishing; retry shortly.",
 		},
 	}
 	for _, tc := range limitCases {
@@ -563,6 +570,12 @@ func TestSessionCreateHandler(t *testing.T) {
 			}
 			if tc.wantAbsent != "" && strings.Contains(text, tc.wantAbsent) {
 				t.Errorf("error %q should not mention %q", text, tc.wantAbsent)
+			}
+			if tc.wantSuffix != "" && !strings.HasSuffix(text, " "+tc.wantSuffix) {
+				t.Errorf("error %q does not end with %q", text, tc.wantSuffix)
+			}
+			if tc.wantSuffix == "" && strings.Contains(text, "still finishing") {
+				t.Errorf("error %q mentions finishing creations, want none", text)
 			}
 		})
 	}

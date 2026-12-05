@@ -77,6 +77,9 @@ func (m *mockBrowserPool) SetContextsLostHandler(browser.ContextsLostHandler) {}
 func (m *mockBrowserPool) CheckContext(playwright.BrowserContext) error { return nil }
 
 func (m *mockBrowserPool) Engines() map[browser.BrowserType]browser.EngineStatus { return nil }
+func (m *mockBrowserPool) ProbeFailures() map[browser.BrowserType]browser.ProbeFailure {
+	return nil
+}
 
 func (m *mockBrowserPool) wasStopCalled() bool {
 	m.mu.Lock()
@@ -290,6 +293,9 @@ func (m *orderedMockPool) SetContextsLostHandler(browser.ContextsLostHandler) {}
 func (m *orderedMockPool) CheckContext(playwright.BrowserContext) error { return nil }
 
 func (m *orderedMockPool) Engines() map[browser.BrowserType]browser.EngineStatus { return nil }
+func (m *orderedMockPool) ProbeFailures() map[browser.BrowserType]browser.ProbeFailure {
+	return nil
+}
 
 // orderedMockSessionManager tracks the order of CloseAll calls
 type orderedMockSessionManager struct {
