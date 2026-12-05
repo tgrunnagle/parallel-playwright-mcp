@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"golang.org/x/net/http/httpguts"
@@ -44,9 +43,6 @@ func headerRefused(name string) bool {
 // reportedHeaderName is name as errors and logs repeat it: cut to
 // maxReportedHeaderName characters.
 func reportedHeaderName(name string) string {
-	if utf8.RuneCountInString(name) <= maxReportedHeaderName {
-		return name
-	}
 	runes := 0
 	for i := range name {
 		if runes == maxReportedHeaderName {

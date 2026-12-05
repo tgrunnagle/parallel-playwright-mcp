@@ -1,7 +1,10 @@
 package tools
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -140,4 +143,78 @@ func TestHeaderValueString(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestHeaderRefusalLogged checks that each refused header or header value logs
+// one debug line naming the tool and the parameter or the name cut to
+// maxReportedHeaderName characters, and never the value. It replaces
+// slog.Default, so it does not run in parallel.
+func TestHeaderRefusalLogged(t *testing.T) {
+	// records runs refuse with a debug JSON handler as slog.Default and
+	// returns the records it logged.
+	records := func(t *testing.T, refuse func()) []map[string]any {
+		t.Helper()
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		defer slog.SetDefault(prev)
+		refuse()
+		var out []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var rec map[string]any
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("log line %q: %v", line, err)
+			}
+			out = append(out, rec)
+		}
+		return out
+	}
+	const value = "SECRET\r\nX-Injected: 1"
+
+	t.Run("extraHeaders name", func(t *testing.T) {
+		name := "Proxy-" + strings.Repeat("x", 100)
+		recs := records(t, func() {
+			if _, bad := parseExtraHeaders(map[string]any{"extraHeaders": map[string]any{name: value}}); bad == nil {
+				t.Fatal("long Proxy- name accepted")
+			}
+		})
+		if len(recs) != 1 {
+			t.Fatalf("logged %d records, want 1: %v", len(recs), recs)
+		}
+		rec := recs[0]
+		if rec["level"] != "DEBUG" || rec["tool"] != "session_create" || rec["header"] != name[:maxReportedHeaderName] {
+			t.Errorf("record = %v, want DEBUG, tool session_create, header %q", rec, name[:maxReportedHeaderName])
+		}
+	})
+
+	t.Run("extraHeaders value", func(t *testing.T) {
+		recs := records(t, func() {
+			if _, bad := parseExtraHeaders(map[string]any{"extraHeaders": map[string]any{"X-Test": value}}); bad == nil {
+				t.Fatal("control character value accepted")
+			}
+		})
+		if len(recs) != 1 || recs[0]["level"] != "DEBUG" || recs[0]["tool"] != "session_create" || recs[0]["header"] != "X-Test" {
+			t.Errorf("records = %v, want one DEBUG record with tool session_create, header X-Test", recs)
+		}
+		if line, _ := json.Marshal(recs); bytes.Contains(line, []byte("SECRET")) || bytes.Contains(line, []byte("Injected")) {
+			t.Errorf("records carry the value: %s", line)
+		}
+	})
+
+	t.Run("userAgent", func(t *testing.T) {
+		recs := records(t, func() {
+			if _, bad := headerValueString(map[string]any{"userAgent": value}, "userAgent"); bad == nil {
+				t.Fatal("control character userAgent accepted")
+			}
+		})
+		if len(recs) != 1 || recs[0]["level"] != "DEBUG" || recs[0]["tool"] != "session_create" || recs[0]["parameter"] != "userAgent" {
+			t.Errorf("records = %v, want one DEBUG record with tool session_create, parameter userAgent", recs)
+		}
+		if line, _ := json.Marshal(recs); bytes.Contains(line, []byte("SECRET")) || bytes.Contains(line, []byte("Injected")) {
+			t.Errorf("records carry the value: %s", line)
+		}
+	})
 }
