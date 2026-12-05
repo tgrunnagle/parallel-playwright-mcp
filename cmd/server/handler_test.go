@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -363,5 +365,64 @@ func TestNewMCPServerSetsEnabledTools(t *testing.T) {
 	newMCPServer(cfg, session.NewManager(nil), nil)
 	if !mcperrors.ToolEnabled("get_accessibility_tree") || mcperrors.ToolEnabled("session_list") {
 		t.Error("with every tool enabled and auth off, hints should name every tool but session_list")
+	}
+}
+
+// warnCounter is a slog.Handler that counts the warnings whose message
+// contains substr.
+type warnCounter struct {
+	substr string
+	mu     *sync.Mutex
+	n      *int
+}
+
+func (w warnCounter) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelWarn }
+func (w warnCounter) WithAttrs([]slog.Attr) slog.Handler           { return w }
+func (w warnCounter) WithGroup(string) slog.Handler                { return w }
+func (w warnCounter) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == slog.LevelWarn && strings.Contains(r.Message, w.substr) {
+		w.mu.Lock()
+		*w.n++
+		w.mu.Unlock()
+	}
+	return nil
+}
+
+// TestSessionListSkippedFromDescriptions checks that with auth off and
+// session_list named in MCP_ENABLED_TOOLS, startup logs one warning for it,
+// tools/list leaves it out, and no tool description names it or another tool
+// the server does not serve.
+func TestSessionListSkippedFromDescriptions(t *testing.T) {
+	t.Cleanup(func() { mcperrors.SetEnabledTools(nil) })
+	var (
+		mu    sync.Mutex
+		warns int
+	)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(warnCounter{substr: "session_list", mu: &mu, n: &warns}))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	t.Setenv("MCP_ENABLED_TOOLS", "session_create,session_close,session_list,navigate,navigate_and_extract_text,fetch")
+	cfg, err := config.Load(filepath.Join(t.TempDir(), "absent.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+	rec := serve(handler, modernToolsList(""))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"session_create"`) {
+		t.Fatalf("tools/list: status = %d, body: %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), "session_list") {
+		t.Errorf("tools/list names session_list with auth off: %s", rec.Body)
+	}
+	// navigate's description names go_back only when the enabled set is
+	// recorded after Registry builds the descriptions.
+	if strings.Contains(rec.Body.String(), "go_back") {
+		t.Errorf("tools/list names go_back, which is not enabled: %s", rec.Body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if warns != 1 {
+		t.Errorf("startup logged %d warnings naming session_list, want 1", warns)
 	}
 }

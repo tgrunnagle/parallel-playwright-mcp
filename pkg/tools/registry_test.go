@@ -312,3 +312,88 @@ func TestDescriptionsUnchangedWithAllTools(t *testing.T) {
 		}
 	}
 }
+
+// minTools reads the min-tools list, the tools task docker:up:min-tools
+// serves, from MIN_TOOLS in the Taskfile.
+func minTools(t *testing.T) []string {
+	t.Helper()
+	raw, err := os.ReadFile("../../Taskfile.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^\s*MIN_TOOLS:\s*'([^']+)'`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("Taskfile.yml does not set MIN_TOOLS")
+	}
+	return strings.Split(string(m[1]), ",")
+}
+
+// servedTools returns the tools in Registry that enabled names, built after
+// the enabled set is recorded, as the server builds them.
+func servedTools(enabled []string) []server.ServerTool {
+	mcperrors.SetEnabledTools(enabled)
+	var served []server.ServerTool
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+		if slices.Contains(enabled, st.Tool.Name) {
+			served = append(served, st)
+		}
+	}
+	return served
+}
+
+// namesTool reports whether text names tool as a whole word.
+func namesTool(text, tool string) bool {
+	return regexp.MustCompile(`\b` + regexp.QuoteMeta(tool) + `\b`).MatchString(text)
+}
+
+// TestDescriptionsNameOnlyEnabledTools checks that, for the min-tools set and
+// for each tool alone, no served description or parameter description names a
+// tool the server does not serve, and every description keeps the sentence
+// rule of TestToolDescriptions. Names with an underscore are checked
+// everywhere; single-word names that are also English words are checked
+// where the descriptions name them as tools.
+func TestDescriptionsNameOnlyEnabledTools(t *testing.T) {
+	t.Cleanup(func() { mcperrors.SetEnabledTools(nil) })
+
+	sets := map[string][]string{"min-tools": minTools(t)}
+	for _, name := range AllToolNames {
+		sets[name] = []string{name}
+	}
+	for setName, enabled := range sets {
+		t.Run(setName, func(t *testing.T) {
+			served := servedTools(enabled)
+			if len(served) != len(enabled) {
+				t.Fatalf("served %d tools, want %d", len(served), len(enabled))
+			}
+			for key, text := range descriptionTexts(served) {
+				for _, name := range AllToolNames {
+					if strings.Contains(name, "_") && !slices.Contains(enabled, name) && namesTool(text, name) {
+						t.Errorf("%s names %s, which is not enabled: %q", key, name, text)
+					}
+				}
+			}
+			for _, st := range served {
+				desc := st.Tool.Description
+				if n := countSentences(desc); n < 2 || n > 4 || strings.TrimRight(desc, ".!?") == desc {
+					t.Errorf("%s description is %d sentences, want two to four: %q", st.Tool.Name, n, desc)
+				}
+			}
+		})
+	}
+
+	t.Run("single-word names", func(t *testing.T) {
+		texts := descriptionTexts(servedTools(minTools(t)))
+		for _, tc := range []struct{ key, tool string }{
+			{"navigate", "reload"},
+			{"get_links", "click"},
+		} {
+			text, ok := texts[tc.key]
+			if !ok {
+				t.Fatalf("%s is not served under min-tools", tc.key)
+			}
+			if namesTool(text, tc.tool) {
+				t.Errorf("%s names %s, which min-tools does not serve: %q", tc.key, tc.tool, text)
+			}
+		}
+	})
+}
