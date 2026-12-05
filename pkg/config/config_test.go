@@ -2155,9 +2155,32 @@ func TestValidateBrowserProxyArgs(t *testing.T) {
 		}
 	}
 
+	// The WebRTC and QUIC switches, named here as well as in the list, so
+	// dropping one from refusedLaunchArgs fails the test.
+	for _, arg := range []string{
+		"--force-webrtc-ip-handling-policy=default",
+		"--webrtc-ip-handling-policy=default_public_and_private_interfaces",
+		"--enable-quic",
+	} {
+		for engine, field := range engines {
+			t.Run("udp/"+engine+"/"+arg, func(t *testing.T) {
+				cfg := LoadWithDefaults()
+				*field(cfg) = []string{arg}
+				errs := cfg.Validate()
+				if len(errs) != 1 || !strings.Contains(errs[0].Error(), arg) || strings.Contains(errs[0].Error(), "upstream proxy") {
+					t.Errorf("Validate() = %v, want one error naming %q and no upstream proxy hint", errs, arg)
+				}
+				cfg.Tools.AllowPrivateNetwork = true
+				if errs := cfg.Validate(); len(errs) != 0 {
+					t.Errorf("Validate() with allowPrivateNetwork = %v, want none", errs)
+				}
+			})
+		}
+	}
+
 	t.Run("other arguments pass", func(t *testing.T) {
 		cfg := LoadWithDefaults()
-		cfg.Browser.Chromium.Args = []string{"--no-sandbox", "--disable-dev-shm-usage", "--proxy", "proxy-server", "--host-rules=MAP x 1.2.3.4"}
+		cfg.Browser.Chromium.Args = []string{"--no-sandbox", "--disable-dev-shm-usage", "--proxy", "proxy-server", "--host-rules=MAP x 1.2.3.4", "--disable-quic", "--enforce-webrtc-ip-permission-check"}
 		if errs := cfg.Validate(); len(errs) != 0 {
 			t.Errorf("Validate() = %v, want none", errs)
 		}

@@ -843,15 +843,20 @@ func (c *Config) Validate() []error {
 }
 
 // refusedLaunchArgs are the browser launch arguments that would send a
-// browser's connections around the egress proxy. While
-// tools.allowPrivateNetwork is off, Validate refuses one in any engine's
-// browser.<engine>.args, with one dash or two, with or without a value.
+// browser's connections around the egress proxy: the proxy switches, and
+// the WebRTC and QUIC switches that would undo the UDP flags
+// buildLaunchOptions adds. While tools.allowPrivateNetwork is off, Validate
+// refuses one in any engine's browser.<engine>.args, with one dash or two,
+// with or without a value.
 var refusedLaunchArgs = []string{
 	"proxy-server",
 	"proxy-pac-url",
 	"proxy-bypass-list",
 	"no-proxy-server",
 	"proxy-auto-detect",
+	"force-webrtc-ip-handling-policy",
+	"webrtc-ip-handling-policy",
+	"enable-quic",
 }
 
 // refusedLaunchEnv are the environment variables that would send a
@@ -885,11 +890,15 @@ func (c *Config) validateLaunchArgs() []error {
 				continue
 			}
 			for _, refused := range refusedLaunchArgs {
-				if strings.EqualFold(name, refused) {
-					errs = append(errs, fmt.Errorf("invalid browser.%s.args entry %q: it would send the browser's connections around the egress proxy that applies the URL policy; "+
-						"remove it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy. "+
-						"To use an upstream proxy, set HTTP_PROXY or HTTPS_PROXY and tools.allowUpstreamProxy", engine.name, arg))
+				if !strings.EqualFold(name, refused) {
+					continue
 				}
+				hint := ""
+				if strings.Contains(refused, "proxy") {
+					hint = ". To use an upstream proxy, set HTTP_PROXY or HTTPS_PROXY and tools.allowUpstreamProxy"
+				}
+				errs = append(errs, fmt.Errorf("invalid browser.%s.args entry %q: it would send the browser's connections around the egress proxy that applies the URL policy; "+
+					"remove it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy%s", engine.name, arg, hint))
 			}
 		}
 	}

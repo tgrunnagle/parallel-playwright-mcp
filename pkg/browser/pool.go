@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -930,15 +931,31 @@ func (p *browserPool) launchBrowser(browserType BrowserType) (playwright.Browser
 	}
 }
 
+// chromiumProxyOnlyArgs are added after the configured args of a Chromium
+// launch while the egress proxy runs: WebRTC sends no UDP except through a
+// proxy, which an HTTP proxy cannot carry, so STUN and ICE over UDP never
+// leave the browser and TURN over TCP goes through the proxy; and QUIC
+// (HTTP/3) is off, so every HTTP request is a TCP connection the proxy
+// judges. --webrtc-ip-handling-policy alone does not stop the UDP.
+var chromiumProxyOnlyArgs = []string{
+	"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+	"--disable-quic",
+}
+
+// firefoxProxyOnlyPref is the Firefox pref set while the egress proxy runs:
+// WebRTC gathers candidates only through the proxy, so it sends no UDP and
+// TURN over TCP goes through the proxy.
+const firefoxProxyOnlyPref = "media.peerconnection.ice.proxy_only"
+
 // buildLaunchOptions builds the options a browserType launch gets: the
 // pool's headless default, the configured options, and proxy, the egress
-// proxy's sink listener, with no bypass. An empty proxy sets none.
+// proxy's sink listener, with no bypass. With a proxy, a Chromium launch
+// also gets chromiumProxyOnlyArgs after the configured args, and a Firefox
+// launch firefoxProxyOnlyPref, so no UDP leaves the browser around the
+// proxy; WebKit has no such switch. An empty proxy sets none of these.
 func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *BrowserLaunchOptions, proxy string) playwright.BrowserTypeLaunchOptions {
 	launchOpts := playwright.BrowserTypeLaunchOptions{
 		Headless: playwright.Bool(defaultHeadless),
-	}
-	if proxy != "" {
-		launchOpts.Proxy = &playwright.Proxy{Server: proxy}
 	}
 
 	// Apply browser-specific options if configured
@@ -962,6 +979,16 @@ func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *Bro
 		}
 		if opts.Timeout != nil {
 			launchOpts.Timeout = opts.Timeout
+		}
+	}
+	if proxy != "" {
+		launchOpts.Proxy = &playwright.Proxy{Server: proxy}
+		switch browserType {
+		case BrowserChromium:
+			// A new slice, so the configured args are never appended to.
+			launchOpts.Args = slices.Concat(launchOpts.Args, chromiumProxyOnlyArgs)
+		case BrowserFirefox:
+			launchOpts.FirefoxUserPrefs = map[string]any{firefoxProxyOnlyPref: true}
 		}
 	}
 	return launchOpts
