@@ -1213,9 +1213,13 @@ func TestDNSRebindingRejected(t *testing.T) {
 	})
 }
 
+// inspectorOrigin is MCP Inspector's browser origin.
+const inspectorOrigin = "http://localhost:6274"
+
 // TestCORSOriginAllowlist verifies that, with the default allowlist, a browser
-// request to /mcp from a foreign origin is refused with 403, while a loopback
-// origin such as MCP Inspector's and a request with no Origin are served.
+// request to /mcp from any origin, loopback ones included, is refused with 403
+// while a request with no Origin is served, and that an origin listed in
+// MCP_ALLOWED_ORIGINS is served with the origin echoed.
 func TestCORSOriginAllowlist(t *testing.T) {
 	t.Parallel()
 
@@ -1237,10 +1241,14 @@ func TestCORSOriginAllowlist(t *testing.T) {
 		}
 	})
 
-	t.Run("MCP Inspector origin", func(t *testing.T) {
-		status, body := postMCP(ctx, t, server.MCPURL(), "", http.Header{"Origin": {"http://localhost:6274"}}, initialize)
-		if status != http.StatusOK {
-			t.Errorf("status = %d, want 200; body: %s", status, body)
+	t.Run("loopback origin refused by default", func(t *testing.T) {
+		for _, origin := range []string{"http://localhost:9999", "http://127.0.0.1:3000", "null", inspectorOrigin} {
+			status, body := postMCP(ctx, t, server.MCPURL(), "", http.Header{"Origin": {origin}}, initialize)
+			// The refusal comes from the origin check, before the MCP
+			// handler runs.
+			if status != http.StatusForbidden || !strings.Contains(string(body), "server.allowedOrigins") {
+				t.Errorf("Origin %s: status = %d, body = %q; want 403 naming server.allowedOrigins", origin, status, body)
+			}
 		}
 	})
 
@@ -1248,6 +1256,45 @@ func TestCORSOriginAllowlist(t *testing.T) {
 		status, body := postMCP(ctx, t, server.MCPURL(), "", nil, initialize)
 		if status != http.StatusOK {
 			t.Errorf("status = %d, want 200; body: %s", status, body)
+		}
+	})
+
+	t.Run("listed origin", func(t *testing.T) {
+		listed := helpers.NewTestServer(t, helpers.WithEnv("MCP_ALLOWED_ORIGINS="+inspectorOrigin))
+		if err := listed.Start(ctx); err != nil {
+			t.Fatalf("failed to start server: %v", err)
+		}
+		defer listed.Stop()
+
+		for _, method := range []string{http.MethodPost, http.MethodOptions} {
+			req, err := http.NewRequestWithContext(ctx, method, listed.MCPURL(), strings.NewReader(initialize))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Origin", inspectorOrigin)
+			if method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+			} else {
+				req.Header.Set("Access-Control-Request-Method", "POST")
+				req.Header.Set("Access-Control-Request-Headers", "content-type")
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s /mcp: %v", method, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			want := http.StatusOK
+			if method == http.MethodOptions {
+				want = http.StatusNoContent
+			}
+			if resp.StatusCode != want {
+				t.Errorf("%s /mcp: status = %d, want %d; body: %s", method, resp.StatusCode, want, body)
+			}
+			if got := resp.Header.Get("Access-Control-Allow-Origin"); got != inspectorOrigin {
+				t.Errorf("%s /mcp: Access-Control-Allow-Origin = %q, want %q", method, got, inspectorOrigin)
+			}
 		}
 	})
 }

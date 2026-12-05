@@ -298,6 +298,14 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			wantDesc: "Server.Port = 9999",
 		},
 		{
+			name:    "MCP_ALLOWED_ORIGINS override",
+			envVars: map[string]string{"MCP_ALLOWED_ORIGINS": " http://localhost:6274 , https://app.example "},
+			checkFn: func(c *Config) bool {
+				return reflect.DeepEqual(c.Server.AllowedOrigins, []string{"http://localhost:6274", "https://app.example"})
+			},
+			wantDesc: "Server.AllowedOrigins = [http://localhost:6274 https://app.example]",
+		},
+		{
 			name:    "MCP_ALLOWED_HOSTS override",
 			envVars: map[string]string{"MCP_ALLOWED_HOSTS": " localhost , mcp.internal "},
 			checkFn: func(c *Config) bool {
@@ -480,6 +488,16 @@ func TestValidate(t *testing.T) {
 		}
 		if want := []string{"localhost", "mcp.internal:8443"}; !reflect.DeepEqual(cfg.Server.AllowedHosts, want) {
 			t.Errorf("Server.AllowedHosts = %v, want %v", cfg.Server.AllowedHosts, want)
+		}
+	})
+
+	t.Run("an empty or misspelled entry in MCP_ALLOWED_ORIGINS fails Load", func(t *testing.T) {
+		for _, origins := range []string{"http://localhost:6274,,https://app.example", "HTTP://localhost:6274"} {
+			t.Setenv("MCP_ALLOWED_ORIGINS", origins)
+			_, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
+			if err == nil || !strings.Contains(err.Error(), "invalid allowed origin") {
+				t.Errorf("MCP_ALLOWED_ORIGINS=%q: Load() error = %v, want an invalid allowed origin", origins, err)
+			}
 		}
 	})
 

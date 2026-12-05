@@ -111,8 +111,8 @@ type ServerConfig struct {
 	Host string `yaml:"host"`
 	Port int    `yaml:"port"`
 	// AllowedOrigins lists the exact browser origins (scheme://host[:port])
-	// allowed to call the server. Empty, the default, allows the loopback
-	// origins http://localhost, http://127.0.0.1, and http://[::1] on any port.
+	// allowed to call the server. Empty, the default, allows no browser
+	// origin, loopback ones included.
 	AllowedOrigins []string `yaml:"allowedOrigins"`
 	// AllowedHosts lists the Host header values (host or host:port) /mcp
 	// accepts besides the loopback names. Empty, the default, checks the Host
@@ -469,6 +469,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		} else {
 			c.Server.Port = p
 		}
+	}
+
+	if origins := os.Getenv("MCP_ALLOWED_ORIGINS"); origins != "" {
+		// Empty entries are kept so Validate refuses them.
+		var parsed []string
+		for _, origin := range strings.Split(origins, ",") {
+			parsed = append(parsed, strings.TrimSpace(origin))
+		}
+		c.Server.AllowedOrigins = parsed
 	}
 
 	if hosts := os.Getenv("MCP_ALLOWED_HOSTS"); hosts != "" {
