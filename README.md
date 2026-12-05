@@ -98,8 +98,8 @@ A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright 
 
 [Dependabot](.github/dependabot.yml) checks weekly for newer Go modules, Docker base images, and GitHub Actions, and opens one pull request per update, so a `playwright-go` bump never shares a pull request with another change. The Dockerfile pins its base images by digest, so a patched base image also arrives as a pull request. To take a browser update:
 
-1. Review the Dependabot pull request. A new driver can change what the tools return, such as the element ref format `refPattern` pins in `pkg/tools/snapshot.go`.
-2. Wait for every job. Dependabot's pull requests are ready for review, so CI runs lint, build, unit, integration, and e2e tests against the new browsers (each job installs them with `task setup`), builds the image for `linux/amd64` and `linux/arm64`, and runs the security scan.
+1. Review the Dependabot pull request. A new driver can change what the tools return, such as the element ref format `refPattern` pins in `pkg/tools/snapshot.go`. In the same pull request, update the pin and browser builds in the paragraph above from the new driver's `package/browsers.json` (under `ms-playwright-go/<version>/` in the user cache directory after `task playwright:install`).
+2. Wait for every job. Dependabot's pull requests are ready for review, so CI runs lint, build, and unit tests, runs the integration and e2e tests against the new browsers (those jobs install them with `task setup`), builds the image for `linux/amd64` and `linux/arm64`, and runs the security scan.
 3. Merge, tag a release (`vX.Y.Z` on `main`), and pull the new image from `ghcr.io`.
 4. In a local checkout, run `task playwright:install` after pulling the change.
 
