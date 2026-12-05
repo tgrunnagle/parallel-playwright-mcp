@@ -29,6 +29,11 @@ type URLPolicy struct {
 	// AllowPrivateNetwork lets tools and pages reach private network
 	// addresses. It is the tools.allowPrivateNetwork setting.
 	AllowPrivateNetwork bool
+	// AllowUpstreamProxy lets fetch send a request through the proxy the
+	// environment configures for it while private network addresses are
+	// refused. The proxy resolves the host again, so it must itself deny
+	// private destinations. It is the tools.allowUpstreamProxy setting.
+	AllowUpstreamProxy bool
 	// PrivateAddr is the address test: it reports whether a connection to
 	// addr on port is to a private network address. nil uses
 	// IsPrivateNetworkAddr, which ignores the port. Tests replace it, so one

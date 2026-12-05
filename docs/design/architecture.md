@@ -733,6 +733,7 @@ retry:                    # Loaded and validated, but unused: no tool call is re
 tools:
   maxResponseChars: 40000  # Response budget for content tools, in characters
   allowPrivateNetwork: false  # Let tools and pages reach private network addresses (§5.4, URL policy)
+  allowUpstreamProxy: false   # Let URL-policy requests go through an upstream proxy (§5.4, URL policy)
 
 auth:
   enabled: false          # Off by default: every request is served as without auth
@@ -755,6 +756,7 @@ Session limits and lifecycle:
 Private network addresses (`tools`):
 
 - `allowPrivateNetwork` (default `false`). Off, the URL policy (§5.4) refuses private network addresses in `navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`, and `fetch`, and every browser session routes its requests to refuse them. Routing turns off the browser's HTTP cache for every session, and each new host costs one lookup per session (cached 60 seconds). On, nothing is refused for its address and no route is installed for the policy. A client that browses `localhost` sites needs it on; the refusal names the setting.
+- `allowUpstreamProxy` (default `false`). Lets outbound requests the URL policy governs go through an upstream proxy, which resolves host names itself and must deny private destinations. Off, while `allowPrivateNetwork` is off, `fetch` refuses with `[-32602]` a request the environment proxy (§5.4) would carry, before any lookup, and the server logs one `warn` at startup when `fetch` is enabled and `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, or `https_proxy` is set, naming the variable but not its value. On, a proxied `fetch` has its host looked up and judged before it is sent to the proxy, and the proxy's lookup is trusted to refuse what the server's did not see. It has no effect while `allowPrivateNetwork` is on.
 
 Origins and logs:
 
@@ -792,6 +794,7 @@ Authentication (`auth`):
 | `MCP_TIMEOUT_SCRIPT` | Default `timeout` for script tools, in ms (`session.timeout.script`; 1 to 600000) | `30000` |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; must be a positive integer) | `40000` |
 | `MCP_ALLOW_PRIVATE_NETWORK` | Let tools and pages reach private network addresses (`tools.allowPrivateNetwork`; true/false, 1/0, yes/no, on/off). Off, every browser session routes its requests to refuse them, which turns off the browser's HTTP cache | `false` |
+| `MCP_ALLOW_UPSTREAM_PROXY` | Let requests the URL policy governs go through an upstream proxy, which must deny private destinations itself (`tools.allowUpstreamProxy`; true/false, 1/0, yes/no, on/off). Off, `fetch` refuses a request the environment would send through a proxy | `false` |
 
 ---
 
