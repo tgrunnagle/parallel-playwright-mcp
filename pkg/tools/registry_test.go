@@ -173,6 +173,42 @@ func TestToolDescriptions(t *testing.T) {
 	}
 }
 
+// TestToolErrorCodesDescribed checks that each tool description names the
+// error codes its failures return.
+func TestToolErrorCodesDescribed(t *testing.T) {
+	want := map[string][]string{
+		"get_console_logs":       {"[-32001]", "[-32602]"},
+		"get_network_logs":       {"[-32001]", "[-32602]"},
+		"evaluate":               {"[-32602]", "[-32603]", "[-32003]"},
+		"session_create":         {"[-32602]", "[-32603]", "[-32003]"},
+		"session_close":          {"[-32001]"},
+		"session_save_profile":   {"[-32001]", "[-32602]", "[-32603]"},
+		"session_delete_profile": {"[-32602]", "[-32603]"},
+		"session_list_profiles":  {"[-32603]"},
+		"screenshot":             {"[-32001]", "[-32602]", "[-32002]", "[-32003]", "[-32603]"},
+		// The page readers name the PDF refusal and the page fields they report.
+		"get_html":               {"[-32004]", "httpStatus", "suspectedBlock"},
+		"get_accessibility_tree": {"[-32004]", "httpStatus", "suspectedBlock"},
+		"query_selector":         {"httpStatus", "suspectedBlock"},
+	}
+	descriptions := map[string]string{}
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+		descriptions[st.Tool.Name] = st.Tool.Description
+	}
+	for name, codes := range want {
+		desc, ok := descriptions[name]
+		if !ok {
+			t.Errorf("%s is not registered", name)
+			continue
+		}
+		for _, code := range codes {
+			if !strings.Contains(desc, code) {
+				t.Errorf("%s description does not name %s: %q", name, code, desc)
+			}
+		}
+	}
+}
+
 // TestToolsDeclareTimeout checks that every tool declares the timeout number
 // parameter. Every handler calls ApplyTimeout, which reads timeout from the
 // arguments, so a tool added without it accepts an argument it does not declare.
