@@ -394,7 +394,6 @@ func createInteractionSessionWithMockPage(page *mockInteractionPage) *session.Br
 	return sess
 }
 
-// TestClickTool tests the click tool definition.
 // TestInteractionToolDescriptions checks that each targeted interaction tool's
 // description names every error code it can return and the state summary's
 // fields, in two to four sentences with the summary fields in the first.
@@ -420,6 +419,7 @@ func TestInteractionToolDescriptions(t *testing.T) {
 	}
 }
 
+// TestClickTool tests the click tool definition.
 func TestClickTool(t *testing.T) {
 	tool := ClickTool()
 
@@ -2387,8 +2387,6 @@ func TestBuildKeyWithModifiers(t *testing.T) {
 	}
 }
 
-// TestHandleInteractionErrorMultipleMatch checks a strict mode violation becomes
-// the multi-match error describing the first matches.
 // TestElementActionError checks that an action on an element that matched but
 // never became actionable is classified as [-32002] even after the call's
 // deadline, while any other failure after the deadline is a timeout.
@@ -2402,7 +2400,16 @@ func TestElementActionError(t *testing.T) {
 		want string
 	}{
 		{"disabled element after the deadline", expired,
-			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button disabled>Off</button>\n  - element is not enabled"), "[-32002]"},
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#off')\n  - locator resolved to <button disabled>Off</button>\n" +
+				"  - attempting click action\n  - waiting for element to be visible, enabled and stable\n  - element is not enabled\n  - retrying click action"), "[-32002]"},
+		{"covered element after the deadline", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button>Go</button>\n  - attempting click action\n" +
+				"  - element is visible, enabled and stable\n  - <div class=\"overlay\"></div> intercepts pointer events\n  - retrying click action"), "[-32002]"},
+		{"slow type after the deadline", expired,
+			errors.New("Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator('#q')\n  - locator resolved to <input id=\"q\"/>\n  - elementHandle.type(\"hello world\")"), "[-32003]"},
+		{"element became actionable then timed out", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button>Go</button>\n  - element is not stable\n  - retrying click action\n" +
+				"  - element is visible, enabled and stable\n  - scrolling into view if needed\n  - performing click action"), "[-32003]"},
 		{"missing element after the deadline", expired,
 			errors.New("Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#missing')"), "[-32003]"},
 		{"other failure before the deadline", context.Background(), errors.New("target crashed"), "[-32005]"},
@@ -2416,6 +2423,8 @@ func TestElementActionError(t *testing.T) {
 	}
 }
 
+// TestHandleInteractionErrorMultipleMatch checks a strict mode violation becomes
+// the multi-match error describing the first matches.
 func TestHandleInteractionErrorMultipleMatch(t *testing.T) {
 	strictErr := errors.New("playwright: Error: strict mode violation: locator('button') resolved to 4 elements:\n    1) <button>A</button>")
 	loc := &mockLocator{evaluateAllFunc: func(_ string, arg ...any) (any, error) {

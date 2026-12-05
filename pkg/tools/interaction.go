@@ -1223,14 +1223,43 @@ func isElementStateError(err error) bool {
 	return false
 }
 
+// notActionableMarkers are in the call log Playwright writes while it retries
+// an action on an element that is not actionable yet: a state it lacks
+// ("element is not enabled", "element is not stable", ...), another element
+// in the way, or a position it cannot scroll to.
+var notActionableMarkers = []string{
+	"element is not ",
+	"intercepts pointer events",
+	"element is outside of the viewport",
+}
+
+// actionableMarker is in the call log once the element passed Playwright's
+// actionability checks ("element is visible, enabled and stable").
+const actionableMarker = "element is visible"
+
+// neverActionable reports whether err's call log shows the action never ran
+// because its element stayed not actionable: a not-actionable line comes after
+// the last line saying the element passed the checks. A log that only says the
+// locator resolved is not enough, since Playwright logs that before every
+// action, including one that ran and then ran out of time, such as a slow type.
+func neverActionable(err error) bool {
+	msg := strings.ToLower(err.Error())
+	blocked := -1
+	for _, marker := range notActionableMarkers {
+		blocked = max(blocked, strings.LastIndex(msg, marker))
+	}
+	return blocked > strings.LastIndex(msg, actionableMarker)
+}
+
 // elementActionError returns the error result for an element action that
 // failed. An action on an element that matched but never became actionable,
 // such as a disabled button, runs until Playwright's timeout, by which time the
 // call's deadline has passed too; it is still classified by
 // handleInteractionError, as [-32002], so the caller learns what blocked it.
-// Any other failure after the deadline is a timeout.
+// Any other failure after the deadline, including an action that started and
+// ran out of time, is a timeout.
 func elementActionError(ctx context.Context, err error, tool, sessionID, label string, locator playwright.Locator) *mcp.CallToolResult {
-	if !isElementStateError(err) {
+	if !neverActionable(err) {
 		if ctxErr := HandleContextError(ctx, fmt.Sprintf("%s on %s", tool, label)); ctxErr != nil {
 			slog.Error("element action context error", "tool", tool, "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
 			return errorResult(ctxErr)
