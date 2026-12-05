@@ -325,7 +325,7 @@ type ManagerOptions struct {
 }
 ```
 
-**Log entry caps.** The console and network buffers hold text the page controls, so `Add` cuts each value when it is stored: a console entry's `Text` to 10,000 characters and its `URL` to 2,000, and a network entry's `URL` to 2,000 and its `Method` to 32. A cut value ends with `…`, so it keeps exactly the limit in characters (Unicode code points). The cut is in `Add`, so it covers every writer of the buffers; the network request handler also cuts the URL it keeps for a request in flight. A full console buffer of 100 entries therefore holds at most 1,000,000 characters of text. `get_network_logs` filters match the stored, cut URL. The driver still delivers the whole value to the Go event handler before it is cut.
+**Log entry caps.** The console and network buffers hold text the page controls, so `Add` cuts each value when it is stored: a console entry's `Text` to 10,000 characters and its `URL` to 2,000, and a network entry's `URL` to 2,000 and its `Method` to 32. A cut value ends with `…`, so it keeps exactly the limit in characters (Unicode code points). The cut is in `Add`, so it covers every writer of the buffers. A full console buffer of 100 entries therefore holds at most 1,000,000 characters of text. `get_network_logs` filters match the stored, cut URL. The driver still delivers the whole value to the Go event handler before it is cut.
 
 ### 4.4 Browser Pool
 
@@ -833,7 +833,7 @@ pkg/
 ├── session/
 │   ├── manager.go         # BrowserSessionManager, limits, ownership
 │   ├── session.go         # BrowserSession, tabs
-│   ├── console.go  network.go         # Log buffers
+│   ├── console.go  network.go  logcut.go  # Log buffers, entry caps (§4.3)
 │   ├── block.go           # blockResources route
 │   ├── guard.go  urlhost.go           # HostPolicy enforcement in the context route
 │   ├── shown_document.go  # Status of the document a tab shows
@@ -846,6 +846,7 @@ pkg/
     ├── navigation.go  document.go  tabs.go
     ├── interaction.go  target.go  snapshot.go  summary.go
     ├── inspection.go  content.go  network.go
+    ├── bounded.go         # Bounded return, transit cap (§5.4)
     ├── fetch.go  fetch_text.go  pdf.go
     ├── urlpolicy.go       # URLPolicy (§5.4)
     └── assets/pdfjs/      # Vendored pdf.js

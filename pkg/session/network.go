@@ -161,8 +161,6 @@ func (b *NetworkLogBuffer) Len() int {
 // pendingRequest tracks an in-flight HTTP request for duration calculation.
 type pendingRequest struct {
 	StartTime    time.Time
-	Method       string
-	URL          string
 	RequestSize  int64
 	ResourceType string
 }
@@ -204,8 +202,6 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		mu.Lock()
 		pending[request] = &pendingRequest{
 			StartTime:    time.Now(),
-			Method:       request.Method(),
-			URL:          cutLogValue(request.URL(), MaxLogURLChars),
 			RequestSize:  requestSize,
 			ResourceType: request.ResourceType(),
 		}
