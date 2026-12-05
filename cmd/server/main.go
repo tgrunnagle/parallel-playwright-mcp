@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -31,14 +32,17 @@ type HealthResponse struct {
 	Status  string `json:"status"`
 	Version string `json:"version"`
 	// Engines holds one entry per launched browser engine, "ok" or
-	// "unresponsive". It is empty before the first session.
-	Engines map[browser.BrowserType]browser.EngineStatus `json:"engines"`
+	// "unresponsive". It is empty before the first session, and absent
+	// unless the request came from a loopback address.
+	Engines map[browser.BrowserType]browser.EngineStatus `json:"engines,omitzero"`
 }
 
 // healthHandler returns an HTTP handler function for the /health endpoint.
 // engines reports the launched browser engines; nil reports none. While any
 // engine is unresponsive the endpoint answers 503 with status "unhealthy", so
-// a container health check sees the server as unhealthy.
+// a container health check sees the server as unhealthy. The endpoint needs
+// no token, so it names the engines only to a caller on the same host: one
+// whose connection comes from a loopback address. No header is consulted.
 func healthHandler(version string, engines enginesFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -49,25 +53,39 @@ func healthHandler(version string, engines enginesFunc) http.HandlerFunc {
 		response := HealthResponse{
 			Status:  "ok",
 			Version: version,
-			Engines: map[browser.BrowserType]browser.EngineStatus{},
 		}
+		reported := map[browser.BrowserType]browser.EngineStatus{}
 		if engines != nil {
 			for browserType, status := range engines() {
-				response.Engines[browserType] = status
+				reported[browserType] = status
 			}
 		}
 		code := http.StatusOK
-		for _, status := range response.Engines {
+		for _, status := range reported {
 			if status == browser.EngineUnresponsive {
 				response.Status = "unhealthy"
 				code = http.StatusServiceUnavailable
 			}
+		}
+		if fromLoopback(r) {
+			response.Engines = reported
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		json.NewEncoder(w).Encode(response)
 	}
+}
+
+// fromLoopback reports whether r's connection comes from a loopback address,
+// IPv4-mapped IPv6 included, judged by the connection's remote address alone.
+func fromLoopback(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 const (
@@ -268,10 +286,10 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	// Set up emergency cleanup now that we have the coordinator
 	*emergencyCleanup = shutdown.NewEmergencyCleanup(shutdownCoord, pool)
 
-	// With browser.exitWhenUnresponsive, exit once an engine has been
-	// unresponsive for unresponsiveLimit, so a supervisor restarts the server
-	// and with it the engine.
-	unresponsive := newUnresponsiveExit(cfg.Browser.ExitWhenUnresponsive, pool.Engines, func(code int) {
+	// With browser.exitWhenUnresponsive, exit once an engine has failed
+	// unresponsiveStreak probes in a row over at least unresponsiveLimit, so
+	// a supervisor restarts the server and with it the engine.
+	unresponsive := newUnresponsiveExit(cfg.Browser.ExitWhenUnresponsive, pool.ProbeFailures, func(code int) {
 		cancel(&exitStatusError{code: code, reason: "a browser engine stayed unresponsive"})
 	})
 	go unresponsive.run(ctx, unresponsiveCheckInterval)
