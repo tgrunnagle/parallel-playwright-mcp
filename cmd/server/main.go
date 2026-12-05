@@ -337,22 +337,27 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 		server.WithToolCapabilities(true),
 	)
 
-	// registered must stay non-nil: SetEnabledTools(nil) counts every tool as
-	// enabled, and the list is empty when the config names only auth-only tools.
-	registered := []string{}
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool)) {
-		// ToolEnabled also leaves out the auth-only tools, such as
-		// session_list, when auth is off.
-		if !cfg.ToolEnabled(st.Tool.Name) {
-			slog.Debug("tool disabled by configuration", "tool", st.Tool.Name)
-			continue
+	// Error hints and tool descriptions name only the tools served, so the
+	// enabled set is recorded before Registry builds the descriptions. This
+	// runs before the server accepts requests. enabled must stay non-nil:
+	// SetEnabledTools(nil) counts every tool as enabled, and the list is empty
+	// when the config names only auth-only tools. ToolEnabled also leaves out
+	// the auth-only tools, such as session_list, when auth is off.
+	enabled := []string{}
+	for _, name := range tools.AllToolNames {
+		if cfg.ToolEnabled(name) {
+			enabled = append(enabled, name)
+		} else {
+			slog.Debug("tool disabled by configuration", "tool", name)
 		}
-		mcpServer.AddTool(st.Tool, st.Handler)
-		registered = append(registered, st.Tool.Name)
 	}
-	// Error hints name only the tools registered here. This runs before the
-	// server accepts requests.
-	mcperrors.SetEnabledTools(registered)
+	mcperrors.SetEnabledTools(enabled)
+
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool)) {
+		if cfg.ToolEnabled(st.Tool.Name) {
+			mcpServer.AddTool(st.Tool, st.Handler)
+		}
+	}
 	return mcpServer
 }
 
