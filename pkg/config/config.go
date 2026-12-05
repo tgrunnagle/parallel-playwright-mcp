@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/tools"
 	"gopkg.in/yaml.v3"
@@ -171,6 +172,12 @@ func (sc *ServerConfig) LoopbackBind() bool {
 
 // BrowserConfig contains browser-related settings.
 type BrowserConfig struct {
+	// EnabledTypes lists the browser engines callers may use; any other
+	// browserType is refused. It must hold at least one valid type, and
+	// DefaultType must be among them.
+	EnabledTypes []string `yaml:"enabledTypes"`
+	// DefaultType is the engine a call that names no browserType uses,
+	// including the temporary session fetch reads a PDF in.
 	DefaultType string              `yaml:"defaultType"`
 	Headless    bool                `yaml:"headless"`
 	SlowMo      int                 `yaml:"slowMo"`
@@ -191,6 +198,24 @@ type BrowserConfig struct {
 	// chromium.args: off with a --no-sandbox argument, on otherwise.
 	// ChromiumSandboxEnabled gives the value in effect.
 	ChromiumSandbox *bool `yaml:"chromiumSandbox"`
+}
+
+// TypeEnabled reports whether browserType is in EnabledTypes.
+func (bc *BrowserConfig) TypeEnabled(browserType string) bool {
+	return slices.Contains(bc.EnabledTypes, browserType)
+}
+
+// ToBrowserTypes converts the engine settings to the value the tools that
+// start sessions share: the enabled engines, in EnabledTypes order without
+// repeats, and the default one.
+func (bc *BrowserConfig) ToBrowserTypes() *tools.BrowserTypes {
+	types := &tools.BrowserTypes{Default: browser.BrowserType(bc.DefaultType)}
+	for _, t := range bc.EnabledTypes {
+		if bt := browser.BrowserType(t); !slices.Contains(types.Enabled, bt) {
+			types.Enabled = append(types.Enabled, bt)
+		}
+	}
+	return types
 }
 
 // ChromiumSandboxEnabled reports whether Chromium launches with its sandbox:
@@ -414,12 +439,13 @@ func LoadWithDefaults() *Config {
 			MaxConnections: DefaultMaxConnections,
 		},
 		Browser: BrowserConfig{
-			DefaultType: DefaultBrowserType,
-			Headless:    DefaultHeadless,
-			SlowMo:      DefaultSlowMo,
-			Chromium:    BrowserLaunchConfig{Args: []string{}},
-			Firefox:     BrowserLaunchConfig{Args: []string{}},
-			WebKit:      BrowserLaunchConfig{Args: []string{}},
+			EnabledTypes: []string{DefaultBrowserType},
+			DefaultType:  DefaultBrowserType,
+			Headless:     DefaultHeadless,
+			SlowMo:       DefaultSlowMo,
+			Chromium:     BrowserLaunchConfig{Args: []string{}},
+			Firefox:      BrowserLaunchConfig{Args: []string{}},
+			WebKit:       BrowserLaunchConfig{Args: []string{}},
 
 			ExitWhenUnresponsive: DefaultExitWhenUnresponsive,
 		},
@@ -621,6 +647,16 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if types := os.Getenv("MCP_ENABLED_BROWSER_TYPES"); types != "" {
+		var parsed []string
+		for _, name := range strings.Split(types, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				parsed = append(parsed, name)
+			}
+		}
+		c.Browser.EnabledTypes = parsed
+	}
+
 	if sandbox := os.Getenv("MCP_CHROMIUM_SANDBOX"); sandbox != "" {
 		val, ok := parseBool(sandbox)
 		if !ok {
@@ -782,10 +818,7 @@ func (c *Config) Validate() []error {
 		}
 	}
 
-	// Validate browser type
-	if !isValidValue(c.Browser.DefaultType, ValidBrowserTypes) {
-		errs = append(errs, fmt.Errorf("invalid browser type %q: must be one of %v", c.Browser.DefaultType, ValidBrowserTypes))
-	}
+	errs = append(errs, c.validateBrowserTypes()...)
 
 	// Validate slowMo is non-negative
 	if c.Browser.SlowMo < 0 {
@@ -889,6 +922,30 @@ func (c *Config) Validate() []error {
 	errs = append(errs, c.validateLaunchArgs()...)
 	errs = append(errs, c.validateChromiumSandbox()...)
 
+	return errs
+}
+
+// validateBrowserTypes checks the engine settings: browser.enabledTypes
+// holds at least one entry and only valid types, and browser.defaultType is a
+// valid type among them. A defaultType that is valid but not enabled names
+// both keys.
+func (c *Config) validateBrowserTypes() []error {
+	var errs []error
+	if len(c.Browser.EnabledTypes) == 0 {
+		errs = append(errs, fmt.Errorf("invalid browser.enabledTypes: list at least one of %v (MCP_ENABLED_BROWSER_TYPES)", ValidBrowserTypes))
+	}
+	for _, t := range c.Browser.EnabledTypes {
+		if !isValidValue(t, ValidBrowserTypes) {
+			errs = append(errs, fmt.Errorf("invalid browser.enabledTypes entry %q: must be one of %v", t, ValidBrowserTypes))
+		}
+	}
+	switch {
+	case !isValidValue(c.Browser.DefaultType, ValidBrowserTypes):
+		errs = append(errs, fmt.Errorf("invalid browser type %q: browser.defaultType must be one of %v", c.Browser.DefaultType, ValidBrowserTypes))
+	case len(c.Browser.EnabledTypes) > 0 && !c.Browser.TypeEnabled(c.Browser.DefaultType):
+		errs = append(errs, fmt.Errorf("invalid browser.defaultType %q: it is not in browser.enabledTypes %v; list it there (MCP_ENABLED_BROWSER_TYPES) or choose an enabled type",
+			c.Browser.DefaultType, c.Browser.EnabledTypes))
+	}
 	return errs
 }
 

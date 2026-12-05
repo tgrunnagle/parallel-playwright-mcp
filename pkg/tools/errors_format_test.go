@@ -25,7 +25,7 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 	tc := DefaultTimeoutConfig()
 	rc := DefaultResponseConfig()
 	return map[string]server.ToolHandlerFunc{
-		"session_create":            SessionCreateHandler(mgr, tc, nil, true),
+		"session_create":            SessionCreateHandler(mgr, tc, nil, true, nil),
 		"session_close":             SessionCloseHandler(mgr, tc),
 		"session_save_profile":      SessionSaveProfileHandler(mgr, tc, nil),
 		"session_list":              SessionListHandler(mgr, tc),
@@ -56,8 +56,8 @@ func allToolHandlers(mgr session.BrowserSessionManager) map[string]server.ToolHa
 		"query_selector":            QuerySelectorHandler(mgr, tc, rc),
 		"get_accessibility_tree":    GetAccessibilityTreeHandler(mgr, tc, rc),
 		"get_links":                 GetLinksHandler(mgr, tc, rc, nil),
-		"navigate_and_extract_text": NavigateAndExtractTextHandler(mgr, tc, rc, nil),
-		"fetch":                     FetchHandler(mgr, tc, rc, nil, nil),
+		"navigate_and_extract_text": NavigateAndExtractTextHandler(mgr, tc, rc, nil, nil),
+		"fetch":                     FetchHandler(mgr, tc, rc, nil, nil, nil),
 	}
 }
 

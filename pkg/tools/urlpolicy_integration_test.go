@@ -162,7 +162,7 @@ func newPolicyHandlersWith(t *testing.T, pool browser.BrowserPool, policy *URLPo
 	t.Cleanup(func() { mgr.CloseAll(context.Background()) })
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
 	getLinks := GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
-	navExtract := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
+	navExtract := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy, nil)
 	extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	logs := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	tabNew := TabNewHandler(mgr, DefaultTimeoutConfig(), policy)

@@ -30,7 +30,7 @@ var browserURLTools = []struct {
 		return GetLinksHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), p)
 	}, map[string]any{"sessionId": "sess-x"}},
 	{"navigate_and_extract_text", func(m session.BrowserSessionManager, p *URLPolicy) server.ToolHandlerFunc {
-		return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), p)
+		return NavigateAndExtractTextHandler(m, DefaultTimeoutConfig(), DefaultResponseConfig(), p, nil)
 	}, map[string]any{}},
 	{"tab_new", func(m session.BrowserSessionManager, p *URLPolicy) server.ToolHandlerFunc {
 		return TabNewHandler(m, DefaultTimeoutConfig(), p)

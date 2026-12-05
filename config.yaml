@@ -34,6 +34,15 @@ server:
 
 # Browser Configuration
 browser:
+  # Browser engines callers may use (MCP_ENABLED_BROWSER_TYPES,
+  # comma-separated). Any other browserType returns [-32602]. Every
+  # principal's sessions share one browser process per engine, and Firefox and
+  # WebKit isolate contexts less than Chromium does, so list them only when
+  # callers need them. At least one; defaultType must be among them.
+  enabledTypes: ["chromium"]
+  # The engine a call that names no browserType uses: session_create,
+  # navigate_and_extract_text, and the temporary session fetch reads a PDF in.
+  defaultType: "chromium"
   # Chromium's sandbox (MCP_CHROMIUM_SANDBOX). Without it, a page that exploits
   # the renderer runs as the server's user and can reach every session, and the
   # server logs that at startup. On Linux the sandbox needs unprivileged user
@@ -48,7 +57,6 @@ browser:
   # the server refuses to start with one in any engine's args; on, it starts
   # and logs a warning listing them. No environment variable.
   allowUnsafeArgs: false
-  defaultType: "chromium"  # Validated but not used yet: session_create defaults to chromium
   headless: true           # Run browsers in headless mode (no visible window)
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
   # Shut down and exit with status 1 once a browser engine has failed five

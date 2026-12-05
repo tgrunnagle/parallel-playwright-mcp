@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,9 @@ var (
 	ErrPoolAlreadyRunning = errors.New("browser pool is already running")
 	// ErrInvalidBrowserType indicates an unsupported browser type was requested.
 	ErrInvalidBrowserType = errors.New("invalid browser type")
+	// ErrBrowserTypeDisabled indicates a context was requested for a browser
+	// type outside PoolOptions.EnabledTypes. Nothing is launched.
+	ErrBrowserTypeDisabled = errors.New("browser type is not enabled")
 	// ErrNilBrowserContext indicates a nil browser context was provided.
 	ErrNilBrowserContext = errors.New("browser context is nil")
 	// ErrEngineLost indicates the browser engine disconnected, for example
@@ -278,6 +282,10 @@ type PoolOptions struct {
 	// created without a proxy of its own reaches nothing. Empty launches
 	// browsers with no proxy.
 	Proxy string
+	// EnabledTypes lists the browser types NewContext serves; a context for
+	// any other type returns ErrBrowserTypeDisabled without a launch. Empty
+	// serves every type.
+	EnabledTypes []BrowserType
 }
 
 // DefaultPoolOptions returns sensible default options.
@@ -348,8 +356,11 @@ type browserPool struct {
 	health          map[playwright.Browser]*engineHealth
 	defaultHeadless bool
 	// proxy is the proxy server every browser is launched with; "" for none.
-	proxy   string
-	running bool
+	proxy string
+	// enabledTypes are the browser types NewContext serves; empty serves
+	// every type. It never changes, so it is read without mu.
+	enabledTypes []BrowserType
+	running      bool
 	// lostHandler is told of the contexts a lost engine took with it.
 	lostHandler ContextsLostHandler
 
@@ -414,6 +425,7 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		lost:            make(map[playwright.BrowserContext]struct{}),
 		defaultHeadless: opts.DefaultHeadless,
 		proxy:           opts.Proxy,
+		enabledTypes:    slices.Clone(opts.EnabledTypes),
 		now:             time.Now,
 		probeTimeout:    probeTimeout,
 		reprobeInterval: reprobeInterval,
@@ -542,6 +554,13 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	default:
+	}
+
+	// A disabled type is refused before the pool lock, which a launch of
+	// another engine may hold.
+	if len(p.enabledTypes) > 0 && !slices.Contains(p.enabledTypes, browserType) {
+		slog.Debug("browser type not enabled; context refused", "browserType", browserType)
+		return nil, fmt.Errorf("%w: %s", ErrBrowserTypeDisabled, browserType)
 	}
 
 	type result struct {

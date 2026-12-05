@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/url"
 
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
 )
 
@@ -34,13 +35,16 @@ func logStartupNotices(logger *slog.Logger, cfg *config.Config, addr string) {
 
 // logLaunchNotices logs, once at startup, the warnings the browser launch
 // settings call for. Startup goes on in every case.
-//   - With Chromium's sandbox off, a page that exploits the renderer runs as
-//     the server's user and can reach every session: error with auth on, where
-//     sessions belong to different principals, and warn with auth off.
+//   - With Chromium an enabled engine and its sandbox off, a page that
+//     exploits the renderer runs as the server's user and can reach every
+//     session: error with auth on, where sessions belong to different
+//     principals, and warn with auth off.
+//   - With auth on, one warn per enabled engine other than Chromium: its
+//     isolation between contexts is weaker, and every principal shares it.
 //   - With browser.allowUnsafeArgs on and a launch argument that weakens
 //     isolation configured, one warn lists every such argument.
 func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
-	if !cfg.Browser.ChromiumSandboxEnabled() {
+	if cfg.Browser.TypeEnabled(string(browser.BrowserChromium)) && !cfg.Browser.ChromiumSandboxEnabled() {
 		level := slog.LevelWarn
 		if cfg.Auth.Enabled {
 			level = slog.LevelError
@@ -48,6 +52,15 @@ func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
 		logger.Log(context.Background(), level, "Chromium runs without its sandbox: a page that exploits the renderer runs as the server's user and can reach every session; "+
 			"set browser.chromiumSandbox: true where unprivileged user namespaces are allowed",
 			"setting", "browser.chromiumSandbox", "auth", cfg.Auth.Enabled)
+	}
+
+	if cfg.Auth.Enabled {
+		for _, engine := range cfg.Browser.ToBrowserTypes().Enabled {
+			if engine != browser.BrowserChromium {
+				logger.Warn("a browser engine other than Chromium is enabled with auth on: its isolation between contexts is weaker, and every principal's sessions share its process",
+					"browserType", engine, "setting", "browser.enabledTypes")
+			}
+		}
 	}
 
 	if unsafe := cfg.UnsafeLaunchArgs(); cfg.Browser.AllowUnsafeArgs && len(unsafe) > 0 {

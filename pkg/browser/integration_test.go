@@ -915,3 +915,51 @@ func (b *syncBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+// TestEnabledTypesIntegration checks that a pool with EnabledTypes
+// [chromium] refuses a Firefox context with ErrBrowserTypeDisabled without
+// launching Firefox, and that a pool with no list creates one.
+func TestEnabledTypesIntegration(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("chromium only", func(t *testing.T) {
+		pool := NewBrowserPoolWithOptions(PoolOptions{DefaultHeadless: true, EnabledTypes: []BrowserType{BrowserChromium}})
+		if err := pool.Start(ctx); err != nil {
+			skipIfPlaywrightNotInstalled(t, err)
+			t.Fatalf("Start failed: %v", err)
+		}
+		defer pool.Stop(ctx)
+
+		browserContext, err := pool.NewContext(ctx, BrowserFirefox, ContextOptions{})
+		if !errors.Is(err, ErrBrowserTypeDisabled) {
+			if browserContext != nil {
+				pool.CloseContext(ctx, browserContext)
+			}
+			t.Fatalf("NewContext(firefox) = %v, want %v", err, ErrBrowserTypeDisabled)
+		}
+		if engines := pool.Engines(); len(engines) != 0 {
+			t.Errorf("Engines() = %v, want none launched", engines)
+		}
+		if stats := pool.Stats().Browsers[BrowserFirefox]; stats.Running || stats.TotalCreated != 0 {
+			t.Errorf("firefox stats = %+v, want not running and nothing created", stats)
+		}
+	})
+
+	t.Run("no list", func(t *testing.T) {
+		pool := NewBrowserPoolWithOptions(PoolOptions{DefaultHeadless: true})
+		if err := pool.Start(ctx); err != nil {
+			skipIfPlaywrightNotInstalled(t, err)
+			t.Fatalf("Start failed: %v", err)
+		}
+		defer pool.Stop(ctx)
+
+		browserContext, err := pool.NewContext(ctx, BrowserFirefox, ContextOptions{})
+		if err != nil {
+			t.Fatalf("NewContext(firefox) = %v, want a context", err)
+		}
+		defer pool.CloseContext(ctx, browserContext)
+		if got := pool.Engines()[BrowserFirefox]; got != EngineOK {
+			t.Errorf("firefox engine = %q, want %q", got, EngineOK)
+		}
+	})
+}

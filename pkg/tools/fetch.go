@@ -151,7 +151,7 @@ func (s *fetchSlots) acquire(ctx context.Context) (func(), error) {
 // policy decides which URLs and addresses it may reach; nil applies the scheme
 // and port rules only. opts sets the user agent and the fetch slots; nil sets
 // no limit.
-func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy, opts *FetchOptions) server.ToolHandlerFunc {
+func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, policy *URLPolicy, opts *FetchOptions, engines *BrowserTypes) server.ToolHandlerFunc {
 	// The transport belongs to the handler and is shared by its calls, so
 	// connections are reused.
 	transport := policy.fetchTransport()
@@ -249,7 +249,7 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			return paramErrorResult("pages", "pages applies to PDF documents"), nil
 		}
 		if kind == kindPDF && sessionID == "" {
-			tmp, closeTmp, errResult := createTemporarySession(ctx, mgr, "fetch", browser.BrowserChromium)
+			tmp, closeTmp, errResult := createTemporarySession(ctx, mgr, "fetch", engines.defaultType(), engines)
 			if errResult != nil {
 				return errResult, nil
 			}

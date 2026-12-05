@@ -28,7 +28,7 @@ import (
 // without dependencies; the tests only read the definitions.
 func registeredTools() []string {
 	var names []string
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil, nil) {
 		names = append(names, st.Tool.Name)
 	}
 	return names
@@ -106,7 +106,7 @@ func TestToolAnnotations(t *testing.T) {
 		"evaluate":                  pageAction,
 	}
 
-	tools := Registry(nil, nil, nil, nil, true, nil, nil, nil)
+	tools := Registry(nil, nil, nil, nil, true, nil, nil, nil, nil)
 	if len(tools) != len(want) {
 		t.Errorf("Registry has %d tools, table has %d", len(tools), len(want))
 	}
@@ -172,7 +172,7 @@ func TestCountSentences(t *testing.T) {
 // TestToolDescriptions checks that every description is two to four sentences
 // and that every selector parameter documents the shared selector syntax.
 func TestToolDescriptions(t *testing.T) {
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
 			desc := st.Tool.Description
 			sentences := countSentences(desc)
@@ -209,7 +209,7 @@ func TestToolErrorCodesDescribed(t *testing.T) {
 		"query_selector":         {"httpStatus", "suspectedBlock"},
 	}
 	descriptions := map[string]string{}
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil, nil) {
 		descriptions[st.Tool.Name] = st.Tool.Description
 	}
 	for name, codes := range want {
@@ -230,7 +230,7 @@ func TestToolErrorCodesDescribed(t *testing.T) {
 // parameter. Every handler calls ApplyTimeout, which reads timeout from the
 // arguments, so a tool added without it accepts an argument it does not declare.
 func TestToolsDeclareTimeout(t *testing.T) {
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
 			prop, ok := st.Tool.InputSchema.Properties["timeout"].(map[string]any)
 			if !ok {
@@ -292,7 +292,7 @@ func descriptionTexts(st []server.ServerTool) map[string]string {
 // with -update to rewrite it after a deliberate description change.
 func TestDescriptionsUnchangedWithAllTools(t *testing.T) {
 	mcperrors.SetEnabledTools(nil)
-	got := descriptionTexts(Registry(nil, nil, nil, nil, true, nil, nil, nil))
+	got := descriptionTexts(Registry(nil, nil, nil, nil, true, nil, nil, nil, nil))
 	const golden = "testdata/descriptions_all_tools.golden.json"
 	if *updateGolden {
 		var buf bytes.Buffer
@@ -348,7 +348,7 @@ func minTools(t *testing.T) []string {
 func servedTools(enabled []string) []server.ServerTool {
 	mcperrors.SetEnabledTools(enabled)
 	var served []server.ServerTool
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil, nil) {
 		if slices.Contains(enabled, st.Tool.Name) {
 			served = append(served, st)
 		}
@@ -662,7 +662,7 @@ func TestCallLimit(t *testing.T) {
 			return nil, false
 		}}
 		handlers := map[string]func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){}
-		for _, st := range Registry(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, true, nil, nil, &CallLimits{Total: 1}) {
+		for _, st := range Registry(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, true, nil, nil, &CallLimits{Total: 1}, nil) {
 			handlers[st.Tool.Name] = st.Handler
 		}
 		// callTool returns a handler error as error text, so it can run off

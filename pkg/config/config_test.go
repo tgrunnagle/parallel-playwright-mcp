@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
 func TestLoadWithDefaults(t *testing.T) {
@@ -51,6 +53,12 @@ func TestLoadWithDefaults(t *testing.T) {
 	}
 
 	// Browser defaults
+	if !reflect.DeepEqual(cfg.Browser.EnabledTypes, []string{"chromium"}) {
+		t.Errorf("Browser.EnabledTypes = %q, want [chromium]", cfg.Browser.EnabledTypes)
+	}
+	if !cfg.Browser.ChromiumSandboxEnabled() || cfg.Browser.AllowUnsafeArgs {
+		t.Errorf("ChromiumSandboxEnabled, AllowUnsafeArgs = %v, %v; want true, false", cfg.Browser.ChromiumSandboxEnabled(), cfg.Browser.AllowUnsafeArgs)
+	}
 	if cfg.Browser.DefaultType != DefaultBrowserType {
 		t.Errorf("Browser.DefaultType = %q, want %q", cfg.Browser.DefaultType, DefaultBrowserType)
 	}
@@ -119,6 +127,7 @@ server:
   port: 8080
   allowUnauthenticated: true
 browser:
+  enabledTypes: ["chromium", "firefox"]
   defaultType: "firefox"
   headless: false
   slowMo: 100
@@ -334,6 +343,14 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			wantDesc: "Server.AllowUnauthenticated = false",
 		},
 		{
+			name:    "MCP_ENABLED_BROWSER_TYPES override",
+			envVars: map[string]string{"MCP_ENABLED_BROWSER_TYPES": " chromium , firefox,,webkit "},
+			checkFn: func(c *Config) bool {
+				return reflect.DeepEqual(c.Browser.EnabledTypes, []string{"chromium", "firefox", "webkit"})
+			},
+			wantDesc: "Browser.EnabledTypes = [chromium firefox webkit]",
+		},
+		{
 			name:     "MCP_PORT override",
 			envVars:  map[string]string{"MCP_PORT": "9999"},
 			checkFn:  func(c *Config) bool { return c.Server.Port == 9999 },
@@ -447,6 +464,8 @@ server:
   host: "10.0.0.1"
   port: 5000
 browser:
+  enabledTypes: ["chromium", "firefox"]
+  defaultType: "webkit"
   headless: false
 logging:
   level: "warn"
@@ -458,6 +477,7 @@ logging:
 	}
 
 	// Set env vars to override YAML values
+	t.Setenv("MCP_ENABLED_BROWSER_TYPES", "webkit")
 	t.Setenv("MCP_HOST", "envhost")
 	t.Setenv("MCP_ALLOW_UNAUTHENTICATED", "true")
 	t.Setenv("MCP_PORT", "6000")
@@ -481,6 +501,10 @@ logging:
 	}
 	if cfg.Logging.Level != "error" {
 		t.Errorf("Logging.Level = %q, want %q (env override)", cfg.Logging.Level, "error")
+	}
+	// The override replaces the file's list rather than adding to it.
+	if !reflect.DeepEqual(cfg.Browser.EnabledTypes, []string{"webkit"}) {
+		t.Errorf("Browser.EnabledTypes = %q, want [webkit] (env override)", cfg.Browser.EnabledTypes)
 	}
 }
 
@@ -677,6 +701,7 @@ func TestValidateBrowserType(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.browserType, func(t *testing.T) {
 			cfg := LoadWithDefaults()
+			cfg.Browser.EnabledTypes = ValidBrowserTypes
 			cfg.Browser.DefaultType = tt.browserType
 			errs := cfg.Validate()
 
@@ -2435,4 +2460,75 @@ func TestValidateChromiumSandbox(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestValidateEnabledTypes checks browser.enabledTypes and browser.defaultType:
+// an empty list, an unknown type, and a defaultType that is not enabled each
+// fail Validate naming the keys, and ToBrowserTypes carries the list, without
+// repeats, and the default.
+func TestValidateEnabledTypes(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		enabled     []string
+		defaultType string
+		want        []string // substrings of the one error, or nil for none
+	}{
+		{name: "default", enabled: []string{"chromium"}, defaultType: "chromium"},
+		{name: "all three", enabled: []string{"chromium", "firefox", "webkit"}, defaultType: "webkit"},
+		{name: "firefox only", enabled: []string{"firefox"}, defaultType: "firefox"},
+		{name: "empty list", enabled: []string{}, defaultType: "chromium", want: []string{"browser.enabledTypes", "MCP_ENABLED_BROWSER_TYPES"}},
+		{name: "nil list", enabled: nil, defaultType: "chromium", want: []string{"browser.enabledTypes"}},
+		{name: "unknown type", enabled: []string{"chromium", "chrome"}, defaultType: "chromium", want: []string{"browser.enabledTypes", `"chrome"`}},
+		{name: "default not enabled", enabled: []string{"chromium"}, defaultType: "firefox", want: []string{"browser.defaultType", "browser.enabledTypes", `"firefox"`}},
+		{name: "default unknown", enabled: []string{"chromium"}, defaultType: "safari", want: []string{"browser.defaultType", `"safari"`}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Browser.EnabledTypes = tt.enabled
+			cfg.Browser.DefaultType = tt.defaultType
+			errs := cfg.Validate()
+			if tt.want == nil {
+				if len(errs) != 0 {
+					t.Errorf("Validate() = %v, want none", errs)
+				}
+				return
+			}
+			if len(errs) != 1 {
+				t.Fatalf("Validate() = %v, want one error", errs)
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(errs[0].Error(), want) {
+					t.Errorf("Validate() = %v, want it to name %s", errs[0], want)
+				}
+			}
+		})
+	}
+
+	t.Run("ToBrowserTypes", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Browser.EnabledTypes = []string{"webkit", "chromium", "webkit"}
+		cfg.Browser.DefaultType = "chromium"
+		got := cfg.Browser.ToBrowserTypes()
+		want := []browser.BrowserType{browser.BrowserWebKit, browser.BrowserChromium}
+		if !slices.Equal(got.Enabled, want) || got.Default != browser.BrowserChromium {
+			t.Errorf("ToBrowserTypes() = %+v, want Enabled %v and Default chromium", got, want)
+		}
+		if !cfg.Browser.TypeEnabled("webkit") || cfg.Browser.TypeEnabled("firefox") {
+			t.Errorf("TypeEnabled(webkit), TypeEnabled(firefox) = %v, %v; want true, false", cfg.Browser.TypeEnabled("webkit"), cfg.Browser.TypeEnabled("firefox"))
+		}
+	})
+
+	t.Run("upgrade with defaultType firefox fails to load", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("browser:\n  defaultType: \"firefox\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "browser.enabledTypes") {
+			t.Errorf("Load() = %v, want an error naming browser.enabledTypes", err)
+		}
+		t.Setenv("MCP_ENABLED_BROWSER_TYPES", "chromium,firefox")
+		if _, err := Load(path); err != nil {
+			t.Errorf("Load() with MCP_ENABLED_BROWSER_TYPES=chromium,firefox = %v, want nil", err)
+		}
+	})
 }

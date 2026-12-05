@@ -303,12 +303,13 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 
 // newPoolOptions builds the browser pool's options from cfg. sink is the
 // egress proxy's sink listener every browser is launched with; "" for none.
-// Chromium's options are built whenever its sandbox is on, so the launch
-// asks for the sandbox.
+// The pool serves only browser.enabledTypes. Chromium's options are built
+// whenever its sandbox is on, so the launch asks for the sandbox.
 func newPoolOptions(cfg *config.Config, sink string) browser.PoolOptions {
 	poolOpts := browser.PoolOptions{
 		DefaultHeadless: cfg.Browser.Headless,
 		Proxy:           sink,
+		EnabledTypes:    cfg.Browser.ToBrowserTypes().Enabled,
 	}
 
 	// Pass browser-specific launch options from config
@@ -452,7 +453,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 	}
 	mcperrors.SetEnabledTools(enabled)
 
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool), newCallLimits(cfg)) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool), newCallLimits(cfg), cfg.Browser.ToBrowserTypes()) {
 		if cfg.ToolEnabled(st.Tool.Name) {
 			mcpServer.AddTool(st.Tool, st.Handler)
 		}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
@@ -72,6 +73,13 @@ func TestNewPoolOptions(t *testing.T) {
 	}
 	if opts.FirefoxOptions != nil || opts.WebKitOptions != nil {
 		t.Errorf("Firefox, WebKit options = %+v, %+v; want none", opts.FirefoxOptions, opts.WebKitOptions)
+	}
+	if want := []browser.BrowserType{browser.BrowserChromium}; !slices.Equal(opts.EnabledTypes, want) {
+		t.Errorf("EnabledTypes = %v, want %v", opts.EnabledTypes, want)
+	}
+	cfg.Browser.EnabledTypes = []string{"webkit", "chromium"}
+	if want := []browser.BrowserType{browser.BrowserWebKit, browser.BrowserChromium}; !slices.Equal(newPoolOptions(cfg, "").EnabledTypes, want) {
+		t.Errorf("EnabledTypes = %v, want %v", newPoolOptions(cfg, "").EnabledTypes, want)
 	}
 
 	cfg.Browser.ChromiumSandbox = new(false)

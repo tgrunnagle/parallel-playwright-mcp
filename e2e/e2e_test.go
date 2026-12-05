@@ -1329,6 +1329,56 @@ func TestUnsafeBrowserArgRefused(t *testing.T) {
 	}
 }
 
+// TestDisabledBrowserType verifies that a server with the default engine
+// list refuses Firefox in session_create and navigate_and_extract_text with
+// [-32602] naming the enabled engines, and that Chromium still works.
+func TestDisabledBrowserType(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	const want = "browserType firefox is not enabled on this server; enabled: chromium"
+	for _, call := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"session_create", map[string]any{"browserType": "firefox"}},
+		{"navigate_and_extract_text", map[string]any{"url": "data:text/html,<p>x</p>", "browserType": "firefox"}},
+	} {
+		t.Run(call.tool, func(t *testing.T) {
+			result, err := client.CallTool(ctx, call.tool, call.args)
+			if err != nil {
+				t.Fatalf("%s call failed: %v", call.tool, err)
+			}
+			if !result.IsError || len(result.Content) == 0 {
+				t.Fatalf("%s = %v, want an error", call.tool, result.Content)
+			}
+			if text := result.Content[0].Text; !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, want) {
+				t.Errorf("%s = %q, want [-32602] containing %q", call.tool, text, want)
+			}
+		})
+	}
+
+	sessionID, err := client.CreateSessionWithArgs(ctx, map[string]any{})
+	if err != nil {
+		t.Fatalf("session_create without browserType failed: %v", err)
+	}
+	client.CloseSession(ctx, sessionID)
+}
+
 // inspectorOrigin is MCP Inspector's browser origin.
 const inspectorOrigin = "http://localhost:6274"
 
@@ -1508,7 +1558,7 @@ func TestBrowserEgressRefusesPrivateWebSocket(t *testing.T) {
 	}()
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_ALLOW_PRIVATE_NETWORK=false"))
+	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_ALLOW_PRIVATE_NETWORK=false", allBrowserTypes))
 	if err := server.Start(ctx); err != nil {
 		t.Fatalf("failed to start server: %v", err)
 	}

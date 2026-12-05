@@ -115,6 +115,7 @@ func TestLaunchNotices(t *testing.T) {
 	const (
 		unsafeArgs = "launch arguments that weaken isolation"
 		noSandbox  = "Chromium runs without its sandbox"
+		weaker     = "a browser engine other than Chromium is enabled with auth on"
 	)
 	sandboxOff := func(c *config.Config) { c.Browser.ChromiumSandbox = new(false) }
 	authOn := func(c *config.Config) { c.Auth.Enabled = true }
@@ -139,6 +140,21 @@ func TestLaunchNotices(t *testing.T) {
 		{"--no-sandbox and no key", func(c *config.Config) {
 			c.Browser.Chromium.Args = []string{"--no-sandbox"}
 		}, []notice{{"WARN", noSandbox, nil}}},
+		{"sandbox off, Chromium not enabled", func(c *config.Config) {
+			sandboxOff(c)
+			authOn(c)
+			c.Browser.EnabledTypes = []string{"firefox"}
+		}, []notice{{"WARN", weaker, map[string]any{"browserType": "firefox"}}}},
+		{"other engines, auth off", func(c *config.Config) {
+			c.Browser.EnabledTypes = []string{"chromium", "firefox", "webkit"}
+		}, nil},
+		{"other engines, auth on, one warning each", func(c *config.Config) {
+			authOn(c)
+			c.Browser.EnabledTypes = []string{"firefox", "chromium", "webkit", "firefox"}
+		}, []notice{
+			{"WARN", weaker, map[string]any{"browserType": "firefox", "setting": "browser.enabledTypes"}},
+			{"WARN", weaker, map[string]any{"browserType": "webkit", "setting": "browser.enabledTypes"}},
+		}},
 		{"unsafe argument refused, no notice", func(c *config.Config) {
 			c.Browser.Chromium.Args = []string{"--remote-debugging-port=0"}
 		}, nil},

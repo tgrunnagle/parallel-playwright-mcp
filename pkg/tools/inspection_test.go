@@ -1782,7 +1782,7 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 			mgr := &mockSessionManager{
 				createSessionFunc: tt.createSessionFunc,
 			}
-			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 
 			req := mcp.CallToolRequest{
 				Params: mcp.CallToolParams{
@@ -1827,7 +1827,7 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 			created = true
 			return nil, context.Canceled
 		}}
-		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 		result, err := handler(context.Background(), mcp.CallToolRequest{Params: mcp.CallToolParams{
 			Name:      "navigate_and_extract_text",
 			Arguments: map[string]any{"url": "file:///etc/passwd"},
@@ -1841,6 +1841,36 @@ func TestNavigateAndExtractTextHandler(t *testing.T) {
 		}
 		if created {
 			t.Error("a temporary session was created for a refused URL")
+		}
+	})
+
+	t.Run("disabled engine", func(t *testing.T) {
+		called := false
+		mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			called = true
+			return nil, fmt.Errorf("must not be called")
+		}}
+		engines := &BrowserTypes{Enabled: []browser.BrowserType{browser.BrowserChromium, browser.BrowserWebKit}}
+		result := callTool(t, NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, engines),
+			"navigate_and_extract_text", map[string]any{"url": "https://example.com", "browserType": "firefox"})
+		want := "[-32602] Invalid parameters (parameter: browserType) (reason: browserType firefox is not enabled on this server; enabled: chromium, webkit"
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, want) {
+			t.Errorf("result = %q (error %v), want %q", text, result.IsError, want)
+		}
+		if called {
+			t.Error("the session manager was called for a disabled engine")
+		}
+	})
+
+	t.Run("default engine", func(t *testing.T) {
+		mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			return nil, &session.LimitError{Limit: session.LimitMaxTotal, Value: 1}
+		}}
+		engines := &BrowserTypes{Enabled: []browser.BrowserType{browser.BrowserWebKit}, Default: browser.BrowserWebKit}
+		callTool(t, NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, engines),
+			"navigate_and_extract_text", map[string]any{"url": "https://example.com"})
+		if mgr.lastCreateOpts.BrowserType != browser.BrowserWebKit {
+			t.Errorf("BrowserType = %q, want the server's default webkit", mgr.lastCreateOpts.BrowserType)
 		}
 	})
 }

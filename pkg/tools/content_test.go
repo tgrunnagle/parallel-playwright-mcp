@@ -1289,7 +1289,7 @@ func TestNavigateAndExtractTextHTTPStatus(t *testing.T) {
 				return nil
 			},
 		}
-		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 		return callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/start"}), closed
 	}
 
@@ -1388,7 +1388,7 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 			for k, v := range tc.args {
 				args[k] = v
 			}
-			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: tc.budget}, nil)
+			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: tc.budget}, nil, nil)
 			blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", args))
 			if blocks[0] != tc.wantSlice {
 				t.Errorf("slice = %q, want %q", blocks[0], tc.wantSlice)
@@ -1417,7 +1417,7 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 			for k, v := range tc.args {
 				args[k] = v
 			}
-			assertInvalidParams(t, callTool(t, NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil), "navigate_and_extract_text", args), tc.param)
+			assertInvalidParams(t, callTool(t, NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil), "navigate_and_extract_text", args), tc.param)
 		})
 	}
 }
@@ -1852,7 +1852,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			},
 			closeSessionFunc: func(ctx context.Context, browserSessionID string) error { return nil },
 		}
-		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 		blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/"}))
 		if len(blocks) != 2 || blocks[0] != "Checking your browser" {
 			t.Fatalf("blocks = %q, want the text and the source block", blocks)
