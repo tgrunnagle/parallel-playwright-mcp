@@ -38,6 +38,9 @@ const (
 	DefaultBackoffFactor    = 2.0
 	DefaultJitter           = 0.1
 	DefaultMaxResponseChars = tools.DefaultMaxResponseChars
+
+	DefaultMaxConcurrentCalls             = 100
+	DefaultMaxConcurrentCallsPerPrincipal = 20
 )
 
 // DefaultExitWhenUnresponsive leaves the server running when a browser engine
@@ -147,11 +150,11 @@ type BrowserLaunchConfig struct {
 type SessionConfig struct {
 	// MaxTotal caps the browser sessions the server holds at once, across all
 	// clients. It is the hard bound on browser resources. It also caps the
-	// fetch calls without a sessionId that run at once.
+	// fetch calls that run at once, with or without a sessionId.
 	MaxTotal int `yaml:"maxTotal"`
 	// MaxPerPrincipal caps the browser sessions one principal (iss, sub)
-	// holds at once, temporary sessions included. It applies, and is
-	// validated, only with auth enabled.
+	// holds at once, temporary sessions included, and the fetch calls it runs
+	// at once. It applies, and is validated, only with auth enabled.
 	MaxPerPrincipal int             `yaml:"maxPerPrincipal"`
 	DefaultTimeout  time.Duration   `yaml:"defaultTimeout"`
 	IdleTimeout     time.Duration   `yaml:"idleTimeout"`
@@ -174,8 +177,17 @@ func (c *Config) ToProfileConfig() *tools.ProfileConfig {
 //	tools:
 //	  maxResponseChars: 40000  # Response budget for content tools, in characters
 //	  allowPrivateNetwork: false  # Let tools and pages reach private network addresses
+//	  maxConcurrentCalls: 100  # Tool calls in flight at once, server-wide
+//	  maxConcurrentCallsPerPrincipal: 20  # With auth on only: tool calls one principal has in flight
 type ToolsConfig struct {
 	MaxResponseChars int `yaml:"maxResponseChars"`
+	// MaxConcurrentCalls caps the tool calls in flight at once, across all
+	// clients; a call over it is refused at once. It must be at least 1.
+	MaxConcurrentCalls int `yaml:"maxConcurrentCalls"`
+	// MaxConcurrentCallsPerPrincipal caps the tool calls one principal (iss,
+	// sub) has in flight at once. It applies, and is validated, only with auth
+	// enabled.
+	MaxConcurrentCallsPerPrincipal int `yaml:"maxConcurrentCallsPerPrincipal"`
 	// AllowPrivateNetwork lets the tools, and the pages of browser sessions,
 	// reach private network addresses: loopback, RFC 1918, link-local,
 	// carrier-grade NAT, and unique local addresses. Off by default; while
@@ -328,7 +340,9 @@ func LoadWithDefaults() *Config {
 			RetryableErrors: []int{-32002, -32003}, // CodeElementNotFound, CodeTimeout
 		},
 		Tools: ToolsConfig{
-			MaxResponseChars: DefaultMaxResponseChars,
+			MaxResponseChars:               DefaultMaxResponseChars,
+			MaxConcurrentCalls:             DefaultMaxConcurrentCalls,
+			MaxConcurrentCallsPerPrincipal: DefaultMaxConcurrentCallsPerPrincipal,
 		},
 	}
 }
@@ -626,6 +640,15 @@ func (c *Config) Validate() []error {
 	// lower maxTotal below its default still load.
 	if c.Auth.Enabled && (c.Session.MaxPerPrincipal < 1 || c.Session.MaxPerPrincipal > c.Session.MaxTotal) {
 		errs = append(errs, fmt.Errorf("invalid maxPerPrincipal %d: must be at least 1 and at most maxTotal (%d)", c.Session.MaxPerPrincipal, c.Session.MaxTotal))
+	}
+
+	// Validate the call limits. The share, like maxPerPrincipal, applies only
+	// with auth.
+	if c.Tools.MaxConcurrentCalls < 1 {
+		errs = append(errs, fmt.Errorf("invalid tools.maxConcurrentCalls %d: must be at least 1", c.Tools.MaxConcurrentCalls))
+	}
+	if c.Auth.Enabled && (c.Tools.MaxConcurrentCallsPerPrincipal < 1 || c.Tools.MaxConcurrentCallsPerPrincipal > c.Tools.MaxConcurrentCalls) {
+		errs = append(errs, fmt.Errorf("invalid tools.maxConcurrentCallsPerPrincipal %d: must be at least 1 and at most tools.maxConcurrentCalls (%d)", c.Tools.MaxConcurrentCallsPerPrincipal, c.Tools.MaxConcurrentCalls))
 	}
 
 	// Validate timeout values
