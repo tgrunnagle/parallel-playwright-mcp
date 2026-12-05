@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"net/url"
 
@@ -33,9 +34,22 @@ func logStartupNotices(logger *slog.Logger, cfg *config.Config, addr string) {
 
 // logLaunchNotices logs, once at startup, the warnings the browser launch
 // settings call for. Startup goes on in every case.
+//   - With Chromium's sandbox off, a page that exploits the renderer runs as
+//     the server's user and can reach every session: error with auth on, where
+//     sessions belong to different principals, and warn with auth off.
 //   - With browser.allowUnsafeArgs on and a launch argument that weakens
 //     isolation configured, one warn lists every such argument.
 func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
+	if !cfg.Browser.ChromiumSandboxEnabled() {
+		level := slog.LevelWarn
+		if cfg.Auth.Enabled {
+			level = slog.LevelError
+		}
+		logger.Log(context.Background(), level, "Chromium runs without its sandbox: a page that exploits the renderer runs as the server's user and can reach every session; "+
+			"set browser.chromiumSandbox: true where unprivileged user namespaces are allowed",
+			"setting", "browser.chromiumSandbox", "auth", cfg.Auth.Enabled)
+	}
+
 	if unsafe := cfg.UnsafeLaunchArgs(); cfg.Browser.AllowUnsafeArgs && len(unsafe) > 0 {
 		logger.Warn("starting with browser launch arguments that weaken isolation between sessions, as browser.allowUnsafeArgs allows",
 			"args", unsafe, "setting", "browser.allowUnsafeArgs")

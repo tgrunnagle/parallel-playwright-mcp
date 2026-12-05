@@ -112,7 +112,12 @@ func logRecords(t *testing.T, buf *bytes.Buffer) []map[string]any {
 // TestLaunchNotices checks the startup warnings the browser launch settings
 // call for: each is logged once, at its level, only in its case.
 func TestLaunchNotices(t *testing.T) {
-	const unsafeArgs = "launch arguments that weaken isolation"
+	const (
+		unsafeArgs = "launch arguments that weaken isolation"
+		noSandbox  = "Chromium runs without its sandbox"
+	)
+	sandboxOff := func(c *config.Config) { c.Browser.ChromiumSandbox = new(false) }
+	authOn := func(c *config.Config) { c.Auth.Enabled = true }
 
 	type notice struct {
 		level string
@@ -127,6 +132,13 @@ func TestLaunchNotices(t *testing.T) {
 		want []notice
 	}{
 		{"defaults", func(*config.Config) {}, nil},
+		{"defaults, auth on", authOn, nil},
+		{"sandbox on", func(c *config.Config) { c.Browser.ChromiumSandbox = new(true) }, nil},
+		{"sandbox off, auth off", sandboxOff, []notice{{"WARN", noSandbox, map[string]any{"setting": "browser.chromiumSandbox"}}}},
+		{"sandbox off, auth on", func(c *config.Config) { sandboxOff(c); authOn(c) }, []notice{{"ERROR", noSandbox, map[string]any{"setting": "browser.chromiumSandbox"}}}},
+		{"--no-sandbox and no key", func(c *config.Config) {
+			c.Browser.Chromium.Args = []string{"--no-sandbox"}
+		}, []notice{{"WARN", noSandbox, nil}}},
 		{"unsafe argument refused, no notice", func(c *config.Config) {
 			c.Browser.Chromium.Args = []string{"--remote-debugging-port=0"}
 		}, nil},

@@ -187,6 +187,40 @@ type BrowserConfig struct {
 	// no environment variable, and lifts neither the proxy rows nor the
 	// Chromium sandbox rule.
 	AllowUnsafeArgs bool `yaml:"allowUnsafeArgs"`
+	// ChromiumSandbox turns Chromium's sandbox on or off. Nil leaves it to
+	// chromium.args: off with a --no-sandbox argument, on otherwise.
+	// ChromiumSandboxEnabled gives the value in effect.
+	ChromiumSandbox *bool `yaml:"chromiumSandbox"`
+}
+
+// ChromiumSandboxEnabled reports whether Chromium launches with its sandbox:
+// ChromiumSandbox when set; otherwise off when an argument name in
+// chromium.args starts "no-sandbox", which keeps a config copied from an
+// older shipped file, which passed --no-sandbox, as it was; otherwise on.
+func (bc *BrowserConfig) ChromiumSandboxEnabled() bool {
+	if bc.ChromiumSandbox != nil {
+		return *bc.ChromiumSandbox
+	}
+	for _, arg := range bc.Chromium.Args {
+		if isNoSandboxArg(arg) {
+			return false
+		}
+	}
+	return true
+}
+
+// isNoSandboxArg reports whether arg's name starts "no-sandbox".
+func isNoSandboxArg(arg string) bool {
+	name, ok := launchArgName(arg)
+	return ok && strings.HasPrefix(strings.ToLower(name), "no-sandbox")
+}
+
+// isDisableSandboxArg reports whether arg's name starts "disable-" and ends
+// "-sandbox", such as --disable-setuid-sandbox.
+func isDisableSandboxArg(arg string) bool {
+	name, ok := launchArgName(arg)
+	name = strings.ToLower(name)
+	return ok && strings.HasPrefix(name, "disable-") && strings.HasSuffix(name, "-sandbox")
 }
 
 // BrowserLaunchConfig contains per-browser launch arguments.
@@ -587,6 +621,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if sandbox := os.Getenv("MCP_CHROMIUM_SANDBOX"); sandbox != "" {
+		val, ok := parseBool(sandbox)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_CHROMIUM_SANDBOX %q: must be true/false, 1/0, yes/no, or on/off", sandbox))
+		} else {
+			c.Browser.ChromiumSandbox = &val
+		}
+	}
+
 	if allow := os.Getenv("MCP_ALLOW_UNAUTHENTICATED"); allow != "" {
 		val, ok := parseBool(allow)
 		if !ok {
@@ -844,7 +887,29 @@ func (c *Config) Validate() []error {
 	errs = append(errs, c.Auth.validate()...)
 
 	errs = append(errs, c.validateLaunchArgs()...)
+	errs = append(errs, c.validateChromiumSandbox()...)
 
+	return errs
+}
+
+// validateChromiumSandbox refuses chromium.args that contradict the sandbox
+// setting, naming the argument and browser.chromiumSandbox: a --no-sandbox
+// argument while the setting is true, and a --disable-*-sandbox argument
+// while the sandbox is on. browser.allowUnsafeArgs lifts neither.
+func (c *Config) validateChromiumSandbox() []error {
+	var errs []error
+	explicit := c.Browser.ChromiumSandbox != nil && *c.Browser.ChromiumSandbox
+	on := c.Browser.ChromiumSandboxEnabled()
+	for _, arg := range c.Browser.Chromium.Args {
+		switch {
+		case explicit && isNoSandboxArg(arg):
+			errs = append(errs, fmt.Errorf("invalid browser.chromium.args entry %q: it turns off the sandbox browser.chromiumSandbox (MCP_CHROMIUM_SANDBOX) turns on; "+
+				"remove it, or set browser.chromiumSandbox: false", arg))
+		case on && isDisableSandboxArg(arg):
+			errs = append(errs, fmt.Errorf("invalid browser.chromium.args entry %q: it turns off part of the sandbox, which browser.chromiumSandbox (MCP_CHROMIUM_SANDBOX) leaves on; "+
+				"remove it, or set browser.chromiumSandbox: false", arg))
+		}
+	}
 	return errs
 }
 

@@ -3,8 +3,14 @@
 package browser
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -774,4 +780,138 @@ func TestProbeIntegration(t *testing.T) {
 	if err := pool.CloseContext(ctx, next); err != nil {
 		t.Errorf("CloseContext failed: %v", err)
 	}
+}
+
+// chromiumCommandLine launches Chromium on pool, if it is not running, and
+// returns the arguments of its command line as the browser reports them.
+func chromiumCommandLine(t *testing.T, pool BrowserPool) []string {
+	t.Helper()
+	ctx := context.Background()
+	browserContext, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{})
+	if err != nil {
+		t.Fatalf("NewContext failed: %v", err)
+	}
+	defer pool.CloseContext(ctx, browserContext)
+
+	p := pool.(*browserPool)
+	p.mu.RLock()
+	browser := p.browsers[BrowserChromium]
+	p.mu.RUnlock()
+	cdp, err := browser.NewBrowserCDPSession()
+	if err != nil {
+		t.Fatalf("NewBrowserCDPSession failed: %v", err)
+	}
+	defer cdp.Detach()
+	result, err := cdp.Send("Browser.getBrowserCommandLine", nil)
+	if err != nil {
+		t.Fatalf("Browser.getBrowserCommandLine failed: %v", err)
+	}
+	raw, _ := result.(map[string]any)["arguments"].([]any)
+	if len(raw) == 0 {
+		t.Fatalf("Browser.getBrowserCommandLine = %v, want arguments", result)
+	}
+	args := make([]string, 0, len(raw))
+	for _, a := range raw {
+		s, _ := a.(string)
+		args = append(args, s)
+	}
+	return args
+}
+
+// TestChromiumSandboxIntegration checks that Chromium launched with the
+// sandbox on has no --no-sandbox on its command line, and launched with it
+// off has one.
+func TestChromiumSandboxIntegration(t *testing.T) {
+	for _, sandbox := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sandbox %v", sandbox), func(t *testing.T) {
+			pool := NewBrowserPoolWithOptions(PoolOptions{
+				DefaultHeadless: true,
+				// Chromium reports its command line only with
+				// --enable-automation, which Playwright leaves out.
+				ChromiumOptions: &BrowserLaunchOptions{Sandbox: sandbox, Args: []string{"--enable-automation"}},
+			})
+			ctx := context.Background()
+			if err := pool.Start(ctx); err != nil {
+				skipIfPlaywrightNotInstalled(t, err)
+				t.Fatalf("Start failed: %v", err)
+			}
+			defer pool.Stop(ctx)
+
+			args := chromiumCommandLine(t, pool)
+			if got := slices.Contains(args, "--no-sandbox"); got == sandbox {
+				t.Errorf("--no-sandbox on the command line = %v with the sandbox %v, want %v; arguments: %q", got, sandbox, !sandbox, args)
+			}
+		})
+	}
+}
+
+// TestLaunchFailureIntegration checks that a Chromium launch that fails with
+// the sandbox on fails the call, leaves the pool holding no browser, is tried
+// again with the same options on the next call, and logs the sandbox hint
+// once per failed launch.
+func TestLaunchFailureIntegration(t *testing.T) {
+	var buf syncBuffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	defer slog.SetDefault(previous)
+
+	missing := filepath.Join(t.TempDir(), "no-such-chromium")
+	pool := NewBrowserPoolWithOptions(PoolOptions{
+		DefaultHeadless: true,
+		ChromiumOptions: &BrowserLaunchOptions{Sandbox: true, ExecutablePath: missing},
+	})
+	ctx := context.Background()
+	if err := pool.Start(ctx); err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer pool.Stop(ctx)
+	p := pool.(*browserPool)
+
+	for call := 1; call <= 2; call++ {
+		if browserContext, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{}); err == nil {
+			pool.CloseContext(ctx, browserContext)
+			t.Fatalf("call %d: NewContext succeeded with a missing executable", call)
+		}
+		p.mu.RLock()
+		held := len(p.browsers)
+		p.mu.RUnlock()
+		if held != 0 || len(pool.Engines()) != 0 {
+			t.Errorf("call %d: pool holds %d browsers, engines %v; want none", call, held, pool.Engines())
+		}
+	}
+
+	var failures int
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil || rec["msg"] != "failed to launch browser engine" {
+			continue
+		}
+		failures++
+		if rec["chromiumSandbox"] != true || rec["hint"] != sandboxLaunchHint {
+			t.Errorf("launch failure record = %v, want chromiumSandbox true and the sandbox hint", rec)
+		}
+	}
+	if failures != 2 {
+		t.Errorf("logged %d launch failures, want 2 (one per call):\n%s", failures, buf.String())
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for the concurrent writes of a log
+// handler.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

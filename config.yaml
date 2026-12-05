@@ -34,6 +34,15 @@ server:
 
 # Browser Configuration
 browser:
+  # Chromium's sandbox (MCP_CHROMIUM_SANDBOX). Without it, a page that exploits
+  # the renderer runs as the server's user and can reach every session, and the
+  # server logs that at startup. On Linux the sandbox needs unprivileged user
+  # namespaces, which Docker's default seccomp profile denies; the image loads
+  # this file, so it is off here. Set it true where they are allowed, and on
+  # Windows or macOS. Unset, it is off when chromium.args has --no-sandbox and
+  # on otherwise; true with --no-sandbox, or on with a --disable-*-sandbox
+  # argument, fails to start.
+  chromiumSandbox: false
   # Accept launch arguments that weaken isolation between sessions, such as
   # --remote-debugging-port, --disable-web-security, or --user-data-dir. Off,
   # the server refuses to start with one in any engine's args; on, it starts
@@ -55,7 +64,7 @@ browser:
   # default user agent carrying the launched browser's major version.
   chromium:
     channel: "chromium"  # Use full Chromium (new headless mode) instead of headless_shell
-    args: ["--no-sandbox", "--disable-dev-shm-usage"]  # Required for Docker/container environments
+    args: ["--disable-dev-shm-usage"]  # Required for Docker/container environments
     # userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
   firefox:
     args: []  # Additional Firefox launch arguments

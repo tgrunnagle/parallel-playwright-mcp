@@ -253,7 +253,15 @@ type BrowserLaunchOptions struct {
 	Timeout *float64
 	// UserAgent overrides the default user agent string for contexts created with this browser.
 	UserAgent string
+	// Sandbox launches Chromium with its sandbox; without it, Playwright adds
+	// --no-sandbox. Other engines ignore it. A launch that fails with it is
+	// not retried without it.
+	Sandbox bool
 }
+
+// sandboxLaunchHint is added to the log line of a Chromium launch that fails
+// with the sandbox on.
+const sandboxLaunchHint = "the Chromium sandbox needs unprivileged user namespaces; allow them (for Docker, a seccomp profile) or set browser.chromiumSandbox: false"
 
 // PoolOptions configures the browser pool.
 type PoolOptions struct {
@@ -775,7 +783,15 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 		var err error
 		browser, err = p.launchBrowser(browserType)
 		if err != nil {
-			slog.Error("failed to launch browser engine", "browserType", browserType, "error", err)
+			attrs := []any{"browserType", browserType, "error", err}
+			if browserType == BrowserChromium {
+				sandbox := p.launchOptions[browserType] != nil && p.launchOptions[browserType].Sandbox
+				attrs = append(attrs, "chromiumSandbox", sandbox)
+				if sandbox {
+					attrs = append(attrs, "hint", sandboxLaunchHint)
+				}
+			}
+			slog.Error("failed to launch browser engine", attrs...)
 			return nil, contextOpts, fmt.Errorf("failed to launch %s: %w", browserType, err)
 		}
 		p.browsers[browserType] = browser
@@ -932,7 +948,9 @@ func (p *browserPool) launchBrowser(browserType BrowserType) (playwright.Browser
 
 // buildLaunchOptions builds the options a browserType launch gets: the
 // pool's headless default, the configured options, and proxy, the egress
-// proxy's sink listener, with no bypass. An empty proxy sets none.
+// proxy's sink listener, with no bypass. An empty proxy sets none. A Chromium
+// launch whose options set Sandbox gets ChromiumSandbox; no other launch sets
+// it.
 func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *BrowserLaunchOptions, proxy string) playwright.BrowserTypeLaunchOptions {
 	launchOpts := playwright.BrowserTypeLaunchOptions{
 		Headless: playwright.Bool(defaultHeadless),
@@ -962,6 +980,9 @@ func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *Bro
 		}
 		if opts.Timeout != nil {
 			launchOpts.Timeout = opts.Timeout
+		}
+		if opts.Sandbox && browserType == BrowserChromium {
+			launchOpts.ChromiumSandbox = playwright.Bool(true)
 		}
 	}
 	return launchOpts

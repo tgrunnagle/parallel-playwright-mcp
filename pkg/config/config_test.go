@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -2316,4 +2317,122 @@ browser:
 			t.Errorf("Load() without allowUnsafeArgs = %v, want an error naming both arguments", err)
 		}
 	})
+}
+
+// TestChromiumSandboxSetting checks the value of browser.chromiumSandbox in
+// effect: on with no file, off when the file or MCP_CHROMIUM_SANDBOX says so,
+// off for a file with --no-sandbox in chromium.args and no key, and off for
+// the repository's config.yaml; an unparsable override fails the load.
+func TestChromiumSandboxSetting(t *testing.T) {
+	writeConfig := func(t *testing.T, content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tt := range []struct {
+		name string
+		file string // "" for no file
+		env  string // MCP_CHROMIUM_SANDBOX, "" for unset
+		want bool
+	}{
+		{name: "no file", want: true},
+		{name: "file without the key or --no-sandbox", file: "browser:\n  chromium:\n    args: [\"--disable-dev-shm-usage\"]\n", want: true},
+		{name: "file sets false", file: "browser:\n  chromiumSandbox: false\n", want: false},
+		{name: "override sets false", env: "false", want: false},
+		{name: "override sets off over a file's true", file: "browser:\n  chromiumSandbox: true\n", env: "off", want: false},
+		{name: "override sets true over a file's false", file: "browser:\n  chromiumSandbox: false\n", env: "1", want: true},
+		{name: "file with --no-sandbox and no key", file: "browser:\n  chromium:\n    args: [\"--no-sandbox\", \"--disable-dev-shm-usage\"]\n", want: false},
+		{name: "file with -no-sandbox=1 and no key", file: "browser:\n  chromium:\n    args: [\"-no-sandbox=1\"]\n", want: false},
+		{name: "--no-sandbox in firefox args leaves it on", file: "browser:\n  firefox:\n    args: [\"--no-sandbox\"]\n", want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := "/nonexistent/path/config.yaml"
+			if tt.file != "" {
+				path = writeConfig(t, tt.file)
+			}
+			if tt.env != "" {
+				t.Setenv("MCP_CHROMIUM_SANDBOX", tt.env)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load() = %v", err)
+			}
+			if got := cfg.Browser.ChromiumSandboxEnabled(); got != tt.want {
+				t.Errorf("ChromiumSandboxEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("unparsable override", func(t *testing.T) {
+		t.Setenv("MCP_CHROMIUM_SANDBOX", "maybe")
+		if _, err := Load("/nonexistent/path/config.yaml"); err == nil || !strings.Contains(err.Error(), "MCP_CHROMIUM_SANDBOX") {
+			t.Errorf("Load() = %v, want an error naming MCP_CHROMIUM_SANDBOX", err)
+		}
+	})
+
+	t.Run("repository config.yaml", func(t *testing.T) {
+		cfg, err := Load(filepath.Join("..", "..", "config.yaml"))
+		if err != nil {
+			t.Fatalf("Load(config.yaml) = %v", err)
+		}
+		if cfg.Browser.ChromiumSandboxEnabled() {
+			t.Error("ChromiumSandboxEnabled() = true for config.yaml, want false")
+		}
+		if cfg.Browser.ChromiumSandbox == nil || *cfg.Browser.ChromiumSandbox {
+			t.Errorf("ChromiumSandbox = %v, want config.yaml to set false", cfg.Browser.ChromiumSandbox)
+		}
+		if slices.ContainsFunc(cfg.Browser.Chromium.Args, isNoSandboxArg) {
+			t.Errorf("chromium.args = %q, want no --no-sandbox", cfg.Browser.Chromium.Args)
+		}
+	})
+}
+
+// TestValidateChromiumSandbox checks that chromium.args contradicting the
+// sandbox setting fail Validate naming the argument and the setting, and that
+// browser.allowUnsafeArgs lifts neither rule.
+func TestValidateChromiumSandbox(t *testing.T) {
+	on, off := true, false
+	for _, tt := range []struct {
+		name    string
+		sandbox *bool
+		args    []string
+		allow   bool
+		wantArg string // the argument the one error names, or "" for none
+	}{
+		{name: "true with --no-sandbox", sandbox: &on, args: []string{"--no-sandbox"}, wantArg: "--no-sandbox"},
+		{name: "true with -no-sandbox=1", sandbox: &on, args: []string{"--disable-gpu", "-no-sandbox=1"}, wantArg: "-no-sandbox=1"},
+		{name: "true with --no-sandbox and allowUnsafeArgs", sandbox: &on, args: []string{"--no-sandbox"}, allow: true, wantArg: "--no-sandbox"},
+		{name: "unset on with --disable-setuid-sandbox", args: []string{"--disable-setuid-sandbox"}, wantArg: "--disable-setuid-sandbox"},
+		{name: "true with --disable-gpu-sandbox", sandbox: &on, args: []string{"--disable-gpu-sandbox"}, wantArg: "--disable-gpu-sandbox"},
+		{name: "on with --disable-setuid-sandbox and allowUnsafeArgs", sandbox: &on, args: []string{"--disable-setuid-sandbox"}, allow: true, wantArg: "--disable-setuid-sandbox"},
+		{name: "false with --disable-setuid-sandbox", sandbox: &off, args: []string{"--disable-setuid-sandbox"}},
+		{name: "unset with --no-sandbox and --disable-setuid-sandbox", args: []string{"--no-sandbox", "--disable-setuid-sandbox"}},
+		{name: "false with --no-sandbox", sandbox: &off, args: []string{"--no-sandbox"}},
+		{name: "true with other arguments", sandbox: &on, args: []string{"--disable-dev-shm-usage", "--disable-gpu"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Browser.ChromiumSandbox = tt.sandbox
+			cfg.Browser.Chromium.Args = tt.args
+			cfg.Browser.AllowUnsafeArgs = tt.allow
+			errs := cfg.Validate()
+			if tt.wantArg == "" {
+				if len(errs) != 0 {
+					t.Errorf("Validate() = %v, want none", errs)
+				}
+				return
+			}
+			if len(errs) != 1 {
+				t.Fatalf("Validate() = %v, want one error", errs)
+			}
+			for _, want := range []string{strconv.Quote(tt.wantArg), "browser.chromiumSandbox"} {
+				if !strings.Contains(errs[0].Error(), want) {
+					t.Errorf("Validate() = %v, want it to name %s", errs[0], want)
+				}
+			}
+		})
+	}
 }
