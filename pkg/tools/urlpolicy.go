@@ -78,6 +78,12 @@ const uncheckedNavigationReason = "the page tried to load a host that could not 
 // private address, and the server cannot check that.
 const unresolvedProxyHostReason = "host cannot be resolved to check it against the URL policy before it is sent to the proxy; the server's tools.allowPrivateNetwork setting is off"
 
+// upstreamProxyReason is the refusal of a fetch the environment would send
+// through a proxy while the policy refuses private network addresses and
+// tools.allowUpstreamProxy is off: the proxy resolves the host itself, so a
+// name the server judged public may reach a private address.
+const upstreamProxyReason = "the request would go through the server's proxy, which resolves the host again and so cannot be held to the URL policy; the server's tools.allowUpstreamProxy setting is off"
+
 // privateNetworkReason is the refusal of a URL whose host is a private
 // network address. It names the setting that allows them.
 const privateNetworkReason = "host resolves to a private network address; the server's tools.allowPrivateNetwork setting is off"
@@ -290,11 +296,12 @@ func parseIPv4Number(s string) (uint64, bool) {
 // through. It requests gzip and decompresses it itself, so the body limit
 // counts the decompressed bytes. When p refuses private network addresses,
 // a direct request's dialer refuses to connect to one, so every redirect hop
-// and every address a name resolves to is checked as the connection is made;
-// a request sent through a proxy, where the dialer sees only the proxy, has
-// its host looked up and refused by the same rule first, and is refused too
-// when the lookup finds no such name, since the proxy's resolver may find it.
-// The proxy's own address is not judged.
+// and every address a name resolves to is checked as the connection is made.
+// A request the environment sends through a proxy, where the dialer sees only
+// the proxy, is refused unless p.AllowUpstreamProxy is set; when it is, the
+// request has its host looked up and refused by the same rule first, and is
+// refused too when the lookup finds no such name, since the proxy's resolver
+// may find it. The proxy's own address is not judged.
 func (p *URLPolicy) fetchTransport() http.RoundTripper {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	if !p.refusesPrivateNetwork() {
@@ -327,8 +334,8 @@ func (p *URLPolicy) dialControl(_, address string, _ syscall.RawConn) error {
 }
 
 // policyTransport sends a fetch request directly, through a dialer that
-// refuses private network addresses, or through a proxy after checking the
-// request's host itself.
+// refuses private network addresses, or, when the policy allows an upstream
+// proxy, through the proxy after checking the request's host itself.
 type policyTransport struct {
 	policy  *URLPolicy
 	proxy   func(*http.Request) (*url.URL, error)
@@ -345,6 +352,9 @@ func (t *policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if proxyURL == nil {
 		return t.direct.RoundTrip(req)
+	}
+	if !t.policy.AllowUpstreamProxy {
+		return nil, errors.NewInvalidParamsError("url", upstreamProxyReason)
 	}
 	refused, err := t.policy.RefusesHost(req.Context(), req.URL.Hostname(), session.URLPort(req.URL))
 	if session.IsHostNotFound(err) {
