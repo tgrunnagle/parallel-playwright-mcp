@@ -208,6 +208,11 @@ func TestProxyResolvesOncePerConnection(t *testing.T) {
 			if n := lookups.Load(); n != 1 {
 				t.Errorf("lookups after the first connection = %d, want 1", n)
 			}
+			// The fixture counts a connection when its accept loop gets to
+			// it, which can be after the proxy has answered.
+			for deadline := time.Now().Add(2 * time.Second); f.conns.Load() < 1 && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
 			if n := f.conns.Load(); n != 1 {
 				t.Errorf("fixture accepted %d connections, want 1", n)
 			}

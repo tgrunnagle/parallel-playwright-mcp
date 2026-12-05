@@ -200,10 +200,15 @@ func (l *Listener) URL() string {
 }
 
 // Close closes the listener and every connection it holds, open tunnels
-// included. It does not wait for their handlers to return.
+// included. It does not wait for their handlers to return. Once it returns,
+// a dial to the listener's address is refused.
 func (l *Listener) Close() error {
 	l.once.Do(func() {
 		l.proxy.forget(l)
+		// The socket is closed here too: srv.Close closes only the
+		// listeners Serve has started tracking, and Serve runs in its own
+		// goroutine, which may not have started yet.
+		l.ln.Close()
 		l.srv.Close()
 		l.mu.Lock()
 		l.closed = true
