@@ -326,6 +326,18 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			},
 		},
 		{
+			name: "fractional status",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"filter":    map[string]any{"status": 200.5},
+			},
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
+				return createSessionWithLogs(numberedNetworkEntries(3)), true
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: filter)",
+		},
+		{
 			name: "total counts entries after the filter",
 			arguments: map[string]any{
 				"sessionId": "sess-test",
@@ -929,6 +941,21 @@ func TestApplyNetworkFilters(t *testing.T) {
 			name:        "invalid regex",
 			filter:      map[string]any{"urlPattern": "[invalid"},
 			expectError: true,
+		},
+		{
+			name:        "fractional statusMin",
+			filter:      map[string]any{"statusMin": 399.9},
+			expectError: true,
+		},
+		{
+			name:        "string statusMax",
+			filter:      map[string]any{"statusMax": "299"},
+			expectError: true,
+		},
+		{
+			name:          "null status is no filter",
+			filter:        map[string]any{"status": nil},
+			expectedCount: 3,
 		},
 	}
 

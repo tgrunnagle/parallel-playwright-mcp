@@ -26,13 +26,14 @@ func GetConsoleLogsTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return console messages logged by the session's pages as a JSON array of level, text, and timestamp, optionally filtered by level. "+
 			"Use it to debug script errors and log output; get_network_logs covers requests and responses. "+
-			"Only the most recent 100 messages are kept."),
+			"Only the most recent 100 messages are kept. "+
+			"An unknown session returns [-32001], and a bad limit, offset, or level returns [-32602]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
 		),
 		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of entries to return (default: 50)"),
+			mcp.Description("Maximum number of entries to return (default: 50). It has no upper bound; output stops at the response budget"),
 		),
 		mcp.WithNumber("offset",
 			mcp.Description("Number of newest matching entries to skip (default: 0). Entries are selected newest first and returned oldest first; the buffer is live, so offsets and total shift as new entries arrive. Continue with offset + returned from the second content block while hasMore is true; fewer than limit items may be returned when the response budget is reached"),
@@ -1554,7 +1555,8 @@ func EvaluateTool() mcp.Tool {
 		timeoutParam(TimeoutScript),
 		mcp.WithDescription("Run a JavaScript expression in the page and return its result as JSON. "+
 			"Use it as a last resort, when no other tool can do what you need: extract_text, get_html, and query_selector cover most reads, and the interaction tools cover actions. "+
-			"The expression can change the page, and a result over the response budget is cut, not paged."),
+			"The expression can change the page, and a result over the response budget is cut, not paged. "+
+			"A syntax or reference error in the expression returns [-32602], any other error it throws returns [-32603], and running past the timeout returns [-32003]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
