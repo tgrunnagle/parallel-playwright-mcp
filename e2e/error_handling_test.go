@@ -657,6 +657,8 @@ func TestToolDescriptionsNameEnabledTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
+	// minTools in pkg/tools/registry_test.go parses MIN_TOOLS the same way; a
+	// change to how the Taskfile writes it has to be made in both.
 	taskfile, err := os.ReadFile(filepath.Join("..", "Taskfile.yml"))
 	if err != nil {
 		t.Fatalf("failed to read Taskfile.yml: %v", err)

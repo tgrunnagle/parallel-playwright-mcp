@@ -314,7 +314,9 @@ func TestDescriptionsUnchangedWithAllTools(t *testing.T) {
 }
 
 // minTools reads the min-tools list, the tools task docker:up:min-tools
-// serves, from MIN_TOOLS in the Taskfile.
+// serves, from MIN_TOOLS in the Taskfile. TestToolDescriptionsNameEnabledTools
+// in e2e/error_handling_test.go parses it the same way; a change to how the
+// Taskfile writes MIN_TOOLS has to be made in both.
 func minTools(t *testing.T) []string {
 	t.Helper()
 	raw, err := os.ReadFile("../../Taskfile.yml")
@@ -341,6 +343,10 @@ func servedTools(enabled []string) []server.ServerTool {
 	return served
 }
 
+// spaceBeforeStop matches a period that ends a sentence after a space, as a
+// dropped clause can leave, but not a period that starts a word such as .pdf.
+var spaceBeforeStop = regexp.MustCompile(` \.(\s|$)`)
+
 // namesTool reports whether text names tool as a whole word.
 func namesTool(text, tool string) bool {
 	return regexp.MustCompile(`\b` + regexp.QuoteMeta(tool) + `\b`).MatchString(text)
@@ -366,6 +372,17 @@ func TestDescriptionsNameOnlyEnabledTools(t *testing.T) {
 				t.Fatalf("served %d tools, want %d", len(served), len(enabled))
 			}
 			for key, text := range descriptionTexts(served) {
+				for _, broken := range []string{"  ", " ,", " ;", " :", "()", ",,", ";;"} {
+					if strings.Contains(text, broken) {
+						t.Errorf("%s has %q left from a dropped clause: %q", key, broken, text)
+					}
+				}
+				if spaceBeforeStop.MatchString(text) {
+					t.Errorf("%s has a space before a sentence's period: %q", key, text)
+				}
+				if trimmed := strings.TrimRight(text, ".!?"); strings.HasSuffix(trimmed, " and") || strings.HasSuffix(trimmed, " or") || strings.HasSuffix(trimmed, ",") {
+					t.Errorf("%s ends with a dangling conjunction or comma: %q", key, text)
+				}
 				for _, name := range AllToolNames {
 					if strings.Contains(name, "_") && !slices.Contains(enabled, name) && namesTool(text, name) {
 						t.Errorf("%s names %s, which is not enabled: %q", key, name, text)

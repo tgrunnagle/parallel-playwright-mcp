@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,7 @@ import (
 	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/shutdown"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/tools"
 )
 
 // TestHTTPHandlerUsesConfiguredAllowedOrigins checks that server.allowedOrigins
@@ -390,8 +393,10 @@ func (w warnCounter) Handle(_ context.Context, r slog.Record) error {
 
 // TestSessionListSkippedFromDescriptions checks that with auth off and
 // session_list named in MCP_ENABLED_TOOLS, startup logs one warning for it,
-// tools/list leaves it out, and no tool description names it or another tool
-// the server does not serve.
+// tools/list leaves it out, and no tool or parameter description names it or
+// another tool with an underscore in its name that the server does not serve
+// (single-word names such as click are also English words, so the pkg/tools
+// tests check them where the descriptions name them as tools).
 func TestSessionListSkippedFromDescriptions(t *testing.T) {
 	t.Cleanup(func() { mcperrors.SetEnabledTools(nil) })
 	var (
@@ -412,13 +417,54 @@ func TestSessionListSkippedFromDescriptions(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"session_create"`) {
 		t.Fatalf("tools/list: status = %d, body: %s", rec.Code, rec.Body)
 	}
-	if strings.Contains(rec.Body.String(), "session_list") {
-		t.Errorf("tools/list names session_list with auth off: %s", rec.Body)
+	var list struct {
+		Result struct {
+			Tools []map[string]any `json:"tools"`
+		} `json:"result"`
 	}
-	// navigate's description names go_back only when the enabled set is
-	// recorded after Registry builds the descriptions.
-	if strings.Contains(rec.Body.String(), "go_back") {
-		t.Errorf("tools/list names go_back, which is not enabled: %s", rec.Body)
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decoding tools/list: %v", err)
+	}
+	var served, descriptions []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for key, child := range v {
+				if text, ok := child.(string); ok && key == "description" {
+					descriptions = append(descriptions, text)
+					continue
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range v {
+				walk(child)
+			}
+		}
+	}
+	for _, tool := range list.Result.Tools {
+		served = append(served, tool["name"].(string))
+		walk(tool)
+	}
+	if len(descriptions) == 0 {
+		t.Fatalf("tools/list has no descriptions: %s", rec.Body)
+	}
+	if slices.Contains(served, "session_list") {
+		t.Errorf("tools/list serves session_list with auth off: %v", served)
+	}
+	// navigate's description names go_back, for one, unless the enabled set is
+	// recorded before Registry builds the descriptions.
+	for _, name := range tools.AllToolNames {
+		if !strings.Contains(name, "_") || slices.Contains(served, name) {
+			continue
+		}
+		re := regexp.MustCompile(`\b` + name + `\b`)
+		for _, text := range descriptions {
+			if re.MatchString(text) {
+				t.Errorf("a description names %s, which is not served: %q", name, text)
+			}
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
