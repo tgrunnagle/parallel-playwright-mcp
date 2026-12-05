@@ -101,6 +101,13 @@ func TestRedactLogValue(t *testing.T) {
 		{"quoted call log", `navigating to "https://h/p?q=hello world foo&token=SECRET", waiting until "load"`, `navigating to "https://h/p?[redacted]", waiting until "load"`},
 		{"query, then text, then another URL", "Frame.Goto http://h/fail?token=SECRET playwright: net::ERR_EMPTY_RESPONSE at http://h/fail?token=SECRET\nCall log:", "Frame.Goto http://h/fail?[redacted] playwright: net::ERR_EMPTY_RESPONSE at http://h/fail?[redacted]\nCall log:"},
 		{"space after a query inside text", "at https://h/p?x=1 now", "at https://h/p?[redacted] now"},
+		{"quote in a query inside text", `at http://h/p?f={"a":1}&k=SECRET`, "at http://h/p?[redacted]"},
+		{"escaped quote in a quoted query", `Get "http://h/p?f={\"a\":1}&k=SECRET": x`, `Get "http://h/p?[redacted]": x`},
+		{"single quotes in a query", "at http://h/p?q='x'&k=SECRET", "at http://h/p?[redacted]"},
+		{"angle brackets in a query", "at http://h/p?q=<b>&k=SECRET", "at http://h/p?[redacted]"},
+		{"backtick and backslash in a query", "at http://h/p?q=`a\\b`&k=SECRET now", "at http://h/p?[redacted] now"},
+		{"URL inside a query", "at http://h/p?next=http://x/y a&k=SECRET", "at http://h/p?[redacted]"},
+		{"quoted URL with no query, then a query", `see "http://a/p", then http://b/?k=SECRET`, `see "http://a/p", then http://b/?[redacted]`},
 		{"space in a path inside text", "at https://h/a b=c", "at https://h/a b=c"},
 		{"digit before scheme", "200http://h/?t=1", "200http://h/?[redacted]"},
 		{"no letter in scheme", "12://h/?t=1", "12://[redacted]"},
@@ -132,10 +139,47 @@ func TestRedactLogValueCut(t *testing.T) {
 		t.Errorf("a value of exactly %d bytes was changed", maxLogValueBytes)
 	}
 
+	// A value cut inside a URL keeps its marker after the rewrite.
+	inURL := redactLogValue("at https://h/?q=" + strings.Repeat("x", maxLogValueBytes))
+	if want := "at https://h/?[redacted]" + logCutMarker; inURL != want {
+		t.Errorf("value cut inside a URL = %q, want %q", inURL, want)
+	}
+	inPath := redactLogValue("at https://h/" + strings.Repeat("x", maxLogValueBytes))
+	if !strings.HasSuffix(inPath, "x"+logCutMarker) || len(inPath) > maxLogValueBytes+len(logCutMarker) {
+		t.Errorf("value cut inside a path ends %q, want the path cut and marked", inPath[len(inPath)-20:])
+	}
+	if got := redactLogValue("data:" + strings.Repeat("x", maxLogValueBytes)); got != "data:[redacted]"+logCutMarker {
+		t.Errorf("cut data URL = %q, want data:[redacted]%s", got, logCutMarker)
+	}
+
 	// Every "a://h?" grows by the rewrite; the result is still bounded.
 	grown := redactLogValue(strings.Repeat("a://h? ", maxLogValueBytes/7))
 	if len(grown) > maxLogValueBytes+len(logCutMarker) {
 		t.Errorf("rewritten value is %d bytes, want at most %d", len(grown), maxLogValueBytes+len(logCutMarker))
+	}
+}
+
+// spacedQuery is a value whose query holds thousands of spaces before its one
+// '=', the worst case for finding where the query ends.
+var spacedQuery = "x https://h/?" + strings.Repeat("a ", 4000) + "z=1"
+
+// TestRedactLogValueLinear checks that redacting a query with many spaces
+// scans it once: the whole query is redacted, and the rewrite allocates a few
+// times rather than once per space.
+func TestRedactLogValueLinear(t *testing.T) {
+	if got, want := redactLogValue(spacedQuery), "x https://h/?[redacted]"; got != want {
+		t.Fatalf("redactLogValue = %.60q, want %q", got, want)
+	}
+	if allocs := testing.AllocsPerRun(10, func() { redactLogValue(spacedQuery) }); allocs > 20 {
+		t.Errorf("redactLogValue allocated %v times, want at most 20", allocs)
+	}
+}
+
+// BenchmarkRedactLogValueSpacedQuery measures the worst case for finding where
+// a query ends.
+func BenchmarkRedactLogValueSpacedQuery(b *testing.B) {
+	for b.Loop() {
+		redactLogValue(spacedQuery)
 	}
 }
 

@@ -78,24 +78,34 @@ func safeText(text func() string) (s string) {
 }
 
 // redactLogValue applies the log redaction rule to s:
-//   - A value longer than maxLogValueBytes is first cut at a rune boundary and
-//     ends with logCutMarker.
+//   - A value longer than maxLogValueBytes is cut at a rune boundary before
+//     the rewrite, cut again if the rewrite left it longer, and ends with
+//     logCutMarker.
 //   - A value that starts with "data:" is replaced whole by "data:[redacted]".
 //   - Each "scheme://" run, up to white space, a quote, '<', '>', or '\', is
 //     rewritten to its scheme, host, port, and path: userinfo and fragment are
 //     dropped and a query becomes "?[redacted]". A run that does not parse
-//     becomes "scheme://[redacted]". A query may hold a literal space, so a
-//     value that starts with a run, as a url attribute does, is one run to
-//     the end of its line, and within a value a space in a query stays in
-//     it while a later word on the line, before a quote, '<', '>', '\', or
-//     another URL, holds '='.
+//     becomes "scheme://[redacted]". A query may hold a literal space, quote,
+//     '<', '>', or '\', so a value that starts with a run, as a url attribute
+//     does, is one run to the end of its line, and within a value a query
+//     runs at least to its line's last '=' or '&' before the next URL.
 //   - Each "data:" run within the value becomes "data:[redacted]". A data URL
 //     may hold white space, quotes, and markup, so the run extends to the end
 //     of its line.
 //
 // The result is never longer than maxLogValueBytes plus the marker.
 func redactLogValue(s string) string {
-	s = cutLogValue(s)
+	s, cut := truncateLogValue(s)
+	s = redactURLs(s)
+	if t, grown := truncateLogValue(s); cut || grown {
+		return t + logCutMarker
+	}
+	return s
+}
+
+// redactURLs rewrites the URLs in s by the log redaction rule
+// (redactLogValue), without cutting it.
+func redactURLs(s string) string {
 	if hasPrefixFold(s, "data:") {
 		return "data:[redacted]"
 	}
@@ -103,8 +113,9 @@ func redactLogValue(s string) string {
 		return s
 	}
 	var b strings.Builder
+	var q queryScan
 	for i := 0; i < len(s); {
-		if start, end, ok := urlRunAt(s, i); ok {
+		if start, end, ok := q.urlRunAt(s, i); ok {
 			b.WriteString(s[i:start])
 			b.WriteString(redactURLRun(s[start:end]))
 			i = end
@@ -118,20 +129,20 @@ func redactLogValue(s string) string {
 		b.WriteByte(s[i])
 		i++
 	}
-	return cutLogValue(b.String())
+	return b.String()
 }
 
-// cutLogValue cuts s to maxLogValueBytes at a rune boundary and appends
-// logCutMarker; a shorter s is returned unchanged.
-func cutLogValue(s string) string {
+// truncateLogValue cuts s to maxLogValueBytes at a rune boundary and reports
+// whether it cut; a shorter s is returned unchanged.
+func truncateLogValue(s string) (string, bool) {
 	if len(s) <= maxLogValueBytes {
-		return s
+		return s, false
 	}
 	cut := maxLogValueBytes
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + logCutMarker
+	return s[:cut], true
 }
 
 // isSchemeByte reports whether c may appear in a URL scheme (RFC 3986 § 3.1).
@@ -139,8 +150,60 @@ func isSchemeByte(c byte) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '+' || c == '-' || c == '.'
 }
 
+// isLetter reports whether c is an ASCII letter.
 func isLetter(c byte) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+// queryScan finds how far a query within a value runs (limit). It keeps the
+// last scan's result, so the URLs that start inside one stretch of a line
+// share one scan and redaction stays linear in the value's length.
+type queryScan struct {
+	// clip is the index the last scan stopped at: the end of the line or
+	// the start of the next URL that begins a word.
+	clip int
+	// last is the index of the last '=' or '&' before clip, or -1.
+	last int
+}
+
+// limit returns the index, for a query whose '?' is at s[at], before which no
+// white space other than a line break, quote, '<', '>', or '\' ends the run:
+// just past the last '=' or '&' on the line before the next URL that begins
+// a word (one whose scheme follows white space, a quote, '<', '>', or '\'), or
+// at when there is none. Over-redacting the text between is the safe
+// direction.
+func (q *queryScan) limit(s string, at int) int {
+	if at >= q.clip {
+		line := s[at:]
+		if n := strings.IndexAny(line, "\r\n"); n >= 0 {
+			line = line[:n]
+		}
+		for from := 0; ; {
+			n := strings.Index(line[from:], "://")
+			if n < 0 {
+				break
+			}
+			n += from
+			w := n
+			for w > 0 && isSchemeByte(line[w-1]) {
+				w--
+			}
+			if r, _ := utf8.DecodeLastRuneInString(line[:w]); w < n && isRunEnd(r) {
+				line = line[:w]
+				break
+			}
+			from = n + len("://")
+		}
+		q.clip = at + len(line)
+		q.last = -1
+		if n := strings.LastIndexAny(line, "=&"); n >= 0 {
+			q.last = at + n
+		}
+	}
+	if q.last < at {
+		return at
+	}
+	return q.last + 1
 }
 
 // urlRunAt reports whether a "scheme://" run is found at s[i]: s[i] begins a
@@ -148,11 +211,11 @@ func isLetter(c byte) bool {
 // scheme starts at the word's first letter, since a scheme cannot start with
 // a digit or a sign; a word with no letter is taken whole and fails to parse.
 // It returns the run's bounds: from the scheme to the first white space,
-// quote, '<', '>', or '\', with two exceptions for a query's literal spaces:
-// a run at the start of the value extends to the end of its line, and within
-// a query a space does not end the run while a later word on the line holds
-// '=' (queryContinues). The bytes from i to start are not part of the run.
-func urlRunAt(s string, i int) (start, end int, ok bool) {
+// quote, '<', '>', or '\', with two exceptions for what a query may hold: a
+// run at the start of the value extends to the end of its line, and within a
+// value a query runs at least to q.limit. The bytes from i to start are not
+// part of the run.
+func (q *queryScan) urlRunAt(s string, i int) (start, end int, ok bool) {
 	if !isSchemeByte(s[i]) || (i > 0 && isSchemeByte(s[i-1])) {
 		return 0, 0, false
 	}
@@ -179,21 +242,16 @@ func urlRunAt(s string, i int) (start, end int, ok bool) {
 		}
 		return start, len(s), true
 	}
-	inQuery := false
+	inQuery, limit := false, 0
 	for end < len(s) {
 		r, size := utf8.DecodeRuneInString(s[end:])
-		if r == '?' {
-			inQuery = true
+		if r == '?' && !inQuery {
+			inQuery, limit = true, q.limit(s, end)
 		}
-		// Within a query, a space is still the query ("?q=a b c&token=x")
-		// while a later word on the line holds '=', up to a quote, '<',
-		// '>', '\', or the next URL. Over-redacting the words between is the
-		// safe direction.
-		if inQuery && isSoftSpace(r) && queryContinues(s[end+size:]) {
-			end += size
-			continue
-		}
-		if isRunEnd(r) {
+		// Within a query, white space, a quote, '<', '>', or '\' is still
+		// the query ("?q=a b&k=x", "?f={\"a\":1}&k=x") up to the line's last
+		// '=' or '&' before the next URL.
+		if end >= limit && isRunEnd(r) {
 			break
 		}
 		end += size
@@ -204,41 +262,7 @@ func urlRunAt(s string, i int) (start, end int, ok bool) {
 // isRunEnd reports whether r ends a "scheme://" run within a value: white
 // space, a quote, '<', '>', or '\'.
 func isRunEnd(r rune) bool {
-	return unicode.IsSpace(r) || isHardRunEnd(r)
-}
-
-// isHardRunEnd reports whether r ends a run even within a query: a line
-// break, a quote, '<', '>', or '\'.
-func isHardRunEnd(r rune) bool {
-	return r == '\r' || r == '\n' || strings.ContainsRune("\"'`<>\\", r)
-}
-
-// isSoftSpace reports whether r is white space other than a line break.
-func isSoftSpace(r rune) bool {
-	return unicode.IsSpace(r) && r != '\r' && r != '\n'
-}
-
-// queryContinues reports whether the text s, which follows a space inside a
-// query, still belongs to the query: some word before the next hard run end
-// (isHardRunEnd) holds '=', and no word before it starts another URL.
-func queryContinues(s string) bool {
-	for _, word := range strings.FieldsFunc(s[:hardRunEnd(s)], isSoftSpace) {
-		if strings.Contains(word, "://") {
-			return false
-		}
-		if strings.Contains(word, "=") {
-			return true
-		}
-	}
-	return false
-}
-
-// hardRunEnd returns the index of the first hard run end in s, or len(s).
-func hardRunEnd(s string) int {
-	if n := strings.IndexFunc(s, isHardRunEnd); n >= 0 {
-		return n
-	}
-	return len(s)
+	return unicode.IsSpace(r) || strings.ContainsRune("\"'`<>\\", r)
 }
 
 // redactURLRun rewrites one "scheme://" run to its scheme, host, port, and
@@ -277,10 +301,14 @@ func dataRunAt(s string, i int) (end int, ok bool) {
 	return len(s), true
 }
 
+// hasPrefixFold reports whether s starts with prefix, without regard to
+// letter case.
 func hasPrefixFold(s, prefix string) bool {
 	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
+// containsFold reports whether s contains substr, without regard to letter
+// case.
 func containsFold(s, substr string) bool {
-	return strings.Contains(strings.ToLower(s), substr)
+	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
 }
