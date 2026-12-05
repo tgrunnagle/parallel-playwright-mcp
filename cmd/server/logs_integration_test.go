@@ -168,8 +168,9 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 	}
 }
 
-// TestLogsRedactURLs runs navigate, fetch, a navigate and a fetch that fail,
-// and a navigate to a data: URL, each carrying SECRET, through the server's
+// TestLogsRedactURLs runs navigate, fetch, two navigates (one with a literal
+// space in its query) and a fetch that fail, and a navigate to a data: URL,
+// each carrying SECRET, through the server's
 // handler with debug logging, and checks that no log line carries SECRET while
 // the lines still name the fixture's host and paths. A fetch that succeeds
 // logs no URL, so the failing one shows fetch's lines are cut.
@@ -185,6 +186,10 @@ func TestLogsRedactURLs(t *testing.T) {
 	}))
 	for i, call := range []map[string]any{
 		{"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/fail?token=SECRET"}},
+		// A query with a literal space, which the error text repeats.
+		{"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/spacefail?q=a b&token=SECRET"}},
+		// The fetch also gives the failed navigations' error pages time to
+		// load before the data: navigation.
 		{"name": "fetch", "arguments": map[string]any{"url": fixture.URL + "/fetchfail?token=SECRET"}},
 	} {
 		failed := mcpCall(t, url, legacySession, 5+i, "tools/call", call)
@@ -192,7 +197,7 @@ func TestLogsRedactURLs(t *testing.T) {
 			t.Fatalf("%s to a dropped connection: %v, want a tool error", call["name"], failed)
 		}
 	}
-	toolText(t, mcpCall(t, url, legacySession, 7, "tools/call", map[string]any{
+	toolText(t, mcpCall(t, url, legacySession, 8, "tools/call", map[string]any{
 		"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": "data:text/html,<p>SECRET</p>"},
 	}))
 
@@ -207,6 +212,7 @@ func TestLogsRedactURLs(t *testing.T) {
 		"http://" + host + "/page?[redacted]",
 		"http://" + host + "/fail?[redacted]",
 		"http://" + host + "/fetchfail?[redacted]",
+		"http://" + host + "/spacefail?[redacted]",
 		"data:[redacted]",
 	} {
 		if !strings.Contains(out, want) {

@@ -84,7 +84,10 @@ func safeText(text func() string) (s string) {
 //   - Each "scheme://" run, up to white space, a quote, '<', '>', or '\', is
 //     rewritten to its scheme, host, port, and path: userinfo and fragment are
 //     dropped and a query becomes "?[redacted]". A run that does not parse
-//     becomes "scheme://[redacted]".
+//     becomes "scheme://[redacted]". A query may hold a literal space, so a
+//     value that starts with a run, as a url attribute does, is one run to
+//     the end of its line, and within a value a space followed by a word
+//     holding '=' stays in the query.
 //   - Each "data:" run within the value becomes "data:[redacted]". A data URL
 //     may hold white space, quotes, and markup, so the run extends to the end
 //     of its line.
@@ -144,7 +147,10 @@ func isLetter(c byte) bool {
 // scheme starts at the word's first letter, since a scheme cannot start with
 // a digit or a sign; a word with no letter is taken whole and fails to parse.
 // It returns the run's bounds: from the scheme to the first white space,
-// quote, '<', '>', or '\'. The bytes from i to start are not part of the run.
+// quote, '<', '>', or '\', with two exceptions for a query's literal spaces:
+// a run at the start of the value extends to the end of its line, and within
+// a query a space followed by a word holding '=' does not end the run. The
+// bytes from i to start are not part of the run.
 func urlRunAt(s string, i int) (start, end int, ok bool) {
 	if !isSchemeByte(s[i]) || (i > 0 && isSchemeByte(s[i-1])) {
 		return 0, 0, false
@@ -164,14 +170,52 @@ func urlRunAt(s string, i int) (start, end int, ok bool) {
 		start = i
 	}
 	end = j + len("://")
+	if start == 0 {
+		// The value is a URL, as a url attribute is: a query may hold a
+		// literal space, so the run is the whole line.
+		if n := strings.IndexAny(s[end:], "\r\n"); n >= 0 {
+			return start, end + n, true
+		}
+		return start, len(s), true
+	}
+	inQuery := false
 	for end < len(s) {
 		r, size := utf8.DecodeRuneInString(s[end:])
-		if unicode.IsSpace(r) || strings.ContainsRune("\"'`<>\\", r) {
+		if r == '?' {
+			inQuery = true
+		}
+		// Within a query, a space followed by a word holding '=' is still
+		// the query ("?q=a b&token=x"), not the text after the URL.
+		if inQuery && (r == ' ' || r == '\t') && wordHasEquals(s[end+size:]) {
+			end += size
+			continue
+		}
+		if isRunEnd(r) {
 			break
 		}
 		end += size
 	}
 	return start, end, true
+}
+
+// isRunEnd reports whether r ends a "scheme://" run within a value: white
+// space, a quote, '<', '>', or '\'.
+func isRunEnd(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune("\"'`<>\\", r)
+}
+
+// wordHasEquals reports whether the word s starts with, up to the next
+// character that ends a run, holds '='.
+func wordHasEquals(s string) bool {
+	for _, r := range s {
+		if r == '=' {
+			return true
+		}
+		if isRunEnd(r) {
+			return false
+		}
+	}
+	return false
 }
 
 // redactURLRun rewrites one "scheme://" run to its scheme, host, port, and
