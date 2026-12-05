@@ -1,10 +1,18 @@
 package tools
 
 import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/mark3labs/mcp-go/server"
+	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 )
 
 // registeredTools returns the tools the server registers. Handlers are built
@@ -223,5 +231,84 @@ func TestToolsDeclareTimeout(t *testing.T) {
 				t.Errorf("timeout description %q does not name the category default", desc)
 			}
 		})
+	}
+}
+
+// updateGolden rewrites the golden files the tests compare against.
+var updateGolden = flag.Bool("update", false, "rewrite golden files")
+
+// descriptionTexts returns every description in the tool definitions st, the
+// tool's own and each in its input schema, keyed by the tool name and the
+// path to it, such as "navigate" or "navigate.inputSchema.properties.url".
+func descriptionTexts(st []server.ServerTool) map[string]string {
+	texts := map[string]string{}
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for key, child := range v {
+				if desc, ok := child.(string); ok && key == "description" {
+					texts[path] = desc
+					continue
+				}
+				walk(path+"."+key, child)
+			}
+		case []any:
+			for i, child := range v {
+				walk(fmt.Sprintf("%s[%d]", path, i), child)
+			}
+		}
+	}
+	for _, tool := range st {
+		raw, err := json.Marshal(tool.Tool)
+		if err != nil {
+			panic(err)
+		}
+		var def map[string]any
+		if err := json.Unmarshal(raw, &def); err != nil {
+			panic(err)
+		}
+		delete(def, "name")
+		walk(tool.Tool.Name, def)
+	}
+	return texts
+}
+
+// TestDescriptionsUnchangedWithAllTools checks that, with every tool enabled,
+// each tool and parameter description is the text in the golden file. Run
+// with -update to rewrite it after a deliberate description change.
+func TestDescriptionsUnchangedWithAllTools(t *testing.T) {
+	mcperrors.SetEnabledTools(nil)
+	got := descriptionTexts(Registry(nil, nil, nil, nil, true, nil, nil))
+	const golden = "testdata/descriptions_all_tools.golden.json"
+	if *updateGolden {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(got); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(golden, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want map[string]string
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	for key, text := range want {
+		if got[key] != text {
+			t.Errorf("%s changed:\n got: %q\nwant: %q", key, got[key], text)
+		}
+	}
+	for key := range got {
+		if _, ok := want[key]; !ok {
+			t.Errorf("%s is not in %s", key, golden)
+		}
 	}
 }
