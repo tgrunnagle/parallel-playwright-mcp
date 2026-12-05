@@ -167,9 +167,9 @@ mkdir -p -m 700 "$dir" && mv "$profileDir/shop.json" "$dir/"
 | `go_forward` | Go forward in browser history |
 | `reload` | Reload the current page |
 
-A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `tab_new`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. A PDF the browser shows in its viewer instead makes `navigate` and `tab_new` return `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`. On a server that does not serve `fetch`, the reasons leave out the clause naming it; every error hint names only tools the server serves.
+A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `tab_new`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. A PDF the browser shows in its viewer instead makes `navigate`, `go_back`, `go_forward`, `reload`, and `tab_new` return `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`. On a server that does not serve `fetch`, the reasons leave out the clause naming it; every error hint names only tools the server serves.
 
-A `navigate` that times out waiting for the page to load returns `[-32003]`. When the page's new document had already arrived, as on ad-heavy pages whose `load` event never fires, the hint says `The page loaded far enough to read; extract_text reads it as it is; waitUntil domcontentloaded avoids the wait`: the page stays usable, and `extract_text` reads what loaded.
+A `navigate`, `go_back`, `go_forward`, or `reload` that times out waiting for the page to load returns `[-32003]`. When the page's new document had already arrived, as on ad-heavy pages whose `load` event never fires, the hint says `The page loaded far enough to read; extract_text reads it as it is; waitUntil domcontentloaded avoids the wait`: the page stays usable, and `extract_text` reads what loaded.
 
 ### Tabs
 

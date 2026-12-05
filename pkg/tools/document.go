@@ -173,8 +173,57 @@ func documentArrived(ctx context.Context, page playwright.Page) bool {
 	return arrived
 }
 
-// addReadableHint sets the hint of timeoutErr, navigate's navigation timeout,
-// to say the page can be read as it is when marked is set and the new document
+// markBeforeNavigation marks the document page shows, as markShownDocument
+// does, before navigate, go_back, go_forward, or reload navigates, so a
+// timeout can tell whether the navigation brought a new document. A page that
+// does not answer delays the navigation by at most documentCheckTimeout, and
+// is left unmarked.
+func markBeforeNavigation(ctx context.Context, page playwright.Page) bool {
+	markCtx, cancel := context.WithTimeout(ctx, documentCheckTimeout)
+	defer cancel()
+	return markShownDocument(markCtx, page)
+}
+
+// navigationTimeout returns the Playwright timeout for a navigation that
+// follows markBeforeNavigation: what is left of ctx's timeout, or timeout when
+// it is set and smaller, so the navigation gets what the mark left even when
+// the caller set a timeout.
+func navigationTimeout(ctx context.Context, timeout *float64) *float64 {
+	if remaining := PlaywrightTimeoutFromContext(ctx); remaining != nil && (timeout == nil || *remaining < *timeout) {
+		return remaining
+	}
+	return timeout
+}
+
+// navigationErrorResult returns the result for a navigation by navigate,
+// go_back, go_forward, or reload that failed with err. Running out of time,
+// by the call's deadline or Playwright's timeout, returns [-32003] naming
+// operation, with the readable-page hint when marked is set and the new
+// document arrived (addReadableHint). Any other failure, such as a download,
+// is classified by logNavigationError, as for the other navigation tools. The
+// one log line goes to log, which names the tool and session.
+func navigationErrorResult(ctx context.Context, log *slog.Logger, page playwright.Page, marked bool, operation, target string, err error) *mcp.CallToolResult {
+	if ctxErr := HandleContextError(ctx, operation); ctxErr != nil {
+		log.Error("navigation context error", "operation", operation, "error", ctxErr)
+		var timeoutErr *errors.TimeoutError
+		if stderrors.As(ctxErr, &timeoutErr) {
+			addReadableHint(ctx, page, marked, timeoutErr)
+		}
+		return errorResult(ctxErr)
+	}
+	// A download error never reads as a timeout, so checking for a timeout
+	// before logNavigationError checks for a download keeps navigate's order.
+	if isTimeoutError(err) {
+		log.Error("navigation timeout", "operation", operation, "error", err)
+		timeoutErr := errors.WrapTimeoutError(operation, 0, err)
+		addReadableHint(ctx, page, marked, timeoutErr)
+		return errorResult(timeoutErr)
+	}
+	return logNavigationError(log, err, target)
+}
+
+// addReadableHint sets the hint of timeoutErr, a navigation timeout, to say
+// the page can be read as it is when marked is set and the new document
 // arrived. The check runs for at most documentCheckTimeout, even when ctx has
 // ended.
 func addReadableHint(ctx context.Context, page playwright.Page, marked bool, timeoutErr *errors.TimeoutError) {

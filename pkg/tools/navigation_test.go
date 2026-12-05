@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
 	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
@@ -117,6 +118,8 @@ func (m *mockResponse) URL() string {
 func TestNavigateTool(t *testing.T) {
 	tool := NavigateTool()
 
+	wantDescriptionContains(t, tool, "[-32602]", "[-32004]", "[-32003]", "httpStatus", "suspectedBlock")
+
 	if tool.Name != "navigate" {
 		t.Errorf("Expected tool name 'navigate', got '%s'", tool.Name)
 	}
@@ -175,6 +178,8 @@ func TestNavigateTool(t *testing.T) {
 func TestGoBackTool(t *testing.T) {
 	tool := GoBackTool()
 
+	wantDescriptionContains(t, tool, "[-32001]", "[-32602]", "[-32004]", "[-32003]", "httpStatus", "suspectedBlock")
+
 	if tool.Name != "go_back" {
 		t.Errorf("Expected tool name 'go_back', got '%s'", tool.Name)
 	}
@@ -217,6 +222,8 @@ func TestGoBackTool(t *testing.T) {
 func TestGoForwardTool(t *testing.T) {
 	tool := GoForwardTool()
 
+	wantDescriptionContains(t, tool, "[-32001]", "[-32602]", "[-32004]", "[-32003]", "httpStatus", "suspectedBlock")
+
 	if tool.Name != "go_forward" {
 		t.Errorf("Expected tool name 'go_forward', got '%s'", tool.Name)
 	}
@@ -258,6 +265,8 @@ func TestGoForwardTool(t *testing.T) {
 // TestReloadTool tests the reload tool definition.
 func TestReloadTool(t *testing.T) {
 	tool := ReloadTool()
+
+	wantDescriptionContains(t, tool, "[-32001]", "[-32602]", "[-32004]", "[-32003]", "httpStatus", "suspectedBlock")
 
 	if tool.Name != "reload" {
 		t.Errorf("Expected tool name 'reload', got '%s'", tool.Name)
@@ -1474,5 +1483,88 @@ func TestNewNavigationSessionNotFoundError(t *testing.T) {
 
 	if !strings.Contains(text, "Session not found") {
 		t.Errorf("Expected result to contain 'Session not found', got '%s'", text)
+	}
+}
+
+// historyTool is one of go_back, go_forward, and reload, with a constructor for
+// a page whose history navigation returns resp and err.
+type historyTool struct {
+	name    string
+	handler func(session.BrowserSessionManager, *TimeoutConfig, *ResponseConfig) server.ToolHandlerFunc
+	page    func(resp playwright.Response, err error) mockPage
+	// noResponse is in the tool's result when its navigation returns no
+	// response.
+	noResponse string
+}
+
+// historyTools lists the history navigation tools.
+var historyTools = []historyTool{
+	{"go_back", GoBackHandler, func(resp playwright.Response, err error) mockPage {
+		return mockPage{goBackFunc: func(playwright.PageGoBackOptions) (playwright.Response, error) { return resp, err }}
+	}, "No previous page in history"},
+	{"go_forward", GoForwardHandler, func(resp playwright.Response, err error) mockPage {
+		return mockPage{goForwardFunc: func(playwright.PageGoForwardOptions) (playwright.Response, error) { return resp, err }}
+	}, "No forward page in history"},
+	{"reload", ReloadHandler, func(resp playwright.Response, err error) mockPage {
+		return mockPage{reloadFunc: func(playwright.PageReloadOptions) (playwright.Response, error) { return resp, err }}
+	}, "Reloaded page: "},
+}
+
+// TestHistoryToolsNonHTMLDocument checks that go_back, go_forward, and reload
+// point a PDF the browser shows in its viewer to fetch, as navigate does, and
+// return the state summary of an HTML page.
+func TestHistoryToolsNonHTMLDocument(t *testing.T) {
+	for _, tool := range historyTools {
+		run := func(contentType string) (*mcp.CallToolResult, string) {
+			page := &documentNavPage{mockPage: tool.page(&mockResponse{}, nil), eval: documentEval(contentType, true)}
+			result := callTool(t, tool.handler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig()), tool.name, map[string]any{"sessionId": "sess-test"})
+			return result, extractTextContent(result.Content)
+		}
+		t.Run(tool.name+" pdf", func(t *testing.T) {
+			result, text := run(pdfContentType)
+			want := "the document is application/pdf, not an HTML page; use fetch to read it"
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, want) {
+				t.Errorf("result = %q, want [-32004] with %q", text, want)
+			}
+		})
+		t.Run(tool.name+" html", func(t *testing.T) {
+			if result, text := run("text/html"); result.IsError || !strings.Contains(text, `"httpStatus":200`) {
+				t.Errorf("result = %q, want a state summary with httpStatus 200", text)
+			}
+		})
+		// A load with no response, as with no history entry, skips the
+		// check even on a page that reports a PDF.
+		t.Run(tool.name+" no response", func(t *testing.T) {
+			page := &documentNavPage{mockPage: tool.page(nil, nil), eval: documentEval(pdfContentType, true)}
+			result := callTool(t, tool.handler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig()), tool.name, map[string]any{"sessionId": "sess-test"})
+			if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, tool.noResponse) {
+				t.Errorf("result = %q, want a summary with %q", text, tool.noResponse)
+			}
+		})
+	}
+}
+
+// TestHistoryToolsDownload checks that go_back, go_forward, and reload point
+// a navigation that starts a download to fetch.
+func TestHistoryToolsDownload(t *testing.T) {
+	for _, tool := range historyTools {
+		t.Run(tool.name, func(t *testing.T) {
+			page := &documentNavPage{mockPage: tool.page(nil, errors.New("Download is starting")), eval: documentEval("text/html", true)}
+			result := callTool(t, tool.handler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig()), tool.name, map[string]any{"sessionId": "sess-test"})
+			if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "use fetch to read it") {
+				t.Errorf("result = %q, want [-32004] pointing to fetch", text)
+			}
+		})
+	}
+}
+
+// wantDescriptionContains fails the test unless tool's description contains
+// each of want.
+func wantDescriptionContains(t *testing.T, tool mcp.Tool, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if !strings.Contains(tool.Description, w) {
+			t.Errorf("%s description does not contain %q: %q", tool.Name, w, tool.Description)
+		}
 	}
 }
