@@ -34,7 +34,7 @@ func GetNetworkLogsTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return the session's captured network requests and responses as a JSON array with method, URL, status, and resource type, optionally filtered by URL or status; a request the session's blockResources aborted has status 0 and blocked: true. "+
 			"Use it to debug failed or unexpected requests; get_console_logs covers script errors and log output. "+
-			"Only the most recent 100 requests are kept."),
+			"Only the most recent 100 requests are kept, each URL cut to 2000 characters and each method to 32 when stored, a cut value ending with …; the URL filter matches the stored URL."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID to retrieve logs from"),

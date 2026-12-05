@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -28,7 +29,7 @@ func GetConsoleLogsTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return console messages logged by the session's pages as a JSON array of level, text, and timestamp, optionally filtered by level. "+
 			"Use it to debug script errors and log output; get_network_logs covers requests and responses. "+
-			"Only the most recent 100 messages are kept."),
+			"Only the most recent 100 messages are kept, each text cut to 10000 characters and each URL to 2000 when stored, a cut value ending with …."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -403,8 +404,12 @@ func parseClipRegion(vp map[string]any) *playwright.Rect {
 	}
 }
 
+// transitCapClause describes the transit cap in the text tools' descriptions,
+// as a clause ending the sentence before it.
+const transitCapClause = "; the server reads at most 1048576 characters of the page's text (twice the response budget when that is larger), and from a longer text the last slice's notice is [truncated: the server read the first <n> characters of a longer text; narrow with a selector]"
+
 // sourceBlockDescription describes the source block in the text tools' descriptions.
-const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, matchedElements, given only when a supplied selector matched more than one element, of which only the first is read, and loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing."
+const sourceBlockDescription = "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, matchedElements, given only when a supplied selector matched more than one element, of which only the first is read, loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing, and truncated, true only when the page's text was longer than the server reads, when totalChars and contentHash describe the text read."
 
 // ExtractTextTool returns the extract_text MCP tool definition.
 func ExtractTextTool() mcp.Tool {
@@ -413,7 +418,7 @@ func ExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the page's visible text as markdown, with headings, links (a link to another part of the same page as [text](#fragment)), lists, tables (ARIA tables too, with spans aligned, SEC-style symbol cells merged, and empty columns removed), form controls as tokens such as [textbox \"Email\": a@b.c], and iframes as [iframe \"<title>\": <frame URL>] without their content; secret values such as passwords are never included. "+
 			"Use it to read content; use get_accessibility_tree to find elements to act on. "+
-			"Output over the response budget is cut, and the rest is read with offset; without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch. "+
+			"Output over the response budget is cut, and the rest is read with offset; without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch"+transitCapClause+". "+
 			sourceBlockDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -476,7 +481,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		}
 
 		// Extract from the selector's first match, or from the body
-		ext, errResult := extractMarkdown(ctx, page, req)
+		ext, errResult := extractMarkdown(ctx, page, req, textTransitCap(responseConfig.budget()), "extract_text", sessionID)
 		if errResult != nil {
 			return errResult, nil
 		}
@@ -495,13 +500,19 @@ type extraction struct {
 	selectorGiven bool
 	// matched is how many elements the selector matched; only the first is read.
 	matched int
+	// cut reports whether the page's text was longer than the transit cap,
+	// so text is only its start.
+	cut bool
 }
 
 // extractMarkdown renders the first element matching the call's selector, or
-// body when it gives none, as markdown, within ctx. A selector matching nothing
-// fails at once with [-32002], and running out of time with [-32003]; any
-// failure comes back as an error result.
-func extractMarkdown(ctx context.Context, page playwright.Page, req mcp.CallToolRequest) (extraction, *mcp.CallToolResult) {
+// body when it gives none, as markdown, within ctx. The page returns at most
+// transitCap UTF-16 code units of it. A selector matching nothing fails at
+// once with [-32002], running out of time with [-32003], and a page that
+// altered the built-ins the script reads its result with with [-32603]; any
+// failure comes back as an error result. tool and sessionID name the call in
+// the log line for a cut or altered result.
+func extractMarkdown(ctx context.Context, page playwright.Page, req mcp.CallToolRequest, transitCap int, tool, sessionID string) (extraction, *mcp.CallToolResult) {
 	_, given := req.GetArguments()["selector"].(string)
 	ext := extraction{selectorGiven: given}
 	element, matched, err := firstMatchCounted(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
@@ -511,18 +522,22 @@ func extractMarkdown(ctx context.Context, page playwright.Page, req mcp.CallTool
 	defer element.Dispose()
 	ext.matched = matched
 
-	result, err := callWithContext(ctx, func() (any, error) { return element.Evaluate(extractTextAsMarkdownJS, nil) })
+	result, err := callWithContext(ctx, func() (any, error) { return element.Evaluate(extractTextAsMarkdownJS, transitCap) })
 	if err != nil {
 		if ctxErr := HandleContextError(ctx, "reading the page"); ctxErr != nil {
 			return ext, errorResult(ctxErr)
 		}
 		return ext, internalErrorResult("Failed to extract text: %v", err)
 	}
-	text, ok := result.(string)
-	if !ok {
-		return ext, internalErrorResult("Failed to extract text: unexpected result type")
+	text, cut, err := readBounded(result, tool, sessionID)
+	if err != nil {
+		if stderrors.Is(err, errPageAltered) {
+			return ext, errorResult(err)
+		}
+		return ext, internalErrorResult("Failed to extract text: %v", err)
 	}
 	ext.text = strings.TrimSpace(text)
+	ext.cut = cut
 	return ext, nil
 }
 
@@ -530,6 +545,7 @@ func extractMarkdown(ctx context.Context, page playwright.Page, req mcp.CallTool
 // when a supplied selector matched more than one element.
 func (ext extraction) sourceBlock(page playwright.Page, status *int, suspected string) sourceBlock {
 	src := newSourceBlock(page, ext.text, status, suspected)
+	src.Truncated = ext.cut
 	if ext.selectorGiven && ext.matched > 1 {
 		src.MatchedElements = ext.matched
 	}
@@ -746,13 +762,18 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 		}
 		return mcp.NewToolResultText(msg)
 	}
-	return textPageResult(ext.text, offset, maxChars)
+	return readTextPageResult(ext.text, offset, maxChars, ext.cut)
 }
 
-// extractTextAsMarkdownJS is the JavaScript code that extracts visible text from the DOM
-// and formats it as markdown. It is evaluated on the element to extract from, which
-// it receives as its argument. Shared by extract_text and navigate_and_extract_text
-// through extractMarkdown.
+// extractTextAsMarkdownJS renders the element it is evaluated on as markdown
+// with renderMarkdownJS and returns it through the bounded return, cut to the
+// transit cap it receives as its argument. Shared by extract_text and
+// navigate_and_extract_text through extractMarkdown.
+const extractTextAsMarkdownJS = `(el, cap) => (` + boundedReturnJS + `)((` + renderMarkdownJS + `)(el), cap, false)`
+
+// renderMarkdownJS is the JavaScript code that extracts visible text from the DOM
+// and formats it as markdown. It receives the element to extract from as its
+// argument.
 //
 // Relative link and image URLs are resolved against the page, so they come out
 // absolute; absolute URLs are kept as written. A link to another part of the same
@@ -792,7 +813,7 @@ func textToolResult(ext extraction, offset, maxChars int) *mcp.CallToolResult {
 //
 // A * in text inside emphasis is escaped as \*. Sup and sub render as ^x and _x.
 // MathML renders as $<tex>$ from its TeX annotation or alttext.
-const extractTextAsMarkdownJS = `(el) => {
+const renderMarkdownJS = `(el) => {
 	const BT = String.fromCharCode(96);
 	const SKIP = new Set(['script','style','noscript','svg','template','meta','link']);
 	const TEXTBOX_TYPES = new Set(['text','email','search','tel','url']);
@@ -1559,7 +1580,7 @@ func GetHTMLTool() mcp.Tool {
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Return the HTML of the page, or of the first element a selector matches (innerHTML, or outerHTML with outer). "+
 			"Use it when markup or attributes matter; extract_text is far shorter for reading content. "+
-			"Output over the response budget is cut; read the rest with offset."),
+			"Output over the response budget is cut; read the rest with offset"+transitCapClause+"."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1625,41 +1646,51 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		}
 
-		var html string
-
-		if selector == "" {
-			// Get entire page content
-			html, err = page.Content()
-			if err != nil {
-				return internalErrorResult("Failed to get page content: %v", err), nil
-			}
-		} else {
-			// Get element HTML
+		// The page returns at most the transit cap of the HTML.
+		transitCap := textTransitCap(responseConfig.budget())
+		read := func() (any, error) { return page.Evaluate(pageHTMLJS, transitCap) }
+		if selector != "" {
 			element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
 			if err != nil {
 				return errorResult(err), nil
 			}
 			defer element.Dispose()
-
-			if outer {
-				// Get outerHTML
-				result, err := element.Evaluate("el => el.outerHTML", nil)
-				if err != nil {
-					return internalErrorResult("Failed to get outerHTML: %v", err), nil
-				}
-				html, _ = result.(string)
-			} else {
-				// Get innerHTML
-				html, err = element.InnerHTML()
-				if err != nil {
-					return internalErrorResult("Failed to get innerHTML: %v", err), nil
-				}
+			read = func() (any, error) {
+				return element.Evaluate(elementHTMLJS, map[string]any{"cap": transitCap, "outer": outer})
 			}
 		}
 
-		return textPageResult(html, offset, maxChars), nil
+		result, err := callWithContext(ctx, read)
+		if err != nil {
+			if ctxErr := HandleContextError(ctx, "reading the page"); ctxErr != nil {
+				return errorResult(ctxErr), nil
+			}
+			return internalErrorResult("Failed to get HTML: %v", err), nil
+		}
+		html, cut, err := readBounded(result, "get_html", sessionID)
+		if err != nil {
+			if stderrors.Is(err, errPageAltered) {
+				return errorResult(err), nil
+			}
+			return internalErrorResult("Failed to get HTML: %v", err), nil
+		}
+		return readTextPageResult(html, offset, maxChars, cut), nil
 	}
 }
+
+// pageHTMLJS returns the page's HTML as Playwright's page.Content builds it,
+// the doctype followed by the document element's outerHTML, through the
+// bounded return, cut to the transit cap it receives as its argument.
+const pageHTMLJS = `(cap) => (` + boundedReturnJS + `)((() => {
+	let html = '';
+	if (document.doctype) html = new XMLSerializer().serializeToString(document.doctype);
+	if (document.documentElement) html += document.documentElement.outerHTML;
+	return html;
+})(), cap, false)`
+
+// elementHTMLJS returns the element's innerHTML, or its outerHTML when outer is
+// set, through the bounded return, cut to cap.
+const elementHTMLJS = `(el, {cap, outer}) => (` + boundedReturnJS + `)(outer ? el.outerHTML : el.innerHTML, cap, false)`
 
 // EvaluateTool returns the evaluate MCP tool definition.
 func EvaluateTool() mcp.Tool {
@@ -2089,7 +2120,8 @@ func GetLinksTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Return the page's visible hyperlinks as a JSON array of href, label (the link's visible text, else its aria-label, title, or image alt), and id, optionally navigating to url first, as navigate does and under the same URL rules: another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
 			"Links under display: none or visibility: hidden, javascript: links, links with an empty href or one that does not parse, and repeats of an earlier link's href and label are left out; selector keeps the links inside one part of the page and filter those whose address or label contains a string, and extract_text shows links in the context of their text. "+
-			"The second content block holds the pagination fields, which count the narrowed list, and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused."),
+			"The second content block holds the pagination fields, which count the narrowed list, and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused. "+
+			"A page whose links pass 1048576 characters of JSON (twice the response budget when that is larger) is listed only up to there, and the second block then says truncated: true and counts the links read."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -2187,7 +2219,7 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			}
 		}
 
-		links, err := collectLinks(ctx, page, req.GetString("selector", ""), req.GetString("filter", ""))
+		links, truncated, err := collectLinks(ctx, page, req.GetString("selector", ""), req.GetString("filter", ""), textTransitCap(responseConfig.budget()), sessionID)
 		if err != nil {
 			slog.Error("failed to extract links", "tool", "get_links", "sessionID", session.LogID(sessionID), "error", err)
 			return errorResult(err), nil
@@ -2198,7 +2230,7 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}
 		status := shownStatus(sess, page, resp)
-		linksPage, err = withLinksPageMeta(linksPage, page, status, detectSuspectedBlock(ctx, page, status))
+		linksPage, err = withLinksPageMeta(linksPage, page, status, detectSuspectedBlock(ctx, page, status), truncated)
 		if err != nil {
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}
@@ -2208,42 +2240,54 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 // collectLinks lists the links of page, or of the first element selector
 // matches when it is not empty, keeping those whose href or label contains
-// filter, ignoring case. A selector that matches nothing fails at once with
+// filter, ignoring case. The page returns them as JSON text of at most
+// transitCap UTF-16 code units, and truncated reports that the listing stopped
+// early to stay within it. A selector that matches nothing fails at once with
 // [-32002]. The listing runs under ctx's deadline, and running out fails with
-// [-32003]; any other failure is an internal error.
-func collectLinks(ctx context.Context, page playwright.Page, selector, filter string) ([]any, error) {
-	evaluate := func() (any, error) { return page.Evaluate(getLinksJS, filter) }
+// [-32003]; a page that altered the built-ins the script reads its result
+// with fails with errPageAltered, and any other failure is an internal error.
+func collectLinks(ctx context.Context, page playwright.Page, selector, filter string, transitCap int, sessionID string) (links []any, truncated bool, err error) {
+	arg := map[string]any{"filter": filter, "cap": transitCap}
+	evaluate := func() (any, error) { return page.Evaluate(getLinksJS, arg) }
 	if selector != "" {
 		element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		evaluate = func() (any, error) {
 			defer func() { _ = element.Dispose() }()
-			return element.Evaluate(collectLinksJS, filter)
+			return element.Evaluate(collectLinksJS, arg)
 		}
 	}
 
 	result, err := callWithContext(ctx, evaluate)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, errors.WrapTimeoutError("listing links", 0, ctxErr)
+			return nil, false, errors.WrapTimeoutError("listing links", 0, ctxErr)
 		}
-		return nil, fmt.Errorf("Failed to extract links: %w", err)
+		return nil, false, fmt.Errorf("Failed to extract links: %w", err)
 	}
-	links, ok := result.([]any)
-	if !ok && result != nil {
-		return nil, fmt.Errorf("Failed to extract links: unexpected result type %T", result)
+	text, truncated, err := readBounded(result, "get_links", sessionID)
+	if err != nil {
+		if stderrors.Is(err, errPageAltered) {
+			return nil, false, err
+		}
+		return nil, false, fmt.Errorf("Failed to extract links: %w", err)
 	}
-	return links, nil
+	if err := json.Unmarshal([]byte(text), &links); err != nil {
+		return nil, false, fmt.Errorf("Failed to extract links: %w", err)
+	}
+	return links, truncated, nil
 }
 
 // getLinksJS lists the links of the whole document; see collectLinksJS.
-const getLinksJS = `(filter) => (` + collectLinksJS + `)(document, filter)`
+const getLinksJS = `(arg) => (` + collectLinksJS + `)(document, arg)`
 
 // collectLinksJS lists the links inside root, and root itself when it is a
 // link, keeping those whose href or label contains filter, ignoring case; an
-// empty filter keeps every link.
+// empty filter keeps every link. It returns them as a JSON array through the
+// bounded return, and stops adding links before the text would pass cap, the
+// transit cap, flagging the result as cut. Its argument is {filter, cap}.
 //
 // Only links a reader can see are listed, once each. A link is left out when
 // it or an ancestor has computed display: none, when its own computed
@@ -2257,7 +2301,7 @@ const getLinksJS = `(filter) => (` + collectLinksJS + `)(document, filter)`
 // separated) with runs of whitespace collapsed to one space. When that is empty
 // it is the aria-label, then the title, then the alt text of the first image
 // inside the link. Labels are cut at 200 characters.
-const collectLinksJS = `(root, filter) => {
+const collectLinksJS = `(root, {filter, cap}) => {
 	const squash = (s) => (s || '').replace(/\s+/g, ' ').trim();
 	const label = (a) => {
 		// An SVG link has no innerText, so its text comes from textContent.
@@ -2309,20 +2353,29 @@ const collectLinksJS = `(root, filter) => {
 	if (root.matches && root.matches('a[href]')) anchors.unshift(root);
 	const needle = (filter || '').toLowerCase();
 	const seen = new Set();
-	const links = [];
+	let json = '[';
+	let count = 0;
+	let cut = false;
 	for (const a of anchors) {
 		const href = address(a);
 		if (!href || !shown(a)) continue;
-		const link = {id: a.id || undefined, href, label: label(a)};
+		const link = {id: a.id || null, href, label: label(a)};
 		if (needle && !link.href.toLowerCase().includes(needle) && !link.label.toLowerCase().includes(needle)) continue;
 		// A serialized URL holds no newlines and squash removes them from
 		// labels, so the key is unambiguous.
 		const key = link.href + '\n' + link.label;
 		if (seen.has(key)) continue;
 		seen.add(key);
-		links.push(link);
+		const item = JSON.stringify(link);
+		// One more link, its comma, and the closing bracket must fit.
+		if (json.length + item.length + 2 > cap) {
+			cut = true;
+			break;
+		}
+		json += (count ? ',' : '') + item;
+		count++;
 	}
-	return links;
+	return (` + boundedReturnJS + `)(json + ']', cap, cut);
 }`
 
 // NavigateAndExtractTextTool returns the navigate_and_extract_text MCP tool definition.
@@ -2334,7 +2387,7 @@ func NavigateAndExtractTextTool() mcp.Tool {
 			"use it for a one-off read with no session to manage, and session_create, navigate, and extract_text to interact with a page, stay signed in, or read several pages. "+
 			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created; "+
 			"a page answering HTTP 400 or above, checked after any waitForSelector wait so that a challenge page that clears itself is read as the page it becomes, returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
-			"Without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch. "+
+			"Without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004] pointing to fetch"+transitCapClause+". "+
 			sourceBlockDescription),
 		mcp.WithString("url",
 			mcp.Required(),
@@ -2508,7 +2561,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		}
 
 		// Extract from the selector's first match, or from the body
-		ext, errResult := extractMarkdown(ctx, page, req)
+		ext, errResult := extractMarkdown(ctx, page, req, textTransitCap(responseConfig.budget()), "navigate_and_extract_text", sess.ID)
 		if errResult != nil {
 			return errResult, nil
 		}

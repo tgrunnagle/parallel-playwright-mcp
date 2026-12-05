@@ -58,11 +58,11 @@ func documentEval(contentType string, hasBody bool) func(string, ...any) (any, e
 	return func(expression string, arg ...any) (any, error) {
 		switch expression {
 		case documentInfoJS:
-			return map[string]any{"contentType": contentType, "hasBody": hasBody}, nil
+			return documentInfo(contentType, hasBody), nil
 		case detectSuspectedBlockJS:
 			return map[string]any{"reason": ""}, nil
 		}
-		return "viewer text", nil
+		return boundedText("viewer text"), nil
 	}
 }
 
@@ -182,11 +182,11 @@ func arrivalEval(markErr error, arrived bool) func(string, ...any) (any, error) 
 		case documentArrivedJS:
 			return arrived, nil
 		case documentInfoJS:
-			return map[string]any{"contentType": "text/html", "hasBody": true}, nil
+			return documentInfo("text/html", true), nil
 		case detectSuspectedBlockJS:
 			return map[string]any{"reason": ""}, nil
 		}
-		return "Article text", nil
+		return boundedText("Article text"), nil
 	}
 }
 
@@ -340,7 +340,7 @@ func TestExtractReadingTimeout(t *testing.T) {
 	page := &mockContentPage{url: "https://example.com", evaluateFunc: func(expression string, arg ...any) (any, error) {
 		switch expression {
 		case documentInfoJS:
-			return map[string]any{"contentType": "text/html", "hasBody": true}, nil
+			return documentInfo("text/html", true), nil
 		case detectSuspectedBlockJS:
 			return map[string]any{"reason": ""}, nil
 		}

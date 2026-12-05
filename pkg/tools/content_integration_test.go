@@ -37,6 +37,14 @@ func startContentTestServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprintf(w, "<!DOCTYPE html><html><body><p>%s</p></body></html>", longPageText)
 	})
+	mux.HandleFunc("/huge-text", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, hugeTextPage)
+	})
+	mux.HandleFunc("/many-links", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, manyLinksPage)
+	})
 	mux.HandleFunc("/links", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		var b strings.Builder
@@ -233,6 +241,26 @@ func TestExtractTextPaginationIntegration(t *testing.T) {
 	if len(past) != 3 || past[0] != "" || past[1] != fmt.Sprintf("[end of content: %d characters]", total) {
 		t.Errorf("offset at end = %q", past)
 	}
+
+	t.Run("cut source", func(t *testing.T) {
+		cutSession := openSessionAt(t, mgr, ts.URL+"/huge-text")
+		srcAt := func(t *testing.T, offset int) sourceBlock {
+			t.Helper()
+			blocks := integrationTextBlocks(t, callIntegrationTool(t, handler, "extract_text", map[string]any{
+				"sessionId": cutSession,
+				"offset":    float64(offset),
+			}))
+			return decodeSourceBlock(t, blocks[len(blocks)-1])
+		}
+		first, second := srcAt(t, 0), srcAt(t, DefaultMaxResponseChars)
+		if !first.Truncated || !second.Truncated {
+			t.Errorf("source blocks truncated = %v, %v; want both true", first.Truncated, second.Truncated)
+		}
+		if first.ContentHash != second.ContentHash || first.TotalChars != second.TotalChars {
+			t.Errorf("paging calls report %s/%d then %s/%d, want equal hash and totalChars",
+				first.ContentHash, first.TotalChars, second.ContentHash, second.TotalChars)
+		}
+	})
 
 	t.Run("hash tracks page change", func(t *testing.T) {
 		page := map[string]any{"sessionId": sessionID, "maxChars": float64(maxChars)}
@@ -509,5 +537,19 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 		if meta.Title == nil || *meta.Title != "Forbidden" {
 			t.Errorf("title = %v, want Forbidden", meta.Title)
 		}
+	})
+
+	t.Run("over the transit cap", func(t *testing.T) {
+		links, meta := decode(t, callIntegrationTool(t, handler, "get_links", map[string]any{
+			"sessionId": sessionID,
+			"url":       ts.URL + "/many-links",
+		}))
+		if len(links) == 0 || links[0].Href != ts.URL+"/l/0" {
+			t.Fatalf("first page = %d links starting %+v, want links from /l/0", len(links), links)
+		}
+		if !meta.Truncated || !meta.HasMore || meta.Total >= 200000 {
+			t.Errorf("meta = %+v, want truncated, more to read, and a total of the links read", meta)
+		}
+		t.Logf("listed %d of 200000 links within the transit cap", meta.Total)
 	})
 }

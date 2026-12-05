@@ -85,10 +85,32 @@ func waitForContent(waitCtx, readCtx context.Context, sess *session.BrowserSessi
 // viewer shows as a page with no text to read.
 const pdfContentType = "application/pdf"
 
-// documentInfoJS reads the shown document's content type and whether it has a
-// body element. A document the browser does not render as HTML, such as XML
-// in Firefox, has none.
-const documentInfoJS = `() => ({contentType: document.contentType || '', hasBody: !!document.body})`
+// documentInfoJS reads whether the shown document has a body element and its
+// content type, and returns them through the bounded return, cut to the
+// transit cap it receives as its argument: '1' or '0' for the body, then the
+// content type. A document the browser does not render as HTML, such as XML
+// in Firefox, has no body.
+const documentInfoJS = `(cap) => (` + boundedReturnJS + `)((document.body ? '1' : '0') + (document.contentType || ''), cap, false)`
+
+// readDocumentInfo runs documentInfoJS on page within ctx and returns the
+// document's content type and whether it has a body.
+func readDocumentInfo(ctx context.Context, page playwright.Page) (contentType string, hasBody bool, err error) {
+	v, err := evaluateWithContext(ctx, page, documentInfoJS, minTransitCap)
+	if err != nil {
+		return "", false, err
+	}
+	info, _, err := decodeBounded(v)
+	if err != nil {
+		if stderrors.Is(err, errPageAltered) {
+			slog.Warn("the page altered the functions the server reads results with", "check", "document type", "url", page.URL())
+		}
+		return "", false, err
+	}
+	if info == "" || (info[0] != '0' && info[0] != '1') {
+		return "", false, fmt.Errorf("unexpected document info %.20q", info)
+	}
+	return info[1:], info[0] == '1', nil
+}
 
 // nonHTMLDocumentResult returns the [-32004] error pointing to fetch when page
 // shows a document the browser tools cannot read: a PDF, or, when needBody is
@@ -96,19 +118,12 @@ const documentInfoJS = `() => ({contentType: document.contentType || '', hasBody
 // browser wraps in a body, pass. It returns false when the document passes, and
 // when the check fails or ctx ends first, so the page is read as before.
 func nonHTMLDocumentResult(ctx context.Context, page playwright.Page, needBody bool) (*mcp.CallToolResult, bool) {
-	v, err := evaluateWithContext(ctx, page, documentInfoJS)
+	contentType, hasBody, err := readDocumentInfo(ctx, page)
 	if err != nil {
 		slog.Debug("document type check failed", "error", err)
 		return nil, false
 	}
-	info, ok := v.(map[string]any)
-	if !ok {
-		slog.Debug("document type check returned an unexpected result", "type", fmt.Sprintf("%T", v))
-		return nil, false
-	}
-	contentType, _ := info["contentType"].(string)
-	hasBody, known := info["hasBody"].(bool)
-	if contentType != pdfContentType && (!needBody || !known || hasBody) {
+	if contentType != pdfContentType && (!needBody || hasBody) {
 		return nil, false
 	}
 

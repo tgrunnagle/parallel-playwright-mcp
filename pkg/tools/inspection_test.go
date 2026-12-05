@@ -668,10 +668,10 @@ func TestScreenshotHandler(t *testing.T) {
 
 	t.Run("full page is captured with a clip", func(t *testing.T) {
 		tests := []struct {
-			name             string
-			width, height    float64
-			clipW, clipH     float64
-			wantNotice string
+			name          string
+			width, height float64
+			clipW, clipH  float64
+			wantNotice    string
 		}{
 			{"under the limit", 1280, 5000, 1280, 5000, ""},
 			{"at the limit", 4096, 4096, 4096, 4096, ""},
@@ -883,6 +883,7 @@ func TestExtractTextHandler(t *testing.T) {
 	}
 
 	t.Run("pagination", testExtractTextPagination)
+	t.Run("text the page cut", testExtractTextCut)
 }
 
 // TestGetHTMLTool tests the get_html tool definition.
@@ -1922,7 +1923,7 @@ func TestGetLinksHandler(t *testing.T) {
 		t.Cleanup(func() { close(release) })
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
 			<-release
-			return []any{}, nil
+			return boundedText("[]"), nil
 		}}
 		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 		start := time.Now()
@@ -1940,7 +1941,7 @@ func TestGetLinksHandler(t *testing.T) {
 		t.Cleanup(func() { close(release) })
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
 			<-release
-			return []any{}, nil
+			return boundedText("[]"), nil
 		}}
 		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 		result := callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "selector": "#results", "timeout": float64(50)})
@@ -1957,7 +1958,9 @@ func TestGetLinksHandler(t *testing.T) {
 			want   string
 		}{
 			{"script error", nil, fmt.Errorf("boom"), "Failed to extract links: boom"},
-			{"not a list", "links", nil, "unexpected result type string"},
+			{"not flagged", "links", nil, "unexpected result without a flag"},
+			{"not a list", boundedText(`{"href":"x"}`), nil, "Failed to extract links: json"},
+			{"page altered", pageAlteredMarker, nil, "the page altered the functions the server reads results with"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return tc.result, tc.err }}
@@ -1980,7 +1983,7 @@ func TestGetLinksHandler(t *testing.T) {
 			}
 			expressions = append(expressions, expression)
 			args = append(args, arg...)
-			return []any{}, nil
+			return boundedText("[]"), nil
 		}}
 		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 
@@ -1989,7 +1992,8 @@ func TestGetLinksHandler(t *testing.T) {
 		if len(expressions) != 2 || expressions[0] != getLinksJS || expressions[1] != collectLinksJS {
 			t.Fatalf("evaluated %d scripts, want the page script then the element script", len(expressions))
 		}
-		if len(args) != 2 || args[0] != ".PDF" || args[1] != "annual" {
+		filterOf := func(arg any) any { m, _ := arg.(map[string]any); return m["filter"] }
+		if len(args) != 2 || filterOf(args[0]) != ".PDF" || filterOf(args[1]) != "annual" {
 			t.Errorf("script args = %v, want each call's filter", args)
 		}
 	})

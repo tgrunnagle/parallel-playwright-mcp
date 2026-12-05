@@ -49,7 +49,7 @@ func (p *fetchMockPage) Evaluate(expression string, arg ...any) (any, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
-	return p.userAgent, nil
+	return boundedText(p.userAgent), nil
 }
 
 // TestSessionUserAgent checks each way the user-agent read ends, and that the

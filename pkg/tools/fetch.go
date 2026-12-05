@@ -345,8 +345,10 @@ func hasSuffixFold(s, suffix string) bool {
 // that is busy or mid-navigation does not use up the call's timeout.
 const sessionUserAgentTimeout = 2 * time.Second
 
-// sessionUserAgentJS reads the user agent the page's context sends.
-const sessionUserAgentJS = `() => navigator.userAgent`
+// sessionUserAgentJS reads the user agent the page's context sends and returns
+// it through the bounded return, cut to the transit cap it receives as its
+// argument.
+const sessionUserAgentJS = `(cap) => (` + boundedReturnJS + `)(navigator.userAgent, cap, false)`
 
 // sessionUserAgent returns the user agent sess's browser sends, read from its
 // active page, so a fetch looks like the session's own requests. The read is
@@ -360,15 +362,17 @@ func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) string 
 	}
 	uaCtx, cancel := context.WithTimeout(ctx, sessionUserAgentTimeout)
 	defer cancel()
-	v, err := evaluateWithContext(uaCtx, page, sessionUserAgentJS)
-	if err != nil {
-		if ctx.Err() == nil {
-			slog.Warn("could not read session user agent; fetching with Go's default user agent", "tool", "fetch", "sessionID", session.LogID(sess.ID), "error", err)
+	v, err := evaluateWithContext(uaCtx, page, sessionUserAgentJS, minTransitCap)
+	if err == nil {
+		var ua string
+		if ua, _, err = readBounded(v, "fetch", sess.ID); err == nil {
+			return ua
 		}
-		return ""
 	}
-	ua, _ := v.(string)
-	return ua
+	if ctx.Err() == nil {
+		slog.Warn("could not read session user agent; fetching with Go's default user agent", "tool", "fetch", "sessionID", session.LogID(sess.ID), "error", err)
+	}
+	return ""
 }
 
 // fetchRequest is one fetch: the URL, the transport it goes through, and what

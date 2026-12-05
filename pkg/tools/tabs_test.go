@@ -373,7 +373,7 @@ func TestTabNewHandlerNonHTMLDocument(t *testing.T) {
 	page := newTabMockPage()
 	page.evaluate = func(expression string) (any, error) {
 		if expression == documentInfoJS {
-			return map[string]any{"contentType": pdfContentType, "hasBody": true}, nil
+			return documentInfo(pdfContentType, true), nil
 		}
 		return map[string]any{"reason": ""}, nil
 	}
@@ -444,7 +444,7 @@ func TestTabNewHandlerDocumentChecksTimeOut(t *testing.T) {
 					return nil, errors.New("page closed")
 				}
 				if expression == documentInfoJS {
-					return map[string]any{"contentType": "text/html", "hasBody": true}, nil
+					return documentInfo("text/html", true), nil
 				}
 				return map[string]any{"reason": ""}, nil
 			}
