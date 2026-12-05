@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1697,7 +1698,7 @@ func EvaluateTool() mcp.Tool {
 	return mcp.NewTool("evaluate",
 		pageActionHints.option(),
 		timeoutParam(TimeoutScript),
-		mcp.WithDescription("Run a JavaScript expression in the page and return its result as JSON. "+
+		mcp.WithDescription("Run a JavaScript expression in the page and return its result as JSON written by the page's JSON.stringify (undefined, NaN, and Infinity as null, a Date as its ISO string, a DOM node as {}); a value JSON cannot hold, such as a BigInt or a cyclic object, returns [-32602]. "+
 			"Use it as a last resort, when no other tool can do what you need: extract_text, get_html, and query_selector cover most reads, and the interaction tools cover actions. "+
 			"The expression can change the page, and a result over the response budget is cut, not paged."),
 		mcp.WithString("sessionId",
@@ -1771,9 +1772,16 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			value interface{}
 			err   error
 		}
+		//
+		// The page writes the result as JSON itself and returns at most twice
+		// maxChars UTF-16 code units of it, which always hold maxChars
+		// characters, through the bounded return.
 		ch := make(chan evalResult, 1)
 		go func() {
-			v, evalErr := page.Evaluate(expression)
+			v, evalErr := page.Evaluate(evaluateJS, map[string]any{
+				"expression": normalizeExpression(expression),
+				"cap":        2 * maxChars,
+			})
 			ch <- evalResult{v, evalErr}
 		}()
 
@@ -1789,14 +1797,18 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 				return internalErrorResult("Failed to evaluate expression: %v", r.err), nil
 			}
 
-			// Serialize result to JSON
-			jsonBytes, err := json.Marshal(r.value)
+			resultJSON, cut, err := readBounded(r.value, "evaluate", sessionID)
 			if err != nil {
-				return internalErrorResult("Failed to serialize result: %v", err), nil
+				if stderrors.Is(err, errPageAltered) {
+					return errorResult(err), nil
+				}
+				return internalErrorResult("Failed to read the result: %v", err), nil
 			}
-
-			resultJSON := string(jsonBytes)
-			if utf8.RuneCountInString(resultJSON) > maxChars {
+			if msg, rejected := strings.CutPrefix(resultJSON, evaluateRejectedPrefix); rejected {
+				slog.Debug("result cannot be written as JSON", "tool", "evaluate", "sessionID", session.LogID(sessionID), "error", msg)
+				return paramErrorResult("expression", "the result cannot be written as JSON: "+msg), nil
+			}
+			if cut || utf8.RuneCountInString(resultJSON) > maxChars {
 				return pagedResult(runeSlice(resultJSON, 0, maxChars), evaluateTruncatedNotice), nil
 			}
 			return mcp.NewToolResultText(resultJSON), nil
@@ -1806,6 +1818,52 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return errorResult(errors.WrapTimeoutError("evaluate", 0, ctx.Err())), nil
 		}
 	}
+}
+
+// evaluateRejectedPrefix starts the text evaluateJS returns in place of the
+// result JSON when JSON.stringify rejects the result, followed by its error
+// message. JSON text never starts with it.
+const evaluateRejectedPrefix = "#"
+
+// evaluateJS runs an evaluate call's expression as Playwright's page.Evaluate
+// does and writes its result as JSON in the page. Its argument is
+// {expression, cap}, the expression already normalized by
+// normalizeExpression. It runs the expression with indirect eval before any
+// await, as a page whose CSP forbids eval still allows, calls the result when
+// it is a function, and awaits it. The result is written with JSON.stringify,
+// undefined (and a function or symbol) as null; a value JSON.stringify rejects,
+// such as a BigInt, a cycle, or text over the engine's string limit, gives
+// evaluateRejectedPrefix and the error message instead. The text goes through
+// the bounded return, cut to cap.
+const evaluateJS = `async ({expression, cap}) => {
+	let result = (0, eval)(expression);
+	if (typeof result === 'function') result = result();
+	result = await result;
+	let text;
+	try {
+		text = JSON.stringify(result);
+	} catch (e) {
+		text = '` + evaluateRejectedPrefix + `' + (e && e.message);
+	}
+	if (text === undefined) text = 'null';
+	return (` + boundedReturnJS + `)(text, cap, false);
+}`
+
+// functionExpression matches an expression that starts a function
+// declaration, which normalizeExpression wraps in parentheses so that it
+// evaluates to the function.
+var functionExpression = regexp.MustCompile(`^(async)?\s*function(\s|\()`)
+
+// normalizeExpression prepares an evaluate expression as Playwright does: it
+// trims JavaScript white space (isJSSpace, the set String.prototype.trim
+// removes) and wraps a function declaration in
+// parentheses.
+func normalizeExpression(expression string) string {
+	expression = strings.TrimFunc(expression, isJSSpace)
+	if functionExpression.MatchString(expression) {
+		expression = "(" + expression + ")"
+	}
+	return expression
 }
 
 // ElementInfo represents information about a DOM element.

@@ -2414,6 +2414,56 @@ func TestEvaluateToolIntegration(t *testing.T) {
 			t.Errorf("Unexpected object values: %v", obj)
 		}
 	})
+
+	// evalText runs expression and returns the result's text and whether it
+	// is an error.
+	evalText := func(t *testing.T, expression string) (string, bool) {
+		t.Helper()
+		result, err := evaluateHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "evaluate",
+				Arguments: map[string]any{"sessionId": sessionID, "expression": expression},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Handler returned error: %v", err)
+		}
+		return extractTextContent(result.Content), result.IsError
+	}
+
+	t.Run("object JSON is exact", func(t *testing.T) {
+		if text, isErr := evalText(t, "({name:'test',value:42})"); isErr || text != `{"name":"test","value":42}` {
+			t.Errorf("result = %q, want {\"name\":\"test\",\"value\":42}", text)
+		}
+	})
+
+	t.Run("undefined is null", func(t *testing.T) {
+		if text, isErr := evalText(t, "undefined"); isErr || text != "null" {
+			t.Errorf("result = %q, want null", text)
+		}
+	})
+
+	t.Run("result text follows JSON.stringify", func(t *testing.T) {
+		for _, tc := range []struct {
+			expression string
+			want       string
+		}{
+			{`"<b>"`, `"<b>"`},
+			{"NaN", "null"},
+			{"Infinity", "null"},
+			{"new Date(0)", `"1970-01-01T00:00:00.000Z"`},
+			{"document.body", "{}"},
+		} {
+			if text, isErr := evalText(t, tc.expression); isErr || text != tc.want {
+				t.Errorf("%s = %q (error %v), want %s", tc.expression, text, isErr, tc.want)
+			}
+		}
+		for _, expression := range []string{"10n", "(() => { const o = {}; o.self = o; return o; })()"} {
+			if text, isErr := evalText(t, expression); !isErr || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: expression)") {
+				t.Errorf("%s = %q, want [-32602] on expression", expression, text)
+			}
+		}
+	})
 }
 
 // TestQuerySelectorToolIntegration tests the query_selector tool with real browser instances.

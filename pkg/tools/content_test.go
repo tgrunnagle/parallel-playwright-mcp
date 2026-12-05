@@ -857,7 +857,8 @@ func TestSourceBlock(t *testing.T) {
 // testEvaluateTruncation covers maxChars for evaluate. It runs as a subtest of
 // TestEvaluateHandler.
 func testEvaluateTruncation(t *testing.T) {
-	large := strings.Repeat("x", 5000)
+	// large is the JSON evaluateJS writes for a 5000-character string.
+	large := boundedText(`"` + strings.Repeat("x", 5000) + `"`)
 
 	t.Run("over budget is cut with incomplete-JSON notice", func(t *testing.T) {
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return large, nil }}
@@ -885,11 +886,85 @@ func testEvaluateTruncation(t *testing.T) {
 	})
 
 	t.Run("within budget is unchanged", func(t *testing.T) {
-		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return float64(2), nil }}
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return boundedText("2"), nil }}
 		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
 		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "1+1"})
 		if blocks := textBlocks(t, result); len(blocks) != 1 || blocks[0] != "2" {
 			t.Errorf("blocks = %q", blocks)
+		}
+	})
+
+	t.Run("result cut exactly to maxChars runes", func(t *testing.T) {
+		// Multi-byte characters: the cut counts characters, not bytes.
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return boundedText(`"` + strings.Repeat("é", 300) + `"`), nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "s", "maxChars": float64(100)}))
+		if len(blocks) != 2 || utf8.RuneCountInString(blocks[0]) != 100 || blocks[0] != `"`+strings.Repeat("é", 99) || blocks[1] != evaluateTruncatedNotice {
+			t.Errorf("blocks = %q, want exactly 100 runes and the notice", blocks)
+		}
+	})
+
+	t.Run("result cut in the page gets the notice", func(t *testing.T) {
+		// Twice maxChars code units of astral characters are exactly maxChars
+		// runes, so only the page's flag says the result was cut.
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return string(boundedCut) + strings.Repeat("😀", 10), nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "s", "maxChars": float64(10)}))
+		if len(blocks) != 2 || blocks[0] != strings.Repeat("😀", 10) || blocks[1] != evaluateTruncatedNotice {
+			t.Errorf("blocks = %q, want the text and the notice", blocks)
+		}
+	})
+
+	t.Run("the script gets the normalized expression and twice maxChars", func(t *testing.T) {
+		var gotExpr string
+		var gotArg map[string]any
+		page := &mockContentPage{evaluateFunc: func(expression string, arg ...any) (any, error) {
+			gotExpr = expression
+			gotArg, _ = arg[0].(map[string]any)
+			return boundedText("3"), nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "\n  function f(){return 3}\t", "maxChars": float64(10)})
+		if gotExpr != evaluateJS || gotArg["expression"] != "(function f(){return 3})" || gotArg["cap"] != 20 {
+			t.Errorf("evaluated %.40q with %v, want evaluateJS with the wrapped expression and cap 20", gotExpr, gotArg)
+		}
+	})
+
+	t.Run("a value JSON cannot hold is [-32602]", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return boundedText(evaluateRejectedPrefix + "Do not know how to serialize a BigInt"), nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "10n"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: expression)") ||
+			!strings.Contains(text, "Do not know how to serialize a BigInt") {
+			t.Errorf("result = %q, want [-32602] on expression with the page's message", text)
+		}
+	})
+
+	t.Run("the marker is [-32603]", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return pageAlteredMarker, nil }}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "1"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, errPageAltered.Error()) {
+			t.Errorf("result = %q, want [-32603] saying the page altered the functions", text)
+		}
+	})
+
+	t.Run("a syntax error is still [-32602]", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return nil, fmt.Errorf("SyntaxError: Unexpected token '}'")
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "}"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "expression") {
+			t.Errorf("result = %q, want [-32602] on expression", text)
 		}
 	})
 

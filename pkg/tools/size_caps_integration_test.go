@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -43,13 +44,24 @@ Object.defineProperty(Element.prototype, 'outerHTML', {get() { return big; }});
 String.prototype.slice = function () { return this; };
 </script></body></html>`
 
-// startSizeCapsServer serves the size-cap fixtures.
+// alteredJSONPage replaces JSON.stringify and String.prototype.slice with
+// functions returning a 50 MB string.
+const alteredJSONPage = `<!DOCTYPE html><html><body><p>altered</p><script>
+const big = 'x'.repeat(50 * 1024 * 1024);
+JSON.stringify = function () { return big; };
+String.prototype.slice = function () { return big; };
+</script></body></html>`
+
+// startSizeCapsServer serves the size-cap fixtures; /csp is served with a
+// Content-Security-Policy that forbids eval.
 func startSizeCapsServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	pages := map[string]string{
-		"/huge-text":  hugeTextPage,
-		"/many-links": manyLinksPage,
-		"/altered":    alteredBuiltinsPage,
+		"/huge-text":    hugeTextPage,
+		"/many-links":   manyLinksPage,
+		"/altered":      alteredBuiltinsPage,
+		"/altered-json": alteredJSONPage,
+		"/csp":          `<!DOCTYPE html><html><body><p>csp</p><script>window.inlineRan = true;</script></body></html>`,
 	}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ok := pages[r.URL.Path]
@@ -58,6 +70,9 @@ func startSizeCapsServer(t *testing.T) *httptest.Server {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
+		if r.URL.Path == "/csp" {
+			w.Header().Set("Content-Security-Policy", "script-src 'self'")
+		}
 		fmt.Fprint(w, body)
 	}))
 	t.Cleanup(ts.Close)
@@ -158,12 +173,111 @@ func TestSizeCapsIntegration(t *testing.T) {
 		}
 	})
 
+	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+
+	t.Run("evaluate 200 MB", func(t *testing.T) {
+		sessionID := openSessionAt(t, mgr, ts.URL+"/csp")
+		var result *mcp.CallToolResult
+		checkSysGrowth(t, "evaluate", sysGrowth(func() {
+			result = callIntegrationTool(t, evaluate, "evaluate", map[string]any{
+				"sessionId":  sessionID,
+				"expression": "'x'.repeat(200*1024*1024)",
+				"timeout":    float64(120000),
+			})
+		}))
+		if result.IsError {
+			t.Fatalf("evaluate failed: %s", extractTextContent(result.Content))
+		}
+		blocks := integrationTextBlocks(t, result)
+		if len(blocks) != 2 || utf8.RuneCountInString(blocks[0]) != budget || blocks[1] != evaluateTruncatedNotice {
+			t.Errorf("result = %d blocks of %d characters, want %d characters and %q", len(blocks), utf8.RuneCountInString(blocks[0]), budget, evaluateTruncatedNotice)
+		}
+	})
+
+	t.Run("result over the string limit", func(t *testing.T) {
+		sessionID := openSessionAt(t, mgr, ts.URL+"/csp")
+		const timeout = 120 * time.Second
+		start := time.Now()
+		result := callIntegrationTool(t, evaluate, "evaluate", map[string]any{
+			"sessionId":  sessionID,
+			"expression": `['"'.repeat(280*1024*1024), '"'.repeat(280*1024*1024)]`,
+			"timeout":    float64(timeout.Milliseconds()),
+		})
+		elapsed := time.Since(start)
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: expression)") {
+			t.Errorf("result = %.300q, want [-32602] on expression", text)
+		}
+		if elapsed >= timeout {
+			t.Errorf("evaluate took %v, want it within the timeout of %v", elapsed, timeout)
+		}
+		t.Logf("answered in %v: %.200s", elapsed, text)
+	})
+
+	t.Run("expression forms under CSP", func(t *testing.T) {
+		create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)
+		navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
+		forms := []struct{ expression, want string }{
+			{"var a = 1; a + 1", "2"},
+			{"() => 5", "5"},
+			{"async () => 6", "6"},
+			{"function f(){return 3}", "3"},
+			{"new Promise(r => r(7))", "7"},
+		}
+		for _, engine := range []string{"chromium", "firefox", "webkit"} {
+			t.Run(engine, func(t *testing.T) {
+				created := callIntegrationTool(t, create, "session_create", map[string]any{"browserType": engine})
+				if created.IsError {
+					skipIfPlaywrightNotInstalled(t, extractErrorFromResult(created))
+					t.Fatalf("session_create failed: %s", extractTextContent(created.Content))
+				}
+				sessionID := strings.TrimPrefix(extractTextContent(created.Content), "Created session: ")
+				t.Cleanup(func() { _ = mgr.CloseSession(context.Background(), sessionID) })
+				if nav := callIntegrationTool(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + "/csp"}); nav.IsError {
+					t.Fatalf("navigate failed: %s", extractTextContent(nav.Content))
+				}
+				// The CSP is in force: it blocked the page's inline script.
+				csp := callIntegrationTool(t, evaluate, "evaluate", map[string]any{"sessionId": sessionID, "expression": "window.inlineRan === undefined"})
+				if text := extractTextContent(csp.Content); text != "true" {
+					t.Fatalf("inline script ran (%s), so the page's CSP is not in force", text)
+				}
+				for _, f := range forms {
+					result := callIntegrationTool(t, evaluate, "evaluate", map[string]any{"sessionId": sessionID, "expression": f.expression})
+					if text := extractTextContent(result.Content); result.IsError || text != f.want {
+						t.Errorf("%s = %q, want %s", f.expression, text, f.want)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("altered built-ins", func(t *testing.T) {
 		sessionID := openSessionAt(t, mgr, ts.URL+"/altered")
 		result := callIntegrationTool(t, GetHTMLHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "get_html", map[string]any{"sessionId": sessionID})
 		text := extractTextContent(result.Content)
 		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, errPageAltered.Error()) {
 			t.Errorf("get_html = %.200q, want [-32603] saying the page altered the functions", text)
+		}
+
+		jsonSession := openSessionAt(t, mgr, ts.URL+"/altered-json")
+		result = callIntegrationTool(t, evaluate, "evaluate", map[string]any{"sessionId": jsonSession, "expression": "1"})
+		text = extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, errPageAltered.Error()) {
+			t.Errorf("evaluate = %.200q, want [-32603] saying the page altered the functions", text)
+		}
+
+		// What crosses to Go is the one-character marker.
+		sess, ok := mgr.GetSession(context.Background(), jsonSession)
+		if !ok {
+			t.Fatal("session not found")
+		}
+		v, err := sess.ActivePage().Evaluate(evaluateJS, map[string]any{"expression": "1", "cap": 2 * budget})
+		if err != nil {
+			t.Fatalf("evaluateJS failed: %v", err)
+		}
+		if v != pageAlteredMarker {
+			s, _ := v.(string)
+			t.Errorf("Go received %d characters, want the one-character marker", len(s))
 		}
 	})
 }
