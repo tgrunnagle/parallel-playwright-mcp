@@ -3,10 +3,13 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -1739,6 +1742,45 @@ func TestScreenshotToolIntegration(t *testing.T) {
 
 		if result.IsError {
 			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+	})
+
+	t.Run("captures clip region", func(t *testing.T) {
+		result, err := screenshotHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "screenshot",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"viewport":  map[string]any{"x": float64(10), "y": float64(20), "width": float64(120), "height": float64(45)},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Handler returned error: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		// The result is a caption and the image.
+		var img *mcp.ImageContent
+		for _, c := range result.Content {
+			if ic, ok := mcp.AsImageContent(c); ok {
+				img = ic
+			}
+		}
+		if img == nil || img.MIMEType != "image/png" {
+			t.Fatalf("result holds no PNG image: %+v", result.Content)
+		}
+		raw, err := base64.StdEncoding.DecodeString(img.Data)
+		if err != nil {
+			t.Fatalf("image data is not base64: %v", err)
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("image is not a PNG: %v", err)
+		}
+		if cfg.Width != 120 || cfg.Height != 45 {
+			t.Errorf("PNG is %dx%d, want the 120x45 clip region", cfg.Width, cfg.Height)
 		}
 	})
 }

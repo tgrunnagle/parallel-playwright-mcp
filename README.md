@@ -243,7 +243,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 
 | Tool | Description |
 |------|-------------|
-| `screenshot` | Capture a PNG screenshot of the page or a specific element |
+| `screenshot` | Capture a PNG screenshot of the viewport, the full page (`fullPage`), a clip region of the page (`viewport`: `x`, `y`, `width`, and `height` in CSS pixels, all required, with `width` and `height` above zero), or one element (`selector`). `selector` cannot be combined with `fullPage` or `viewport`; doing so, or an incomplete or empty clip region, returns `[-32602]`. A capture that fails, such as a clip outside the page, returns `[-32603]` |
 | `extract_text` | Extract visible text from the page as markdown, including form controls as `[textbox "Email": a@b.c]` tokens; without a `selector`, a document that is not an HTML page (a PDF, or XML with no `body`) returns `[-32004]` naming its content type and pointing to `fetch` |
 | `get_html` | Get HTML source of the page or an element |
 | `evaluate` | Execute a JavaScript expression in the page context; a syntax or reference error returns `[-32602]`, any other error it throws `[-32603]`, and running past the timeout `[-32003]` |

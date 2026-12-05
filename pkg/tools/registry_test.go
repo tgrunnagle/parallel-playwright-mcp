@@ -181,6 +181,7 @@ func TestToolErrorCodesDescribed(t *testing.T) {
 		"session_create":       {"[-32602]", "[-32603]", "[-32003]"},
 		"session_close":        {"[-32001]"},
 		"session_save_profile": {"[-32001]", "[-32602]", "[-32603]"},
+		"screenshot":           {"[-32001]", "[-32602]", "[-32002]", "[-32003]", "[-32603]"},
 	}
 	descriptions := map[string]string{}
 	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {

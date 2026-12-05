@@ -585,12 +585,76 @@ func TestScreenshotHandler(t *testing.T) {
 			expectError:    true,
 			expectedResult: "no active page in session",
 		},
+		{
+			name: "selector with fullPage",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"selector":  "#chart",
+				"fullPage":  true,
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: selector) (reason: selector captures one element and cannot be combined with fullPage",
+		},
+		{
+			name: "selector with viewport",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"selector":  "#chart",
+				"viewport":  map[string]any{"x": float64(0), "y": float64(0), "width": float64(100), "height": float64(50)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: selector) (reason: selector captures one element and cannot be combined with viewport",
+		},
+		{
+			name: "incomplete clip",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"viewport":  map[string]any{"x": float64(0), "y": float64(0), "width": float64(100)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+		},
+		{
+			name: "zero-height clip",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"viewport":  map[string]any{"x": float64(0), "y": float64(0), "width": float64(100), "height": float64(0)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+		},
+		{
+			name: "clip with a string coordinate",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"viewport":  map[string]any{"x": "0", "y": float64(0), "width": float64(100), "height": float64(50)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+		},
+		{
+			name: "clip that is not an object",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"viewport":  "100x50",
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			getSession := tt.getSessionFunc
+			if getSession == nil {
+				// Validation fails before the session is looked up.
+				getSession = func(string) (*session.BrowserSession, bool) {
+					t.Error("session was looked up")
+					return nil, false
+				}
+			}
 			mgr := &mockSessionManager{
-				getSessionFunc: tt.getSessionFunc,
+				getSessionFunc: getSession,
 			}
 			handler := ScreenshotHandler(mgr, DefaultTimeoutConfig())
 
@@ -1913,5 +1977,23 @@ func TestLinkInfoOmitsEmptyID(t *testing.T) {
 	jsonStr := string(jsonBytes)
 	if strings.Contains(jsonStr, `"id"`) {
 		t.Error("Empty ID should be omitted from JSON")
+	}
+}
+
+// TestParseClipRegion covers the clip regions screenshot accepts.
+func TestParseClipRegion(t *testing.T) {
+	clip, err := parseClipRegion(nil)
+	if clip != nil || err != nil {
+		t.Errorf("nil viewport = %v, %v; want no clip and no error", clip, err)
+	}
+	clip, err = parseClipRegion(map[string]any{"x": float64(10), "y": 20, "width": float64(30.5), "height": float64(40)})
+	if err != nil || clip == nil || *clip != (playwright.Rect{X: 10, Y: 20, Width: 30.5, Height: 40}) {
+		t.Errorf("full viewport = %v, %v", clip, err)
+	}
+	if _, err = parseClipRegion(map[string]any{}); err == nil {
+		t.Error("empty viewport was accepted")
+	}
+	if _, err = parseClipRegion(map[string]any{"x": float64(0), "y": float64(0), "width": float64(-1), "height": float64(10)}); err == nil {
+		t.Error("negative width was accepted")
 	}
 }

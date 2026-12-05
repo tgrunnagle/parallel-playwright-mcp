@@ -109,37 +109,38 @@ func ScreenshotTool() mcp.Tool {
 	return mcp.NewTool("screenshot",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("Capture a PNG image of the viewport, the full page, a clip region, or one element. "+
+		mcp.WithDescription("Capture a PNG image of the viewport, the full page with fullPage, a clip region of the page with viewport, or one element with selector. "+
 			"Use it when layout or visuals matter; extract_text and get_accessibility_tree read content in far fewer tokens. "+
-			"A selector matching nothing fails at once with [-32002]."),
+			"selector cannot be combined with fullPage or viewport, and doing so, or giving a viewport without all four of x, y, width, and height or with a width or height not above zero, returns [-32602]. "+
+			"An unknown session returns [-32001], a selector matching nothing returns [-32002] at once, a selector whose element is not ready in time returns [-32003], and a capture that fails, such as a clip outside the page, returns [-32603]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
 		),
 		mcp.WithBoolean("fullPage",
-			mcp.Description("Capture full scrollable page (default: false)"),
+			mcp.Description("Capture the full scrollable page (default: false); not with selector"),
 		),
 		mcp.WithString("selector",
-			mcp.Description("Element to capture instead of the page; the first match is used. "+selectorSyntaxDescription),
+			mcp.Description("Element to capture instead of the page; the first match is used. Not with fullPage or viewport. "+selectorSyntaxDescription),
 		),
 		mcp.WithObject("viewport",
-			mcp.Description("Clip region to capture (x, y, width, height in pixels)"),
+			mcp.Description("Clip region to capture, in CSS pixels of the page: x, y, width, and height, all required, with width and height above zero. It is not the browser window size, which session_create sets; not with selector"),
 			mcp.Properties(map[string]any{
 				"x": map[string]any{
 					"type":        "number",
-					"description": "X coordinate of clip region",
+					"description": "X coordinate of the clip region's left edge, in CSS pixels from the page's left",
 				},
 				"y": map[string]any{
 					"type":        "number",
-					"description": "Y coordinate of clip region",
+					"description": "Y coordinate of the clip region's top edge, in CSS pixels from the page's top",
 				},
 				"width": map[string]any{
 					"type":        "number",
-					"description": "Width of clip region in pixels",
+					"description": "Width of the clip region in CSS pixels, above zero",
 				},
 				"height": map[string]any{
 					"type":        "number",
-					"description": "Height of clip region in pixels",
+					"description": "Height of the clip region in CSS pixels, above zero",
 				},
 			}),
 		),
@@ -163,6 +164,20 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 			return requiredParamResult("sessionId"), nil
 		}
 
+		selector := req.GetString("selector", "")
+		fullPage, _ := args["fullPage"].(bool)
+		clip, err := parseClipRegion(args["viewport"])
+		if err != nil {
+			return errorResult(err), nil
+		}
+		if selector != "" && (fullPage || clip != nil) {
+			other := "fullPage"
+			if clip != nil {
+				other = "viewport"
+			}
+			return paramErrorResult("selector", fmt.Sprintf("selector captures one element and cannot be combined with %s; drop one of selector and %s", other, other)), nil
+		}
+
 		// Get session by its handle
 		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
@@ -177,10 +192,8 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 			return noActivePageResult(), nil
 		}
 
-		// Check for selector parameter - element screenshot
-		selector := req.GetString("selector", "")
+		// Element screenshot
 		if selector != "" {
-			// Element-specific screenshot
 			element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
 			if err != nil {
 				return errorResult(err), nil
@@ -197,23 +210,9 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 		}
 
 		// Page screenshot
-		opts := playwright.PageScreenshotOptions{}
-
-		// Parse fullPage option
-		if fullPageVal, ok := args["fullPage"]; ok && fullPageVal != nil {
-			if fullPage, ok := fullPageVal.(bool); ok && fullPage {
-				opts.FullPage = playwright.Bool(true)
-			}
-		}
-
-		// Parse viewport/clip option
-		if vpArg, ok := args["viewport"]; ok && vpArg != nil {
-			if vpMap, ok := vpArg.(map[string]any); ok {
-				clip := parseClipRegion(vpMap)
-				if clip != nil {
-					opts.Clip = clip
-				}
-			}
+		opts := playwright.PageScreenshotOptions{Clip: clip}
+		if fullPage {
+			opts.FullPage = playwright.Bool(true)
 		}
 
 		screenshotBytes, err := page.Screenshot(opts)
@@ -228,66 +227,37 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 	}
 }
 
-// parseClipRegion extracts x, y, width, height from a viewport/clip parameter object.
-// Returns nil if the clip region cannot be parsed or is invalid.
-func parseClipRegion(vp map[string]any) *playwright.Rect {
-	var x, y, width, height float64
-	var hasX, hasY, hasWidth, hasHeight bool
+// clipRegionReason is the reason of the [-32602] error for a viewport that is
+// not a usable clip region.
+const clipRegionReason = "viewport must be an object with numbers x, y, width, and height, with width and height above zero"
 
-	// Parse x
-	switch v := vp["x"].(type) {
-	case float64:
-		x = v
-		hasX = true
-	case int:
-		x = float64(v)
-		hasX = true
+// parseClipRegion reads screenshot's viewport argument, a clip region. It
+// returns nil when the argument is absent or null, and an InvalidParamsError
+// naming viewport when it is not an object holding all four numbers, or its
+// width or height is not above zero.
+func parseClipRegion(raw any) (*playwright.Rect, error) {
+	if raw == nil {
+		return nil, nil
 	}
-
-	// Parse y
-	switch v := vp["y"].(type) {
-	case float64:
-		y = v
-		hasY = true
-	case int:
-		y = float64(v)
-		hasY = true
+	vp, ok := raw.(map[string]any)
+	if !ok {
+		return nil, errors.NewInvalidParamsError("viewport", clipRegionReason)
 	}
-
-	// Parse width
-	switch v := vp["width"].(type) {
-	case float64:
-		width = v
-		hasWidth = true
-	case int:
-		width = float64(v)
-		hasWidth = true
+	var values [4]float64
+	for i, name := range []string{"x", "y", "width", "height"} {
+		switch v := vp[name].(type) {
+		case float64:
+			values[i] = v
+		case int:
+			values[i] = float64(v)
+		default:
+			return nil, errors.NewInvalidParamsError("viewport", clipRegionReason)
+		}
 	}
-
-	// Parse height
-	switch v := vp["height"].(type) {
-	case float64:
-		height = v
-		hasHeight = true
-	case int:
-		height = float64(v)
-		hasHeight = true
+	if values[2] <= 0 || values[3] <= 0 {
+		return nil, errors.NewInvalidParamsError("viewport", clipRegionReason)
 	}
-
-	// Require all four parameters and positive dimensions
-	if !hasX || !hasY || !hasWidth || !hasHeight {
-		return nil
-	}
-	if width <= 0 || height <= 0 {
-		return nil
-	}
-
-	return &playwright.Rect{
-		X:      x,
-		Y:      y,
-		Width:  width,
-		Height: height,
-	}
+	return &playwright.Rect{X: values[0], Y: values[1], Width: values[2], Height: values[3]}, nil
 }
 
 // sourceBlockDescription describes the source block in the text tools' descriptions.
