@@ -14,13 +14,26 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
+// navigationStatusDescription names the navigation-only fields of the state
+// summary navigate, go_back, go_forward, and reload return. It follows "a state
+// summary of the page ...".
+const navigationStatusDescription = "including the HTTP status of the document the tab shows as httpStatus and, " +
+	"when the page looks like a bot challenge or block page, a suspectedBlock reason"
+
+// historyErrorsDescription lists the errors go_back, go_forward, and reload
+// return. It follows a clause and a semicolon in their third sentence.
+const historyErrorsDescription = "an unknown sessionId returns [-32001]; " +
+	"a waitUntil other than load, domcontentloaded, or networkidle returns [-32602]; " +
+	"a failed load, a download, or a PDF the browser shows in its viewer returns [-32004], the last two pointing to fetch; " +
+	"and running out of time returns [-32003], saying the page can be read as it is when its new document arrived."
+
 // NavigateTool returns the navigate MCP tool definition.
 // Navigate loads a URL in the browser session with configurable wait conditions.
 func NavigateTool() mcp.Tool {
 	return mcp.NewTool("navigate",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, including the HTTP status of the document the tab shows and, when the page looks like a bot challenge or block page, a suspectedBlock reason; any other scheme, or a private network address the server refuses, returns [-32602]; a URL that starts a download, or a PDF the browser shows in its viewer, returns [-32004] pointing to fetch; and a load that times out after the page's document arrived returns [-32003] saying the page can be read as it is. "+
+		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, "+navigationStatusDescription+"; any other scheme, or a private network address the server refuses, returns [-32602]; a URL that starts a download, or a PDF the browser shows in its viewer, returns [-32004] pointing to fetch; and a load that times out after the page's document arrived returns [-32003] saying the page can be read as it is. "+
 			"Use go_back, go_forward, or reload to move through history instead, or navigate_and_extract_text for a one-off read with no session. "+
 			"Set includeSnapshot to get element refs for the next action without another call."+
 			" "+openedTabDescription),
@@ -128,9 +141,9 @@ func GoBackTool() mcp.Tool {
 	return mcp.NewTool("go_back",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Go back one page in the session's history and return a state summary of the page reached. "+
+		mcp.WithDescription("Go back one page in the session's history and return a state summary of the page reached, "+navigationStatusDescription+". "+
 			"Use navigate to load a specific URL instead, and go_forward to undo. "+
-			"With no previous page it reports 'No previous page in history' and leaves the page as it is."+
+			"With no previous page it reports 'No previous page in history' and leaves the page as it is; "+historyErrorsDescription+
 			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -218,9 +231,9 @@ func GoForwardTool() mcp.Tool {
 	return mcp.NewTool("go_forward",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Go forward one page in the session's history and return a state summary of the page reached. "+
+		mcp.WithDescription("Go forward one page in the session's history and return a state summary of the page reached, "+navigationStatusDescription+". "+
 			"Use go_back to undo, or navigate to load a specific URL. "+
-			"With no next page it reports 'No forward page in history' and leaves the page as it is."+
+			"With no next page it reports 'No forward page in history' and leaves the page as it is; "+historyErrorsDescription+
 			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -308,9 +321,9 @@ func ReloadTool() mcp.Tool {
 	return mcp.NewTool("reload",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Reload the session's current page and return a state summary after it loads. "+
+		mcp.WithDescription("Reload the session's current page and return a state summary of the page after it loads, "+navigationStatusDescription+". "+
 			"Use it to pick up content that changed on the server; use navigate to load a different URL. "+
-			"Unsaved form input on the page is lost."+
+			"Unsaved form input on the page is lost; "+historyErrorsDescription+
 			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),

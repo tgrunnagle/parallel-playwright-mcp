@@ -117,6 +117,8 @@ func (m *mockResponse) URL() string {
 func TestNavigateTool(t *testing.T) {
 	tool := NavigateTool()
 
+	wantDescriptionContains(t, tool, "[-32602]", "[-32004]", "[-32003]", "httpStatus", "suspectedBlock")
+
 	if tool.Name != "navigate" {
 		t.Errorf("Expected tool name 'navigate', got '%s'", tool.Name)
 	}
@@ -175,6 +177,8 @@ func TestNavigateTool(t *testing.T) {
 func TestGoBackTool(t *testing.T) {
 	tool := GoBackTool()
 
+	wantDescriptionContains(t, tool, "[-32001]", "[-32602]", "[-32004]", "[-32003]", "httpStatus", "suspectedBlock")
+
 	if tool.Name != "go_back" {
 		t.Errorf("Expected tool name 'go_back', got '%s'", tool.Name)
 	}
@@ -217,6 +221,8 @@ func TestGoBackTool(t *testing.T) {
 func TestGoForwardTool(t *testing.T) {
 	tool := GoForwardTool()
 
+	wantDescriptionContains(t, tool, "[-32001]", "[-32602]", "[-32004]", "[-32003]", "httpStatus", "suspectedBlock")
+
 	if tool.Name != "go_forward" {
 		t.Errorf("Expected tool name 'go_forward', got '%s'", tool.Name)
 	}
@@ -258,6 +264,8 @@ func TestGoForwardTool(t *testing.T) {
 // TestReloadTool tests the reload tool definition.
 func TestReloadTool(t *testing.T) {
 	tool := ReloadTool()
+
+	wantDescriptionContains(t, tool, "[-32001]", "[-32602]", "[-32004]", "[-32003]", "httpStatus", "suspectedBlock")
 
 	if tool.Name != "reload" {
 		t.Errorf("Expected tool name 'reload', got '%s'", tool.Name)
@@ -1514,5 +1522,16 @@ func TestHistoryToolsNonHTMLDocument(t *testing.T) {
 				t.Errorf("result = %q, want a state summary with httpStatus 200", text)
 			}
 		})
+	}
+}
+
+// wantDescriptionContains fails the test unless tool's description contains
+// each of want.
+func wantDescriptionContains(t *testing.T, tool mcp.Tool, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if !strings.Contains(tool.Description, w) {
+			t.Errorf("%s description does not contain %q: %q", tool.Name, w, tool.Description)
+		}
 	}
 }
