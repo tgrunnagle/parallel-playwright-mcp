@@ -789,3 +789,105 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	defer l.mu.Unlock()
 	return l.w.Write(p)
 }
+
+// TestRegistryRecoversPanic checks that a panic in a handler, or in a wrapper
+// inside the recovery, returns the fixed [-32603] result without the panic
+// value, logs it once with the tool, the value, and the stack, and frees the
+// call slot it held.
+func TestRegistryRecoversPanic(t *testing.T) {
+	const secret = "page says: Balance $5,000,000"
+	var logs syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError})))
+	defer slog.SetDefault(prev)
+
+	panicking := func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) { panic(secret) }
+	fine := func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	}
+	panickingWrapper := func(server.ToolHandlerFunc) server.ToolHandlerFunc { return panicking }
+
+	calls := newCallLimiter(&CallLimits{Total: 1})
+	for _, tc := range []struct {
+		name    string
+		handler server.ToolHandlerFunc
+	}{
+		{"handler", wrapHandler("extract_text", panicking, withTimeoutCheck, calls.wrap)},
+		{"wrapper inside the recovery", wrapHandler("extract_text", fine, panickingWrapper, withTimeoutCheck, calls.wrap)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			result, err := tc.handler(context.Background(), mcp.CallToolRequest{})
+			if err != nil {
+				t.Fatalf("handler error = %v, want a tool result", err)
+			}
+			text := extractTextContent(result.Content)
+			if !result.IsError || text != panicResultText {
+				t.Errorf("result = %q (isError %v), want %q", text, result.IsError, panicResultText)
+			}
+			if strings.Contains(text, secret) {
+				t.Errorf("result quotes the panic value: %q", text)
+			}
+			var entries []map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					t.Fatalf("log line %q: %v", line, err)
+				}
+				entries = append(entries, entry)
+			}
+			if len(entries) != 1 {
+				t.Fatalf("logged %d entries, want one: %s", len(entries), logs.String())
+			}
+			if e := entries[0]; e["tool"] != "extract_text" || e["panic"] != secret || !strings.Contains(fmt.Sprint(e["stack"]), "TestRegistryRecoversPanic") {
+				t.Errorf("log entry = %v, want tool, panic, and stack", e)
+			}
+		})
+	}
+
+	// The handler's panic unwound through the call limit, so its slot is free.
+	result, err := wrapHandler("extract_text", fine, withTimeoutCheck, calls.wrap)(context.Background(), mcp.CallToolRequest{})
+	if err != nil || result.IsError {
+		t.Errorf("call after the panics = %v, %v, want success: the panic kept its call slot", extractTextContent(result.Content), err)
+	}
+
+	t.Run("Registry wraps every handler", func(t *testing.T) {
+		// A nil manager makes the session tools panic on their first use of
+		// it; the recovery turns each into the fixed result.
+		for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+			if st.Tool.Name != "session_close" {
+				continue
+			}
+			req := mcp.CallToolRequest{}
+			req.Params.Arguments = map[string]any{"sessionId": "sess-x"}
+			result, err := st.Handler(context.Background(), req)
+			if err != nil || !result.IsError || extractTextContent(result.Content) != panicResultText {
+				t.Errorf("session_close with a nil manager = %v, %v, want %q", result, err, panicResultText)
+			}
+		}
+	})
+}
+
+// syncBuffer is a bytes.Buffer safe for the concurrent writes of a logger.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}

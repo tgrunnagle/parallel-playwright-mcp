@@ -64,10 +64,12 @@ var AllToolNames = []string{
 // fetch's user agent and its fetch slots; nil sets no limit on them.
 // callLimits bounds the tool calls in flight; nil sets no limit.
 //
-// withTimeoutCheck wraps every handler outermost: it rejects a timeout outside
-// 1 to MaxTimeoutMs before the handler runs, so a rejected call takes no call
-// slot. Inside it, one call limiter shared by every handler holds a call slot
-// until the handler returns and refuses a call over callLimits at once.
+// withRecovery wraps every handler outermost: a panic anywhere in the call
+// returns the fixed panicResultText error, never the panic value. Inside it,
+// withTimeoutCheck rejects a timeout outside 1 to MaxTimeoutMs before the
+// handler runs, so a rejected call takes no call slot. Inside that, one call
+// limiter shared by every handler holds a call slot until the handler returns
+// and refuses a call over callLimits at once.
 func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool, urlPolicy *URLPolicy, fetchOptions *FetchOptions, callLimits *CallLimits) []server.ServerTool {
 	tools := []server.ServerTool{
 		// Session management
@@ -115,7 +117,7 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 	}
 	calls := newCallLimiter(callLimits)
 	for i := range tools {
-		tools[i].Handler = withTimeoutCheck(calls.wrap(tools[i].Handler))
+		tools[i].Handler = wrapHandler(tools[i].Tool.Name, tools[i].Handler, withTimeoutCheck, calls.wrap)
 	}
 	return tools
 }

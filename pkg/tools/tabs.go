@@ -191,7 +191,7 @@ func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string,
 func discardNewTab(sess *session.BrowserSession, tabID string, page playwright.Page) {
 	sess.RemoveTab(tabID)
 	go func() {
-		if err := page.Close(); err != nil {
+		if _, err := safeCall("tab_new", func() (any, error) { return nil, page.Close() }); err != nil {
 			slog.Debug("failed to close tab after its load failed", "tool", "tab_new", "sessionID", session.LogID(sess.ID), "tabID", tabID, "error", err)
 		}
 	}()
