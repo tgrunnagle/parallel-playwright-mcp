@@ -104,7 +104,7 @@ func TestNavigateAndExtractTextWaitIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 	ts := startNotReadyServer(t)
-	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 
 	call := func(t *testing.T, args map[string]any) (*mcp.CallToolResult, string) {
 		t.Helper()

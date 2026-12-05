@@ -104,7 +104,7 @@ func TestNonHTMLDocument(t *testing.T) {
 				return nil
 			},
 		}
-		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 		args["url"] = "https://example.com/report.pdf"
 		return callTool(t, handler, "navigate_and_extract_text", args), closed
 	}
@@ -262,7 +262,7 @@ func TestNavigationLoadTimeout(t *testing.T) {
 				},
 				closeSessionFunc: func(context.Context, string) error { return nil },
 			}
-			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+			handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 			result := callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com"})
 			if !tc.readable {
 				if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32003]") {

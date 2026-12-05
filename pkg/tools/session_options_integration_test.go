@@ -64,7 +64,7 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil)
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	ts, rec := startHeaderEchoServer(t)
@@ -138,7 +138,7 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 		policy := policyByPort(private.port(t))
 		pmgr := session.NewManagerWithOptions(pool, session.ManagerOptions{Egress: egressFor(t, policy)})
 		defer pmgr.CloseAll(context.Background())
-		pcreate := SessionCreateHandler(pmgr, DefaultTimeoutConfig(), nil, true)
+		pcreate := SessionCreateHandler(pmgr, DefaultTimeoutConfig(), nil, true, nil)
 		pnavigate := NavigateHandler(pmgr, DefaultTimeoutConfig(), DefaultResponseConfig(), policy)
 
 		public := newHitServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -200,7 +200,7 @@ func TestProfilesIntegration(t *testing.T) {
 	defer pool.Stop(context.Background())
 
 	profiles := &ProfileConfig{Dir: filepath.Join(t.TempDir(), "profiles")}
-	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles, true)
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles, true, nil)
 	save := SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), profiles)
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
@@ -399,7 +399,7 @@ func TestBlockResourcesIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
 
-	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil)
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 	extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	networkLogs := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())

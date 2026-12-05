@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/tools"
 	"gopkg.in/yaml.v3"
@@ -171,6 +172,12 @@ func (sc *ServerConfig) LoopbackBind() bool {
 
 // BrowserConfig contains browser-related settings.
 type BrowserConfig struct {
+	// EnabledTypes lists the browser engines callers may use; any other
+	// browserType is refused. It must hold at least one valid type, and
+	// DefaultType must be among them.
+	EnabledTypes []string `yaml:"enabledTypes"`
+	// DefaultType is the engine a call that names no browserType uses,
+	// including the temporary session fetch reads a PDF in.
 	DefaultType string              `yaml:"defaultType"`
 	Headless    bool                `yaml:"headless"`
 	SlowMo      int                 `yaml:"slowMo"`
@@ -181,6 +188,64 @@ type BrowserConfig struct {
 	// non-zero status once a browser engine has been unresponsive for a
 	// minute, so a supervisor that restarts it on exit replaces the engine.
 	ExitWhenUnresponsive bool `yaml:"exitWhenUnresponsive"`
+	// AllowUnsafeArgs lets the server start with launch arguments that weaken
+	// isolation between sessions, the unsafe rows of refusedLaunchArgs, in
+	// any engine's args; the server then logs a warning listing them. It has
+	// no environment variable, and lifts neither the proxy rows nor the
+	// Chromium sandbox rule.
+	AllowUnsafeArgs bool `yaml:"allowUnsafeArgs"`
+	// ChromiumSandbox turns Chromium's sandbox on or off. Nil leaves it to
+	// chromium.args: off with a --no-sandbox argument, on otherwise.
+	// ChromiumSandboxEnabled gives the value in effect.
+	ChromiumSandbox *bool `yaml:"chromiumSandbox"`
+}
+
+// TypeEnabled reports whether browserType is in EnabledTypes.
+func (bc *BrowserConfig) TypeEnabled(browserType string) bool {
+	return slices.Contains(bc.EnabledTypes, browserType)
+}
+
+// ToBrowserTypes converts the engine settings to the value the tools that
+// start sessions share: the enabled engines, in EnabledTypes order without
+// repeats, and the default one.
+func (bc *BrowserConfig) ToBrowserTypes() *tools.BrowserTypes {
+	types := &tools.BrowserTypes{Default: browser.BrowserType(bc.DefaultType)}
+	for _, t := range bc.EnabledTypes {
+		if bt := browser.BrowserType(t); !slices.Contains(types.Enabled, bt) {
+			types.Enabled = append(types.Enabled, bt)
+		}
+	}
+	return types
+}
+
+// ChromiumSandboxEnabled reports whether Chromium launches with its sandbox:
+// ChromiumSandbox when set; otherwise off when an argument name in
+// chromium.args starts "no-sandbox", which keeps a config copied from an
+// older shipped file, which passed --no-sandbox, as it was; otherwise on.
+func (bc *BrowserConfig) ChromiumSandboxEnabled() bool {
+	if bc.ChromiumSandbox != nil {
+		return *bc.ChromiumSandbox
+	}
+	for _, arg := range bc.Chromium.Args {
+		if isNoSandboxArg(arg) {
+			return false
+		}
+	}
+	return true
+}
+
+// isNoSandboxArg reports whether arg's name starts "no-sandbox".
+func isNoSandboxArg(arg string) bool {
+	name, ok := launchArgName(arg)
+	return ok && strings.HasPrefix(strings.ToLower(name), "no-sandbox")
+}
+
+// isDisableSandboxArg reports whether arg's name starts "disable-" and ends
+// "-sandbox", such as --disable-setuid-sandbox.
+func isDisableSandboxArg(arg string) bool {
+	name, ok := launchArgName(arg)
+	name = strings.ToLower(name)
+	return ok && strings.HasPrefix(name, "disable-") && strings.HasSuffix(name, "-sandbox")
 }
 
 // BrowserLaunchConfig contains per-browser launch arguments.
@@ -374,12 +439,13 @@ func LoadWithDefaults() *Config {
 			MaxConnections: DefaultMaxConnections,
 		},
 		Browser: BrowserConfig{
-			DefaultType: DefaultBrowserType,
-			Headless:    DefaultHeadless,
-			SlowMo:      DefaultSlowMo,
-			Chromium:    BrowserLaunchConfig{Args: []string{}},
-			Firefox:     BrowserLaunchConfig{Args: []string{}},
-			WebKit:      BrowserLaunchConfig{Args: []string{}},
+			EnabledTypes: []string{DefaultBrowserType},
+			DefaultType:  DefaultBrowserType,
+			Headless:     DefaultHeadless,
+			SlowMo:       DefaultSlowMo,
+			Chromium:     BrowserLaunchConfig{Args: []string{}},
+			Firefox:      BrowserLaunchConfig{Args: []string{}},
+			WebKit:       BrowserLaunchConfig{Args: []string{}},
 
 			ExitWhenUnresponsive: DefaultExitWhenUnresponsive,
 		},
@@ -581,6 +647,25 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if types := os.Getenv("MCP_ENABLED_BROWSER_TYPES"); types != "" {
+		var parsed []string
+		for _, name := range strings.Split(types, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				parsed = append(parsed, name)
+			}
+		}
+		c.Browser.EnabledTypes = parsed
+	}
+
+	if sandbox := os.Getenv("MCP_CHROMIUM_SANDBOX"); sandbox != "" {
+		val, ok := parseBool(sandbox)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_CHROMIUM_SANDBOX %q: must be true/false, 1/0, yes/no, or on/off", sandbox))
+		} else {
+			c.Browser.ChromiumSandbox = &val
+		}
+	}
+
 	if allow := os.Getenv("MCP_ALLOW_UNAUTHENTICATED"); allow != "" {
 		val, ok := parseBool(allow)
 		if !ok {
@@ -733,10 +818,7 @@ func (c *Config) Validate() []error {
 		}
 	}
 
-	// Validate browser type
-	if !isValidValue(c.Browser.DefaultType, ValidBrowserTypes) {
-		errs = append(errs, fmt.Errorf("invalid browser type %q: must be one of %v", c.Browser.DefaultType, ValidBrowserTypes))
-	}
+	errs = append(errs, c.validateBrowserTypes()...)
 
 	// Validate slowMo is non-negative
 	if c.Browser.SlowMo < 0 {
@@ -838,20 +920,135 @@ func (c *Config) Validate() []error {
 	errs = append(errs, c.Auth.validate()...)
 
 	errs = append(errs, c.validateLaunchArgs()...)
+	errs = append(errs, c.validateChromiumSandbox()...)
 
 	return errs
 }
 
-// refusedLaunchArgs are the browser launch arguments that would send a
-// browser's connections around the egress proxy. While
-// tools.allowPrivateNetwork is off, Validate refuses one in any engine's
-// browser.<engine>.args, with one dash or two, with or without a value.
-var refusedLaunchArgs = []string{
-	"proxy-server",
-	"proxy-pac-url",
-	"proxy-bypass-list",
-	"no-proxy-server",
-	"proxy-auto-detect",
+// validateBrowserTypes checks the engine settings: browser.enabledTypes
+// holds at least one entry and only valid types, and browser.defaultType is a
+// valid type among them. A defaultType that is valid but not enabled names
+// both keys.
+func (c *Config) validateBrowserTypes() []error {
+	var errs []error
+	if len(c.Browser.EnabledTypes) == 0 {
+		errs = append(errs, fmt.Errorf("invalid browser.enabledTypes: list at least one of %v (MCP_ENABLED_BROWSER_TYPES)", ValidBrowserTypes))
+	}
+	for _, t := range c.Browser.EnabledTypes {
+		if !isValidValue(t, ValidBrowserTypes) {
+			errs = append(errs, fmt.Errorf("invalid browser.enabledTypes entry %q: must be one of %v", t, ValidBrowserTypes))
+		}
+	}
+	switch {
+	case !isValidValue(c.Browser.DefaultType, ValidBrowserTypes):
+		errs = append(errs, fmt.Errorf("invalid browser type %q: browser.defaultType must be one of %v", c.Browser.DefaultType, ValidBrowserTypes))
+	case len(c.Browser.EnabledTypes) > 0 && !c.Browser.TypeEnabled(c.Browser.DefaultType):
+		errs = append(errs, fmt.Errorf("invalid browser.defaultType %q: it is not in browser.enabledTypes %v; list it there (MCP_ENABLED_BROWSER_TYPES) or choose an enabled type",
+			c.Browser.DefaultType, c.Browser.EnabledTypes))
+	}
+	return errs
+}
+
+// validateChromiumSandbox refuses chromium.args that contradict the sandbox
+// setting, naming the argument and browser.chromiumSandbox: a --no-sandbox
+// argument while the setting is true, and a --disable-*-sandbox argument
+// while the sandbox is on. browser.allowUnsafeArgs lifts neither.
+func (c *Config) validateChromiumSandbox() []error {
+	var errs []error
+	explicit := c.Browser.ChromiumSandbox != nil && *c.Browser.ChromiumSandbox
+	on := c.Browser.ChromiumSandboxEnabled()
+	for _, arg := range c.Browser.Chromium.Args {
+		switch {
+		case explicit && isNoSandboxArg(arg):
+			errs = append(errs, fmt.Errorf("invalid browser.chromium.args entry %q: it turns off the sandbox browser.chromiumSandbox (MCP_CHROMIUM_SANDBOX) turns on; "+
+				"remove it, or set browser.chromiumSandbox: false", arg))
+		case on && isDisableSandboxArg(arg):
+			errs = append(errs, fmt.Errorf("invalid browser.chromium.args entry %q: it turns off part of the sandbox, which browser.chromiumSandbox (MCP_CHROMIUM_SANDBOX) leaves on; "+
+				"remove it, or set browser.chromiumSandbox: false", arg))
+		}
+	}
+	return errs
+}
+
+// refusedLaunchArg is one row of refusedLaunchArgs: the launch arguments it
+// matches and why Validate refuses them.
+type refusedLaunchArg struct {
+	// name is the argument name the row matches, compared ignoring case.
+	name string
+	// prefix makes the row match every argument name that starts with name.
+	prefix bool
+	// values, when set, makes the row match only an argument whose value
+	// names one of them, compared ignoring case.
+	values []string
+	// reason says what the argument does, completing "it ...".
+	reason string
+	// unsafe marks a row that weakens isolation between sessions, refused
+	// unless browser.allowUnsafeArgs is set. The other rows send connections
+	// around the egress proxy, refused while tools.allowPrivateNetwork is off.
+	unsafe bool
+}
+
+// Reasons for refusing a launch argument.
+const (
+	reasonAroundProxy    = "would send the browser's connections around the egress proxy that applies the URL policy"
+	reasonControlChannel = "opens a control channel with no authentication"
+	reasonIsolation      = "removes isolation between sites or from local files"
+	reasonSharedState    = "shares state or code across every session"
+)
+
+// refusedLaunchArgs are the browser launch arguments Validate refuses in any
+// engine's browser.<engine>.args, with one dash or two (or, as Chromium also
+// reads on Windows, "/"), with or without a value. Proxy rows apply while
+// tools.allowPrivateNetwork is off; unsafe rows unless
+// browser.allowUnsafeArgs is set.
+var refusedLaunchArgs = []refusedLaunchArg{
+	{name: "proxy-server", reason: reasonAroundProxy},
+	{name: "proxy-pac-url", reason: reasonAroundProxy},
+	{name: "proxy-bypass-list", reason: reasonAroundProxy},
+	{name: "no-proxy-server", reason: reasonAroundProxy},
+	{name: "proxy-auto-detect", reason: reasonAroundProxy},
+
+	{name: "remote-debugging-", prefix: true, reason: reasonControlChannel, unsafe: true},
+	{name: "remote-allow-origins", prefix: true, reason: reasonControlChannel, unsafe: true},
+	{name: "start-debugger-server", prefix: true, reason: reasonControlChannel, unsafe: true},
+	{name: "marionette", prefix: true, reason: reasonControlChannel, unsafe: true},
+
+	{name: "disable-web-security", reason: reasonIsolation, unsafe: true},
+	{name: "disable-site-isolation-trials", reason: reasonIsolation, unsafe: true},
+	{name: "single-process", reason: reasonIsolation, unsafe: true},
+	{name: "allow-file-access-from-files", reason: reasonIsolation, unsafe: true},
+	{name: "disable-features", values: []string{"IsolateOrigins", "site-per-process", "SitePerProcess"}, reason: reasonIsolation, unsafe: true},
+
+	{name: "user-data-dir", reason: reasonSharedState, unsafe: true},
+	{name: "load-extension", reason: reasonSharedState, unsafe: true},
+	{name: "disable-extensions-except", reason: reasonSharedState, unsafe: true},
+}
+
+// matches reports whether the row matches the launch argument arg.
+func (r refusedLaunchArg) matches(arg string) bool {
+	name, ok := launchArgName(arg)
+	if !ok {
+		return false
+	}
+	name = strings.ToLower(name)
+	if r.prefix {
+		if !strings.HasPrefix(name, r.name) {
+			return false
+		}
+	} else if name != r.name {
+		return false
+	}
+	if len(r.values) == 0 {
+		return true
+	}
+	_, value, _ := strings.Cut(arg, "=")
+	value = strings.ToLower(value)
+	for _, v := range r.values {
+		if strings.Contains(value, strings.ToLower(v)) {
+			return true
+		}
+	}
+	return false
 }
 
 // refusedLaunchEnv are the environment variables that would send a
@@ -864,36 +1061,80 @@ var refusedLaunchEnv = []string{
 	"PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK",
 }
 
-// validateLaunchArgs refuses, while tools.allowPrivateNetwork is off, every
-// browser.<engine>.args entry refusedLaunchArgs lists, naming it.
-func (c *Config) validateLaunchArgs() []error {
-	if c.Tools.AllowPrivateNetwork {
-		return nil
-	}
-	var errs []error
-	for _, engine := range []struct {
+// engineArgs pairs each engine's name with its browser.<engine>.args, in a
+// fixed order.
+func (c *Config) engineArgs() []struct {
+	name string
+	args []string
+} {
+	return []struct {
 		name string
 		args []string
 	}{
 		{"chromium", c.Browser.Chromium.Args},
 		{"firefox", c.Browser.Firefox.Args},
 		{"webkit", c.Browser.WebKit.Args},
-	} {
+	}
+}
+
+// validateLaunchArgs refuses every browser.<engine>.args entry a row of
+// refusedLaunchArgs matches, naming the engine, the argument, the reason, and
+// the setting that lifts the row: proxy rows while tools.allowPrivateNetwork
+// is off, and unsafe rows unless browser.allowUnsafeArgs is set. An argument
+// is refused once, for the first row that matches it.
+func (c *Config) validateLaunchArgs() []error {
+	var errs []error
+	for _, engine := range c.engineArgs() {
 		for _, arg := range engine.args {
-			name, ok := launchArgName(arg)
-			if !ok {
-				continue
-			}
-			for _, refused := range refusedLaunchArgs {
-				if strings.EqualFold(name, refused) {
-					errs = append(errs, fmt.Errorf("invalid browser.%s.args entry %q: it would send the browser's connections around the egress proxy that applies the URL policy; "+
-						"remove it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy. "+
-						"To use an upstream proxy, set HTTP_PROXY or HTTPS_PROXY and tools.allowUpstreamProxy", engine.name, arg))
-				}
+			if err := c.refusalFor(engine.name, arg); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
 	return errs
+}
+
+// refusalFor returns the error for the first row of refusedLaunchArgs that
+// matches arg in browser.<engine>.args and is not lifted by its setting, or
+// nil when no row refuses it.
+func (c *Config) refusalFor(engine, arg string) error {
+	for _, row := range refusedLaunchArgs {
+		if !row.matches(arg) {
+			continue
+		}
+		if row.unsafe {
+			if c.Browser.AllowUnsafeArgs {
+				continue
+			}
+			return fmt.Errorf("invalid browser.%s.args entry %q: it %s, and every session shares the browser; "+
+				"remove it, or set browser.allowUnsafeArgs: true to accept the risk", engine, arg, row.reason)
+		}
+		if c.Tools.AllowPrivateNetwork {
+			continue
+		}
+		return fmt.Errorf("invalid browser.%s.args entry %q: it %s; "+
+			"remove it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy. "+
+			"To use an upstream proxy, set HTTP_PROXY or HTTPS_PROXY and tools.allowUpstreamProxy", engine, arg, row.reason)
+	}
+	return nil
+}
+
+// UnsafeLaunchArgs returns each browser.<engine>.args entry an unsafe row of
+// refusedLaunchArgs matches, as "<engine>: <argument>", whether or not
+// browser.allowUnsafeArgs lets the server start with them.
+func (c *Config) UnsafeLaunchArgs() []string {
+	var unsafe []string
+	for _, engine := range c.engineArgs() {
+		for _, arg := range engine.args {
+			for _, row := range refusedLaunchArgs {
+				if row.unsafe && row.matches(arg) {
+					unsafe = append(unsafe, engine.name+": "+arg)
+					break
+				}
+			}
+		}
+	}
+	return unsafe
 }
 
 // launchArgName returns the switch name of a launch argument: the text after

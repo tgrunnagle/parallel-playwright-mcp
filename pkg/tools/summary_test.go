@@ -458,7 +458,7 @@ func TestOpenedTabDescription(t *testing.T) {
 	for _, name := range []string{"navigate", "go_back", "go_forward", "reload", "click", "type", "fill", "select_option", "hover"} {
 		wantEnding[name] = true
 	}
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil, nil) {
 		if !wantEnding[st.Tool.Name] {
 			continue
 		}
