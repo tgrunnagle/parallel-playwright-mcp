@@ -527,3 +527,11 @@ func TestExtractPDFTextNoPages(t *testing.T) {
 
 // separatedGridText is the text of page 3 of testdata/separated-items.pdf.
 const separatedGridText = "x x x x\nx x x x\nx x x x\nx x x x"
+
+// Locator answers the read engine's selectors through Evaluate.
+func (p *pdfMockPage) Locator(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
+	if r := readFor(selector, p.Evaluate); r != nil {
+		return r
+	}
+	panic("pdfMockPage: unexpected Locator " + selector)
+}

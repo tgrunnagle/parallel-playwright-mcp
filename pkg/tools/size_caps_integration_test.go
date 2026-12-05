@@ -331,15 +331,21 @@ func TestSizeCapsIntegration(t *testing.T) {
 			t.Errorf("evaluate of a syntax error = %q, want [-32602] naming the SyntaxError", text)
 		}
 
+		// The read scripts run in the isolated world, where the page's
+		// throwing getters do not reach, so they read the page as it is.
 		sessionID := openSessionAt(t, mgr, ts.URL+"/throwing")
 		checkSysGrowth(t, "get_html", sysGrowth(func() {
 			result = callIntegrationTool(t, GetHTMLHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "get_html", map[string]any{"sessionId": sessionID, "selector": "p", "outer": true})
 		}))
-		isShortError(t, "get_html", result, "[-32603]", "xxx")
+		if text := extractTextContent(result.Content); result.IsError || !strings.HasPrefix(text, "<p>throwing</p>") {
+			t.Errorf("get_html = %.200q, want the real HTML", text)
+		}
 		checkSysGrowth(t, "get_links", sysGrowth(func() {
 			result = callIntegrationTool(t, GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil), "get_links", map[string]any{"sessionId": sessionID})
 		}))
-		isShortError(t, "get_links", result, "[-32603]", "Error: xxx")
+		if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, `"label":"A"`) {
+			t.Errorf("get_links = %.200q, want the real link", text)
+		}
 	})
 
 	t.Run("best-effort checks catch what they throw", func(t *testing.T) {
@@ -356,12 +362,6 @@ func TestSizeCapsIntegration(t *testing.T) {
 		}{
 			{"markDocumentJS", markDocumentJS, nil, false},
 			{"documentArrivedJS", documentArrivedJS, nil, false},
-			{"detectSuspectedBlockJS", detectSuspectedBlockJS, map[string]any{
-				"markers":            []any{map[string]any{"kind": "title", "value": "Access Denied"}},
-				"maxBodyChars":       suspectedBlockMaxBodyChars,
-				"maxStatusBodyChars": suspectedBlockStatusMaxBodyChars,
-				"status":             nil,
-			}, map[string]any{"reason": ""}},
 		} {
 			var args []any
 			if tc.arg != nil {
@@ -377,6 +377,12 @@ func TestSizeCapsIntegration(t *testing.T) {
 			}
 		}
 
+		// The block check reads from the isolated world, where the page's
+		// throwing title getter does not reach.
+		if reason := detectSuspectedBlock(context.Background(), page, nil); reason != "" {
+			t.Errorf("detectSuspectedBlock = %q, want no reason", reason)
+		}
+
 		result := callIntegrationTool(t, ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "extract_text", map[string]any{"sessionId": sessionID})
 		if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, "checks") {
 			t.Errorf("extract_text = %.200q, want the page text", text)
@@ -384,11 +390,17 @@ func TestSizeCapsIntegration(t *testing.T) {
 	})
 
 	t.Run("altered built-ins", func(t *testing.T) {
+		// get_html reads from the isolated world, where the page's
+		// outerHTML getter and slice do not reach, so it returns the real
+		// HTML.
 		sessionID := openSessionAt(t, mgr, ts.URL+"/altered")
-		result := callIntegrationTool(t, GetHTMLHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "get_html", map[string]any{"sessionId": sessionID})
+		var result *mcp.CallToolResult
+		checkSysGrowth(t, "get_html", sysGrowth(func() {
+			result = callIntegrationTool(t, GetHTMLHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "get_html", map[string]any{"sessionId": sessionID})
+		}))
 		text := extractTextContent(result.Content)
-		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, errPageAltered.Error()) {
-			t.Errorf("get_html = %.200q, want [-32603] saying the page altered the functions", text)
+		if result.IsError || !strings.Contains(text, "<p>altered</p>") || utf8.RuneCountInString(text) > budget {
+			t.Errorf("get_html = %.200q, want the real HTML", text)
 		}
 
 		jsonSession := openSessionAt(t, mgr, ts.URL+"/altered-json")

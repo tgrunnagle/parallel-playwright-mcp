@@ -868,6 +868,9 @@ func (m *mockScreenshotPage) Screenshot(options ...playwright.PageScreenshotOpti
 }
 
 func (m *mockScreenshotPage) Locator(selector string, options ...playwright.PageLocatorOptions) playwright.Locator {
+	if r := readFor(selector, m.Evaluate); r != nil {
+		return r
+	}
 	return &mockLocator{
 		countFunc:         func() (int, error) { return 1, nil },
 		elementHandleFunc: func() (playwright.ElementHandle, error) { return m.element, nil },
@@ -2155,8 +2158,8 @@ func TestGetLinksHandler(t *testing.T) {
 
 		callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "filter": ".PDF"})
 		callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "selector": "#results", "filter": "annual"})
-		if len(expressions) != 2 || expressions[0] != getLinksJS || expressions[1] != collectLinksJS {
-			t.Fatalf("evaluated %d scripts, want the page script then the element script", len(expressions))
+		if len(expressions) != 2 || expressions[0] != collectLinksJS || expressions[1] != collectLinksJS {
+			t.Fatalf("evaluated %d scripts, want the links script on the page then on the element", len(expressions))
 		}
 		filterOf := func(arg any) any { m, _ := arg.(map[string]any); return m["filter"] }
 		if len(args) != 2 || filterOf(args[0]) != ".PDF" || filterOf(args[1]) != "annual" {
@@ -2171,7 +2174,10 @@ type noMatchContentPage struct {
 	mockContentPage
 }
 
-func (p *noMatchContentPage) Locator(string, ...playwright.PageLocatorOptions) playwright.Locator {
+func (p *noMatchContentPage) Locator(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
+	if r := readFor(selector, p.Evaluate); r != nil {
+		return r
+	}
 	return &mockLocator{countFunc: zero}
 }
 

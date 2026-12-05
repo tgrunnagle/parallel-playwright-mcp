@@ -594,3 +594,11 @@ func TestTabNewHandlerOpenTimeout(t *testing.T) {
 		t.Errorf("PageCount = %d, want 1", n)
 	}
 }
+
+// Locator answers the read engine's selectors through Evaluate.
+func (p *tabMockPage) Locator(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
+	if r := readFor(selector, p.Evaluate); r != nil {
+		return r
+	}
+	panic("tabMockPage: unexpected Locator " + selector)
+}

@@ -275,6 +275,20 @@ type PoolOptions struct {
 	FirefoxOptions *BrowserLaunchOptions
 	// WebKitOptions are launch options specific to WebKit.
 	WebKitOptions *BrowserLaunchOptions
+	// ReadEngine is the content-script selector engine through which the
+	// tools read pages from Playwright's isolated world (tools.ReadEngine).
+	// Start registers it right after starting Playwright; nil registers none.
+	ReadEngine *SelectorEngine
+}
+
+// SelectorEngine is a Playwright selector engine: its name, used in selectors
+// as name=body, and its source, an expression whose value is the engine
+// object with query(root, body) and queryAll(root, body).
+type SelectorEngine struct {
+	// Name is the engine's name.
+	Name string
+	// Script is the engine's source.
+	Script string
 }
 
 // DefaultPoolOptions returns sensible default options.
@@ -345,6 +359,8 @@ type browserPool struct {
 	health          map[playwright.Browser]*engineHealth
 	defaultHeadless bool
 	running         bool
+	// readEngine is the selector engine Start registers, or nil.
+	readEngine *SelectorEngine
 	// lostHandler is told of the contexts a lost engine took with it.
 	lostHandler ContextsLostHandler
 
@@ -408,6 +424,7 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		health:          make(map[playwright.Browser]*engineHealth),
 		lost:            make(map[playwright.BrowserContext]struct{}),
 		defaultHeadless: opts.DefaultHeadless,
+		readEngine:      opts.ReadEngine,
 		now:             time.Now,
 		probeTimeout:    probeTimeout,
 		reprobeInterval: reprobeInterval,
@@ -436,6 +453,20 @@ func (p *browserPool) Start(ctx context.Context) error {
 	if err != nil {
 		slog.Error("failed to start Playwright runtime", "error", err)
 		return fmt.Errorf("failed to start Playwright: %w", err)
+	}
+
+	// The read engine runs in Playwright's isolated world. Registering it
+	// before any context exists applies it to every context; a pool that
+	// cannot register it does not start, as when Run fails.
+	if e := p.readEngine; e != nil {
+		script := e.Script
+		if err := pw.Selectors.Register(e.Name, playwright.Script{Content: &script}, playwright.SelectorsRegisterOptions{ContentScript: playwright.Bool(true)}); err != nil {
+			slog.Error("failed to register the read selector engine", "engine", e.Name, "error", err)
+			if stopErr := pw.Stop(); stopErr != nil {
+				slog.Warn("failed to stop Playwright after the engine registration failed", "error", stopErr)
+			}
+			return fmt.Errorf("failed to register selector engine %s: %w", e.Name, err)
+		}
 	}
 
 	p.playwright = pw

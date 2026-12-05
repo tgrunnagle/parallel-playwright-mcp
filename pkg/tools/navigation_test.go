@@ -1568,3 +1568,11 @@ func wantDescriptionContains(t *testing.T, tool mcp.Tool, want ...string) {
 		}
 	}
 }
+
+// Locator answers the read engine's selectors through Evaluate.
+func (m *mockPage) Locator(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
+	if r := readFor(selector, m.Evaluate); r != nil {
+		return r
+	}
+	panic("mockPage: unexpected Locator " + selector)
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/shutdown"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/tools"
 )
 
 // lockedBuffer is a bytes.Buffer safe for the concurrent writes of a slog
@@ -106,7 +107,7 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	ctx := context.Background()
-	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true})
+	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true, ReadEngine: tools.ReadEngine()})
 	if err := pool.Start(ctx); err != nil {
 		t.Skipf("browser pool unavailable (run 'task setup'): %v", err)
 	}

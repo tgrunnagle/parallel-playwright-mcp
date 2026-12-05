@@ -385,7 +385,10 @@ type waitPage struct {
 	suspected string
 }
 
-func (p *waitPage) Locator(string, ...playwright.PageLocatorOptions) playwright.Locator {
+func (p *waitPage) Locator(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
+	if r := readFor(selector, p.Evaluate); r != nil {
+		return r
+	}
 	return p.locator
 }
 
@@ -513,4 +516,12 @@ func TestHistoryToolsLoadTimeout(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Locator answers the read engine's selectors through Evaluate.
+func (p *documentNavPage) Locator(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
+	if r := readFor(selector, p.Evaluate); r != nil {
+		return r
+	}
+	panic("documentNavPage: unexpected Locator " + selector)
 }
