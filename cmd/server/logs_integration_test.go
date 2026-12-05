@@ -168,12 +168,13 @@ func TestLogsRedactSessionIDs(t *testing.T) {
 	}
 }
 
-// TestLogsRedactURLs runs navigate, fetch, two navigates (one with a literal
-// space in its query) and a fetch that fail, and a navigate to a data: URL,
-// each carrying SECRET, through the server's
-// handler with debug logging, and checks that no log line carries SECRET while
-// the lines still name the fixture's host and paths. A fetch that succeeds
-// logs no URL, so the failing one shows fetch's lines are cut.
+// TestLogsRedactURLs runs navigate, a navigate to a data: URL, fetch, two
+// navigates (one with literal spaces in its query) and a fetch that fail, each
+// carrying SECRET, through the server's handler with debug logging, and checks
+// that no log line carries SECRET while the lines still name the fixture's
+// host and paths. A fetch that succeeds logs no URL, so the failing one shows
+// fetch's lines are cut. The data: navigation runs before the failures, whose
+// error pages could interrupt it.
 func TestLogsRedactURLs(t *testing.T) {
 	logs, url, legacySession, fixture := logTestServer(t)
 	sessionID := createSession(t, url, legacySession, 2)
@@ -182,24 +183,22 @@ func TestLogsRedactURLs(t *testing.T) {
 		"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/page?token=SECRET"},
 	}))
 	toolText(t, mcpCall(t, url, legacySession, 4, "tools/call", map[string]any{
+		"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": "data:text/html,<p>SECRET</p>"},
+	}))
+	toolText(t, mcpCall(t, url, legacySession, 5, "tools/call", map[string]any{
 		"name": "fetch", "arguments": map[string]any{"url": fixture.URL + "/fetched?token=SECRET"},
 	}))
 	for i, call := range []map[string]any{
 		{"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/fail?token=SECRET"}},
-		// A query with a literal space, which the error text repeats.
+		// A query with literal spaces, which the error text repeats.
 		{"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/spacefail?q=a b c&token=SECRET"}},
-		// The fetch also gives the failed navigations' error pages time to
-		// load before the data: navigation.
 		{"name": "fetch", "arguments": map[string]any{"url": fixture.URL + "/fetchfail?token=SECRET"}},
 	} {
-		failed := mcpCall(t, url, legacySession, 5+i, "tools/call", call)
+		failed := mcpCall(t, url, legacySession, 6+i, "tools/call", call)
 		if result, _ := failed["result"].(map[string]any); result == nil || result["isError"] != true {
 			t.Fatalf("%s to a dropped connection: %v, want a tool error", call["name"], failed)
 		}
 	}
-	toolText(t, mcpCall(t, url, legacySession, 8, "tools/call", map[string]any{
-		"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": "data:text/html,<p>SECRET</p>"},
-	}))
 
 	out := logs.String()
 	for i, line := range strings.Split(out, "\n") {
