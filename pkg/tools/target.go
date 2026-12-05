@@ -20,10 +20,19 @@ const targetParams = "selector, ref"
 // refParamDescription describes the ref argument of the interaction tools.
 const refParamDescription = "Element ref from get_accessibility_tree (or an action's includeSnapshot), such as e3 or f1e2. Use instead of selector"
 
+// interactionOutcomesDescription names the error codes an interaction tool
+// returns, as handleInteractionError and the target checks classify them. It
+// ends targetDescription and press_key's targeting sentence.
+const interactionOutcomesDescription = "an invalid argument, a malformed selector, or a wrong combination of selector and ref returns [-32602]; " +
+	"a stale ref fails at once with [-32002], as does a selector matching several elements or an element that matched " +
+	"but cannot take the action (hidden, disabled, not editable, or covered by another element); " +
+	"a selector that matches nothing waits for the timeout and returns [-32003]; " +
+	"any other failed action returns [-32005], and an unknown sessionId [-32001]"
+
 // targetDescription ends the description of each interaction tool that needs a
-// target element.
-const targetDescription = "Target the element with exactly one of selector or ref; a ref comes from get_accessibility_tree " +
-	"and fails at once with 'Stale element ref' once the page has changed."
+// target element, before openedTabDescription.
+const targetDescription = "Target the element with exactly one of selector or ref, a ref coming from get_accessibility_tree and going stale " +
+	"once the page changes; " + interactionOutcomesDescription + "."
 
 // selectorSyntaxDescription documents the selector syntax. Every selector
 // parameter goes through page.Locator, so they all share it.

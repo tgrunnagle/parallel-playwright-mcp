@@ -446,6 +446,43 @@ func TestCutItemToBudget(t *testing.T) {
 	}
 }
 
+// TestRangeIntParam checks that rangeIntParam leaves an absent or null argument
+// unset, accepts whole numbers at both ends of the range, and refuses anything
+// else with a reason naming the parameter and the range.
+func TestRangeIntParam(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want int // 0 when the argument stays unset
+	}{
+		{"absent", map[string]any{}, 0},
+		{"null", map[string]any{"n": nil}, 0},
+		{"minimum", map[string]any{"n": float64(1)}, 1},
+		{"maximum", map[string]any{"n": float64(3)}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rangeIntParam(tc.args, "n", 1, 3)
+			if err != nil {
+				t.Fatalf("rangeIntParam(%v) error = %v", tc.args, err)
+			}
+			if (got == nil) != (tc.want == 0) || (got != nil && *got != tc.want) {
+				t.Errorf("rangeIntParam(%v) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
+	}
+	for _, raw := range []any{float64(0), float64(4), 1.5, "2", true} {
+		t.Run(fmt.Sprintf("refuses %#v", raw), func(t *testing.T) {
+			got, err := rangeIntParam(map[string]any{"n": raw}, "n", 1, 3)
+			if err == nil {
+				t.Fatalf("rangeIntParam(%#v) = %v, want an error", raw, *got)
+			}
+			if !strings.Contains(err.Error(), "n must be a whole number from 1 to 3") {
+				t.Errorf("rangeIntParam(%#v) error = %q, want it to name n and the range", raw, err)
+			}
+		})
+	}
+}
+
 func TestPageParams(t *testing.T) {
 	t.Run("text defaults to budget and offset 0", func(t *testing.T) {
 		maxChars, offset, err := textPageParams(map[string]any{}, 1000)

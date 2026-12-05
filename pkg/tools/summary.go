@@ -33,6 +33,11 @@ const maxSummaryEntryChars = 200
 const includeSnapshotDescription = "When true, append a second content block with the page's ARIA snapshot " +
 	"(the get_accessibility_tree format, with element refs) taken after the action settles, cut to the response budget"
 
+// stateSummaryDescription names the fields every state summary has, as
+// buildStateSummary sets them. Each interaction tool's description embeds it in
+// its first sentence.
+const stateSummaryDescription = "a state summary of the page afterwards (url, title, navigated, newConsoleErrors, and failedRequests)"
+
 // openedTabDescription ends the description of every tool that returns a state
 // summary, since a tab the action opens changes what later tools act on.
 const openedTabDescription = "If the action opens a new tab, that tab becomes the active tab that later tools act on, " +

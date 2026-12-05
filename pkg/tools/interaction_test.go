@@ -394,6 +394,31 @@ func createInteractionSessionWithMockPage(page *mockInteractionPage) *session.Br
 	return sess
 }
 
+// TestInteractionToolDescriptions checks that each targeted interaction tool's
+// description names every error code it can return and the state summary's
+// fields, in two to four sentences with the summary fields in the first.
+func TestInteractionToolDescriptions(t *testing.T) {
+	for _, tool := range []mcp.Tool{ClickTool(), TypeTool(), FillTool(), SelectOptionTool(), HoverTool(), PressKeyTool()} {
+		t.Run(tool.Name, func(t *testing.T) {
+			desc := tool.Description
+			for _, want := range []string{"[-32001]", "[-32602]", "[-32002]", "[-32003]", "[-32005]", "newConsoleErrors", "failedRequests"} {
+				if !strings.Contains(desc, want) {
+					t.Errorf("description does not contain %q: %q", want, desc)
+				}
+			}
+			if n := countSentences(desc); n < 2 || n > 4 {
+				t.Errorf("description is %d sentences, want two to four: %q", n, desc)
+			}
+			if first, _, _ := strings.Cut(desc, ". "); !strings.Contains(first, stateSummaryDescription) {
+				t.Errorf("first sentence %q does not list the state summary fields", first)
+			}
+			if !strings.HasSuffix(desc, openedTabDescription) {
+				t.Errorf("description does not end with openedTabDescription: %q", desc)
+			}
+		})
+	}
+}
+
 // TestClickTool tests the click tool definition.
 func TestClickTool(t *testing.T) {
 	tool := ClickTool()
@@ -455,6 +480,32 @@ func TestClickTool(t *testing.T) {
 	}
 	if _, ok := props["ref"]; !ok {
 		t.Error("Expected 'ref' property in input schema")
+	}
+	assertParamDescription(t, props, "button", "(default: left)")
+	assertParamDescription(t, props, "clickCount", "from 1 to 3", "(default: 1)")
+	assertParamRange(t, props, "clickCount", 1, 3)
+}
+
+// assertParamDescription checks that the named parameter's description
+// contains each of want.
+func assertParamDescription(t *testing.T, props map[string]any, name string, want ...string) {
+	t.Helper()
+	prop, _ := props[name].(map[string]any)
+	desc, _ := prop["description"].(string)
+	for _, w := range want {
+		if !strings.Contains(desc, w) {
+			t.Errorf("%s description %q does not contain %q", name, desc, w)
+		}
+	}
+}
+
+// assertParamRange checks that the named parameter's schema declares minimum
+// and maximum.
+func assertParamRange(t *testing.T, props map[string]any, name string, minimum, maximum float64) {
+	t.Helper()
+	prop, _ := props[name].(map[string]any)
+	if fmt.Sprint(prop["minimum"]) != fmt.Sprint(minimum) || fmt.Sprint(prop["maximum"]) != fmt.Sprint(maximum) {
+		t.Errorf("%s range = [%v, %v], want [%v, %v]", name, prop["minimum"], prop["maximum"], minimum, maximum)
 	}
 }
 
@@ -522,6 +573,8 @@ func TestTypeTool(t *testing.T) {
 	if !foundText {
 		t.Error("Expected 'text' to be in required properties")
 	}
+	assertParamDescription(t, props, "delay", "from 0 to 1000", "(default: 0)")
+	assertParamRange(t, props, "delay", 0, 1000)
 }
 
 // TestFillTool tests the fill tool definition.
@@ -761,6 +814,7 @@ func TestPressKeyTool(t *testing.T) {
 	if !foundKey {
 		t.Error("Expected 'key' to be in required properties")
 	}
+	assertParamDescription(t, props, "ref", refParamDescription, "at most one of selector or ref")
 }
 
 // TestClickHandler tests the click handler.
@@ -825,6 +879,56 @@ func TestClickHandler(t *testing.T) {
 			},
 			expectError:    true,
 			expectedResult: "[-32602] Invalid parameters (parameter: selector, ref) (reason: exactly one of selector or ref is required)",
+		},
+		{
+			name: "bad clickCount 0",
+			arguments: map[string]any{
+				"sessionId":  "sess-123",
+				"selector":   "#button",
+				"clickCount": float64(0),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: clickCount) (reason: clickCount must be a whole number from 1 to 3)",
+		},
+		{
+			name: "bad clickCount 4",
+			arguments: map[string]any{
+				"sessionId":  "sess-123",
+				"selector":   "#button",
+				"clickCount": float64(4),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: clickCount) (reason: clickCount must be a whole number from 1 to 3)",
+		},
+		{
+			name: "bad clickCount 1.5",
+			arguments: map[string]any{
+				"sessionId":  "sess-123",
+				"selector":   "#button",
+				"clickCount": float64(1.5),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: clickCount) (reason: clickCount must be a whole number from 1 to 3)",
+		},
+		{
+			name: "bad clickCount 2 as a string",
+			arguments: map[string]any{
+				"sessionId":  "sess-123",
+				"selector":   "#button",
+				"clickCount": "2",
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: clickCount) (reason: clickCount must be a whole number from 1 to 3)",
+		},
+		{
+			name: "bad button",
+			arguments: map[string]any{
+				"sessionId": "sess-123",
+				"selector":  "#button",
+				"button":    "back",
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: button) (reason: button must be one of left, right, middle)",
 		},
 		{
 			name: "session not found",
@@ -1133,6 +1237,39 @@ func TestTypeHandler(t *testing.T) {
 			},
 			expectError:    true,
 			expectedResult: "[-32602] Invalid parameters (parameter: selector, ref)",
+		},
+		{
+			name: "bad delay -1",
+			arguments: map[string]any{
+				"sessionId": "sess-123",
+				"selector":  "#input",
+				"text":      "hello",
+				"delay":     float64(-1),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: delay) (reason: delay must be a whole number from 0 to 1000)",
+		},
+		{
+			name: "bad delay 1001",
+			arguments: map[string]any{
+				"sessionId": "sess-123",
+				"selector":  "#input",
+				"text":      "hello",
+				"delay":     float64(1001),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: delay) (reason: delay must be a whole number from 0 to 1000)",
+		},
+		{
+			name: "bad delay 2.5",
+			arguments: map[string]any{
+				"sessionId": "sess-123",
+				"selector":  "#input",
+				"text":      "hello",
+				"delay":     float64(2.5),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: delay) (reason: delay must be a whole number from 0 to 1000)",
 		},
 		{
 			name: "missing text",
@@ -2097,6 +2234,16 @@ func TestBuildClickOptions(t *testing.T) {
 			},
 		},
 		{
+			name: "double click",
+			args: map[string]any{"clickCount": float64(2)},
+			checkOpts: func(opts playwright.LocatorClickOptions) error {
+				if opts.ClickCount == nil || *opts.ClickCount != 2 {
+					return errors.New("expected clickCount 2")
+				}
+				return nil
+			},
+		},
+		{
 			name: "with middle button",
 			args: map[string]any{
 				"button": "middle",
@@ -2112,7 +2259,10 @@ func TestBuildClickOptions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := buildClickOptions(tt.args)
+			opts, err := buildClickOptions(tt.args)
+			if err != nil {
+				t.Fatalf("buildClickOptions: %v", err)
+			}
 			if err := tt.checkOpts(opts); err != nil {
 				t.Error(err)
 			}
@@ -2141,6 +2291,16 @@ func TestBuildTypeOptions(t *testing.T) {
 			},
 		},
 		{
+			name: "zero delay",
+			args: map[string]any{"delay": float64(0)},
+			checkOpts: func(opts playwright.LocatorPressSequentiallyOptions) error {
+				if opts.Delay == nil || *opts.Delay != 0 {
+					return errors.New("expected delay 0")
+				}
+				return nil
+			},
+		},
+		{
 			name: "with delay and timeout",
 			args: map[string]any{
 				"delay":   float64(100),
@@ -2160,7 +2320,10 @@ func TestBuildTypeOptions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := buildTypeOptions(tt.args)
+			opts, err := buildTypeOptions(tt.args)
+			if err != nil {
+				t.Fatalf("buildTypeOptions: %v", err)
+			}
 			if err := tt.checkOpts(opts); err != nil {
 				t.Error(err)
 			}
@@ -2219,6 +2382,128 @@ func TestBuildKeyWithModifiers(t *testing.T) {
 			result := buildKeyWithModifiers(tt.key, tt.args)
 			if result != tt.expected {
 				t.Errorf("Expected '%s', got '%s'", tt.expected, result)
+			}
+		})
+	}
+}
+
+// TestElementActionError checks that an action on an element that matched but
+// never became actionable is classified as [-32002] even after the call's
+// deadline, while any other failure after the deadline is a timeout.
+func TestElementActionError(t *testing.T) {
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want string
+	}{
+		{"disabled element after the deadline", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#off')\n  - locator resolved to <button disabled>Off</button>\n" +
+				"  - attempting click action\n  - waiting for element to be visible, enabled and stable\n  - element is not enabled\n  - retrying click action"), "[-32002]"},
+		{"covered element after the deadline", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button>Go</button>\n  - attempting click action\n" +
+				"  - element is visible, enabled and stable\n  - <div class=\"overlay\"></div> intercepts pointer events\n  - retrying click action"), "[-32002]"},
+		{"covered element with the last retry cut short", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button>Go</button>\n  - attempting click action\n" +
+				"  - element is visible, enabled and stable\n  - <div class=\"overlay\"></div> intercepts pointer events\n  - retrying click action\n" +
+				"  - waiting 500ms\n  - waiting for element to be visible, enabled and stable\n  - element is visible, enabled and stable\n  - scrolling into view if needed"), "[-32002]"},
+		{"slow type after the deadline", expired,
+			errors.New("Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator('#q')\n  - locator resolved to <input id=\"q\"/>\n  - elementHandle.type(\"hello world\")"), "[-32003]"},
+		{"element became actionable then timed out", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button>Go</button>\n  - element is not stable\n  - retrying click action\n" +
+				"  - element is visible, enabled and stable\n  - scrolling into view if needed\n  - performing click action"), "[-32003]"},
+		{"slow type of text naming a state after the deadline", expired,
+			errors.New("Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator('#q')\n    - locator resolved to <input id=\"q\"/>\n" +
+				"  - elementHandle.type(\"the element is not saved\")"), "[-32003]"},
+		{"missing element after the deadline", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#missing')"), "[-32003]"},
+		{"other failure before the deadline", context.Background(), errors.New("target crashed"), "[-32005]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := elementActionError(tc.ctx, tc.err, "click", "sess-123", "#off", &mockLocator{})
+			if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, tc.want) {
+				t.Errorf("elementActionError = %q, want an error starting with %s", text, tc.want)
+			}
+		})
+	}
+}
+
+// callLog builds a Playwright timeout error whose call log has the given
+// entries, written as Playwright writes them.
+func callLog(entries ...string) error {
+	return errors.New("playwright: timeout: Timeout 500ms exceeded.\nCall log:\n" + strings.Join(entries, "\n"))
+}
+
+// TestNeverActionable checks neverActionable against the call log of each
+// element action, as Playwright 1.62 writes it.
+func TestNeverActionable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"click on a disabled button", callLog(
+			"  - waiting for locator('#off')", "    - locator resolved to <button id=\"off\" disabled>Off</button>",
+			"  - attempting click action", "    2 × waiting for element to be visible, enabled and stable",
+			"      - element is not enabled", "    - retrying click action", "    - waiting 20ms",
+			"    - waiting for element to be visible, enabled and stable", "    - element is not enabled",
+			"  - retrying click action", "    - waiting 500ms"), true},
+		{"click on a covered button", callLog(
+			"  - waiting for locator('#covered')", "    - locator resolved to <button id=\"covered\">Covered</button>",
+			"  - attempting click action", "    - waiting for element to be visible, enabled and stable",
+			"    - element is visible, enabled and stable", "    - scrolling into view if needed", "    - done scrolling",
+			"    - <div></div> intercepts pointer events", "  - retrying click action", "    - waiting 500ms"), true},
+		{"click on a covered button with the last retry cut short", callLog(
+			"  - attempting click action", "    - <div></div> intercepts pointer events", "  - retrying click action",
+			"    - waiting 500ms", "    - waiting for element to be visible, enabled and stable",
+			"    - element is visible, enabled and stable", "    - scrolling into view if needed"), true},
+		{"click outside of the viewport", callLog(
+			"  - attempting click action", "    - element is visible, enabled and stable", "    - scrolling into view if needed",
+			"    - done scrolling", "    - element is outside of the viewport", "  - retrying click action"), true},
+		{"hover on a hidden element", callLog(
+			"  - waiting for locator('#hidden')", "    - locator resolved to <button id=\"hidden\">Hidden</button>",
+			"  - attempting hover action", "    2 × waiting for element to be visible and stable",
+			"      - element is not visible", "    - retrying hover action", "    - waiting 100ms"), true},
+		{"fill on a disabled input", callLog(
+			"  - waiting for locator('#locked')", "    - locator resolved to <input disabled id=\"locked\"/>",
+			"    - fill(\"x\")", "  - attempting fill action", "    2 × waiting for element to be visible, enabled and editable",
+			"      - element is not enabled", "  - retrying fill action", "    - waiting 500ms"), true},
+		{"fill on a read-only input", callLog(
+			"  - attempting fill action", "    - waiting for element to be visible, enabled and editable",
+			"    - element is not editable", "  - retrying fill action"), true},
+		{"select_option on a disabled select", callLog(
+			"  - attempting select option action", "    - waiting for element to be visible and enabled",
+			"    - element is not enabled", "  - retrying select option action"), true},
+		{"select_option on a select enabled since, lacking the option", callLog(
+			"  - attempting select option action", "    - waiting for element to be visible and enabled",
+			"    - element is not enabled", "  - retrying select option action", "    - waiting 100ms",
+			"    - waiting for element to be visible and enabled", "    - did not find some options",
+			"  - retrying select option action"), false},
+		{"a repeated not-actionable entry", callLog(
+			"  - attempting click action", "    2 × element is not stable", "  - retrying click action"), true},
+		{"a not-actionable entry, then the action performed", callLog(
+			"  - attempting click action", "    - element is not stable", "  - retrying click action",
+			"    - element is visible, enabled and stable", "    - scrolling into view if needed", "    - done scrolling",
+			"    - performing click action"), false},
+		{"the action performed, then a not-actionable entry", callLog(
+			"  - attempting click action", "    - performing click action", "  - retrying click action",
+			"    - element is not stable"), true},
+		{"press on an element, which checks no state", callLog(
+			"  - waiting for locator('#q')", "    - locator resolved to <input id=\"q\"/>", "  - elementHandle.press(\"Enter\")"), false},
+		{"typed text naming a state", callLog(
+			"  - waiting for locator('#q')", "    - locator resolved to <input id=\"q\"/>",
+			"  - elementHandle.type(\"the element is not saved\")"), false},
+		{"a selector and element preview naming a state", callLog(
+			"  - waiting for locator('text=element is not enabled')",
+			"    - locator resolved to <p>the element is outside of the viewport</p>"), false},
+		{"a missing element", callLog("  - waiting for locator('#missing')"), false},
+		{"no call log", errors.New("element is not enabled"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := neverActionable(tc.err); got != tc.want {
+				t.Errorf("neverActionable = %v, want %v for %q", got, tc.want, tc.err)
 			}
 		})
 	}
