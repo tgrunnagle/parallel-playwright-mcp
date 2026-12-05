@@ -433,7 +433,16 @@ func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.M
 	// mcp-go refuses a non-loopback Host on loopback connections; with
 	// server.allowedHosts set it refuses any Host that is neither a loopback
 	// name nor listed, whatever address the request arrived on.
-	var mcpHandler http.Handler = server.NewStreamableHTTPServer(mcpServer, server.WithAllowedHosts(cfg.Server.AllowedHosts...))
+	//
+	// A legacy GET, the standalone stream, answers 405. mcp-go hands that
+	// stream to anyone who presents its Mcp-Session-Id, which is tied to no
+	// principal, and the server sends nothing on it, since it declares only
+	// the tools capability. A legacy DELETE still answers 200; with no stream
+	// state it removes nothing another caller holds.
+	var mcpHandler http.Handler = server.NewStreamableHTTPServer(mcpServer,
+		server.WithAllowedHosts(cfg.Server.AllowedHosts...),
+		server.WithDisableStreaming(true),
+	)
 
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()

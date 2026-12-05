@@ -10,10 +10,10 @@ import (
 
 // The HTTP server's limits. A connection must send its request headers within
 // readHeaderTimeout and its whole request within readTimeout; net/http clears
-// the read deadline once the body is read, so neither ends a long tool call or
-// a stream. A keep-alive connection is closed after idleTimeout without a
-// request. There is no write timeout: a tool call may run for
-// tools.MaxTimeoutMs and a legacy GET /mcp stream has no end.
+// the read deadline once the body is read, so neither ends a long tool call.
+// A keep-alive connection is closed after idleTimeout without a request. There
+// is no write timeout: a tool call may run for tools.MaxTimeoutMs. (A legacy
+// GET /mcp stream, which would have no end, is disabled: it answers 405.)
 const (
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 30 * time.Second

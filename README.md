@@ -425,7 +425,7 @@ auth:
 The server speaks MCP protocol versions 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05 on the one `/mcp` endpoint, deciding each request's version as it arrives:
 
 - **2026-07-28** clients send no `initialize` and no `Mcp-Session-Id`. They may probe with `server/discover`, which lists the supported versions, and carry the protocol version, client info, and capabilities in each request's `_meta`, with the `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers. `GET` and `DELETE` on `/mcp` answer 405.
-- **Earlier versions** use the `initialize` handshake and `Mcp-Session-Id`.
+- **Earlier versions** use the `initialize` handshake and `Mcp-Session-Id`. A `GET` on `/mcp`, the standalone stream, answers 405: an `Mcp-Session-Id` is tied to no caller, so anyone holding one could open its stream, and the server sends nothing on it, since it serves only tools. The 2025 transport lets a server answer 405 there, and a client carries on without the stream; `DELETE` still answers 200.
 
 Browser sessions work the same for both, since a session's ID is its only handle (see [Session lifecycle](#session-lifecycle)).
 

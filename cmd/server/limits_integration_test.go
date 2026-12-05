@@ -85,19 +85,6 @@ func waitClosed(t *testing.T, conn net.Conn, within time.Duration) time.Duration
 	return time.Since(start)
 }
 
-// assertOpen reads from conn for d and fails the test if the server closes it
-// in that time. Data the server sends is discarded.
-func assertOpen(t *testing.T, r io.Reader, conn net.Conn, d time.Duration) {
-	t.Helper()
-	conn.SetReadDeadline(time.Now().Add(d))
-	_, err := io.Copy(io.Discard, r)
-	var netErr net.Error
-	if !errors.As(err, &netErr) || !netErr.Timeout() {
-		t.Fatalf("connection closed within %s (read error %v)", d, err)
-	}
-	conn.SetReadDeadline(time.Time{})
-}
-
 // limitsHandler is the server's handler with the default configuration and
 // one tool, "slow", that sleeps for sleep and counts its calls in calls.
 func limitsHandler(t *testing.T, sleep time.Duration, calls *atomic.Int32) http.Handler {
@@ -137,8 +124,8 @@ func slowCallHead(addr string) string {
 }
 
 // TestHTTPServerLimits checks each limit newHTTPServer sets on a real
-// listener with shortened limits, and that none of them ends a long tool call
-// or a stream. The listener is capped at the default maxConnections, as the
+// listener with shortened limits, that none of them ends a long tool call, and
+// that a legacy GET stream is refused rather than held open. The listener is capped at the default maxConnections, as the
 // server's is.
 func TestHTTPServerLimits(t *testing.T) {
 	t.Run("partial header", func(t *testing.T) {
@@ -209,7 +196,8 @@ func TestHTTPServerLimits(t *testing.T) {
 		var calls atomic.Int32
 		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, config.DefaultMaxConnections)
 		conn := dial(t, addr)
-		// A legacy client's standalone GET stream.
+		// A legacy client's standalone GET stream is disabled: it answers 405
+		// at once rather than holding the connection open.
 		if _, err := io.WriteString(conn, "GET /mcp HTTP/1.1\r\nHost: "+addr+"\r\nAccept: text/event-stream\r\n\r\n"); err != nil {
 			t.Fatal(err)
 		}
@@ -217,12 +205,12 @@ func TestHTTPServerLimits(t *testing.T) {
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		resp, err := http.ReadResponse(br, nil)
 		if err != nil {
-			t.Fatalf("reading the stream's response: %v", err)
+			t.Fatalf("reading the response: %v", err)
 		}
-		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-			t.Fatalf("GET /mcp: status = %d, Content-Type = %q; want a 200 event stream", resp.StatusCode, resp.Header.Get("Content-Type"))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("GET /mcp: status = %d, want 405", resp.StatusCode)
 		}
-		assertOpen(t, resp.Body, conn, 2*(testLimits.ReadTimeout+testLimits.IdleTimeout))
 	})
 
 	t.Run("idle", func(t *testing.T) {
