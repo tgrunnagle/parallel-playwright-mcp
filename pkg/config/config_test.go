@@ -36,6 +36,14 @@ func TestLoadWithDefaults(t *testing.T) {
 		t.Errorf("ToURLPolicy() = %+v, want a policy refusing private addresses", p)
 	}
 
+	// An upstream proxy is not used unless configured
+	if cfg.Tools.AllowUpstreamProxy {
+		t.Error("Tools.AllowUpstreamProxy = true, want false")
+	}
+	if p := cfg.Tools.ToURLPolicy(); p.AllowUpstreamProxy {
+		t.Error("ToURLPolicy().AllowUpstreamProxy = true, want false")
+	}
+
 	// Profiles are off unless configured
 	if cfg.Session.ProfileDir != "" {
 		t.Errorf("Session.ProfileDir = %q, want empty", cfg.Session.ProfileDir)
@@ -355,6 +363,18 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			checkFn:  func(c *Config) bool { return !c.Tools.AllowPrivateNetwork },
 			wantDesc: "Tools.AllowPrivateNetwork = false (from 0)",
 		},
+		{
+			name:     "MCP_ALLOW_UPSTREAM_PROXY=true",
+			envVars:  map[string]string{"MCP_ALLOW_UPSTREAM_PROXY": "true"},
+			checkFn:  func(c *Config) bool { return c.Tools.AllowUpstreamProxy && c.Tools.ToURLPolicy().AllowUpstreamProxy },
+			wantDesc: "Tools.AllowUpstreamProxy = true",
+		},
+		{
+			name:     "MCP_ALLOW_UPSTREAM_PROXY=off",
+			envVars:  map[string]string{"MCP_ALLOW_UPSTREAM_PROXY": "off"},
+			checkFn:  func(c *Config) bool { return !c.Tools.AllowUpstreamProxy },
+			wantDesc: "Tools.AllowUpstreamProxy = false (from off)",
+		},
 	}
 
 	for _, tt := range tests {
@@ -432,6 +452,15 @@ func TestInvalidEnvVarHeadlessReturnsError(t *testing.T) {
 	_, err := Load("/nonexistent/path/config.yaml")
 	if err == nil {
 		t.Error("Load() expected error for invalid MCP_BROWSER_HEADLESS, got nil")
+	}
+}
+
+func TestInvalidEnvVarAllowUpstreamProxyReturnsError(t *testing.T) {
+	t.Setenv("MCP_ALLOW_UPSTREAM_PROXY", "sometimes")
+
+	_, err := Load("/nonexistent/path/config.yaml")
+	if err == nil || !strings.Contains(err.Error(), "MCP_ALLOW_UPSTREAM_PROXY") {
+		t.Errorf("Load() error = %v, want one naming MCP_ALLOW_UPSTREAM_PROXY", err)
 	}
 }
 
@@ -1238,6 +1267,27 @@ func TestLoadConfig(t *testing.T) {
 		}
 		if !cfg.Tools.AllowPrivateNetwork || !cfg.Tools.ToURLPolicy().AllowPrivateNetwork {
 			t.Errorf("Tools.AllowPrivateNetwork = %v, want true", cfg.Tools.AllowPrivateNetwork)
+		}
+		// A file without the allowUpstreamProxy key loads with it off.
+		if cfg.Tools.AllowUpstreamProxy {
+			t.Error("Tools.AllowUpstreamProxy = true, want false when the file leaves it out")
+		}
+	})
+
+	t.Run("yaml allows upstream proxy", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("tools:\n  allowUpstreamProxy: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !cfg.Tools.AllowUpstreamProxy || !cfg.Tools.ToURLPolicy().AllowUpstreamProxy {
+			t.Errorf("Tools.AllowUpstreamProxy = %v, want true", cfg.Tools.AllowUpstreamProxy)
+		}
+		if cfg.Tools.AllowPrivateNetwork {
+			t.Error("Tools.AllowPrivateNetwork = true, want false: the settings are independent")
 		}
 	})
 

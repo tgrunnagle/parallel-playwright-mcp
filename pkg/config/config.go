@@ -174,6 +174,7 @@ func (c *Config) ToProfileConfig() *tools.ProfileConfig {
 //	tools:
 //	  maxResponseChars: 40000  # Response budget for content tools, in characters
 //	  allowPrivateNetwork: false  # Let tools and pages reach private network addresses
+//	  allowUpstreamProxy: false  # Let URL-policy requests go through an upstream proxy
 type ToolsConfig struct {
 	MaxResponseChars int `yaml:"maxResponseChars"`
 	// AllowPrivateNetwork lets the tools, and the pages of browser sessions,
@@ -182,11 +183,19 @@ type ToolsConfig struct {
 	// off, every browser session routes its requests to refuse them, which
 	// turns off the browser's HTTP cache.
 	AllowPrivateNetwork bool `yaml:"allowPrivateNetwork"`
+	// AllowUpstreamProxy lets outbound requests the URL policy governs go
+	// through an upstream proxy, which resolves host names itself and must
+	// deny private destinations. Off by default; while off and
+	// AllowPrivateNetwork is off, fetch refuses a request the environment
+	// (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) would send through a proxy.
+	AllowUpstreamProxy bool `yaml:"allowUpstreamProxy"`
 }
 
 // ToURLPolicy builds the URL policy the tools and the session manager share.
 func (tc *ToolsConfig) ToURLPolicy() *tools.URLPolicy {
-	return tools.NewURLPolicy(tc.AllowPrivateNetwork)
+	p := tools.NewURLPolicy(tc.AllowPrivateNetwork)
+	p.AllowUpstreamProxy = tc.AllowUpstreamProxy
+	return p
 }
 
 // ToResponseConfig converts ToolsConfig to tools.ResponseConfig for use by content tools.
@@ -552,6 +561,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 			errs = append(errs, fmt.Errorf("invalid MCP_ALLOW_PRIVATE_NETWORK %q: must be true/false, 1/0, yes/no, or on/off", allow))
 		} else {
 			c.Tools.AllowPrivateNetwork = val
+		}
+	}
+
+	if allow := os.Getenv("MCP_ALLOW_UPSTREAM_PROXY"); allow != "" {
+		val, ok := parseBool(allow)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_ALLOW_UPSTREAM_PROXY %q: must be true/false, 1/0, yes/no, or on/off", allow))
+		} else {
+			c.Tools.AllowUpstreamProxy = val
 		}
 	}
 

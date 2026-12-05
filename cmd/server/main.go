@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/mark3labs/mcp-go/server"
@@ -181,6 +182,10 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 	slog.SetDefault(slog.New(logHandler))
 
+	if warning, ok := fetchProxyWarning(cfg, os.Getenv); ok {
+		slog.Warn(warning, "setting", "tools.allowUpstreamProxy")
+	}
+
 	// Create and start browser pool with configured launch options
 	poolOpts := browser.PoolOptions{
 		DefaultHeadless: cfg.Browser.Headless,
@@ -336,6 +341,38 @@ func newFetchOptions(cfg *config.Config, pool browser.BrowserPool) *tools.FetchO
 		// so session.maxTotal bounds how many run at once.
 		MaxConcurrent: cfg.Session.MaxTotal,
 	}
+}
+
+// proxyVariables are the environment variables http.ProxyFromEnvironment
+// reads a proxy from, one pair per scheme, each tried uppercase first.
+var proxyVariables = [][2]string{{"HTTPS_PROXY", "https_proxy"}, {"HTTP_PROXY", "http_proxy"}}
+
+// fetchProxyWarning returns the startup warning for a server whose fetch
+// tool will refuse every request the environment sends through a proxy: the
+// URL policy refuses private network addresses, tools.allowUpstreamProxy is
+// off, fetch is enabled, and a proxy variable is set. The warning names the
+// variables set, never their values, which may hold credentials. getenv reads
+// the environment.
+func fetchProxyWarning(cfg *config.Config, getenv func(string) string) (string, bool) {
+	if cfg.Tools.AllowPrivateNetwork || cfg.Tools.AllowUpstreamProxy || !cfg.ToolEnabled("fetch") {
+		return "", false
+	}
+	var set []string
+	for _, pair := range proxyVariables {
+		// Name the variable Go reads; on Windows, where names ignore case,
+		// both spellings return the same value.
+		for _, name := range pair {
+			if getenv(name) != "" {
+				set = append(set, name)
+				break
+			}
+		}
+	}
+	if len(set) == 0 {
+		return "", false
+	}
+	return fmt.Sprintf("%s set, but fetch refuses requests sent through a proxy while tools.allowUpstreamProxy is off, since the proxy resolves the host again; "+
+		"set tools.allowUpstreamProxy: true or MCP_ALLOW_UPSTREAM_PROXY=true if the proxy denies private destinations", strings.Join(set, ", ")), true
 }
 
 // newMCPServer builds the MCP server with the tools the configuration enables.
