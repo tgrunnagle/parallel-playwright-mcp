@@ -57,6 +57,8 @@ Use `task` for all final validation. Run `task --list` to see available tasks.
 
 Draft PRs run only lint, build, and unit tests in CI, so run `task test:integration` and `task test:e2e` locally or mark the PR ready for review.
 
+Dependabot ([.github/dependabot.yml](.github/dependabot.yml)) raises a pull request per outdated Go module, Docker base image digest, and GitHub Action; a `playwright-go` bump changes all three browser builds, so it needs the integration and e2e tests (see README "Updating browsers").
+
 ```bash
 # Full validation (lint + test + build)
 task check
@@ -79,7 +81,7 @@ task run           # Build and run the server
 ## Architecture Notes
 
 - **Session handles**: A browser session's ID (`sess-` + random UUID) is its only handle; no MCP session owns it, so it works for sessionless MCP 2026-07-28 and legacy clients alike. With auth off, any request that presents the ID can use or close the session. With auth on (`ManagerOptions.EnforceOwnership`), the session is owned by the principal (`iss`, `sub`) that created it, and any other caller gets the same not-found result as for an unknown ID; profiles and `session.maxPerPrincipal` are per principal too. Manager lookups take `ctx` so they can read the principal. Log a session ID only through `session.LogID`
-- **URL policy**: [urlpolicy.go](pkg/tools/urlpolicy.go) holds `URLPolicy`, the one check for every URL a tool loads (`navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`, `fetch`) and the private-network rule (`tools.allowPrivateNetwork`, off by default). `fetch` enforces it in its dialer; browser sessions enforce it through `session.HostPolicy` in the context route ([guard.go](pkg/session/guard.go)), which Playwright does not apply to redirect hops. Tests that build handlers with a nil policy allow `127.0.0.1` fixtures
+- **URL policy**: [urlpolicy.go](pkg/tools/urlpolicy.go) holds `URLPolicy`, the one check for every URL a tool loads (`navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`, `fetch`) and the private-network rule (`tools.allowPrivateNetwork`, off by default), with `tools.allowUpstreamProxy` (off by default) deciding whether `fetch` may use an environment proxy, which resolves the host again. `fetch` enforces it in its dialer; browser sessions enforce it through `session.HostPolicy` in the context route ([guard.go](pkg/session/guard.go)), which Playwright does not apply to redirect hops. Tests that build handlers with a nil policy allow `127.0.0.1` fixtures
 - **Browser Pool**: Lazy-initializes browser engines (Chromium, Firefox, WebKit). An engine whose browser disconnects is *lost*: the pool drops it, tells the session manager (`SetContextsLostHandler`) to drop its sessions, and the next `NewContext` relaunches it; `CheckContext` reports a lost context the manager missed. An engine that fails the probe after an abandoned creation is *unresponsive*: `NewContext` refuses it at once until a probe answers, `Engines` reports it, and `/health` answers 503 with an `engines` object. With `browser.exitWhenUnresponsive` the server exits so a supervisor restarts it
 - **Session Isolation**: Each browser session has its own context with separate cookies/storage
 - **Graceful Shutdown**: Coordinated cleanup with request draining and emergency cleanup on panic

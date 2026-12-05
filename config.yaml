@@ -95,6 +95,13 @@ tools:
   # browse sites on this host or network.
   # Server redirects to a private address are not refused in the browser.
   allowPrivateNetwork: false
+  # Let outbound requests the URL policy governs go through an upstream proxy
+  # (HTTP_PROXY, HTTPS_PROXY, NO_PROXY), which resolves host names itself and
+  # must deny private destinations. Off by default: while allowPrivateNetwork
+  # is off, fetch refuses with [-32602] any request the environment would send
+  # through a proxy, since the proxy's lookup cannot be held to the URL policy.
+  # Turn it on only for a proxy that refuses private network addresses itself.
+  allowUpstreamProxy: false
   # Tool calls in flight at once, every tool counted, from when a call is
   # admitted until it returns. A call over a limit is refused at once with
   # [-32603] naming the setting. With auth off, every client shares
@@ -135,6 +142,7 @@ tools:
 #   MCP_TIMEOUT_SCRIPT     - Override session.timeout.script (milliseconds)
 #   MCP_MAX_RESPONSE_CHARS - Override tools.maxResponseChars (positive integer, default 40000)
 #   MCP_ALLOW_PRIVATE_NETWORK - Override tools.allowPrivateNetwork (true/false, 1/0, yes/no, on/off; default false)
+#   MCP_ALLOW_UPSTREAM_PROXY - Override tools.allowUpstreamProxy (true/false, 1/0, yes/no, on/off; default false)
 #   MCP_PROFILE_DIR        - Override session.profileDir (directory for saved sign-ins; empty disables profiles)
 #
 # Example: Enable debug logging

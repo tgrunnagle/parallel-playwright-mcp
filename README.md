@@ -92,6 +92,21 @@ go build -o bin/playwright-mcp-server ./cmd/server   # add .exe to the name on W
 
 Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium `channel` or launch arguments, and log level `info`).
 
+### Updating browsers
+
+A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright driver downloads. One `playwright-go` version fixes all three, so the browser builds change only when the `playwright-go` version in `go.mod` changes, and then all at once. The current pin, `v0.6201.1` (Playwright 1.62.1), installs Chromium 151.0.7922.34, Firefox 153.0, and WebKit 26.5.
+
+[Dependabot](.github/dependabot.yml) checks weekly for newer Go modules, Docker base images, and GitHub Actions, and opens one pull request per update, so a `playwright-go` bump never shares a pull request with another change. The Dockerfile pins its base images by digest, so a patched base image also arrives as a pull request. To take a browser update:
+
+1. Review the Dependabot pull request. A new driver can change what the tools return, such as the element ref format `refPattern` pins in `pkg/tools/snapshot.go`. In the same pull request, update the pin and browser builds in the paragraph above from the new driver's `package/browsers.json` (under `ms-playwright-go/<version>/` in the user cache directory after `task playwright:install`).
+2. Wait for every job. Dependabot's pull requests are ready for review, so CI runs lint, build, and unit tests, runs the integration and e2e tests against the new browsers (those jobs install them with `task setup`), builds the image for `linux/amd64` and `linux/arm64`, and runs the security scan.
+3. Merge, tag a release (`vX.Y.Z` on `main`), and pull the new image from `ghcr.io`.
+4. In a local checkout, run `task playwright:install` after pulling the change.
+
+When a job fails, fix it in the same pull request: the bump cannot merge red, and the browsers stay at the old builds until it does.
+
+No scanner here reports CVEs in the browser builds: the security scans read Go modules, the repository files, and the image's OS packages, not Playwright's browser downloads. The weekly Dependabot pull request is the only signal that newer browsers exist. An operator who needs a browser fix sooner bumps `playwright-go` by hand (`go get github.com/mxschmitt/playwright-go@<version>`, then `task deps`) and follows the same steps.
+
 ## MCP Tools
 
 ### Session Management
@@ -331,6 +346,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` is served only with auth on, and skipped with a warning otherwise; see [Session lifecycle](#session-lifecycle)) | all tools |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; positive integer) | `40000` |
 | `MCP_ALLOW_PRIVATE_NETWORK` | Let tools and pages reach private network addresses (`tools.allowPrivateNetwork`); see [URL policy](#url-policy) | `false` |
+| `MCP_ALLOW_UPSTREAM_PROXY` | Let `fetch` send requests through the proxy `HTTP_PROXY`/`HTTPS_PROXY` configure, which must deny private destinations itself (`tools.allowUpstreamProxy`); see [URL policy](#url-policy) | `false` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); see [Profiles](#profiles) | empty (profiles disabled) |
 
 Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.script`, or its `MCP_TIMEOUT_*` variable) must be from 1 to 600000 ms, or the server refuses to start. The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`), and the call limits under `tools` (`maxConcurrentCalls`, `maxConcurrentCallsPerPrincipal`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins). The `Host` headers accepted on every connection are set under `server.allowedHosts`; see [Host header check](#host-header-check).
@@ -343,7 +359,7 @@ See [config.yaml](config.yaml) for the full configuration reference. A config fi
 
 `navigate`, `get_links` with `url`, `navigate_and_extract_text`, and `tab_new` with `url` load `http` and `https` URLs, `data:` URLs, and `about:blank`; `fetch` downloads `http` and `https` URLs only. Any other scheme (`javascript:`, `file:`, `chrome:`, `view-source:`) returns `[-32602]` before the browser sees it.
 
-Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, and a few other reserved ranges (such as `192.0.0.0/24`); the full list is in the [design doc](docs/design/architecture.md). A tool asked for one returns `[-32602]` naming the setting; `fetch` checks every address at the moment it connects, redirects included, and through a proxy refuses a host the server itself cannot resolve; and every browser session aborts the requests its pages make to one, by script, meta refresh, or subresource. Server redirects within a browser session are not refused, because Playwright does not route redirect hops. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`. Refusing private addresses routes every browser request, which turns off the browser's HTTP cache, and costs one lookup per new host per session (cached for 60 seconds); allowing them removes both costs.
+Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, multicast, broadcast, Teredo, Azure's WireServer (`168.63.129.16`), and a few other reserved ranges (such as `192.0.0.0/24` and `240.0.0.0/4`); the full list is in the [design doc](docs/design/architecture.md). A tool asked for one returns `[-32602]` naming the setting; `fetch` checks every address at the moment it connects, redirects included, and refuses any request `HTTP_PROXY` or `HTTPS_PROXY` would send through a proxy, since the proxy resolves the host again, unless `tools.allowUpstreamProxy: true` (or `MCP_ALLOW_UPSTREAM_PROXY=true`) states that the proxy denies private destinations itself, in which case it judges the host first and refuses one the server itself cannot resolve; and every browser session aborts the requests its pages make to one, by script, meta refresh, or subresource. Server redirects within a browser session are not refused, because Playwright does not route redirect hops. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`. Refusing private addresses routes every browser request, which turns off the browser's HTTP cache, and costs one lookup per new host per session (cached for 60 seconds); allowing them removes both costs.
 
 ### Authentication
 

@@ -1741,6 +1741,10 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		"http://[64:ff9b::7f00:1]/",
 		"http://127.0.0.1:8080/",
 		"http://192.0.0.192/",
+		"http://168.63.129.16/",
+		"http://[2001::1]/",
+		"http://240.0.0.1/",
+		"http://[ff02::1]/",
 	} {
 		t.Run(target, func(t *testing.T) {
 			policy := NewURLPolicy(false)
@@ -1793,6 +1797,70 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		}
 	})
 
+	t.Run("proxy not allowed", func(t *testing.T) {
+		proxy, proxyHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprintf(w, "proxied %s", r.URL.Host)
+		})
+		proxyURL, _ := url.Parse(proxy.URL)
+		policy := NewURLPolicy(false)
+		policy.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+		var lookups atomic.Int32
+		policy.lookup = func(context.Context, string) ([]netip.Addr, error) {
+			lookups.Add(1)
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+
+		// Neither a plain request nor an https CONNECT reaches the proxy,
+		// and the host is not looked up.
+		for _, target := range []string{"http://public.test/", "https://public.test/"} {
+			result := callFetchWithPolicy(t, mgr, policy, map[string]any{"url": target, "sessionId": "sess-fetch"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, upstreamProxyReason) {
+				t.Fatalf("fetch of %s through a proxy = %q, want [-32602] naming tools.allowUpstreamProxy", target, text)
+			}
+		}
+		if n := proxyHits.Load(); n != 0 {
+			t.Errorf("proxy received %d requests, want 0", n)
+		}
+		if n := lookups.Load(); n != 0 {
+			t.Errorf("policy made %d lookups, want 0", n)
+		}
+	})
+
+	t.Run("redirect into the proxy", func(t *testing.T) {
+		proxy, proxyHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprintf(w, "proxied %s", r.URL.Host)
+		})
+		public, publicHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://proxied.test/next", http.StatusFound)
+		})
+		proxyURL, _ := url.Parse(proxy.URL)
+		policy := NewURLPolicy(false)
+		// The loopback server stands for a public site and is reached
+		// directly; only proxied.test goes through the proxy.
+		policy.PrivateAddr = func(netip.Addr, int) bool { return false }
+		policy.proxy = func(r *http.Request) (*url.URL, error) {
+			if r.URL.Hostname() == "proxied.test" {
+				return proxyURL, nil
+			}
+			return nil, nil
+		}
+
+		result := callFetchWithPolicy(t, mgr, policy, map[string]any{"url": public.URL + "/", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, upstreamProxyReason) {
+			t.Fatalf("fetch redirected into the proxy = %q, want [-32602] naming tools.allowUpstreamProxy", text)
+		}
+		if n := publicHits.Load(); n != 1 {
+			t.Errorf("direct server received %d requests, want 1", n)
+		}
+		if n := proxyHits.Load(); n != 0 {
+			t.Errorf("proxy received %d requests, want 0", n)
+		}
+	})
+
 	t.Run("through a proxy", func(t *testing.T) {
 		proxy, proxyHits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
 			// A forward proxy gets the absolute URL; answer for it.
@@ -1801,6 +1869,7 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		})
 		proxyURL, _ := url.Parse(proxy.URL)
 		policy := NewURLPolicy(false)
+		policy.AllowUpstreamProxy = true
 		policy.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
 		policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
 			switch host {
@@ -1854,6 +1923,25 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 			t.Errorf("proxy received %d requests, want still 1", n)
 		}
 	})
+}
+
+// TestFetchTransportAllowsProxyWithoutPolicy checks that tools.allowUpstreamProxy
+// has no effect while private addresses are allowed or there is no policy:
+// fetch uses Go's transport, which honours the environment proxy, rather than
+// the policy transport that refuses proxied requests.
+func TestFetchTransportAllowsProxyWithoutPolicy(t *testing.T) {
+	for name, p := range map[string]*URLPolicy{"nil policy": nil, "private network allowed": NewURLPolicy(true)} {
+		t.Run(name, func(t *testing.T) {
+			rt := p.fetchTransport()
+			tr, ok := rt.(*http.Transport)
+			if !ok {
+				t.Fatalf("fetchTransport() = %T, want *http.Transport", rt)
+			}
+			if tr.Proxy == nil {
+				t.Error("transport has no Proxy function; the environment proxy would be ignored")
+			}
+		})
+	}
 }
 
 func TestPDFPagesParam(t *testing.T) {

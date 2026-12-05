@@ -211,6 +211,24 @@ func TestIsPrivateNetworkAddr(t *testing.T) {
 		{"2002:7f00:1::", true},
 		{"2002:a00:1::1", true},
 		{"2002:808:808::", false},
+		// Azure WireServer, multicast, reserved, and broadcast.
+		{"168.63.129.16", true},
+		{"168.63.129.15", false},
+		{"168.63.129.17", false},
+		{"224.0.0.1", true},
+		{"239.255.255.250", true},
+		{"240.0.0.1", true},
+		{"255.255.255.255", true},
+		{"223.255.255.255", false},
+		{"ff02::1", true},
+		// Teredo is refused whole; its neighbours are not.
+		{"2001::1", true},
+		{"2001:0:4136:e378:8000:63bf:3fff:fdd2", true},
+		{"2001:4860:4860::8888", false},
+		{"2001:1::1", false},
+		// IPv4-translated (SIIT) is judged by the IPv4 address it carries.
+		{"::ffff:0:127.0.0.1", true},
+		{"::ffff:0:8.8.8.8", false},
 	} {
 		addr := netip.MustParseAddr(tc.addr)
 		if got := IsPrivateNetworkAddr(addr); got != tc.want {
@@ -270,6 +288,10 @@ func TestRefusesHost(t *testing.T) {
 			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 		case "mixed.test":
 			return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("10.0.0.5")}, nil
+		case "wireserver.test":
+			return []netip.Addr{netip.MustParseAddr("168.63.129.16")}, nil
+		case "teredo.test":
+			return []netip.Addr{netip.MustParseAddr("2606:4700::1111"), netip.MustParseAddr("2001:0:4136:e378:8000:63bf:3fff:fdd2")}, nil
 		case "missing.test":
 			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 		case "slow.test":
@@ -292,6 +314,9 @@ func TestRefusesHost(t *testing.T) {
 		{"8.8.8.8", false, false},
 		{"public.test", false, false},
 		{"mixed.test", true, false},
+		{"wireserver.test", true, false},
+		{"teredo.test", true, false},
+		{"168.63.129.16", true, false},
 		{"missing.test", false, true},
 		{"slow.test", false, true},
 		{"broken.test", false, true},
@@ -301,14 +326,16 @@ func TestRefusesHost(t *testing.T) {
 			t.Errorf("RefusesHost(%q) = %v, %v; want refused=%v err=%v", tc.host, refused, err, tc.refused, tc.err)
 		}
 	}
-	if lookups != 5 {
-		t.Errorf("lookups = %d, want 5: literals and localhost names must not be looked up", lookups)
+	if lookups != 7 {
+		t.Errorf("lookups = %d, want 7: literals and localhost names must not be looked up", lookups)
 	}
 
 	t.Run("allowed policy refuses nothing", func(t *testing.T) {
 		for _, p := range []*URLPolicy{nil, NewURLPolicy(true)} {
-			if refused, err := p.RefusesHost(context.Background(), "127.0.0.1", 80); refused || err != nil {
-				t.Errorf("RefusesHost on %+v = %v, %v; want false, nil", p, refused, err)
+			for _, host := range []string{"127.0.0.1", "168.63.129.16", "[2001::1]", "240.0.0.1", "[ff02::1]", "[::ffff:0:127.0.0.1]"} {
+				if refused, err := p.RefusesHost(context.Background(), host, 80); refused || err != nil {
+					t.Errorf("RefusesHost(%q) on %+v = %v, %v; want false, nil", host, p, refused, err)
+				}
 			}
 		}
 	})
