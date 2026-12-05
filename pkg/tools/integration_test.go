@@ -1783,6 +1783,39 @@ func TestScreenshotToolIntegration(t *testing.T) {
 			t.Errorf("PNG is %dx%d, want the 120x45 clip region", cfg.Width, cfg.Height)
 		}
 	})
+
+	t.Run("element not ready in time returns timeout", func(t *testing.T) {
+		navigateHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "navigate",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"url":       "data:text/html,<p id=hidden style=display:none>hidden</p>",
+				},
+			},
+		})
+		start := time.Now()
+		result, err := screenshotHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "screenshot",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"selector":  "#hidden",
+					"timeout":   float64(1000),
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Handler returned error: %v", err)
+		}
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Fatalf("result = %q (error %v), want [-32003] for an element that never becomes visible", text, result.IsError)
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Errorf("screenshot took %v, want it bounded by the 1s call timeout", elapsed)
+		}
+	})
 }
 
 // TestExtractTextToolIntegration tests the extract_text tool with real browser instances.

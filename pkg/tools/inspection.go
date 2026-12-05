@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -135,14 +136,17 @@ func ScreenshotTool() mcp.Tool {
 					"description": "Y coordinate of the clip region's top edge, in CSS pixels from the page's top",
 				},
 				"width": map[string]any{
-					"type":        "number",
-					"description": "Width of the clip region in CSS pixels, above zero",
+					"type":             "number",
+					"description":      "Width of the clip region in CSS pixels, above zero",
+					"exclusiveMinimum": 0,
 				},
 				"height": map[string]any{
-					"type":        "number",
-					"description": "Height of the clip region in CSS pixels, above zero",
+					"type":             "number",
+					"description":      "Height of the clip region in CSS pixels, above zero",
+					"exclusiveMinimum": 0,
 				},
 			}),
+			requiredFields("x", "y", "width", "height"),
 		),
 	)
 }
@@ -200,8 +204,11 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 			}
 			defer element.Dispose()
 
-			screenshotBytes, err := element.Screenshot()
+			screenshotBytes, err := element.Screenshot(playwright.ElementHandleScreenshotOptions{Timeout: PlaywrightTimeoutFromContext(ctx)})
 			if err != nil {
+				if ctx.Err() != nil || stderrors.Is(err, playwright.ErrTimeout) {
+					return errorResult(errors.WrapTimeoutError("screenshot of "+selector, 0, err)), nil
+				}
 				return internalErrorResult("Failed to capture element screenshot: %v", err), nil
 			}
 
@@ -224,6 +231,14 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 		slog.Debug("screenshot captured", "tool", "screenshot", "sessionID", session.LogID(sessionID), "bytes", len(screenshotBytes))
 		base64Data := base64.StdEncoding.EncodeToString(screenshotBytes)
 		return mcp.NewToolResultImage("Page screenshot", base64Data, "image/png"), nil
+	}
+}
+
+// requiredFields marks the named properties of an object parameter as required
+// in its JSON schema.
+func requiredFields(names ...string) mcp.PropertyOption {
+	return func(schema map[string]any) {
+		schema["required"] = names
 	}
 }
 

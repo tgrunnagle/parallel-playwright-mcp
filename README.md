@@ -98,7 +98,7 @@ Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `
 
 | Tool | Description |
 |------|-------------|
-| `session_create` | Create a new isolated browser session; an invalid option returns `[-32602]`, a session limit `[-32603]`, and a creation that times out or finds the browser engine unresponsive `[-32003]` |
+| `session_create` | Create a new isolated browser session; an invalid option returns `[-32602]`, a session limit or a creation that fails, such as when the browser engine is lost, `[-32603]`, and a creation that times out or finds the browser engine unresponsive `[-32003]` |
 | `session_close` | Close a browser session and release its resources; an unknown session ID returns `[-32001]` |
 | `session_save_profile` | Save a session's sign-in as a named profile (see [Profiles](#profiles)); an unknown session returns `[-32001]`, a bad profile name or a server with no `session.profileDir` `[-32602]`, and a save that fails `[-32603]` |
 | `session_list` | List the sessions your token's subject owns; served only with [auth](#authentication) on |
@@ -243,7 +243,7 @@ Refs go stale when the page navigates: the new document's refs get a new prefix 
 
 | Tool | Description |
 |------|-------------|
-| `screenshot` | Capture a PNG screenshot of the viewport, the full page (`fullPage`), a clip region of the page (`viewport`: `x`, `y`, `width`, and `height` in CSS pixels, all required, with `width` and `height` above zero), or one element (`selector`). `selector` cannot be combined with `fullPage` or `viewport`; doing so, or an incomplete or empty clip region, returns `[-32602]`. A capture that fails, such as a clip outside the page, returns `[-32603]` |
+| `screenshot` | Capture a PNG screenshot of the viewport, the full page (`fullPage`), a clip region of the page (`viewport`: `x`, `y`, `width`, and `height` in CSS pixels, all required, with `width` and `height` above zero), or one element (`selector`). `selector` cannot be combined with `fullPage` or `viewport`; doing so, or an incomplete or empty clip region, returns `[-32602]`. An unknown session returns `[-32001]`, a selector matching nothing `[-32002]` at once, an element not ready within the timeout `[-32003]`, and a capture that fails, such as a clip outside the page, `[-32603]` |
 | `extract_text` | Extract visible text from the page as markdown, including form controls as `[textbox "Email": a@b.c]` tokens; without a `selector`, a document that is not an HTML page (a PDF, or XML with no `body`) returns `[-32004]` naming its content type and pointing to `fetch` |
 | `get_html` | Get HTML source of the page or an element, ending with a source block; without a `selector`, a PDF in the browser's viewer returns `[-32004]` pointing to `fetch` |
 | `evaluate` | Execute a JavaScript expression in the page context; a syntax or reference error returns `[-32602]`, any other error it throws `[-32603]`, and running past the timeout `[-32003]` |
