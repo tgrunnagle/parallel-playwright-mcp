@@ -55,6 +55,16 @@ func startContentTestServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/to-forbidden-links", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/forbidden-links", http.StatusFound)
 	})
+	mux.HandleFunc("/not-found", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Missing</title></head><body><h1 id="msg">Page not found</h1><p class="item">One</p><p class="item">Two</p></body></html>`)
+	})
+	mux.HandleFunc("/challenge", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><p class="item">Checking your browser</p></body></html>`)
+	})
 	mux.HandleFunc("/link-fixture/", func(w http.ResponseWriter, r *http.Request) {
 		body, ok := linkFixtures[strings.TrimPrefix(r.URL.Path, "/link-fixture/")]
 		if !ok {
@@ -273,7 +283,7 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 	sessionID := openSessionAt(t, mgr, ts.URL+"/links")
 	handler := GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 
-	decode := func(t *testing.T, result *mcp.CallToolResult) ([]LinkInfo, linksPageMeta) {
+	decode := func(t *testing.T, result *mcp.CallToolResult) ([]LinkInfo, pageListMeta) {
 		t.Helper()
 		if result.IsError {
 			t.Fatalf("get_links failed: %s", extractTextContent(result.Content))
@@ -286,7 +296,7 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 		if err := json.Unmarshal([]byte(blocks[0]), &links); err != nil {
 			t.Fatalf("first block is not a bare JSON array: %v", err)
 		}
-		var meta linksPageMeta
+		var meta pageListMeta
 		if err := json.Unmarshal([]byte(blocks[1]), &meta); err != nil {
 			t.Fatalf("second block is not pagination metadata: %v", err)
 		}
@@ -316,7 +326,7 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 	}
 
 	// linksAt lists the links of the fixture page name, with args added.
-	linksAt := func(t *testing.T, name string, args map[string]any) ([]LinkInfo, linksPageMeta) {
+	linksAt := func(t *testing.T, name string, args map[string]any) ([]LinkInfo, pageListMeta) {
 		t.Helper()
 		call := map[string]any{"sessionId": sessionID, "url": ts.URL + "/link-fixture/" + name}
 		for k, v := range args {
@@ -508,6 +518,184 @@ func TestGetLinksPaginationIntegration(t *testing.T) {
 		}
 		if meta.Title == nil || *meta.Title != "Forbidden" {
 			t.Errorf("title = %v, want Forbidden", meta.Title)
+		}
+	})
+}
+
+// TestPageReadersSourceBlockIntegration checks that get_html,
+// get_accessibility_tree, and query_selector say which page they read, and
+// that their first block is what it was before they did.
+func TestPageReadersSourceBlockIntegration(t *testing.T) {
+	pool, mgr := setupPoolAndManager(t)
+	defer pool.Stop(context.Background())
+
+	ts := startContentTestServer(t)
+	notFoundURL := ts.URL + "/not-found"
+	sessionID := openSessionAt(t, mgr, notFoundURL)
+	getHTML := GetHTMLHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	getTree := GetAccessibilityTreeHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	querySelector := QuerySelectorHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+
+	// call returns the blocks of a successful call.
+	call := func(t *testing.T, handler server.ToolHandlerFunc, name string, args map[string]any) []string {
+		t.Helper()
+		args["sessionId"] = sessionID
+		result := callIntegrationTool(t, handler, name, args)
+		if result.IsError {
+			t.Fatalf("%s failed: %s", name, extractTextContent(result.Content))
+		}
+		return integrationTextBlocks(t, result)
+	}
+	// lastSource decodes the last block as a source block.
+	lastSource := func(t *testing.T, blocks []string) sourceBlock {
+		t.Helper()
+		var src sourceBlock
+		if err := json.Unmarshal([]byte(blocks[len(blocks)-1]), &src); err != nil {
+			t.Fatalf("last block is not a source block: %v\n%s", err, blocks[len(blocks)-1])
+		}
+		return src
+	}
+	// checkNotFound checks that block names the 404 fixture.
+	checkNotFound := func(t *testing.T, block string) {
+		t.Helper()
+		if !strings.Contains(block, `"httpStatus":404`) || !strings.Contains(block, `"url":"`+notFoundURL+`"`) {
+			t.Errorf("block = %s, want httpStatus 404 and url %s", block, notFoundURL)
+		}
+	}
+	navigateTo := func(t *testing.T, url string) {
+		t.Helper()
+		result := callIntegrationTool(t, NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil), "navigate", map[string]any{"sessionId": sessionID, "url": url})
+		if result.IsError {
+			t.Fatalf("navigate failed: %s", extractTextContent(result.Content))
+		}
+	}
+
+	t.Run("get_html", func(t *testing.T) {
+		blocks := call(t, getHTML, "get_html", map[string]any{})
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want the HTML and the source block", len(blocks))
+		}
+		checkNotFound(t, blocks[1])
+		src := lastSource(t, blocks)
+		if src.Title == nil || *src.Title != "Missing" || src.TotalChars != utf8.RuneCountInString(blocks[0]) || src.ContentHash != contentHash(blocks[0]) {
+			t.Errorf("source block = %+v", src)
+		}
+
+		blocks = call(t, getHTML, "get_html", map[string]any{"selector": ".item"})
+		if blocks[0] != "One" {
+			t.Errorf("first .item HTML = %q, want One", blocks[0])
+		}
+		if src := lastSource(t, blocks); src.MatchedElements != 2 {
+			t.Errorf("matchedElements = %d, want 2", src.MatchedElements)
+		}
+	})
+
+	t.Run("get_accessibility_tree", func(t *testing.T) {
+		blocks := call(t, getTree, "get_accessibility_tree", map[string]any{})
+		if len(blocks) != 2 || !strings.Contains(blocks[0], "Page not found") {
+			t.Fatalf("blocks = %q, want the snapshot and the source block", blocks)
+		}
+		checkNotFound(t, blocks[1])
+		if src := lastSource(t, blocks); src.TotalChars != utf8.RuneCountInString(blocks[0]) || src.MatchedElements != 0 {
+			t.Errorf("source block = %+v", src)
+		}
+	})
+
+	t.Run("query_selector", func(t *testing.T) {
+		blocks := call(t, querySelector, "query_selector", map[string]any{"selector": "#msg"})
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want the element and the page block", len(blocks))
+		}
+		checkNotFound(t, blocks[1])
+
+		blocks = call(t, querySelector, "query_selector", map[string]any{"selector": ".item", "all": true})
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks with all, want the array and the page block", len(blocks))
+		}
+		checkNotFound(t, blocks[1])
+		var meta pageListMeta
+		if err := json.Unmarshal([]byte(blocks[1]), &meta); err != nil {
+			t.Fatal(err)
+		}
+		if meta.listPageMeta != (listPageMeta{Total: 2, Offset: 0, Returned: 2, HasMore: false}) || meta.Title == nil || *meta.Title != "Missing" {
+			t.Errorf("meta = %s", blocks[1])
+		}
+	})
+
+	t.Run("first block unchanged", func(t *testing.T) {
+		// What each tool's first block held before it gained a page block,
+		// computed with the same reads it made then.
+		sess, ok := mgr.GetSession(context.Background(), sessionID)
+		if !ok {
+			t.Fatal("session not found")
+		}
+		page := sess.ActivePage()
+		html, err := page.Content()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := takeSnapshot(page, "", 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		elements, err := page.Locator(".item").ElementHandles()
+		if err != nil || len(elements) != 2 {
+			t.Fatalf("got %d .item elements, %v", len(elements), err)
+		}
+		var infos []ElementInfo
+		for _, e := range elements {
+			info, err := extractElementInfo(e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			infos = append(infos, *info)
+		}
+		single, _ := json.Marshal(infos[0])
+		all, _ := json.Marshal(infos)
+
+		for _, tc := range []struct {
+			name    string
+			handler server.ToolHandlerFunc
+			args    map[string]any
+			want    string
+		}{
+			{"get_html", getHTML, map[string]any{}, html},
+			{"get_accessibility_tree", getTree, map[string]any{}, snapshot},
+			{"query_selector", querySelector, map[string]any{"selector": ".item"}, string(single)},
+			{"query_selector", querySelector, map[string]any{"selector": ".item", "all": true}, string(all)},
+		} {
+			blocks := call(t, tc.handler, tc.name, tc.args)
+			if blocks[0] != tc.want {
+				t.Errorf("%s %v first block = %q, want %q", tc.name, tc.args, blocks[0], tc.want)
+			}
+			// The content, then the source or page block.
+			if len(blocks) != 2 {
+				t.Errorf("%s %v returned %d blocks, want 2", tc.name, tc.args, len(blocks))
+			}
+		}
+	})
+
+	t.Run("suspected block", func(t *testing.T) {
+		navigateTo(t, ts.URL+"/challenge")
+		t.Cleanup(func() { navigateTo(t, notFoundURL) })
+		for _, tc := range []struct {
+			name    string
+			handler server.ToolHandlerFunc
+			args    map[string]any
+		}{
+			{"get_html", getHTML, map[string]any{}},
+			{"get_accessibility_tree", getTree, map[string]any{}},
+			{"query_selector", querySelector, map[string]any{"selector": ".item"}},
+			{"query_selector", querySelector, map[string]any{"selector": ".item", "all": true}},
+		} {
+			blocks := call(t, tc.handler, tc.name, tc.args)
+			var ref pageRef
+			if err := json.Unmarshal([]byte(blocks[len(blocks)-1]), &ref); err != nil {
+				t.Fatalf("%s: last block is not JSON: %v", tc.name, err)
+			}
+			if ref.SuspectedBlock == "" || ref.HTTPStatus == nil || *ref.HTTPStatus != http.StatusForbidden {
+				t.Errorf("%s %v last block = %s, want a suspectedBlock and httpStatus 403", tc.name, tc.args, blocks[len(blocks)-1])
+			}
 		}
 	})
 }

@@ -326,6 +326,18 @@ func TestGetNetworkLogsHandler(t *testing.T) {
 			},
 		},
 		{
+			name: "fractional status",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"filter":    map[string]any{"status": 200.5},
+			},
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
+				return createSessionWithLogs(numberedNetworkEntries(3)), true
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: filter)",
+		},
+		{
 			name: "total counts entries after the filter",
 			arguments: map[string]any{
 				"sessionId": "sess-test",
@@ -930,6 +942,36 @@ func TestApplyNetworkFilters(t *testing.T) {
 			filter:      map[string]any{"urlPattern": "[invalid"},
 			expectError: true,
 		},
+		{
+			name:        "fractional statusMin",
+			filter:      map[string]any{"statusMin": 399.9},
+			expectError: true,
+		},
+		{
+			name:        "string statusMax",
+			filter:      map[string]any{"statusMax": "299"},
+			expectError: true,
+		},
+		{
+			name:          "null status is no filter",
+			filter:        map[string]any{"status": nil},
+			expectedCount: 3,
+		},
+		{
+			name:        "status above the int32 range",
+			filter:      map[string]any{"status": 3e9},
+			expectError: true,
+		},
+		{
+			name:        "statusMin below the int32 range",
+			filter:      map[string]any{"statusMin": -3e9},
+			expectError: true,
+		},
+		{
+			name:        "boolean statusMax",
+			filter:      map[string]any{"statusMax": true},
+			expectError: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -939,6 +981,8 @@ func TestApplyNetworkFilters(t *testing.T) {
 			if tt.expectError {
 				if err == nil {
 					t.Error("Expected error, got nil")
+				} else if _, isStatus := tt.filter["urlPattern"]; !isStatus && !strings.Contains(err.Error(), "must be a whole number") {
+					t.Errorf("error = %v, want it to say the status must be a whole number", err)
 				}
 				return
 			}
