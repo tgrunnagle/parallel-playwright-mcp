@@ -146,35 +146,44 @@ func (p *URLPolicy) lookupHost(ctx context.Context, host string) ([]netip.Addr, 
 
 // privatePrefixes are the private network address ranges.
 var privatePrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // "this network", the unspecified address included
-	netip.MustParsePrefix("10.0.0.0/8"),     // RFC 1918
-	netip.MustParsePrefix("100.64.0.0/10"),  // carrier-grade NAT
-	netip.MustParsePrefix("127.0.0.0/8"),    // loopback
-	netip.MustParsePrefix("169.254.0.0/16"), // link-local
-	netip.MustParsePrefix("172.16.0.0/12"),  // RFC 1918
-	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments, 192.0.0.192 (a cloud metadata address) included
-	netip.MustParsePrefix("192.168.0.0/16"), // RFC 1918
-	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking, routed inside some private networks
-	netip.MustParsePrefix("::/128"),         // unspecified
-	netip.MustParsePrefix("::1/128"),        // loopback
-	netip.MustParsePrefix("fc00::/7"),       // unique local
-	netip.MustParsePrefix("fe80::/10"),      // link-local
-	netip.MustParsePrefix("fec0::/10"),      // site-local, deprecated
-	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64 (RFC 8215), refused whole since its IPv4 layout varies
+	netip.MustParsePrefix("0.0.0.0/8"),        // "this network", the unspecified address included
+	netip.MustParsePrefix("10.0.0.0/8"),       // RFC 1918
+	netip.MustParsePrefix("100.64.0.0/10"),    // carrier-grade NAT
+	netip.MustParsePrefix("127.0.0.0/8"),      // loopback
+	netip.MustParsePrefix("169.254.0.0/16"),   // link-local
+	netip.MustParsePrefix("172.16.0.0/12"),    // RFC 1918
+	netip.MustParsePrefix("192.0.0.0/24"),     // IETF protocol assignments, 192.0.0.192 (a cloud metadata address) included
+	netip.MustParsePrefix("192.168.0.0/16"),   // RFC 1918
+	netip.MustParsePrefix("198.18.0.0/15"),    // benchmarking, routed inside some private networks
+	netip.MustParsePrefix("168.63.129.16/32"), // Azure WireServer, a platform control endpoint reachable from every Azure VM
+	netip.MustParsePrefix("224.0.0.0/3"),      // multicast (224.0.0.0/4), reserved (240.0.0.0/4), and broadcast
+	netip.MustParsePrefix("::/128"),           // unspecified
+	netip.MustParsePrefix("::1/128"),          // loopback
+	netip.MustParsePrefix("fc00::/7"),         // unique local
+	netip.MustParsePrefix("fe80::/10"),        // link-local
+	netip.MustParsePrefix("fec0::/10"),        // site-local, deprecated
+	netip.MustParsePrefix("64:ff9b:1::/48"),   // local-use NAT64 (RFC 8215), refused whole since its IPv4 layout varies
+	netip.MustParsePrefix("2001::/32"),        // Teredo, refused whole rather than unwrapping the two IPv4 addresses it embeds
+	netip.MustParsePrefix("ff00::/8"),         // IPv6 multicast
 }
 
 // nat64Prefix is the well-known NAT64 prefix, 64:ff9b::/96.
 var nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+
+// ipv4TranslatedPrefix is the IPv4-translated (SIIT) prefix, ::ffff:0:0:0/96.
+var ipv4TranslatedPrefix = netip.MustParsePrefix("::ffff:0:0:0/96")
 
 // sixToFourPrefix is the 6to4 prefix, 2002::/16.
 var sixToFourPrefix = netip.MustParsePrefix("2002::/16")
 
 // IsPrivateNetworkAddr reports whether addr is a private network address:
 // loopback, 0.0.0.0/8, RFC 1918, link-local, carrier-grade NAT, 192.0.0.0/24,
-// benchmarking (198.18.0.0/15), unique local, site-local, or unspecified. An
-// IPv4-mapped, IPv4-compatible, well-known NAT64 (64:ff9b::/96), or 6to4
-// (2002::/16) IPv6 address is judged by the IPv4 address it embeds; the
-// local-use NAT64 block, 64:ff9b:1::/48, is private as a whole.
+// benchmarking (198.18.0.0/15), Azure's WireServer (168.63.129.16),
+// multicast, reserved (240.0.0.0/4), broadcast, unique local, site-local, or
+// unspecified. An IPv4-mapped, IPv4-compatible, IPv4-translated
+// (::ffff:0:0:0/96), well-known NAT64 (64:ff9b::/96), or 6to4 (2002::/16)
+// IPv6 address is judged by the IPv4 address it embeds; the local-use NAT64
+// block, 64:ff9b:1::/48, and Teredo, 2001::/32, are private as a whole.
 func IsPrivateNetworkAddr(addr netip.Addr) bool {
 	addr = addr.WithZone("")
 	if v4, ok := embeddedIPv4(addr); ok {
@@ -190,7 +199,7 @@ func IsPrivateNetworkAddr(addr netip.Addr) bool {
 
 // embeddedIPv4 returns the IPv4 address an IPv6 address carries: mapped
 // (::ffff:a.b.c.d), compatible (::a.b.c.d, which takes in :: and ::1),
-// well-known NAT64, or 6to4.
+// translated (::ffff:0:a.b.c.d), well-known NAT64, or 6to4.
 func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	if !addr.Is6() {
 		return netip.Addr{}, false
@@ -202,7 +211,7 @@ func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	switch {
 	case [12]byte(b[:12]) == [12]byte{}:
 		return netip.AddrFrom4([4]byte(b[12:16])), true
-	case nat64Prefix.Contains(addr):
+	case ipv4TranslatedPrefix.Contains(addr), nat64Prefix.Contains(addr):
 		return netip.AddrFrom4([4]byte(b[12:16])), true
 	case sixToFourPrefix.Contains(addr):
 		return netip.AddrFrom4([4]byte(b[2:6])), true

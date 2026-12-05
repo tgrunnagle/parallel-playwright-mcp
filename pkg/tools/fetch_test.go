@@ -1542,6 +1542,10 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		"http://[64:ff9b::7f00:1]/",
 		"http://127.0.0.1:8080/",
 		"http://192.0.0.192/",
+		"http://168.63.129.16/",
+		"http://[2001::1]/",
+		"http://240.0.0.1/",
+		"http://[ff02::1]/",
 	} {
 		t.Run(target, func(t *testing.T) {
 			policy := NewURLPolicy(false)
