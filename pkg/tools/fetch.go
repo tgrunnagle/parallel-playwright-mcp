@@ -127,7 +127,7 @@ func newFetchSlots(opts *FetchOptions) *fetchSlots {
 	return &fetchSlots{
 		opts:   o,
 		slots:  newPrincipalLimiter(o.MaxConcurrent, o.MaxConcurrentPerPrincipal),
-		warner: &limitWarner{},
+		warner: &limitWarner{attrs: []any{"tool", "fetch"}},
 	}
 }
 
@@ -142,7 +142,7 @@ func (s *fetchSlots) acquire(ctx context.Context) (func(), error) {
 	if tier == tierShare {
 		setting, value = fetchLimitShareSetting, s.opts.MaxConcurrentPerPrincipal
 	}
-	s.warner.refused(ctx, setting, value, "no fetch slot became free before the call's deadline", "fetch calls timed out waiting for a fetch slot", "tool", "fetch")
+	s.warner.refused(ctx, setting, value, "no fetch slot became free before the call's deadline", "fetch calls timed out waiting for a fetch slot")
 	return nil, errors.WrapTimeoutError(fetchSlotOperation, 0, err)
 }
 

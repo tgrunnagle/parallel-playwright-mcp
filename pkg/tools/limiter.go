@@ -167,10 +167,12 @@ const limitWarnInterval = 10 * time.Second
 // each limit has at most one warning per limitWarnInterval, carrying the
 // limit, its value, how many refusals it made since its last warning, and,
 // when the latest refused caller has a principal, that principal's issuer and
-// subject. A nil logger logs to slog.Default; a nil now uses time.Now.
+// subject. attrs are added to both lines, so a limit that belongs to one tool
+// can name it. A nil logger logs to slog.Default; a nil now uses time.Now.
 type limitWarner struct {
 	logger *slog.Logger
 	now    func() time.Time
+	attrs  []any
 
 	mu     sync.Mutex
 	limits map[string]*limitWarnState
@@ -184,7 +186,8 @@ type limitWarnState struct {
 }
 
 // refused logs one refusal by limit, whose setting is value. debugMsg is the
-// debug line's message and attrs its attributes; warnMsg is the warning's.
+// debug line's message and attrs its attributes after w.attrs; warnMsg is the
+// warning's, which carries w.attrs only.
 func (w *limitWarner) refused(ctx context.Context, limit string, value int, debugMsg, warnMsg string, attrs ...any) {
 	logger := w.logger
 	if logger == nil {
@@ -194,7 +197,8 @@ func (w *limitWarner) refused(ctx context.Context, limit string, value int, debu
 	if w.now != nil {
 		now = w.now
 	}
-	logger.Debug(debugMsg, append(attrs[:len(attrs):len(attrs)], "limit", limit, "value", value)...)
+	debugAttrs := append(append(append([]any{}, w.attrs...), attrs...), "limit", limit, "value", value)
+	logger.Debug(debugMsg, debugAttrs...)
 
 	w.mu.Lock()
 	if w.limits == nil {
@@ -215,7 +219,7 @@ func (w *limitWarner) refused(ctx context.Context, limit string, value int, debu
 	st.warned, st.last, st.refused = true, t, 0
 	w.mu.Unlock()
 
-	warnAttrs := []any{"limit", limit, "value", value, "refused", refused}
+	warnAttrs := append(append([]any{}, w.attrs...), "limit", limit, "value", value, "refused", refused)
 	if p, ok := auth.PrincipalFromContext(ctx); ok {
 		warnAttrs = append(warnAttrs, "ownerIssuer", p.Issuer, "ownerSubject", p.Subject)
 	}

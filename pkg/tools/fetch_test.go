@@ -1145,6 +1145,61 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 	})
 }
 
+// TestFetchSlotWarning checks what a fetch-slot timeout logs: the setting of
+// the tier the call waited on and its value, the tool on both lines, and the
+// waiting caller's issuer and subject only when it has a principal.
+func TestFetchSlotWarning(t *testing.T) {
+	alice := auth.Principal{Issuer: "https://idp.example", Subject: "alice"}
+	bob := auth.Principal{Issuer: "https://idp.example", Subject: "bob"}
+	carol := auth.Principal{Issuer: "https://idp.example", Subject: "carol"}
+	for _, tc := range []struct {
+		name   string
+		holder auth.Principal
+		waiter context.Context
+		want   string
+	}{
+		{"share", alice, auth.WithPrincipal(context.Background(), alice),
+			"tool=fetch limit=session.maxPerPrincipal value=1 refused=1 ownerIssuer=https://idp.example ownerSubject=alice"},
+		{"total", bob, auth.WithPrincipal(context.Background(), carol),
+			"tool=fetch limit=session.maxTotal value=1 refused=1 ownerIssuer=https://idp.example ownerSubject=carol"},
+		{"no principal", bob, context.Background(),
+			"tool=fetch limit=session.maxTotal value=1 refused=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			s := newFetchSlots(&FetchOptions{MaxConcurrent: 1, MaxConcurrentPerPrincipal: 1})
+			s.warner.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			s.warner.now = func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) }
+			release, tier := s.slots.tryAcquire(tc.holder)
+			if tier != tierNone {
+				t.Fatalf("holder refused with tier %v", tier)
+			}
+			defer release()
+
+			ctx, cancel := context.WithTimeout(tc.waiter, 50*time.Millisecond)
+			defer cancel()
+			if _, err := s.acquire(ctx); err == nil {
+				t.Fatal("acquire got a slot, want a timeout")
+			}
+			var warn, debug string
+			for line := range strings.Lines(logs.String()) {
+				switch {
+				case strings.Contains(line, "level=WARN"):
+					warn = line
+				case strings.Contains(line, "level=DEBUG"):
+					debug = line
+				}
+			}
+			if !strings.HasSuffix(strings.TrimSpace(warn), tc.want) {
+				t.Errorf("warning = %q, want it to end with %q", warn, tc.want)
+			}
+			if !strings.Contains(debug, "tool=fetch") {
+				t.Errorf("debug line = %q, want tool=fetch", debug)
+			}
+		})
+	}
+}
+
 // TestFetchBodyLimit checks that bodies over the limit fail with [-32004]
 // naming it, and that reading them never holds much more than the limit.
 func TestFetchBodyLimit(t *testing.T) {

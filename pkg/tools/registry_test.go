@@ -16,6 +16,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
 // registeredTools returns the tools the server registers. Handlers are built
@@ -456,18 +457,68 @@ func TestCallLimit(t *testing.T) {
 			t.Fatalf("panicking call error = %v, want the recovered panic", err)
 		}
 		wantFree(t)
+	})
 
-		// A rejected timeout takes no slot: the limit is 1, so a call that
-		// held one would leave none for the next.
-		mode.Store("ok")
-		r, err := call(alice, map[string]any{"timeout": float64(0)})
-		if err != nil || !r.IsError || !strings.HasPrefix(extractTextContent(r.Content), "[-32602]") {
-			t.Fatalf("timeout 0 = %+v, %v; want [-32602]", r, err)
+	t.Run("through Registry", func(t *testing.T) {
+		// tab_list on sess-hold holds the only call slot, parked in
+		// GetSession, while other tools are called.
+		entered := make(chan struct{}, 1)
+		unblock := make(chan struct{})
+		mgr := &mockSessionManager{getSessionFunc: func(id string) (*session.BrowserSession, bool) {
+			if id == "sess-hold" {
+				entered <- struct{}{}
+				<-unblock
+			}
+			return nil, false
+		}}
+		handlers := map[string]func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){}
+		for _, st := range Registry(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, true, nil, nil, &CallLimits{Total: 1}) {
+			handlers[st.Tool.Name] = st.Handler
 		}
-		if total, _, _ := c.slots.counts(principalOf(alice)); total != 0 {
-			t.Errorf("total after a rejected timeout = %d, want 0", total)
+		// callTool returns a handler error as error text, so it can run off
+		// the test goroutine.
+		callTool := func(name string, args map[string]any) (string, bool) {
+			r, err := handlers[name](context.Background(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: name, Arguments: args}})
+			if err != nil {
+				return "handler error: " + err.Error(), true
+			}
+			return extractTextContent(r.Content), r.IsError
 		}
-		wantFree(t)
+		held := make(chan string, 1)
+		go func() {
+			text, _ := callTool("tab_list", map[string]any{"sessionId": "sess-hold"})
+			held <- text
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("tab_list did not reach GetSession")
+		}
+
+		// One limiter serves every tool: another tool is refused.
+		const oneText = "[-32603] Call limit reached: the server-wide limit of tools.maxConcurrentCalls (1) tool calls is in flight. Retry shortly; the calls may belong to other clients."
+		if text, isErr := callTool("click", map[string]any{"sessionId": "sess-other", "selector": "#x"}); !isErr || text != oneText {
+			t.Fatalf("click while the slot is held = %q (error %v), want %q", text, isErr, oneText)
+		}
+		// The timeout check is outside the call limit: with the only slot
+		// held, a bad timeout still gets [-32602], not the refusal.
+		if text, isErr := callTool("get_html", map[string]any{"sessionId": "sess-other", "timeout": float64(0)}); !isErr || !strings.HasPrefix(text, "[-32602]") {
+			t.Fatalf("timeout 0 while the slot is held = %q (error %v), want [-32602]", text, isErr)
+		}
+
+		close(unblock)
+		select {
+		case text := <-held:
+			if strings.Contains(text, "Call limit reached") {
+				t.Fatalf("held tab_list = %q, want it admitted", text)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("held tab_list did not return")
+		}
+		// The slot is free again.
+		if text, _ := callTool("click", map[string]any{"sessionId": "sess-other", "selector": "#x"}); strings.Contains(text, "Call limit reached") {
+			t.Fatalf("click after the slot was freed = %q, want it admitted", text)
+		}
 	})
 
 	t.Run("warning is rate limited", func(t *testing.T) {
