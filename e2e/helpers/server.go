@@ -318,6 +318,19 @@ func getFreePort(t *testing.T) int {
 	return addr.Port
 }
 
+// ServerBinary returns the path of the server binary, building it if it is
+// missing, for a test that runs the binary itself.
+func ServerBinary(t *testing.T) string {
+	t.Helper()
+	return findServerBinary(t)
+}
+
+// FreePort returns a 127.0.0.1 port that was free when it was checked.
+func FreePort(t *testing.T) int {
+	t.Helper()
+	return getFreePort(t)
+}
+
 // findServerBinary locates the server binary, building it if necessary.
 func findServerBinary(t *testing.T) string {
 	t.Helper()

@@ -3,6 +3,7 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -32,23 +33,31 @@ func TestCORS(t *testing.T) {
 			t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, origin)
 		}
 	}
+	// assertNoCORS fails the test if rec carries any Access-Control-* header.
+	assertNoCORS := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		for name := range rec.Header() {
+			if strings.HasPrefix(name, "Access-Control-") {
+				t.Errorf("response carries %s", name)
+			}
+		}
+	}
 	assertRefused := func(t *testing.T, rec *httptest.ResponseRecorder, reached bool) {
 		t.Helper()
 		if rec.Code != http.StatusForbidden {
 			t.Errorf("status = %d, want 403", rec.Code)
 		}
+		if !strings.Contains(rec.Body.String(), "server.allowedOrigins") {
+			t.Errorf("body = %q, want it to name server.allowedOrigins", rec.Body)
+		}
 		if reached {
 			t.Error("the wrapped handler ran for a refused origin")
 		}
-		for name := range rec.Header() {
-			if strings.HasPrefix(name, "Access-Control-Allow-") {
-				t.Errorf("refused response carries %s", name)
-			}
-		}
+		assertNoCORS(t, rec)
 	}
 
 	t.Run("preflight lists the MCP headers", func(t *testing.T) {
-		rec, reached := serve(t, nil, http.MethodOptions, "/mcp", "http://localhost:6274")
+		rec, reached := serve(t, []string{"http://localhost:6274"}, http.MethodOptions, "/mcp", "http://localhost:6274")
 		if rec.Code != http.StatusNoContent {
 			t.Errorf("status = %d, want 204", rec.Code)
 		}
@@ -76,21 +85,20 @@ func TestCORS(t *testing.T) {
 		}
 	})
 
-	t.Run("default allowlist admits loopback origins on any port", func(t *testing.T) {
+	t.Run("default allowlist refuses loopback origins", func(t *testing.T) {
 		for _, origin := range []string{
 			"http://localhost",
 			"http://localhost:6274",
-			"http://localhost/",
+			"http://localhost:9999",
 			"http://127.0.0.1",
 			"http://127.0.0.1:3000",
 			"http://[::1]",
 			"http://[::1]:8080",
 		} {
 			rec, reached := serve(t, nil, http.MethodPost, "/mcp", origin)
-			if rec.Code != http.StatusOK || !reached {
-				t.Errorf("%s: status = %d, reached = %v; want 200 and the handler run", origin, rec.Code, reached)
-			}
-			assertAllowed(t, rec, origin)
+			assertRefused(t, rec, reached)
+			rec, reached = serve(t, nil, http.MethodOptions, "/mcp", origin)
+			assertRefused(t, rec, reached)
 		}
 	})
 
@@ -121,19 +129,38 @@ func TestCORS(t *testing.T) {
 		if !reached || rec.Code != http.StatusOK {
 			t.Errorf("status = %d, reached = %v; want the handler to serve /health", rec.Code, reached)
 		}
-		for name := range rec.Header() {
-			if strings.HasPrefix(name, "Access-Control-Allow-") {
-				t.Errorf("response for a refused origin carries %s", name)
+		assertNoCORS(t, rec)
+	})
+
+	t.Run("no origin gets no CORS headers", func(t *testing.T) {
+		for _, allowed := range [][]string{nil, {"https://app.example"}} {
+			for _, method := range []string{http.MethodPost, http.MethodOptions} {
+				rec, reached := serve(t, allowed, method, "/mcp", "")
+				if rec.Code != http.StatusOK || !reached {
+					t.Errorf("%s with allowlist %q: status = %d, reached = %v; want 200 from the handler", method, allowed, rec.Code, reached)
+				}
+				assertNoCORS(t, rec)
 			}
 		}
 	})
 
-	t.Run("no origin is unaffected", func(t *testing.T) {
-		rec, reached := serve(t, nil, http.MethodPost, "/mcp", "")
-		if rec.Code != http.StatusOK || !reached {
-			t.Errorf("status = %d, reached = %v; want 200 and the handler run", rec.Code, reached)
+	t.Run("vary", func(t *testing.T) {
+		allowed := []string{"https://app.example"}
+		for _, c := range []struct {
+			name, method, path, origin string
+		}{
+			{"allowed", http.MethodPost, "/mcp", "https://app.example"},
+			{"allowed preflight", http.MethodOptions, "/mcp", "https://app.example"},
+			{"refused", http.MethodPost, "/mcp", "http://localhost:6274"},
+			{"refused outside /mcp", http.MethodGet, "/health", "http://localhost:6274"},
+			{"no origin", http.MethodPost, "/mcp", ""},
+			{"no origin outside /mcp", http.MethodGet, "/health", ""},
+		} {
+			rec, _ := serve(t, allowed, c.method, c.path, c.origin)
+			if got := rec.Header().Values("Vary"); !slices.Contains(got, "Origin") {
+				t.Errorf("%s: Vary = %q, want Origin", c.name, got)
+			}
 		}
-		assertAllowed(t, rec, "*")
 	})
 
 	t.Run("configured allowlist", func(t *testing.T) {

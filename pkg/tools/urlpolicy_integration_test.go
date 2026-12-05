@@ -270,6 +270,20 @@ func TestURLPolicyIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("reserved addresses refused", func(t *testing.T) {
+		id := strict.newSession(t, browser.BrowserChromium)
+		wantError(t, strict.navigate(map[string]any{"sessionId": id, "url": "http://168.63.129.16/"}), "[-32602]", privateNetworkReason)
+		page := `data:text/html,<p>reserved</p><img src="http://168.63.129.16/x.png"><img src="http://[2001::1]/x.png">`
+		if r := strict.navigate(map[string]any{"sessionId": id, "url": page}); r.IsError {
+			t.Fatalf("navigate to the data: page failed: %s", extractTextContent(r.Content))
+		}
+		for _, suffix := range []string{"168.63.129.16/x.png", "[2001::1]/x.png"} {
+			if entry := strict.waitForLogEntry(t, id, suffix); entry["blocked"] != true {
+				t.Errorf("entry for %s = %v, want blocked: true", suffix, entry)
+			}
+		}
+	})
+
 	// A second loopback server stands for a public site; only the private
 	// fixture's port is private.
 	byPort := newPolicyHandlers(t, pool, policyByPort(privatePort))

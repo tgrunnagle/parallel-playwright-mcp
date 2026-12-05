@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/mark3labs/mcp-go/server"
@@ -30,14 +32,17 @@ type HealthResponse struct {
 	Status  string `json:"status"`
 	Version string `json:"version"`
 	// Engines holds one entry per launched browser engine, "ok" or
-	// "unresponsive". It is empty before the first session.
-	Engines map[browser.BrowserType]browser.EngineStatus `json:"engines"`
+	// "unresponsive". It is empty before the first session, and absent
+	// unless the request came from a loopback address.
+	Engines map[browser.BrowserType]browser.EngineStatus `json:"engines,omitzero"`
 }
 
 // healthHandler returns an HTTP handler function for the /health endpoint.
 // engines reports the launched browser engines; nil reports none. While any
 // engine is unresponsive the endpoint answers 503 with status "unhealthy", so
-// a container health check sees the server as unhealthy.
+// a container health check sees the server as unhealthy. The endpoint needs
+// no token, so it names the engines only to a caller on the same host: one
+// whose connection comes from a loopback address. No header is consulted.
 func healthHandler(version string, engines enginesFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -48,25 +53,39 @@ func healthHandler(version string, engines enginesFunc) http.HandlerFunc {
 		response := HealthResponse{
 			Status:  "ok",
 			Version: version,
-			Engines: map[browser.BrowserType]browser.EngineStatus{},
 		}
+		reported := map[browser.BrowserType]browser.EngineStatus{}
 		if engines != nil {
 			for browserType, status := range engines() {
-				response.Engines[browserType] = status
+				reported[browserType] = status
 			}
 		}
 		code := http.StatusOK
-		for _, status := range response.Engines {
+		for _, status := range reported {
 			if status == browser.EngineUnresponsive {
 				response.Status = "unhealthy"
 				code = http.StatusServiceUnavailable
 			}
+		}
+		if fromLoopback(r) {
+			response.Engines = reported
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		json.NewEncoder(w).Encode(response)
 	}
+}
+
+// fromLoopback reports whether r's connection comes from a loopback address,
+// IPv4-mapped IPv6 included, judged by the connection's remote address alone.
+func fromLoopback(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 const (
@@ -163,6 +182,12 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 	slog.SetDefault(slog.New(logHandler))
 
+	if warning, ok := fetchProxyWarning(cfg, os.Getenv); ok {
+		slog.Warn(warning, "setting", "tools.allowUpstreamProxy")
+	}
+	addr := cfg.Server.ListenAddr()
+	logStartupNotices(slog.Default(), cfg, addr)
+
 	// Create and start browser pool with configured launch options
 	poolOpts := browser.PoolOptions{
 		DefaultHeadless: cfg.Browser.Headless,
@@ -237,13 +262,8 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 
 	handler := newHTTPHandler(ctx, cfg, newMCPServer(cfg, sessionMgr, pool), requestTracker, pool.Engines)
 
-	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
-
-	// Create HTTP server
-	httpServer := &http.Server{
-		Addr:    addr,
-		Handler: handler,
-	}
+	// Create the HTTP server with its time and size limits
+	httpServer := newHTTPServer(addr, handler, defaultHTTPLimits)
 
 	// Create shutdown coordinator
 	shutdownCoord := shutdown.NewCoordinator(
@@ -263,19 +283,25 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	// Set up emergency cleanup now that we have the coordinator
 	*emergencyCleanup = shutdown.NewEmergencyCleanup(shutdownCoord, pool)
 
-	// With browser.exitWhenUnresponsive, exit once an engine has been
-	// unresponsive for unresponsiveLimit, so a supervisor restarts the server
-	// and with it the engine.
-	unresponsive := newUnresponsiveExit(cfg.Browser.ExitWhenUnresponsive, pool.Engines, func(code int) {
+	// With browser.exitWhenUnresponsive, exit once an engine has failed
+	// unresponsiveStreak probes in a row over at least unresponsiveLimit, so
+	// a supervisor restarts the server and with it the engine.
+	unresponsive := newUnresponsiveExit(cfg.Browser.ExitWhenUnresponsive, pool.ProbeFailures, func(code int) {
 		cancel(&exitStatusError{code: code, reason: "a browser engine stayed unresponsive"})
 	})
 	go unresponsive.run(ctx, unresponsiveCheckInterval)
+
+	// Listen, holding at most server.maxConnections connections at once
+	listener, err := listen(addr, cfg.Server.MaxConnections)
+	if err != nil {
+		return err
+	}
 
 	// Start HTTP server in goroutine
 	errChan := make(chan error, 1)
 	go func() {
 		slog.Info("server starting", "name", serverName, "version", serverVersion, "addr", addr)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errChan <- err
 		}
 		close(errChan)
@@ -306,18 +332,68 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 }
 
-// newFetchOptions configures fetch's session-less requests from cfg. pool
-// supplies the user agent Chromium was launched with; nil leaves the
-// configured or built-in one.
+// newFetchOptions configures fetch from cfg: the user agent of session-less
+// requests and the fetch slots. pool supplies the user agent Chromium was
+// launched with; nil leaves the configured or built-in one.
 func newFetchOptions(cfg *config.Config, pool browser.BrowserPool) *tools.FetchOptions {
-	return &tools.FetchOptions{
+	opts := &tools.FetchOptions{
 		// The user agent a new Chromium session would send, found without
 		// launching Chromium.
 		UserAgent: browser.UserAgentFunc(pool, browser.BrowserChromium, cfg.Browser.Chromium.UserAgent),
-		// Each session-less fetch may hold a body up to the fetch body limit,
-		// so session.maxTotal bounds how many run at once.
+		// Each fetch may hold a body and its text up to the fetch limits, so
+		// session.maxTotal bounds how many run at once.
 		MaxConcurrent: cfg.Session.MaxTotal,
 	}
+	// With auth on, a principal's share is session.maxPerPrincipal; with auth
+	// off there is no principal to count by.
+	if cfg.Auth.Enabled {
+		opts.MaxConcurrentPerPrincipal = cfg.Session.MaxPerPrincipal
+	}
+	return opts
+}
+
+// newCallLimits builds the tool call limits from cfg: tools.maxConcurrentCalls
+// server-wide and, with auth on, tools.maxConcurrentCallsPerPrincipal per
+// principal. With auth off there is no principal to count by, so the share is
+// 0 and every caller shares the server-wide limit.
+func newCallLimits(cfg *config.Config) *tools.CallLimits {
+	limits := &tools.CallLimits{Total: cfg.Tools.MaxConcurrentCalls}
+	if cfg.Auth.Enabled {
+		limits.PerPrincipal = cfg.Tools.MaxConcurrentCallsPerPrincipal
+	}
+	return limits
+}
+
+// proxyVariables are the environment variables http.ProxyFromEnvironment
+// reads a proxy from, one pair per scheme, each tried uppercase first.
+var proxyVariables = [][2]string{{"HTTPS_PROXY", "https_proxy"}, {"HTTP_PROXY", "http_proxy"}}
+
+// fetchProxyWarning returns the startup warning for a server whose fetch
+// tool will refuse every request the environment sends through a proxy: the
+// URL policy refuses private network addresses, tools.allowUpstreamProxy is
+// off, fetch is enabled, and a proxy variable is set. The warning names the
+// variables set, never their values, which may hold credentials. getenv reads
+// the environment.
+func fetchProxyWarning(cfg *config.Config, getenv func(string) string) (string, bool) {
+	if cfg.Tools.AllowPrivateNetwork || cfg.Tools.AllowUpstreamProxy || !cfg.ToolEnabled("fetch") {
+		return "", false
+	}
+	var set []string
+	for _, pair := range proxyVariables {
+		// Name the variable Go reads; on Windows, where names ignore case,
+		// both spellings return the same value.
+		for _, name := range pair {
+			if getenv(name) != "" {
+				set = append(set, name)
+				break
+			}
+		}
+	}
+	if len(set) == 0 {
+		return "", false
+	}
+	return fmt.Sprintf("%s set, but fetch refuses requests sent through a proxy while tools.allowUpstreamProxy is off, since the proxy resolves the host again; "+
+		"set tools.allowUpstreamProxy: true or MCP_ALLOW_UPSTREAM_PROXY=true if the proxy denies private destinations", strings.Join(set, ", ")), true
 }
 
 // newMCPServer builds the MCP server with the tools the configuration enables.
@@ -337,22 +413,27 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 		server.WithToolCapabilities(true),
 	)
 
-	// registered must stay non-nil: SetEnabledTools(nil) counts every tool as
-	// enabled, and the list is empty when the config names only auth-only tools.
-	registered := []string{}
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool)) {
-		// ToolEnabled also leaves out the auth-only tools, such as
-		// session_list, when auth is off.
-		if !cfg.ToolEnabled(st.Tool.Name) {
-			slog.Debug("tool disabled by configuration", "tool", st.Tool.Name)
-			continue
+	// Error hints and tool descriptions name only the tools served, so the
+	// enabled set is recorded before Registry builds the descriptions. This
+	// runs before the server accepts requests. enabled must stay non-nil:
+	// SetEnabledTools(nil) counts every tool as enabled, and the list is empty
+	// when the config names only auth-only tools. ToolEnabled also leaves out
+	// the auth-only tools, such as session_list, when auth is off.
+	enabled := []string{}
+	for _, name := range tools.AllToolNames {
+		if cfg.ToolEnabled(name) {
+			enabled = append(enabled, name)
+		} else {
+			slog.Debug("tool disabled by configuration", "tool", name)
 		}
-		mcpServer.AddTool(st.Tool, st.Handler)
-		registered = append(registered, st.Tool.Name)
 	}
-	// Error hints name only the tools registered here. This runs before the
-	// server accepts requests.
-	mcperrors.SetEnabledTools(registered)
+	mcperrors.SetEnabledTools(enabled)
+
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool), newCallLimits(cfg)) {
+		if cfg.ToolEnabled(st.Tool.Name) {
+			mcpServer.AddTool(st.Tool, st.Handler)
+		}
+	}
 	return mcpServer
 }
 

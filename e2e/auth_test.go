@@ -32,6 +32,13 @@ func startAuthServer(ctx context.Context, t *testing.T, issuers ...*authtest.Iss
 // for the server, such as MCP_PROFILE_DIR.
 func startAuthServerWithEnv(ctx context.Context, t *testing.T, env []string, issuers ...*authtest.Issuer) (*helpers.TestServer, string) {
 	t.Helper()
+	return startAuthServerWithConfig(ctx, t, env, "", issuers...)
+}
+
+// startAuthServerWithConfig is startAuthServerWithEnv with extraYAML appended
+// to the config file it writes, for sections other than auth, such as tools.
+func startAuthServerWithConfig(ctx context.Context, t *testing.T, env []string, extraYAML string, issuers ...*authtest.Issuer) (*helpers.TestServer, string) {
+	t.Helper()
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	server := helpers.NewTestServer(t, helpers.WithEnv(append([]string{"MCP_CONFIG_PATH=" + cfgPath}, env...)...))
 	resource := server.MCPURL()
@@ -41,6 +48,7 @@ func startAuthServerWithEnv(ctx context.Context, t *testing.T, env []string, iss
 	for _, iss := range issuers {
 		fmt.Fprintf(&b, "    - issuer: %q\n", iss.URL())
 	}
+	b.WriteString(extraYAML)
 	if err := os.WriteFile(cfgPath, []byte(b.String()), 0o600); err != nil {
 		t.Fatalf("writing config: %v", err)
 	}
@@ -86,7 +94,9 @@ func TestAuthRequiredForMCP(t *testing.T) {
 	defer cancel()
 
 	iss := authtest.NewIssuer(t)
-	server, resource := startAuthServer(ctx, t, iss)
+	// The preflight check below comes from MCP Inspector's origin, which
+	// must be listed to be served.
+	server, resource := startAuthServerWithEnv(ctx, t, []string{"MCP_ALLOWED_ORIGINS=" + inspectorOrigin}, iss)
 	token := iss.Token(t, "alice", resource)
 	wantChallenge := fmt.Sprintf(`Bearer resource_metadata="http://127.0.0.1:%d/.well-known/oauth-protected-resource/mcp"`, server.Port())
 
@@ -164,7 +174,7 @@ func TestAuthRequiredForMCP(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("Origin", "http://localhost:6274")
+		req.Header.Set("Origin", inspectorOrigin)
 		req.Header.Set("Access-Control-Request-Method", "POST")
 		req.Header.Set("Access-Control-Request-Headers", "authorization, content-type")
 		resp, err = http.DefaultClient.Do(req)
@@ -174,6 +184,9 @@ func TestAuthRequiredForMCP(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusNoContent {
 			t.Errorf("OPTIONS /mcp: status = %d, want 204", resp.StatusCode)
+		}
+		if got := resp.Header.Get("Access-Control-Allow-Origin"); got != inspectorOrigin {
+			t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, inspectorOrigin)
 		}
 		if got := resp.Header.Get("Access-Control-Expose-Headers"); !strings.Contains(got, "WWW-Authenticate") {
 			t.Errorf("Access-Control-Expose-Headers = %q, want it to list WWW-Authenticate", got)
@@ -390,8 +403,10 @@ func TestPrincipalOwnership(t *testing.T) {
 }
 
 // TestProfilePerPrincipal verifies that with auth enabled each principal's
-// profiles are its own: bob loading alice's profile name starts clean, and bob
-// saving it leaves alice's file alone.
+// profiles are its own: bob loading alice's profile name starts clean, bob
+// saving it leaves alice's file alone, and each deletes only its own. carol,
+// who saves nothing, lists no profiles at any point, and her delete of alice's
+// name finds nothing and leaves alice's file alone.
 func TestProfilePerPrincipal(t *testing.T) {
 	t.Parallel()
 
@@ -421,6 +436,7 @@ func TestProfilePerPrincipal(t *testing.T) {
 	server, resource := startAuthServerWithEnv(ctx, t, []string{"MCP_PROFILE_DIR=" + profileDir}, iss)
 	alice := modernAuthClient(ctx, t, server, iss.Token(t, "alice", resource))
 	bob := modernAuthClient(ctx, t, server, iss.Token(t, "bob", resource))
+	carol := modernAuthClient(ctx, t, server, iss.Token(t, "carol", resource))
 
 	signInAndSave := func(client *helpers.MCPClient, who string) {
 		t.Helper()
@@ -462,7 +478,48 @@ func TestProfilePerPrincipal(t *testing.T) {
 		return matches
 	}
 
+	listNames := func(client *helpers.MCPClient, who string) []string {
+		t.Helper()
+		text, isErr := callText(ctx, t, client, "session_list_profiles", map[string]any{})
+		if isErr {
+			t.Fatalf("%s session_list_profiles: %s", who, text)
+		}
+		var list struct {
+			Profiles []struct {
+				Name  string `json:"name"`
+				Bytes int64  `json:"bytes"`
+			} `json:"profiles"`
+			Limit int `json:"limit"`
+		}
+		if err := json.Unmarshal([]byte(text), &list); err != nil {
+			t.Fatalf("%s session_list_profiles is not JSON: %v: %s", who, err, text)
+		}
+		if list.Profiles == nil || list.Limit != 20 {
+			t.Errorf("%s session_list_profiles = %s, want a profiles array and limit 20", who, text)
+		}
+		names := []string{}
+		for _, p := range list.Profiles {
+			if p.Bytes <= 0 {
+				t.Errorf("%s profile %s has %d bytes", who, p.Name, p.Bytes)
+			}
+			names = append(names, p.Name)
+		}
+		return names
+	}
+
+	carolEmpty := func(when string) {
+		t.Helper()
+		if got := listNames(carol, "carol"); len(got) != 0 {
+			t.Errorf("carol's profiles %s = %v, want none", when, got)
+		}
+	}
+
+	carolEmpty("before any save")
 	signInAndSave(alice, "alice")
+	if got := listNames(alice, "alice"); len(got) != 1 || got[0] != "shop" {
+		t.Errorf("alice's profiles = %v, want [shop]", got)
+	}
+	carolEmpty("after alice's save")
 	files := profileFiles()
 	if len(files) != 1 {
 		t.Fatalf("profile files after alice's save = %v, want one in a per-principal directory", files)
@@ -472,6 +529,14 @@ func TestProfilePerPrincipal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	if text, isErr := callText(ctx, t, carol, "session_delete_profile", map[string]any{"profile": "shop"}); isErr || text != "No profile saved as shop" {
+		t.Errorf("carol's delete of shop = %q (error %v), want No profile saved as shop", text, isErr)
+	}
+	if after, err := os.ReadFile(aliceFile); err != nil || string(after) != string(aliceBytes) {
+		t.Errorf("alice's profile changed after carol's delete (err %v)", err)
+	}
+	carolEmpty("after her delete")
 
 	if got := accountCookie(bob, "bob"); got != "" {
 		t.Errorf("bob's session from profile shop sent Cookie %q, want a clean session", got)
@@ -488,6 +553,119 @@ func TestProfilePerPrincipal(t *testing.T) {
 	if got := accountCookie(alice, "alice"); got != "sid=alice" {
 		t.Errorf("alice's session from profile shop sent Cookie %q, want sid=alice", got)
 	}
+
+	// bob deletes his own shop; alice's stays, then alice deletes hers.
+	if text, isErr := callText(ctx, t, bob, "session_delete_profile", map[string]any{"profile": "shop"}); isErr || text != "Deleted profile: shop" {
+		t.Errorf("bob's delete of his shop = %q (error %v), want Deleted profile: shop", text, isErr)
+	}
+	if got := listNames(bob, "bob"); len(got) != 0 {
+		t.Errorf("bob's profiles after his delete = %v, want none", got)
+	}
+	if _, err := os.Stat(aliceFile); err != nil {
+		t.Errorf("alice's profile after bob's delete: %v", err)
+	}
+	if text, isErr := callText(ctx, t, alice, "session_delete_profile", map[string]any{"profile": "shop"}); isErr || text != "Deleted profile: shop" {
+		t.Errorf("alice's delete of shop = %q (error %v), want Deleted profile: shop", text, isErr)
+	}
+	if got := listNames(alice, "alice"); len(got) != 0 {
+		t.Errorf("alice's profiles after her delete = %v, want none", got)
+	}
+	carolEmpty("at the end")
+}
+
+// TestCallLimitPerPrincipal verifies tools.maxConcurrentCallsPerPrincipal
+// against the real server: while alice holds two wait_for calls on a selector
+// that never appears, her third call is refused with the per-principal text,
+// and bob's session_create succeeds meanwhile.
+func TestCallLimitPerPrincipal(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	iss := authtest.NewIssuer(t)
+	server, resource := startAuthServerWithConfig(ctx, t, nil, "tools:\n  maxConcurrentCallsPerPrincipal: 2\n", iss)
+
+	fixture := helpers.NewInlineFixtureServer("<html><head><title>Call limit</title></head><body><p>nothing to wait for</p></body></html>")
+	defer fixture.Close()
+
+	aliceToken := iss.Token(t, "alice", resource)
+	alice := modernAuthClient(ctx, t, server, aliceToken)
+	bob := modernAuthClient(ctx, t, server, iss.Token(t, "bob", resource))
+
+	sessionID, err := alice.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("alice's session_create: %v", err)
+	}
+	if err := alice.Navigate(ctx, sessionID, fixture.URL()); err != nil {
+		t.Fatalf("alice's navigate: %v", err)
+	}
+
+	// Two wait_for calls that run to their timeout, each on its own client.
+	// The clients are built here: they can call t.Fatalf, which must run on
+	// the test goroutine.
+	const want = "[-32603] Call limit reached: you have your limit of tools.maxConcurrentCallsPerPrincipal (2) tool calls in flight. Wait for one to finish, then retry."
+	const holdMs = 15000
+	var held sync.WaitGroup
+	for i := range 2 {
+		client := modernAuthClient(ctx, t, server, aliceToken)
+		held.Add(1)
+		go func() {
+			defer held.Done()
+			for {
+				text, isErr := callTextNoFatal(ctx, client, "wait_for", map[string]any{
+					"sessionId": sessionID, "selector": "#never-appears", "timeout": float64(holdMs),
+				})
+				// The probe below may hold alice's other slot for a moment;
+				// a wait_for refused then tries again.
+				if isErr && text == want && ctx.Err() == nil {
+					time.Sleep(20 * time.Millisecond)
+					continue
+				}
+				if !isErr || !strings.HasPrefix(text, "[-32003]") {
+					t.Errorf("held wait_for %d = %q (error %v), want its [-32003] timeout", i, text, isErr)
+				}
+				return
+			}
+		}()
+	}
+	defer held.Wait()
+
+	// The held calls reach the server in their own time, so alice's third
+	// call is retried until it is refused. The probes run one at a time, so
+	// a refused probe means both wait_for calls are in flight.
+	deadline := time.Now().Add(holdMs / 2 * time.Millisecond)
+	var text string
+	var isErr bool
+	for time.Now().Before(deadline) {
+		text, isErr = callText(ctx, t, alice, "tab_list", map[string]any{"sessionId": sessionID})
+		if isErr {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !isErr || text != want {
+		t.Fatalf("alice's third call = %q (error %v), want %q", text, isErr, want)
+	}
+
+	// bob is not held up by alice's calls.
+	bobSession, err := bob.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("bob's session_create while alice is at her limit: %v", err)
+	}
+	if err := bob.CloseSession(ctx, bobSession); err != nil {
+		t.Errorf("bob's session_close: %v", err)
+	}
+}
+
+// callTextNoFatal is callText for goroutines other than the test's: a
+// transport error is returned as error text rather than failing the test.
+func callTextNoFatal(ctx context.Context, client *helpers.MCPClient, tool string, args map[string]any) (string, bool) {
+	result, err := client.CallTool(ctx, tool, args)
+	if err != nil {
+		return tool + ": " + err.Error(), false
+	}
+	return extractTextContent(result), result.IsError
 }
 
 // newBlockingServer serves a page that signals reached on its first request,

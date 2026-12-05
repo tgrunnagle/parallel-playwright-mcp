@@ -402,17 +402,26 @@ func TestSetupSignalHandler_ForcesExitOnSecondSignal(t *testing.T) {
 }
 
 // TestHealthHandler_ReportsEngines checks the engines object and the status
-// /health answers with, for a stub engine report.
+// code: engines are named only to a loopback caller, judged by the
+// connection's address and never by a header, while the status code and
+// status follow the engines for every caller.
 func TestHealthHandler_ReportsEngines(t *testing.T) {
+	ok := map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineOK}
+	unresponsive := map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineUnresponsive}
 	tests := []struct {
 		name       string
+		remoteAddr string
+		header     map[string]string
 		engines    map[browser.BrowserType]browser.EngineStatus
 		wantCode   int
 		wantStatus string
-		wantBody   string
+		// wantBody is a fragment the body must contain; "" requires no
+		// engines key at all.
+		wantBody string
 	}{
 		{
 			name:       "no engine launched",
+			remoteAddr: "127.0.0.1:50000",
 			engines:    map[browser.BrowserType]browser.EngineStatus{},
 			wantCode:   http.StatusOK,
 			wantStatus: "ok",
@@ -420,56 +429,114 @@ func TestHealthHandler_ReportsEngines(t *testing.T) {
 		},
 		{
 			name:       "engine ok",
-			engines:    map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineOK},
+			remoteAddr: "127.0.0.1:50000",
+			engines:    ok,
 			wantCode:   http.StatusOK,
 			wantStatus: "ok",
 			wantBody:   `"engines":{"chromium":"ok"}`,
 		},
 		{
-			name:       "engine unresponsive",
-			engines:    map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineUnresponsive},
+			name:       "engine unresponsive from 127.0.0.1",
+			remoteAddr: "127.0.0.1:50000",
+			engines:    unresponsive,
 			wantCode:   http.StatusServiceUnavailable,
 			wantStatus: "unhealthy",
 			wantBody:   `"engines":{"chromium":"unresponsive"}`,
+		},
+		{
+			name:       "engine unresponsive from [::1]",
+			remoteAddr: "[::1]:50000",
+			engines:    unresponsive,
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+			wantBody:   `"engines":{"chromium":"unresponsive"}`,
+		},
+		{
+			name:       "engine unresponsive from IPv4-mapped loopback",
+			remoteAddr: "[::ffff:127.0.0.1]:50000",
+			engines:    unresponsive,
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+			wantBody:   `"engines":{"chromium":"unresponsive"}`,
+		},
+		{
+			name:       "engine unresponsive from 192.0.2.1",
+			remoteAddr: "192.0.2.1:50000",
+			engines:    unresponsive,
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+		},
+		{
+			name:       "engine unresponsive from 192.0.2.1 claiming loopback",
+			remoteAddr: "192.0.2.1:50000",
+			header:     map[string]string{"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1", "Forwarded": "for=127.0.0.1"},
+			engines:    unresponsive,
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+		},
+		{
+			name:       "engine ok from 192.0.2.1",
+			remoteAddr: "192.0.2.1:50000",
+			engines:    ok,
+			wantCode:   http.StatusOK,
+			wantStatus: "ok",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			handler := healthHandler("0.1.0", func() map[browser.BrowserType]browser.EngineStatus { return tt.engines })
+			req := httptest.NewRequest(http.MethodGet, "/health", nil)
+			req.RemoteAddr = tt.remoteAddr
+			for k, v := range tt.header {
+				req.Header.Set(k, v)
+			}
 			rec := httptest.NewRecorder()
-			handler(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+			handler(rec, req)
 
 			if rec.Code != tt.wantCode {
 				t.Errorf("code = %d, want %d", rec.Code, tt.wantCode)
 			}
 			body := rec.Body.String()
-			if !strings.Contains(body, `"status":"`+tt.wantStatus+`"`) || !strings.Contains(body, tt.wantBody) {
-				t.Errorf("body = %s, want status %q and %s", body, tt.wantStatus, tt.wantBody)
+			if !strings.Contains(body, `"status":"`+tt.wantStatus+`"`) || !strings.Contains(body, `"version":"0.1.0"`) {
+				t.Errorf("body = %s, want status %q and the version", body, tt.wantStatus)
+			}
+			if tt.wantBody == "" {
+				if strings.Contains(body, `"engines"`) {
+					t.Errorf("body = %s, want no engines key for a remote caller", body)
+				}
+			} else if !strings.Contains(body, tt.wantBody) {
+				t.Errorf("body = %s, want %s", body, tt.wantBody)
 			}
 		})
 	}
 }
 
 // TestExitWhenUnresponsive checks that, with exitWhenUnresponsive on, an
-// engine unresponsive past the limit calls the exit function once with a
-// non-zero status, that an engine that recovers starts over, and that with
-// it off the exit function is never called.
+// engine whose failed-probe streak is at least unresponsiveStreak probes long
+// and began at least unresponsiveLimit ago calls the exit function once with
+// status 1, that a shorter or younger streak does not, that a probe that
+// answers starts over, and that with it off the exit function is never
+// called.
 func TestExitWhenUnresponsive(t *testing.T) {
 	type watch struct {
-		w     *unresponsiveExit
-		now   time.Time
-		state browser.EngineStatus
-		exits []int
+		w        *unresponsiveExit
+		now      time.Time
+		failures map[browser.BrowserType]browser.ProbeFailure
+		exits    []int
 	}
 	newWatch := func(enabled bool) *watch {
-		wt := &watch{now: time.Unix(1_000_000, 0), state: browser.EngineUnresponsive}
+		wt := &watch{now: time.Unix(1_000_000, 0)}
 		wt.w = newUnresponsiveExit(enabled,
-			func() map[browser.BrowserType]browser.EngineStatus {
-				return map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: wt.state}
-			},
+			func() map[browser.BrowserType]browser.ProbeFailure { return wt.failures },
 			func(code int) { wt.exits = append(wt.exits, code) })
 		wt.w.now = func() time.Time { return wt.now }
 		return wt
+	}
+	// fail sets Chromium's streak to streak probes, the first failed age ago.
+	fail := func(wt *watch, streak int, age time.Duration) {
+		wt.failures = map[browser.BrowserType]browser.ProbeFailure{
+			browser.BrowserChromium: {Streak: streak, Since: wt.now.Add(-age)},
+		}
 	}
 	// step advances the clock by d and checks.
 	step := func(wt *watch, d time.Duration) {
@@ -479,34 +546,57 @@ func TestExitWhenUnresponsive(t *testing.T) {
 
 	t.Run("on", func(t *testing.T) {
 		wt := newWatch(true)
+		fail(wt, unresponsiveStreak, unresponsiveLimit)
 		step(wt, 0)
-		step(wt, unresponsiveLimit-time.Second)
-		if len(wt.exits) != 0 {
-			t.Fatalf("exit called %v before the limit", wt.exits)
+		step(wt, 5*time.Second)
+		if len(wt.exits) != 1 || wt.exits[0] != 1 {
+			t.Errorf("exit calls = %v, want one with status 1", wt.exits)
 		}
-		step(wt, time.Second)
-		step(wt, unresponsiveLimit)
-		if len(wt.exits) != 1 || wt.exits[0] == 0 {
-			t.Errorf("exit calls = %v, want one with a non-zero status", wt.exits)
+	})
+
+	t.Run("one failed probe is not enough", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			streak int
+			age    time.Duration
+		}{
+			{"streak of 1, 10 minutes old", 1, 10 * time.Minute},
+			{"streak of 4, 10 minutes old", unresponsiveStreak - 1, 10 * time.Minute},
+			{"streak of 5, 59 s old", unresponsiveStreak, unresponsiveLimit - time.Second},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				wt := newWatch(true)
+				fail(wt, tt.streak, tt.age)
+				step(wt, 0)
+				if len(wt.exits) != 0 {
+					t.Errorf("exit called %v for a streak of %d begun %v ago", wt.exits, tt.streak, tt.age)
+				}
+			})
 		}
 	})
 
 	t.Run("recovery starts over", func(t *testing.T) {
 		wt := newWatch(true)
+		fail(wt, unresponsiveStreak, unresponsiveLimit-time.Second)
 		step(wt, 0)
-		step(wt, unresponsiveLimit-time.Second)
-		wt.state = browser.EngineOK
+		// A probe answers: the pool reports no streak.
+		wt.failures = nil
 		step(wt, time.Second)
-		wt.state = browser.EngineUnresponsive
-		step(wt, time.Second)
-		step(wt, unresponsiveLimit-time.Second)
 		if len(wt.exits) != 0 {
-			t.Errorf("exit called %v for an engine that recovered within the limit", wt.exits)
+			t.Fatalf("exit called %v with no failed probes", wt.exits)
+		}
+		// A new streak counts from its own first failure.
+		fail(wt, 1, 0)
+		step(wt, unresponsiveLimit)
+		if len(wt.exits) != 0 {
+			t.Errorf("exit called %v for a new streak of 1", wt.exits)
 		}
 	})
 
 	t.Run("off", func(t *testing.T) {
 		wt := newWatch(false)
+		fail(wt, 100, time.Hour)
 		for range 5 {
 			step(wt, unresponsiveLimit)
 		}

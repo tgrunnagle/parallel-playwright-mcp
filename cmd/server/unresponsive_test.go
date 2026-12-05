@@ -60,11 +60,17 @@ func TestShutdownWithin(t *testing.T) {
 }
 
 // TestUnresponsiveExitRun checks that run returns at once when disabled, and
-// otherwise checks on each tick, exits once an engine is unresponsive past
-// the limit, and returns when its context ends.
+// otherwise checks on each tick, exits once an engine's failed-probe streak
+// is long and old enough, and returns when its context ends.
 func TestUnresponsiveExitRun(t *testing.T) {
-	unresponsive := func() map[browser.BrowserType]browser.EngineStatus {
-		return map[browser.BrowserType]browser.EngineStatus{browser.BrowserChromium: browser.EngineUnresponsive}
+	// The streak began well past the limit: check reads its clock before
+	// the report, so a Since exactly unresponsiveLimit before the report
+	// would be a few nanoseconds short on a fine-grained clock.
+	since := time.Now().Add(-2 * unresponsiveLimit)
+	unresponsive := func() map[browser.BrowserType]browser.ProbeFailure {
+		return map[browser.BrowserType]browser.ProbeFailure{
+			browser.BrowserChromium: {Streak: unresponsiveStreak, Since: since},
+		}
 	}
 
 	t.Run("disabled", func(t *testing.T) {
@@ -84,7 +90,6 @@ func TestUnresponsiveExitRun(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) {
 		exits := make(chan int, 1)
 		w := newUnresponsiveExit(true, unresponsive, func(code int) { exits <- code })
-		w.limit = 0
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
@@ -97,7 +102,7 @@ func TestUnresponsiveExitRun(t *testing.T) {
 				t.Errorf("exit code = %d, want 1", code)
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("run did not exit for an engine unresponsive past the limit")
+			t.Fatal("run did not exit for an engine with a long, old failed-probe streak")
 		}
 		cancel()
 		select {

@@ -1,17 +1,34 @@
 package tools
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	stderrors "errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
+	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
 // registeredTools returns the tools the server registers. Handlers are built
 // without dependencies; the tests only read the definitions.
 func registeredTools() []string {
 	var names []string
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		names = append(names, st.Tool.Name)
 	}
 	return names
@@ -84,10 +101,12 @@ func TestToolAnnotations(t *testing.T) {
 		"press_key":                 pageAction,
 		"session_close":             {destructive: true, idempotent: true},
 		"session_save_profile":      {destructive: true, idempotent: true},
+		"session_delete_profile":    {destructive: true, idempotent: true},
+		"session_list_profiles":     readOnlyLocal,
 		"evaluate":                  pageAction,
 	}
 
-	tools := Registry(nil, nil, nil, nil, true, nil, nil)
+	tools := Registry(nil, nil, nil, nil, true, nil, nil, nil)
 	if len(tools) != len(want) {
 		t.Errorf("Registry has %d tools, table has %d", len(tools), len(want))
 	}
@@ -153,7 +172,7 @@ func TestCountSentences(t *testing.T) {
 // TestToolDescriptions checks that every description is two to four sentences
 // and that every selector parameter documents the shared selector syntax.
 func TestToolDescriptions(t *testing.T) {
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
 			desc := st.Tool.Description
 			sentences := countSentences(desc)
@@ -175,20 +194,22 @@ func TestToolDescriptions(t *testing.T) {
 // error codes its failures return.
 func TestToolErrorCodesDescribed(t *testing.T) {
 	want := map[string][]string{
-		"get_console_logs":     {"[-32001]", "[-32602]"},
-		"get_network_logs":     {"[-32001]", "[-32602]"},
-		"evaluate":             {"[-32602]", "[-32603]", "[-32003]"},
-		"session_create":       {"[-32602]", "[-32603]", "[-32003]"},
-		"session_close":        {"[-32001]"},
-		"session_save_profile": {"[-32001]", "[-32602]", "[-32603]"},
-		"screenshot":           {"[-32001]", "[-32602]", "[-32002]", "[-32003]", "[-32603]"},
+		"get_console_logs":       {"[-32001]", "[-32602]"},
+		"get_network_logs":       {"[-32001]", "[-32602]"},
+		"evaluate":               {"[-32602]", "[-32603]", "[-32003]"},
+		"session_create":         {"[-32602]", "[-32603]", "[-32003]"},
+		"session_close":          {"[-32001]"},
+		"session_save_profile":   {"[-32001]", "[-32602]", "[-32603]"},
+		"session_delete_profile": {"[-32602]", "[-32603]"},
+		"session_list_profiles":  {"[-32603]"},
+		"screenshot":             {"[-32001]", "[-32602]", "[-32002]", "[-32003]", "[-32603]"},
 		// The page readers name the PDF refusal and the page fields they report.
 		"get_html":               {"[-32004]", "httpStatus", "suspectedBlock"},
 		"get_accessibility_tree": {"[-32004]", "httpStatus", "suspectedBlock"},
 		"query_selector":         {"httpStatus", "suspectedBlock"},
 	}
 	descriptions := map[string]string{}
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		descriptions[st.Tool.Name] = st.Tool.Description
 	}
 	for name, codes := range want {
@@ -209,7 +230,7 @@ func TestToolErrorCodesDescribed(t *testing.T) {
 // parameter. Every handler calls ApplyTimeout, which reads timeout from the
 // arguments, so a tool added without it accepts an argument it does not declare.
 func TestToolsDeclareTimeout(t *testing.T) {
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
 			prop, ok := st.Tool.InputSchema.Properties["timeout"].(map[string]any)
 			if !ok {
@@ -224,4 +245,547 @@ func TestToolsDeclareTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+// updateGolden rewrites the golden files the tests compare against.
+var updateGolden = flag.Bool("update", false, "rewrite golden files")
+
+// descriptionTexts returns every description in the tool definitions st, the
+// tool's own and each in its input schema, keyed by the tool name and the
+// path to it, such as "navigate" or "navigate.inputSchema.properties.url".
+func descriptionTexts(st []server.ServerTool) map[string]string {
+	texts := map[string]string{}
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for key, child := range v {
+				if desc, ok := child.(string); ok && key == "description" {
+					texts[path] = desc
+					continue
+				}
+				walk(path+"."+key, child)
+			}
+		case []any:
+			for i, child := range v {
+				walk(fmt.Sprintf("%s[%d]", path, i), child)
+			}
+		}
+	}
+	for _, tool := range st {
+		raw, err := json.Marshal(tool.Tool)
+		if err != nil {
+			panic(err)
+		}
+		var def map[string]any
+		if err := json.Unmarshal(raw, &def); err != nil {
+			panic(err)
+		}
+		delete(def, "name")
+		walk(tool.Tool.Name, def)
+	}
+	return texts
+}
+
+// TestDescriptionsUnchangedWithAllTools checks that, with every tool enabled,
+// each tool and parameter description is the text in the golden file. Run
+// with -update to rewrite it after a deliberate description change.
+func TestDescriptionsUnchangedWithAllTools(t *testing.T) {
+	mcperrors.SetEnabledTools(nil)
+	got := descriptionTexts(Registry(nil, nil, nil, nil, true, nil, nil, nil))
+	const golden = "testdata/descriptions_all_tools.golden.json"
+	if *updateGolden {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(got); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(golden, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want map[string]string
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	for key, text := range want {
+		if got[key] != text {
+			t.Errorf("%s changed:\n got: %q\nwant: %q", key, got[key], text)
+		}
+	}
+	for key := range got {
+		if _, ok := want[key]; !ok {
+			t.Errorf("%s is not in %s", key, golden)
+		}
+	}
+}
+
+// minTools reads the min-tools list, the tools task docker:up:min-tools
+// serves, from MIN_TOOLS in the Taskfile. TestToolDescriptionsNameEnabledTools
+// in e2e/error_handling_test.go parses it the same way; a change to how the
+// Taskfile writes MIN_TOOLS has to be made in both.
+func minTools(t *testing.T) []string {
+	t.Helper()
+	raw, err := os.ReadFile("../../Taskfile.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^\s*MIN_TOOLS:\s*'([^']+)'`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("Taskfile.yml does not set MIN_TOOLS")
+	}
+	return strings.Split(string(m[1]), ",")
+}
+
+// servedTools returns the tools in Registry that enabled names, built after
+// the enabled set is recorded, as the server builds them.
+func servedTools(enabled []string) []server.ServerTool {
+	mcperrors.SetEnabledTools(enabled)
+	var served []server.ServerTool
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+		if slices.Contains(enabled, st.Tool.Name) {
+			served = append(served, st)
+		}
+	}
+	return served
+}
+
+// spaceBeforeStop matches a period that ends a sentence after a space, as a
+// dropped clause can leave, but not a period that starts a word such as .pdf.
+var spaceBeforeStop = regexp.MustCompile(` \.(\s|$)`)
+
+// namesTool reports whether text names tool as a whole word.
+func namesTool(text, tool string) bool {
+	return regexp.MustCompile(`\b` + regexp.QuoteMeta(tool) + `\b`).MatchString(text)
+}
+
+// TestDescriptionsNameOnlyEnabledTools checks that, for the min-tools set and
+// for each tool alone, no served description or parameter description names a
+// tool the server does not serve, and every description keeps the sentence
+// rule of TestToolDescriptions. Names with an underscore are checked
+// everywhere; single-word names that are also English words are checked
+// where the descriptions name them as tools.
+func TestDescriptionsNameOnlyEnabledTools(t *testing.T) {
+	t.Cleanup(func() { mcperrors.SetEnabledTools(nil) })
+
+	sets := map[string][]string{"min-tools": minTools(t)}
+	for _, name := range AllToolNames {
+		sets[name] = []string{name}
+	}
+	for setName, enabled := range sets {
+		t.Run(setName, func(t *testing.T) {
+			served := servedTools(enabled)
+			if len(served) != len(enabled) {
+				t.Fatalf("served %d tools, want %d", len(served), len(enabled))
+			}
+			for key, text := range descriptionTexts(served) {
+				for _, broken := range []string{"  ", " ,", " ;", " :", "()", ",,", ";;"} {
+					if strings.Contains(text, broken) {
+						t.Errorf("%s has %q left from a dropped clause: %q", key, broken, text)
+					}
+				}
+				if spaceBeforeStop.MatchString(text) {
+					t.Errorf("%s has a space before a sentence's period: %q", key, text)
+				}
+				if trimmed := strings.TrimRight(text, ".!?"); strings.HasSuffix(trimmed, " and") || strings.HasSuffix(trimmed, " or") || strings.HasSuffix(trimmed, ",") {
+					t.Errorf("%s ends with a dangling conjunction or comma: %q", key, text)
+				}
+				for _, name := range AllToolNames {
+					if strings.Contains(name, "_") && !slices.Contains(enabled, name) && namesTool(text, name) {
+						t.Errorf("%s names %s, which is not enabled: %q", key, name, text)
+					}
+				}
+			}
+			for _, st := range served {
+				desc := st.Tool.Description
+				if n := countSentences(desc); n < 2 || n > 4 || strings.TrimRight(desc, ".!?") == desc {
+					t.Errorf("%s description is %d sentences, want two to four: %q", st.Tool.Name, n, desc)
+				}
+			}
+		})
+	}
+
+	t.Run("single-word names", func(t *testing.T) {
+		texts := descriptionTexts(servedTools(minTools(t)))
+		for _, tc := range []struct{ key, tool string }{
+			{"navigate", "reload"},
+			{"get_links", "click"},
+		} {
+			text, ok := texts[tc.key]
+			if !ok {
+				t.Fatalf("%s is not served under min-tools", tc.key)
+			}
+			if namesTool(text, tc.tool) {
+				t.Errorf("%s names %s, which min-tools does not serve: %q", tc.key, tc.tool, text)
+			}
+		}
+	})
+}
+
+// blockingTool is a stub tool handler for the call limit tests. Each call
+// reports on started, then waits for a value on release or for its context
+// to end; ran counts the calls that reached it.
+type blockingTool struct {
+	started chan struct{}
+	release chan struct{}
+	ran     atomic.Int64
+}
+
+func newBlockingTool() *blockingTool {
+	return &blockingTool{started: make(chan struct{}, 100), release: make(chan struct{}, 100)}
+}
+
+func (b *blockingTool) handle(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	b.ran.Add(1)
+	b.started <- struct{}{}
+	select {
+	case <-b.release:
+		return mcp.NewToolResultText("done"), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// TestCallLimit checks the call limit Registry wraps every handler with: a
+// call over a principal's share or over the server-wide limit is refused at
+// once without running the handler, another principal still runs, and a slot
+// is given back however the handler ends.
+func TestCallLimit(t *testing.T) {
+	alice := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "alice"})
+	bob := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "bob"})
+
+	const shareText = "[-32603] Call limit reached: you have your limit of tools.maxConcurrentCallsPerPrincipal (2) tool calls in flight. Wait for one to finish, then retry."
+	const totalText = "[-32603] Call limit reached: the server-wide limit of tools.maxConcurrentCalls (3) tool calls is in flight. Retry shortly; the calls may belong to other clients."
+
+	// wrapped returns handler wrapped as Registry wraps it.
+	wrapped := func(c *callLimiter, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return withTimeoutCheck(c.wrap(handler))
+	}
+	request := func(args map[string]any) mcp.CallToolRequest {
+		return mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "wait_for", Arguments: args}}
+	}
+	// hold starts a call in the background and waits until its handler runs.
+	hold := func(t *testing.T, ctx context.Context, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), b *blockingTool) chan *mcp.CallToolResult {
+		t.Helper()
+		done := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			r, _ := handler(ctx, request(nil))
+			done <- r
+		}()
+		select {
+		case <-b.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("held call did not reach its handler")
+		}
+		return done
+	}
+	wantRefused := func(t *testing.T, r *mcp.CallToolResult, err error, want string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("handler error: %v", err)
+		}
+		if got := extractTextContent(r.Content); !r.IsError || got != want {
+			t.Fatalf("result = %q (error %v), want %q", got, r.IsError, want)
+		}
+	}
+	wantDone := func(t *testing.T, done chan *mcp.CallToolResult) {
+		t.Helper()
+		select {
+		case r := <-done:
+			if r == nil || r.IsError {
+				t.Fatalf("held call result = %+v, want done", r)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("held call did not return")
+		}
+	}
+
+	t.Run("over the share", func(t *testing.T) {
+		c := newCallLimiter(&CallLimits{Total: 10, PerPrincipal: 2})
+		b := newBlockingTool()
+		h := wrapped(c, b.handle)
+		d1 := hold(t, alice, h, b)
+		d2 := hold(t, alice, h, b)
+		r, err := h(alice, request(nil))
+		wantRefused(t, r, err, shareText)
+		if n := b.ran.Load(); n != 2 {
+			t.Errorf("handler ran %d times, want 2: the refused call must not run it", n)
+		}
+		b.release <- struct{}{}
+		b.release <- struct{}{}
+		wantDone(t, d1)
+		wantDone(t, d2)
+	})
+
+	t.Run("another principal is not refused", func(t *testing.T) {
+		// Two tools behind one limiter, so each principal's calls can be
+		// released on their own.
+		c := newCallLimiter(&CallLimits{Total: 10, PerPrincipal: 2})
+		aliceTool, bobTool := newBlockingTool(), newBlockingTool()
+		hAlice, hBob := wrapped(c, aliceTool.handle), wrapped(c, bobTool.handle)
+		d1 := hold(t, alice, hAlice, aliceTool)
+		d2 := hold(t, alice, hAlice, aliceTool)
+		dBob := hold(t, bob, hBob, bobTool)
+
+		aliceTool.release <- struct{}{}
+		var rest chan *mcp.CallToolResult
+		select {
+		case r := <-d1:
+			if r == nil || r.IsError {
+				t.Fatalf("alice's call result = %+v, want done", r)
+			}
+			rest = d2
+		case r := <-d2:
+			if r == nil || r.IsError {
+				t.Fatalf("alice's call result = %+v, want done", r)
+			}
+			rest = d1
+		case <-time.After(5 * time.Second):
+			t.Fatal("alice's released call did not return")
+		}
+		d3 := hold(t, alice, hAlice, aliceTool)
+
+		aliceTool.release <- struct{}{}
+		aliceTool.release <- struct{}{}
+		bobTool.release <- struct{}{}
+		wantDone(t, rest)
+		wantDone(t, d3)
+		wantDone(t, dBob)
+	})
+
+	t.Run("server-wide", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			share int
+		}{{"no share", 0}, {"with a share", 2}} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newCallLimiter(&CallLimits{Total: 3, PerPrincipal: tc.share})
+				b := newBlockingTool()
+				h := wrapped(c, b.handle)
+				carol := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "carol"})
+				var held []chan *mcp.CallToolResult
+				held = append(held, hold(t, alice, h, b), hold(t, bob, h, b), hold(t, context.Background(), h, b))
+				for _, ctx := range []context.Context{alice, carol, context.Background()} {
+					r, err := h(ctx, request(nil))
+					wantRefused(t, r, err, totalText)
+				}
+				if n := b.ran.Load(); n != 3 {
+					t.Errorf("handler ran %d times, want 3", n)
+				}
+				// carol, refused by the total, holds no share.
+				if total, n, _ := c.slots.counts(principalOf(carol)); total != 3 || n != 0 {
+					t.Errorf("after the refusals: total %d, carol %d; want 3 and 0", total, n)
+				}
+				for range held {
+					b.release <- struct{}{}
+				}
+				for _, d := range held {
+					wantDone(t, d)
+				}
+				if total, _, entries := c.slots.counts(principalOf(carol)); total != 0 || entries != 0 {
+					t.Errorf("after every call: total %d, entries %d; want 0 and 0", total, entries)
+				}
+			})
+		}
+	})
+
+	t.Run("released on every exit", func(t *testing.T) {
+		c := newCallLimiter(&CallLimits{Total: 1, PerPrincipal: 1})
+		var mode atomic.Value
+		h := wrapped(c, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			switch mode.Load() {
+			case "error":
+				return nil, stderrors.New("handler failed")
+			case "cancelled":
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case "panic":
+				panic("handler panicked")
+			}
+			return mcp.NewToolResultText("ok"), nil
+		})
+		// call runs one call, recovering a panic the handler raises.
+		call := func(ctx context.Context, args map[string]any) (r *mcp.CallToolResult, err error) {
+			defer func() {
+				if v := recover(); v != nil {
+					err = fmt.Errorf("panic: %v", v)
+				}
+			}()
+			return h(ctx, request(args))
+		}
+		wantFree := func(t *testing.T) {
+			t.Helper()
+			mode.Store("ok")
+			r, err := call(alice, nil)
+			if err != nil || r.IsError {
+				t.Fatalf("next call = %+v, %v; want it admitted", r, err)
+			}
+		}
+
+		mode.Store("error")
+		if _, err := call(alice, nil); err == nil {
+			t.Fatal("want the handler's error")
+		}
+		wantFree(t)
+
+		mode.Store("cancelled")
+		ctx, cancel := context.WithCancel(alice)
+		cancel()
+		if _, err := call(ctx, nil); !stderrors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled call error = %v, want context.Canceled", err)
+		}
+		wantFree(t)
+
+		mode.Store("panic")
+		if _, err := call(alice, nil); err == nil || !strings.Contains(err.Error(), "panic") {
+			t.Fatalf("panicking call error = %v, want the recovered panic", err)
+		}
+		wantFree(t)
+	})
+
+	t.Run("through Registry", func(t *testing.T) {
+		// tab_list on sess-hold holds the only call slot, parked in
+		// GetSession, while other tools are called.
+		entered := make(chan struct{}, 1)
+		unblock := make(chan struct{})
+		mgr := &mockSessionManager{getSessionFunc: func(id string) (*session.BrowserSession, bool) {
+			if id == "sess-hold" {
+				entered <- struct{}{}
+				<-unblock
+			}
+			return nil, false
+		}}
+		handlers := map[string]func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){}
+		for _, st := range Registry(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, true, nil, nil, &CallLimits{Total: 1}) {
+			handlers[st.Tool.Name] = st.Handler
+		}
+		// callTool returns a handler error as error text, so it can run off
+		// the test goroutine.
+		callTool := func(name string, args map[string]any) (string, bool) {
+			r, err := handlers[name](context.Background(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: name, Arguments: args}})
+			if err != nil {
+				return "handler error: " + err.Error(), true
+			}
+			return extractTextContent(r.Content), r.IsError
+		}
+		held := make(chan string, 1)
+		go func() {
+			text, _ := callTool("tab_list", map[string]any{"sessionId": "sess-hold"})
+			held <- text
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("tab_list did not reach GetSession")
+		}
+
+		// One limiter serves every tool: another tool is refused.
+		const oneText = "[-32603] Call limit reached: the server-wide limit of tools.maxConcurrentCalls (1) tool calls is in flight. Retry shortly; the calls may belong to other clients."
+		if text, isErr := callTool("click", map[string]any{"sessionId": "sess-other", "selector": "#x"}); !isErr || text != oneText {
+			t.Fatalf("click while the slot is held = %q (error %v), want %q", text, isErr, oneText)
+		}
+		// The timeout check is outside the call limit: with the only slot
+		// held, a bad timeout still gets [-32602], not the refusal.
+		if text, isErr := callTool("get_html", map[string]any{"sessionId": "sess-other", "timeout": float64(0)}); !isErr || !strings.HasPrefix(text, "[-32602]") {
+			t.Fatalf("timeout 0 while the slot is held = %q (error %v), want [-32602]", text, isErr)
+		}
+
+		close(unblock)
+		select {
+		case text := <-held:
+			if strings.Contains(text, "Call limit reached") {
+				t.Fatalf("held tab_list = %q, want it admitted", text)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("held tab_list did not return")
+		}
+		// The slot is free again.
+		if text, _ := callTool("click", map[string]any{"sessionId": "sess-other", "selector": "#x"}); strings.Contains(text, "Call limit reached") {
+			t.Fatalf("click after the slot was freed = %q, want it admitted", text)
+		}
+	})
+
+	t.Run("warning is rate limited", func(t *testing.T) {
+		var mu sync.Mutex
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &mu, w: &logs}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		c := newCallLimiter(&CallLimits{Total: 2, PerPrincipal: 1})
+		c.warner.logger = logger
+		c.warner.now = func() time.Time { return now }
+		b := newBlockingTool()
+		h := wrapped(c, b.handle)
+		dAlice := hold(t, alice, h, b)
+		dBob := hold(t, bob, h, b)
+		carol := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "carol"})
+
+		// 50 refusals in 9.8 seconds: 25 by alice's share, 25 by the total.
+		for i := range 50 {
+			ctx := alice
+			if i%2 == 1 {
+				ctx = carol
+			}
+			if r, _ := h(ctx, request(nil)); !r.IsError {
+				t.Fatalf("call %d was admitted", i)
+			}
+			now = now.Add(200 * time.Millisecond)
+		}
+		mu.Lock()
+		out := logs.String()
+		mu.Unlock()
+		warnings := 0
+		for line := range strings.Lines(out) {
+			if strings.Contains(line, "level=WARN") {
+				warnings++
+			}
+		}
+		if warnings != 2 {
+			t.Errorf("warnings = %d, want one per limit (2):\n%s", warnings, out)
+		}
+		if n := strings.Count(out, "level=DEBUG"); n != 50 {
+			t.Errorf("debug lines = %d, want one per refusal (50)", n)
+		}
+		for _, want := range []string{
+			"limit=tools.maxConcurrentCallsPerPrincipal value=1 refused=1 ownerIssuer=https://idp.example ownerSubject=alice",
+			"limit=tools.maxConcurrentCalls value=2 refused=1 ownerIssuer=https://idp.example ownerSubject=carol",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("logs lack %q:\n%s", want, out)
+			}
+		}
+
+		// Past 10 seconds, the next refusal warns with the count since the
+		// last warning.
+		now = now.Add(time.Second)
+		h(alice, request(nil))
+		mu.Lock()
+		out = logs.String()
+		mu.Unlock()
+		if want := "limit=tools.maxConcurrentCallsPerPrincipal value=1 refused=25"; !strings.Contains(out, want) {
+			t.Errorf("logs lack %q:\n%s", want, out)
+		}
+
+		b.release <- struct{}{}
+		b.release <- struct{}{}
+		wantDone(t, dAlice)
+		wantDone(t, dBob)
+	})
+}
+
+// lockedWriter serializes writes to w.
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

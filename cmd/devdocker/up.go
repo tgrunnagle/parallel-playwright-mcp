@@ -124,6 +124,10 @@ func up(ctx context.Context, e *env, o upOptions) error {
 			"--label", LabelOS + "=" + e.goos,
 			"--label", LabelCreated + "=" + strconv.FormatInt(e.now().Unix(), 10),
 			"-p", "127.0.0.1:" + hostPort + ":3000",
+			// The image binds 0.0.0.0 in the container, which the server
+			// refuses with auth off unless told its callers are trusted.
+			// The port is published on 127.0.0.1 only, so they are.
+			"-e", "MCP_ALLOW_UNAUTHENTICATED=true",
 		}
 		if o.AllowedHosts != "" {
 			args = append(args, "-e", "MCP_ALLOWED_HOSTS="+o.AllowedHosts)
