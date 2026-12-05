@@ -34,7 +34,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | File | Tools |
 |------|-------|
 | [session.go](pkg/tools/session.go) | `session_create`, `session_close`, `session_save_profile`, `session_list` (served only with auth on); profile storage and directory checks are in [profiles.go](pkg/tools/profiles.go) |
-| [navigation.go](pkg/tools/navigation.go) | `navigate`, `go_back`, `go_forward`, `reload` (the document checks `navigate`, the history tools, `extract_text`, and `navigate_and_extract_text` share are in [document.go](pkg/tools/document.go): the read reserve, the `waitForSelector` wait, the non-HTML document check, the document-arrival mark, and `navigationErrorResult`, the timeout and failure path of `navigate`, `go_back`, `go_forward`, and `reload`) |
+| [navigation.go](pkg/tools/navigation.go) | `navigate`, `go_back`, `go_forward`, `reload` (the document checks `navigate`, the history tools, `extract_text`, and `navigate_and_extract_text` share are in [document.go](pkg/tools/document.go): the read reserve, the `waitForSelector` wait, the non-HTML document check, which `get_html` and `get_accessibility_tree` also run, the document-arrival mark, and `navigationErrorResult`, the timeout and failure path of `navigate`, `go_back`, `go_forward`, and `reload`) |
 | [tabs.go](pkg/tools/tabs.go) | `tab_new` (opens the tab through `BrowserSession.NewTab`, which reuses the context's page tracking and never activates the tab), `tab_list` (`BrowserSession.ListPages`, with titles read under a bounded wait), `tab_switch` (brings the tab to the front, bounded by the call's timeout, and reads its URL and title before `SetActiveTab`, so a failure leaves the active tab unchanged), `tab_close` (`BrowserSession.CloseTab`, which refuses the last open tab, counting tabs other calls are closing, and moves the active tab by the same rule as a tab closing itself) |
 | [interaction.go](pkg/tools/interaction.go) | `click`, `type`, `fill`, `select_option`, `hover`, `press_key`, `wait_for`, `scroll` |
 | [inspection.go](pkg/tools/inspection.go) | `get_console_logs`, `screenshot`, `extract_text`, `get_html`, `evaluate`, `query_selector`, `get_accessibility_tree`, `get_links`, `navigate_and_extract_text` |
@@ -56,6 +56,8 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 Use `task` for all final validation. Run `task --list` to see available tasks.
 
 Draft PRs run only lint, build, and unit tests in CI, so run `task test:integration` and `task test:e2e` locally or mark the PR ready for review.
+
+Dependabot ([.github/dependabot.yml](.github/dependabot.yml)) raises a pull request per outdated Go module, Docker base image digest, and GitHub Action; a `playwright-go` bump changes all three browser builds, so it needs the integration and e2e tests (see README "Updating browsers").
 
 ```bash
 # Full validation (lint + test + build)

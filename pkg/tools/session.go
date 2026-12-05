@@ -40,7 +40,7 @@ func SessionCreateTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Create an isolated browser session, with its own cookies and storage, and return 'Created session: <id>'. "+
 			"Pass the ID as sessionId to the other tools and close the session with session_close when done; a session unused for the server's idle timeout (15 minutes by default) is closed, a session ends if its browser engine crashes and is restarted, and either way its ID then returns a session-not-found error. "+
-			"The server holds a limited number of sessions across all clients, and, when it requires sign-in tokens, per caller; over a limit this returns an error naming the limit. "+
+			"The server holds a limited number of sessions across all clients, and, when it requires sign-in tokens, per caller; over a limit this returns [-32603] naming the limit, as does a creation that fails otherwise, such as when the browser engine is lost, an invalid option returns [-32602], and a creation that times out or finds the browser engine unresponsive returns [-32003]. "+
 			"For a one-off read of a single URL, navigate_and_extract_text needs no session."),
 		mcp.WithString("browserType",
 			mcp.Description("Browser engine to use (chromium, firefox, or webkit)"),
@@ -186,7 +186,7 @@ func SessionCloseTool() mcp.Tool {
 		sessionCloseHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Close a browser session and release its browser context, pages, and logs. "+
-			"The session ID stops working afterwards, and closing it again returns a session-not-found error; when the browser is slow to clean up, the result says so, but the session is already closed. "+
+			"The session ID stops working afterwards, and closing it again, or closing an unknown ID, returns [-32001]; when the browser is slow to clean up, the result says so, but the session is already closed. "+
 			"Use it when done with a session; navigate_and_extract_text closes its temporary session itself."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -312,7 +312,8 @@ func SessionSaveProfileTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Save a session's sign-in (cookies, local storage, and IndexedDB) as a named profile, replacing any profile saved earlier under that name, and return 'Saved profile: <name>'. "+
 			"Pass the name as profile to session_create to start a later session already signed in, from this or any other connection; when the server requires sign-in tokens, only your own credentials can load it. "+
-			"The file holds live session cookies but not sessionStorage, and saving works only when the server sets session.profileDir."),
+			"The file holds live session cookies but not sessionStorage, and saving works only when the server sets session.profileDir. "+
+			"An unknown session returns [-32001], a bad profile name or a server with no session.profileDir returns [-32602], and a save that fails returns [-32603]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID whose sign-in to save"),

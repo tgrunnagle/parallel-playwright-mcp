@@ -17,6 +17,7 @@ import (
 // come from a selector-to-locator map.
 type mockSnapshotPage struct {
 	playwright.Page
+	pageInfo
 	snapshot    string
 	snapshotErr error
 	lastOpts    playwright.PageAriaSnapshotOptions
@@ -26,6 +27,12 @@ type mockSnapshotPage struct {
 }
 
 func (m *mockSnapshotPage) Frames() []playwright.Frame { return m.frames }
+
+func (m *mockSnapshotPage) URL() string            { return m.pageInfo.URL() }
+func (m *mockSnapshotPage) Title() (string, error) { return m.pageInfo.Title() }
+func (m *mockSnapshotPage) Evaluate(e string, a ...any) (any, error) {
+	return m.pageInfo.Evaluate(e, a...)
+}
 
 // frameRead is the result of one read of a frame's password values.
 type frameRead struct {
@@ -512,10 +519,16 @@ func TestGetAccessibilityTreeHandler(t *testing.T) {
 	}
 
 	t.Run("returns the YAML snapshot in AI mode", func(t *testing.T) {
-		page := &mockSnapshotPage{snapshot: `- button "Go" [ref=e2]`}
+		page := &mockSnapshotPage{snapshot: `- button "Go" [ref=e2]`, pageInfo: pageInfo{url: "https://example.com/form", title: "Form"}}
 		result := call(t, page, nil, map[string]any{})
-		if result.IsError || len(result.Content) != 1 || extractTextContent(result.Content) != `- button "Go" [ref=e2]` {
+		if result.IsError || len(result.Content) != 2 || extractTextContent(result.Content) != `- button "Go" [ref=e2]` {
 			t.Fatalf("unexpected result: %+v", result.Content)
+		}
+		last, _ := mcp.AsTextContent(result.Content[1])
+		src := decodeSourceBlock(t, last.Text)
+		if src.URL != "https://example.com/form" || src.Title == nil || *src.Title != "Form" ||
+			src.TotalChars != len(page.snapshot) || src.ContentHash != contentHash(page.snapshot) {
+			t.Errorf("source block = %+v", src)
 		}
 		if page.lastOpts.Mode == nil || *page.lastOpts.Mode != *playwright.AriaSnapshotModeAi {
 			t.Error("expected AI snapshot mode")
@@ -528,8 +541,12 @@ func TestGetAccessibilityTreeHandler(t *testing.T) {
 		page := &mockSnapshotPage{snapshot: snapshot}
 
 		result := call(t, page, &ResponseConfig{MaxResponseChars: 500}, map[string]any{})
-		if result.IsError || len(result.Content) != 2 {
-			t.Fatalf("expected content and pagination blocks, got %+v", result.Content)
+		if result.IsError || len(result.Content) != 3 {
+			t.Fatalf("expected content, pagination, and source blocks, got %+v", result.Content)
+		}
+		last, _ := mcp.AsTextContent(result.Content[2])
+		if src := decodeSourceBlock(t, last.Text); src.TotalChars != len([]rune(snapshot)) {
+			t.Errorf("totalChars = %d, want the full snapshot's %d", src.TotalChars, len([]rune(snapshot)))
 		}
 		first, _ := mcp.AsTextContent(result.Content[0])
 		notice, _ := mcp.AsTextContent(result.Content[1])
@@ -545,6 +562,29 @@ func TestGetAccessibilityTreeHandler(t *testing.T) {
 		next := call(t, page, &ResponseConfig{MaxResponseChars: 500}, map[string]any{"offset": float64(500)})
 		if got := extractTextContent(next.Content); got != snapshot[500:1000] {
 			t.Errorf("offset page = %q", got)
+		}
+	})
+
+	t.Run("empty snapshot ends with the source block", func(t *testing.T) {
+		result := call(t, &mockSnapshotPage{snapshot: "  "}, nil, map[string]any{})
+		if result.IsError || len(result.Content) != 2 || extractTextContent(result.Content) != "No accessible elements found." {
+			t.Fatalf("unexpected result: %+v", result.Content)
+		}
+		src := decodeSourceBlock(t, textBlocks(t, result)[1])
+		if src.TotalChars != 2 || src.ContentHash != contentHash("  ") {
+			t.Errorf("totalChars/contentHash = %d/%s, want the snapshot's 2/%s", src.TotalChars, src.ContentHash, contentHash("  "))
+		}
+	})
+
+	t.Run("empty snapshot with an offset is a page and the source block", func(t *testing.T) {
+		result := call(t, &mockSnapshotPage{snapshot: "  "}, nil, map[string]any{"offset": float64(1)})
+		if result.IsError || extractTextContent(result.Content) == "No accessible elements found." {
+			t.Fatalf("unexpected result: %+v", result.Content)
+		}
+		blocks := textBlocks(t, result)
+		src := decodeSourceBlock(t, blocks[len(blocks)-1])
+		if src.TotalChars != 2 || src.ContentHash != contentHash("  ") {
+			t.Errorf("totalChars/contentHash = %d/%s, want the snapshot's 2/%s", src.TotalChars, src.ContentHash, contentHash("  "))
 		}
 	})
 

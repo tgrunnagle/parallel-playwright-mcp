@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
@@ -585,12 +586,136 @@ func TestScreenshotHandler(t *testing.T) {
 			expectError:    true,
 			expectedResult: "no active page in session",
 		},
+		{
+			name: "selector with fullPage",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"selector":  "#chart",
+				"fullPage":  true,
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: selector) (reason: selector captures one element and cannot be combined with fullPage",
+		},
+		{
+			name: "selector with viewport",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"selector":  "#chart",
+				"viewport":  map[string]any{"x": float64(0), "y": float64(0), "width": float64(100), "height": float64(50)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: selector) (reason: selector captures one element and cannot be combined with viewport",
+		},
+		{
+			name: "incomplete clip",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"viewport":  map[string]any{"x": float64(0), "y": float64(0), "width": float64(100)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+		},
+		{
+			name: "zero-height clip",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"viewport":  map[string]any{"x": float64(0), "y": float64(0), "width": float64(100), "height": float64(0)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+		},
+		{
+			name: "clip with a string coordinate",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"viewport":  map[string]any{"x": "0", "y": float64(0), "width": float64(100), "height": float64(50)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+		},
+		{
+			name: "clip that is not an object",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"viewport":  "100x50",
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+		},
+		{
+			name: "selector with fullPage and viewport names viewport",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"selector":  "#chart",
+				"fullPage":  true,
+				"viewport":  map[string]any{"x": float64(0), "y": float64(0), "width": float64(100), "height": float64(50)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: selector) (reason: selector captures one element and cannot be combined with viewport",
+		},
+		{
+			name: "selector with an invalid viewport names viewport",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"selector":  "#chart",
+				"viewport":  map[string]any{"x": float64(0)},
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: viewport)",
+		},
+		{
+			name: "selector with fullPage false passes validation",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"selector":  "#chart",
+				"fullPage":  false,
+			},
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
+				return nil, false
+			},
+			expectError:    true,
+			expectedResult: "[-32001] Session not found",
+		},
+		{
+			name: "selector with null viewport passes validation",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"selector":  "#chart",
+				"viewport":  nil,
+			},
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
+				return nil, false
+			},
+			expectError:    true,
+			expectedResult: "[-32001] Session not found",
+		},
+		{
+			name: "fullPage with viewport passes validation",
+			arguments: map[string]any{
+				"sessionId": "sess-test",
+				"fullPage":  true,
+				"viewport":  map[string]any{"x": float64(0), "y": float64(0), "width": float64(100), "height": float64(50)},
+			},
+			getSessionFunc: func(browserSessionID string) (*session.BrowserSession, bool) {
+				return nil, false
+			},
+			expectError:    true,
+			expectedResult: "[-32001] Session not found",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			getSession := tt.getSessionFunc
+			if getSession == nil {
+				// Validation fails before the session is looked up.
+				getSession = func(string) (*session.BrowserSession, bool) {
+					t.Error("session was looked up")
+					return nil, false
+				}
+			}
 			mgr := &mockSessionManager{
-				getSessionFunc: tt.getSessionFunc,
+				getSessionFunc: getSession,
 			}
 			handler := ScreenshotHandler(mgr, DefaultTimeoutConfig())
 
@@ -2053,5 +2178,96 @@ func TestLinkInfoOmitsEmptyID(t *testing.T) {
 	jsonStr := string(jsonBytes)
 	if strings.Contains(jsonStr, `"id"`) {
 		t.Error("Empty ID should be omitted from JSON")
+	}
+}
+
+// TestParseClipRegion covers the clip regions screenshot accepts.
+func TestParseClipRegion(t *testing.T) {
+	clip, err := parseClipRegion(nil)
+	if clip != nil || err != nil {
+		t.Errorf("nil viewport = %v, %v; want no clip and no error", clip, err)
+	}
+	clip, err = parseClipRegion(map[string]any{"x": float64(10), "y": 20, "width": float64(30.5), "height": float64(40)})
+	if err != nil || clip == nil || *clip != (playwright.Rect{X: 10, Y: 20, Width: 30.5, Height: 40}) {
+		t.Errorf("full viewport = %v, %v", clip, err)
+	}
+	if _, err = parseClipRegion(map[string]any{}); err == nil {
+		t.Error("empty viewport was accepted")
+	}
+	if _, err = parseClipRegion(map[string]any{"x": float64(0), "y": float64(0), "width": float64(-1), "height": float64(10)}); err == nil {
+		t.Error("negative width was accepted")
+	}
+}
+
+// TestPageReadersNonHTMLDocument checks that get_html and
+// get_accessibility_tree refuse a PDF shown in the viewer, without a
+// selector, with [-32004] pointing to fetch, and read any other document.
+func TestPageReadersNonHTMLDocument(t *testing.T) {
+	// Each page answers the selector #doc with one element.
+	readers := []struct {
+		tool    string
+		handler func(page playwright.Page) server.ToolHandlerFunc
+		page    func(info pageInfo) playwright.Page
+	}{
+		{
+			"get_html",
+			func(page playwright.Page) server.ToolHandlerFunc {
+				return GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+			},
+			func(info pageInfo) playwright.Page {
+				return &mockQueryPage{html: "<embed>", pageInfo: info, elements: []playwright.ElementHandle{&mockElementHandle{html: "<p>doc</p>"}}}
+			},
+		},
+		{
+			"get_accessibility_tree",
+			func(page playwright.Page) server.ToolHandlerFunc {
+				return GetAccessibilityTreeHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+			},
+			func(info pageInfo) playwright.Page {
+				return &mockSnapshotPage{snapshot: "- document", pageInfo: info, locators: map[string]*mockLocator{
+					"#doc": {
+						countFunc:        func() (int, error) { return 1, nil },
+						ariaSnapshotFunc: func(playwright.LocatorAriaSnapshotOptions) (string, error) { return "- paragraph: doc", nil },
+					},
+				}}
+			},
+		},
+	}
+	doc := func(contentType string) pageInfo {
+		return pageInfo{url: "https://example.com/r.pdf", contentType: contentType}
+	}
+	for _, r := range readers {
+		t.Run(r.tool+" refuses a PDF", func(t *testing.T) {
+			result := callTool(t, r.handler(r.page(doc("application/pdf"))), r.tool, map[string]any{"sessionId": "sess-test"})
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "fetch") {
+				t.Errorf("result = %q, want [-32004] naming fetch", text)
+			}
+			if !strings.Contains(text, "the document is application/pdf, not an HTML page") {
+				t.Errorf("result = %q, want the fixed PDF reason", text)
+			}
+		})
+		t.Run(r.tool+" reads an XML document", func(t *testing.T) {
+			result := callTool(t, r.handler(r.page(doc("application/xml"))), r.tool, map[string]any{"sessionId": "sess-test"})
+			if result.IsError || len(result.Content) != 2 {
+				t.Errorf("result = %+v, want the content and the source block", result.Content)
+			}
+		})
+		t.Run(r.tool+" reads an XML document with no body", func(t *testing.T) {
+			info := doc("application/xml")
+			info.noBody = true
+			result := callTool(t, r.handler(r.page(info)), r.tool, map[string]any{"sessionId": "sess-test"})
+			if result.IsError || len(result.Content) != 2 {
+				t.Fatalf("result = %+v, want the content and the source block", result.Content)
+			}
+			decodeSourceBlock(t, textBlocks(t, result)[1])
+		})
+		t.Run(r.tool+" with a selector reads a PDF's element", func(t *testing.T) {
+			result := callTool(t, r.handler(r.page(doc("application/pdf"))), r.tool, map[string]any{"sessionId": "sess-test", "selector": "#doc"})
+			if text := extractTextContent(result.Content); result.IsError || len(result.Content) != 2 {
+				t.Fatalf("result = %q (error %v), want the element's content and the source block, not [-32004]", text, result.IsError)
+			}
+			decodeSourceBlock(t, textBlocks(t, result)[1])
+		})
 	}
 }

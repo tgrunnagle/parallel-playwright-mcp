@@ -292,20 +292,16 @@ func shownStatus(sess *session.BrowserSession, page playwright.Page, resp playwr
 // suspected is the suspected-block reason, or empty. A title that cannot be read
 // is omitted; it never fails the read.
 func newSourceBlock(page playwright.Page, content string, status *int, suspected string) sourceBlock {
-	src := sourceBlock{
-		URL:            page.URL(),
-		HTTPStatus:     status,
+	ref := newPageRef(page, status, suspected)
+	return sourceBlock{
+		URL:            ref.URL,
+		Title:          ref.Title,
+		HTTPStatus:     ref.HTTPStatus,
 		FetchedAt:      time.Now().UTC().Format(time.RFC3339),
 		TotalChars:     utf8.RuneCountInString(content),
 		ContentHash:    contentHash(content),
-		SuspectedBlock: suspected,
+		SuspectedBlock: ref.SuspectedBlock,
 	}
-	if title, err := page.Title(); err == nil {
-		src.Title = &title
-	} else {
-		slog.Debug("could not read page title for source block", "error", err)
-	}
-	return src
 }
 
 // withSourceBlock appends src as the last content block of result.
@@ -323,13 +319,10 @@ type listPageMeta struct {
 	HasMore  bool `json:"hasMore"`
 }
 
-// linksPageMeta is get_links's second block: the pagination fields, then which
-// page the links came from.
-type linksPageMeta struct {
-	listPageMeta
-	// Truncated is set when the page's links did not fit the transit cap and
-	// the listing stopped early; the pagination fields count the links read.
-	Truncated bool `json:"truncated,omitempty"`
+// pageRef says which page a list or element result was read from. It is the
+// part of the source block that applies to a result with no single text to
+// count or hash.
+type pageRef struct {
 	// URL is the page's URL, after any redirects.
 	URL string `json:"url"`
 	// Title is the page title; nil when it could not be read.
@@ -342,24 +335,43 @@ type linksPageMeta struct {
 	SuspectedBlock string `json:"suspectedBlock,omitempty"`
 }
 
-// withLinksPageMeta replaces the pagination block of get_links's result, as
-// paginateItems built it, with one that also says which page the links came
+// newPageRef describes page. status is the shown document's response status,
+// or nil when there is none; suspected is the suspected-block reason, or
+// empty. A title that cannot be read is omitted; it never fails the read.
+func newPageRef(page playwright.Page, status *int, suspected string) pageRef {
+	ref := pageRef{URL: page.URL(), HTTPStatus: status, SuspectedBlock: suspected}
+	if title, err := page.Title(); err == nil {
+		ref.Title = &title
+	} else {
+		slog.Debug("could not read page title for page block", "error", err)
+	}
+	return ref
+}
+
+// pageListMeta is the second block of a list tool that reads a page (get_links,
+// and query_selector with all): the pagination fields, then which page the
+// items came from.
+type pageListMeta struct {
+	listPageMeta
+	// Truncated is set by get_links when the page's links did not fit the
+	// transit cap and the listing stopped early; the pagination fields count
+	// the links read.
+	Truncated bool `json:"truncated,omitempty"`
+	pageRef
+}
+
+// withPageListMeta replaces the pagination block of a list tool's result, as
+// paginateItems built it, with one that also says which page the items came
 // from. It decodes the block rather than changing paginateItems, which the
-// other list tools share. A title that cannot be read is omitted; it never
-// fails the read.
-func withLinksPageMeta(result *mcp.CallToolResult, page playwright.Page, status *int, suspected string, truncated bool) (*mcp.CallToolResult, error) {
+// log tools share. truncated sets the block's truncated field.
+func withPageListMeta(result *mcp.CallToolResult, ref pageRef, truncated bool) (*mcp.CallToolResult, error) {
 	block, ok := mcp.AsTextContent(result.Content[1])
 	if !ok {
 		return nil, fmt.Errorf("pagination block is not text")
 	}
-	meta := linksPageMeta{URL: page.URL(), HTTPStatus: status, SuspectedBlock: suspected, Truncated: truncated}
+	meta := pageListMeta{pageRef: ref, Truncated: truncated}
 	if err := json.Unmarshal([]byte(block.Text), &meta.listPageMeta); err != nil {
 		return nil, err
-	}
-	if title, err := page.Title(); err == nil {
-		meta.Title = &title
-	} else {
-		slog.Debug("could not read page title for list block", "error", err)
 	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
@@ -367,6 +379,13 @@ func withLinksPageMeta(result *mcp.CallToolResult, page playwright.Page, status 
 	}
 	result.Content[1] = mcp.NewTextContent(string(raw))
 	return result, nil
+}
+
+// withPageRef appends ref as the last content block of result.
+func withPageRef(result *mcp.CallToolResult, ref pageRef) *mcp.CallToolResult {
+	raw, _ := json.Marshal(ref) // pageRef holds only strings and ints; marshaling cannot fail
+	result.Content = append(result.Content, mcp.NewTextContent(string(raw)))
+	return result
 }
 
 // paginateItems returns the page of items starting at offset, at most limit items,

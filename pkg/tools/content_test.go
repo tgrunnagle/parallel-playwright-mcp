@@ -991,19 +991,55 @@ func testEvaluateTruncation(t *testing.T) {
 	})
 }
 
-// mockHTMLPage is a playwright.Page whose HTML script returns canned HTML,
-// flagged as cut by the page when cut is set, or result when it is set.
+// pageInfoEvaluate answers the page checks the page readers run: the
+// document check (documentInfoJS) with contentType and hasBody, and block
+// detection (detectSuspectedBlockJS) with suspected as its reason. Any other
+// expression fails.
+func pageInfoEvaluate(contentType string, hasBody bool, suspected string) func(string, ...any) (any, error) {
+	return func(expression string, _ ...any) (any, error) {
+		switch expression {
+		case documentInfoJS:
+			return documentInfo(contentType, hasBody), nil
+		case detectSuspectedBlockJS:
+			return map[string]any{"reason": suspected}, nil
+		}
+		return nil, fmt.Errorf("unexpected expression %q", expression)
+	}
+}
+
+// pageInfo is the URL, title, content type, and suspected-block reason a mock
+// page reports to the page checks. Its document has a body unless noBody.
+type pageInfo struct {
+	url, title, contentType, suspected string
+	noBody                             bool
+}
+
+func (p pageInfo) URL() string            { return p.url }
+func (p pageInfo) Title() (string, error) { return p.title, nil }
+func (p pageInfo) Evaluate(expression string, arg ...any) (any, error) {
+	return pageInfoEvaluate(p.contentType, !p.noBody, p.suspected)(expression, arg...)
+}
+
+// mockHTMLPage is a playwright.Page whose HTML scripts return canned HTML,
+// flagged as cut by the page when cut is set, or result when it is set; its
+// page checks answer from pageInfo.
 type mockHTMLPage struct {
 	playwright.Page
+	pageInfo
 	html   string
 	cut    bool
 	result any
-	// expression and arg are what the page last evaluated.
+	// expression and arg are what the page last evaluated with an HTML script.
 	expression string
 	arg        any
 }
 
+func (m *mockHTMLPage) URL() string            { return m.pageInfo.URL() }
+func (m *mockHTMLPage) Title() (string, error) { return m.pageInfo.Title() }
 func (m *mockHTMLPage) Evaluate(expression string, arg ...any) (any, error) {
+	if expression != pageHTMLJS && expression != elementHTMLJS {
+		return m.pageInfo.Evaluate(expression, arg...)
+	}
 	m.expression = expression
 	if len(arg) > 0 {
 		m.arg = arg[0]
@@ -1064,8 +1100,8 @@ func testGetHTMLPagination(t *testing.T) {
 		page := &mockHTMLPage{html: strings.Repeat("<p>x</p>", 40)} // 320 runes
 		handler := GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 100})
 		blocks := textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test", "offset": float64(100)}))
-		if len(blocks) != 2 {
-			t.Fatalf("got %d blocks, want slice and notice", len(blocks))
+		if len(blocks) != 3 {
+			t.Fatalf("got %d blocks, want slice, notice, and source block", len(blocks))
 		}
 		if blocks[0] != page.html[100:200] {
 			t.Errorf("slice = %q, want runes 100-200", blocks[0])
@@ -1082,26 +1118,36 @@ func testGetHTMLPagination(t *testing.T) {
 		page := &mockHTMLPage{html: strings.Repeat("<p>x</p>", 40), cut: true} // 320 runes
 		handler := GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 100})
 		cutNotice := "[truncated: the server read the first 320 characters of a longer text; narrow with a selector]"
+		// checkSource checks the source block describes the text read and
+		// says it was cut.
+		checkSource := func(t *testing.T, block string) {
+			t.Helper()
+			if src := decodeSourceBlock(t, block); !src.Truncated || src.TotalChars != 320 || src.ContentHash != contentHash(page.html) {
+				t.Errorf("source block = %+v, want truncated with the read text's count and hash", src)
+			}
+		}
 
 		blocks := textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test"}))
-		if len(blocks) != 2 || blocks[1] != "[truncated: 220 more characters; call again with offset=100]" {
-			t.Errorf("first page blocks = %q, want the usual notice before the last page", blocks)
+		if len(blocks) != 3 || blocks[1] != "[truncated: 220 more characters; call again with offset=100]" {
+			t.Fatalf("first page blocks = %q, want the usual notice before the last page", blocks)
 		}
+		checkSource(t, blocks[2])
 		blocks = textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test", "offset": float64(300)}))
-		if len(blocks) != 2 || blocks[0] != page.html[300:] || blocks[1] != cutNotice {
+		if len(blocks) != 3 || blocks[0] != page.html[300:] || blocks[1] != cutNotice {
 			t.Errorf("last page blocks = %q, want the rest and %q", blocks, cutNotice)
 		}
 		blocks = textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test", "offset": float64(400)}))
-		if len(blocks) != 2 || blocks[0] != "" || blocks[1] != cutNotice {
+		if len(blocks) != 3 || blocks[0] != "" || blocks[1] != cutNotice {
 			t.Errorf("past-the-end blocks = %q, want %q", blocks, cutNotice)
 		}
 
 		// Text that fits one call still gets the notice.
 		handler = GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
 		blocks = textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test"}))
-		if len(blocks) != 2 || blocks[0] != page.html || blocks[1] != cutNotice {
+		if len(blocks) != 3 || blocks[0] != page.html || blocks[1] != cutNotice {
 			t.Errorf("one-call blocks = %q, want the text and %q", blocks, cutNotice)
 		}
+		checkSource(t, blocks[2])
 	})
 
 	t.Run("the marker is [-32603]", func(t *testing.T) {
@@ -1112,6 +1158,65 @@ func testGetHTMLPagination(t *testing.T) {
 		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "the page altered the functions the server reads results with") {
 			t.Errorf("result = %q, want [-32603] saying the page altered the functions", text)
 		}
+	})
+
+	t.Run("truncated with source block", func(t *testing.T) {
+		page := &mockHTMLPage{
+			html:     strings.Repeat("<p>é</p>", 40), // 320 runes, more bytes
+			pageInfo: pageInfo{url: "https://example.com/missing", title: "Not Found", suspected: `title "Just a moment..."`},
+		}
+		handler := GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 100})
+		blocks := textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test"}))
+		if len(blocks) != 3 {
+			t.Fatalf("got %d blocks, want slice, notice, and source block", len(blocks))
+		}
+		if blocks[0] != runeSlice(page.html, 0, 100) {
+			t.Errorf("slice = %q, want the first 100 runes", blocks[0])
+		}
+		if want := "[truncated: 220 more characters; call again with offset=100]"; blocks[1] != want {
+			t.Errorf("notice = %q, want %q", blocks[1], want)
+		}
+		src := decodeSourceBlock(t, blocks[2])
+		if src.TotalChars != 320 || src.ContentHash != contentHash(page.html) {
+			t.Errorf("totalChars/contentHash = %d/%s, want the full HTML's 320/%s", src.TotalChars, src.ContentHash, contentHash(page.html))
+		}
+		if src.URL != "https://example.com/missing" || src.Title == nil || *src.Title != "Not Found" || src.SuspectedBlock != `title "Just a moment..."` {
+			t.Errorf("source block = %+v", src)
+		}
+		if src.MatchedElements != 0 {
+			t.Errorf("matchedElements = %d, want none without a selector", src.MatchedElements)
+		}
+	})
+
+	for _, n := range []int{1, 3} {
+		t.Run(fmt.Sprintf("selector matching %d reports matchedElements above one", n), func(t *testing.T) {
+			page := &mockQueryPage{pageInfo: pageInfo{url: "https://example.com/list"}}
+			for i := 0; i < n; i++ {
+				page.elements = append(page.elements, &mockElementHandle{html: fmt.Sprintf("<b>%d</b>", i)})
+			}
+			handler := GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+			blocks := textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test", "selector": "li"}))
+			if len(blocks) != 2 || blocks[0] != "<b>0</b>" {
+				t.Fatalf("blocks = %q, want the first match's HTML and the source block", blocks)
+			}
+			want := n
+			if n == 1 {
+				want = 0 // omitted for a single match
+			}
+			if src := decodeSourceBlock(t, blocks[1]); src.MatchedElements != want || src.URL != "https://example.com/list" {
+				t.Errorf("source block = %+v, want matchedElements %d", src, want)
+			}
+		})
+	}
+
+	t.Run("within budget is the HTML and the source block", func(t *testing.T) {
+		page := &mockHTMLPage{html: "<p>hi</p>"}
+		handler := GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test"}))
+		if len(blocks) != 2 || blocks[0] != "<p>hi</p>" {
+			t.Fatalf("blocks = %q, want the HTML unchanged and the source block", blocks)
+		}
+		decodeSourceBlock(t, blocks[1])
 	})
 }
 
@@ -1392,13 +1497,20 @@ func testConsoleLogsPagination(t *testing.T) {
 	})
 }
 
-// mockElementHandle is a playwright.ElementHandle with canned info.
+// mockElementHandle is a playwright.ElementHandle with canned info and inner
+// HTML.
 type mockElementHandle struct {
 	playwright.ElementHandle
 	info map[string]any
+	html string
 }
 
+// Evaluate answers elementHTMLJS with html, as the page returns it, and any
+// other script, such as query_selector's, with info.
 func (m *mockElementHandle) Evaluate(expression string, arg ...any) (any, error) {
+	if expression == elementHTMLJS {
+		return boundedText(m.html), nil
+	}
 	return m.info, nil
 }
 
@@ -1408,10 +1520,22 @@ func (m *mockElementHandle) BoundingBox() (*playwright.Rect, error) {
 
 func (m *mockElementHandle) Dispose() error { return nil }
 
-// mockQueryPage is a playwright.Page whose locators match its mock elements.
+// mockQueryPage is a playwright.Page whose locators match its mock elements
+// and whose page HTML script returns html.
 type mockQueryPage struct {
 	playwright.Page
+	pageInfo
 	elements []playwright.ElementHandle
+	html     string
+}
+
+func (m *mockQueryPage) URL() string            { return m.pageInfo.URL() }
+func (m *mockQueryPage) Title() (string, error) { return m.pageInfo.Title() }
+func (m *mockQueryPage) Evaluate(e string, a ...any) (any, error) {
+	if e == pageHTMLJS {
+		return boundedText(m.html), nil
+	}
+	return m.pageInfo.Evaluate(e, a...)
 }
 
 func (m *mockQueryPage) Locator(selector string, options ...playwright.PageLocatorOptions) playwright.Locator {
@@ -1427,7 +1551,7 @@ func (m *mockQueryPage) Locator(selector string, options ...playwright.PageLocat
 // testQuerySelectorPagination covers query_selector with and without all. It
 // runs as a subtest of TestQuerySelectorHandler.
 func testQuerySelectorPagination(t *testing.T) {
-	page := &mockQueryPage{}
+	page := &mockQueryPage{pageInfo: pageInfo{url: "http://host/list", title: "List", suspected: "element #px-captcha"}}
 	for i := 0; i < 70; i++ {
 		page.elements = append(page.elements, &mockElementHandle{info: map[string]any{
 			"tag":        "li",
@@ -1440,15 +1564,21 @@ func testQuerySelectorPagination(t *testing.T) {
 	t.Run("without all returns a single element object", func(t *testing.T) {
 		result := callTool(t, handler, "query_selector", map[string]any{"sessionId": "sess-test", "selector": "li"})
 		blocks := textBlocks(t, result)
-		if len(blocks) != 1 {
-			t.Fatalf("got %d blocks, want 1", len(blocks))
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want the element and the page block", len(blocks))
 		}
-		var info ElementInfo
-		if err := json.Unmarshal([]byte(blocks[0]), &info); err != nil {
-			t.Fatalf("not a single element object: %v\n%s", err, blocks[0])
+		// The first block is the element JSON as it was before the page block.
+		if want := `{"tag":"li","attributes":{"id":"item-0"},"text":"Item 0","boundingBox":{"x":1,"y":2,"width":3,"height":4}}`; blocks[0] != want {
+			t.Errorf("first block = %s, want %s", blocks[0], want)
 		}
-		if info.Tag != "li" || info.Text != "Item 0" || info.BoundingBox == nil {
-			t.Errorf("info = %+v", info)
+		var ref map[string]any
+		dec := json.NewDecoder(strings.NewReader(blocks[1]))
+		if err := dec.Decode(&ref); err != nil {
+			t.Fatalf("page block is not JSON: %v\n%s", err, blocks[1])
+		}
+		want := map[string]any{"url": "http://host/list", "title": "List", "suspectedBlock": "element #px-captcha"}
+		if fmt.Sprint(ref) != fmt.Sprint(want) {
+			t.Errorf("page block = %v, want %v (no httpStatus: the session keeps no record)", ref, want)
 		}
 	})
 
@@ -1461,8 +1591,8 @@ func testQuerySelectorPagination(t *testing.T) {
 		budget := 2000
 		h := QuerySelectorHandler(sessionWithPage(big), DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: budget})
 		blocks := textBlocks(t, callTool(t, h, "query_selector", map[string]any{"sessionId": "sess-test", "selector": "img"}))
-		if len(blocks) != 1 {
-			t.Fatalf("got %d blocks, want 1", len(blocks))
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want the element and the page block", len(blocks))
 		}
 		if n := utf8.RuneCountInString(blocks[0]); n > budget {
 			t.Errorf("result is %d runes, budget %d", n, budget)
@@ -1491,12 +1621,9 @@ func testQuerySelectorPagination(t *testing.T) {
 		if len(infos) != 10 || infos[0].Text != "Item 60" {
 			t.Errorf("got %d infos", len(infos))
 		}
-		var meta listPageMeta
-		if err := json.Unmarshal([]byte(blocks[1]), &meta); err != nil {
-			t.Fatal(err)
-		}
-		if meta != (listPageMeta{Total: 70, Offset: 60, Returned: 10, HasMore: false}) {
-			t.Errorf("meta = %+v", meta)
+		want := `{"total":70,"offset":60,"returned":10,"hasMore":false,"url":"http://host/list","title":"List","suspectedBlock":"element #px-captcha"}`
+		if blocks[1] != want {
+			t.Errorf("meta = %s, want %s", blocks[1], want)
 		}
 	})
 }

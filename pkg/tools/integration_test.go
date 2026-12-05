@@ -1748,6 +1748,78 @@ func TestScreenshotToolIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("captures clip region", func(t *testing.T) {
+		result, err := screenshotHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "screenshot",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"viewport":  map[string]any{"x": float64(10), "y": float64(20), "width": float64(120), "height": float64(45)},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Handler returned error: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		// The result is a caption and the image.
+		var img *mcp.ImageContent
+		for _, c := range result.Content {
+			if ic, ok := mcp.AsImageContent(c); ok {
+				img = ic
+			}
+		}
+		if img == nil || img.MIMEType != "image/png" {
+			t.Fatalf("result holds no PNG image: %+v", result.Content)
+		}
+		raw, err := base64.StdEncoding.DecodeString(img.Data)
+		if err != nil {
+			t.Fatalf("image data is not base64: %v", err)
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("image is not a PNG: %v", err)
+		}
+		if cfg.Width != 120 || cfg.Height != 45 {
+			t.Errorf("PNG is %dx%d, want the 120x45 clip region", cfg.Width, cfg.Height)
+		}
+	})
+
+	t.Run("element not ready in time returns timeout", func(t *testing.T) {
+		navigateHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "navigate",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"url":       "data:text/html,<p id=hidden style=display:none>hidden</p>",
+				},
+			},
+		})
+		start := time.Now()
+		result, err := screenshotHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "screenshot",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"selector":  "#hidden",
+					"timeout":   float64(1000),
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Handler returned error: %v", err)
+		}
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Fatalf("result = %q (error %v), want [-32003] for an element that never becomes visible", text, result.IsError)
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Errorf("screenshot took %v, want it bounded by the 1s call timeout", elapsed)
+		}
+	})
+
 	t.Run("full page over the limit", func(t *testing.T) {
 		navResult, err := navigateHandler(ctx, mcp.CallToolRequest{
 			Params: mcp.CallToolParams{
