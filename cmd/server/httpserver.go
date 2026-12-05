@@ -1,9 +1,11 @@
 package main
 
 import (
+	"net"
 	"net/http"
 	"time"
 
+	"golang.org/x/net/netutil"
 )
 
 // The HTTP server's limits. A connection must send its request headers within
@@ -47,4 +49,18 @@ func newHTTPServer(addr string, handler http.Handler, limits httpLimits) *http.S
 		IdleTimeout:       limits.IdleTimeout,
 		MaxHeaderBytes:    limits.MaxHeaderBytes,
 	}
+}
+
+// listen opens a TCP listener on addr. With maxConns above 0 it holds at most
+// maxConns connections at once: the next connection waits in the kernel's
+// accept queue until one closes. 0 means no cap.
+func listen(addr string, maxConns int) (net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if maxConns > 0 {
+		ln = netutil.LimitListener(ln, maxConns)
+	}
+	return ln, nil
 }

@@ -38,6 +38,7 @@ const (
 	DefaultBackoffFactor    = 2.0
 	DefaultJitter           = 0.1
 	DefaultMaxResponseChars = tools.DefaultMaxResponseChars
+	DefaultMaxConnections   = 1024
 )
 
 // DefaultExitWhenUnresponsive leaves the server running when a browser engine
@@ -120,6 +121,10 @@ type ServerConfig struct {
 	// address it arrived on, which protects a published port against DNS
 	// rebinding.
 	AllowedHosts []string `yaml:"allowedHosts"`
+	// MaxConnections caps the connections the server holds at once. A new
+	// connection over the cap waits in the kernel's accept queue until one
+	// closes. 0 means no cap; negative is invalid.
+	MaxConnections int `yaml:"maxConnections"`
 }
 
 // BrowserConfig contains browser-related settings.
@@ -290,8 +295,9 @@ func (ts *TimeoutSettings) ToTimeoutConfig() *tools.TimeoutConfig {
 func LoadWithDefaults() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Host: DefaultHost,
-			Port: DefaultPort,
+			Host:           DefaultHost,
+			Port:           DefaultPort,
+			MaxConnections: DefaultMaxConnections,
 		},
 		Browser: BrowserConfig{
 			DefaultType: DefaultBrowserType,
@@ -592,6 +598,10 @@ func (c *Config) Validate() []error {
 	// Validate server port
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		errs = append(errs, fmt.Errorf("invalid server port %d: must be between 1 and 65535", c.Server.Port))
+	}
+
+	if c.Server.MaxConnections < 0 {
+		errs = append(errs, fmt.Errorf("invalid server maxConnections %d: must be 0 (no cap) or more", c.Server.MaxConnections))
 	}
 
 	// Validate allowed origins

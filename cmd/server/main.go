@@ -270,11 +270,17 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	})
 	go unresponsive.run(ctx, unresponsiveCheckInterval)
 
+	// Listen, holding at most server.maxConnections connections at once
+	listener, err := listen(addr, cfg.Server.MaxConnections)
+	if err != nil {
+		return err
+	}
+
 	// Start HTTP server in goroutine
 	errChan := make(chan error, 1)
 	go func() {
 		slog.Info("server starting", "name", serverName, "version", serverVersion, "addr", addr)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errChan <- err
 		}
 		close(errChan)

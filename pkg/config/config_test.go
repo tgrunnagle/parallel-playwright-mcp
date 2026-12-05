@@ -213,6 +213,10 @@ server:
 	if cfg.Browser.DefaultType != DefaultBrowserType {
 		t.Errorf("Browser.DefaultType = %q, want %q (default)", cfg.Browser.DefaultType, DefaultBrowserType)
 	}
+	// A config file without server.maxConnections gets the default cap.
+	if cfg.Server.MaxConnections != DefaultMaxConnections {
+		t.Errorf("Server.MaxConnections = %d, want %d (default)", cfg.Server.MaxConnections, DefaultMaxConnections)
+	}
 }
 
 func TestLoadEmptyYAMLUsesDefaults(t *testing.T) {
@@ -708,6 +712,35 @@ func TestValidateSessionLimits(t *testing.T) {
 				t.Errorf("Validate(): hasErr = %v, wantErr = %v, errs = %v", hasErr, tt.wantErr, errs)
 			}
 		})
+	}
+}
+
+// TestValidateMaxConnections checks that server.maxConnections defaults to
+// 1024, that 0 (no cap) and a positive cap validate, and that a negative one
+// does not.
+func TestValidateMaxConnections(t *testing.T) {
+	if got := LoadWithDefaults().Server.MaxConnections; got != 1024 {
+		t.Errorf("default maxConnections = %d, want 1024", got)
+	}
+	for _, tt := range []struct {
+		maxConnections int
+		wantErr        bool
+	}{
+		{1024, false},
+		{1, false},
+		{0, false},
+		{-1, true},
+	} {
+		cfg := LoadWithDefaults()
+		cfg.Server.MaxConnections = tt.maxConnections
+		errs := cfg.Validate()
+		if tt.wantErr {
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "maxConnections") {
+				t.Errorf("maxConnections %d: Validate() = %v, want one error naming maxConnections", tt.maxConnections, errs)
+			}
+		} else if len(errs) != 0 {
+			t.Errorf("maxConnections %d: Validate() = %v, want none", tt.maxConnections, errs)
+		}
 	}
 }
 

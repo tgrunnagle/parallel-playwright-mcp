@@ -30,12 +30,12 @@ var testLimits = httpLimits{
 	MaxHeaderBytes:    maxHeaderBytes,
 }
 
-// serveLimited serves handler on a new 127.0.0.1 listener through
-// newHTTPServer with limits, and returns the listener's address. The server
-// is closed when the test ends.
-func serveLimited(t *testing.T, handler http.Handler, limits httpLimits) string {
+// serveLimited serves handler on a new 127.0.0.1 listener from listen,
+// capped at maxConns connections, through newHTTPServer with limits, and
+// returns the listener's address. The server is closed when the test ends.
+func serveLimited(t *testing.T, handler http.Handler, limits httpLimits, maxConns int) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := listen("127.0.0.1:0", maxConns)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -134,7 +134,7 @@ func slowCallHead(addr string) string {
 func TestHTTPServerLimits(t *testing.T) {
 	t.Run("partial header", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
 		conn := dial(t, addr)
 		if _, err := io.WriteString(conn, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-A: "); err != nil {
 			t.Fatal(err)
@@ -147,7 +147,7 @@ func TestHTTPServerLimits(t *testing.T) {
 
 	t.Run("stalled body", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
 		conn := dial(t, addr)
 		half := slowCallBody[:len(slowCallBody)/2]
 		if _, err := io.WriteString(conn, slowCallHead(addr)+half); err != nil {
@@ -165,7 +165,7 @@ func TestHTTPServerLimits(t *testing.T) {
 	t.Run("long call", func(t *testing.T) {
 		var calls atomic.Int32
 		sleep := 3 * testLimits.ReadTimeout
-		addr := serveLimited(t, limitsHandler(t, sleep, &calls), testLimits)
+		addr := serveLimited(t, limitsHandler(t, sleep, &calls), testLimits, 0)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+"/mcp", strings.NewReader(slowCallBody))
 		if err != nil {
 			t.Fatal(err)
@@ -195,7 +195,7 @@ func TestHTTPServerLimits(t *testing.T) {
 
 	t.Run("stream", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
 		conn := dial(t, addr)
 		// A legacy client's standalone GET stream.
 		if _, err := io.WriteString(conn, "GET /mcp HTTP/1.1\r\nHost: "+addr+"\r\nAccept: text/event-stream\r\n\r\n"); err != nil {
@@ -215,7 +215,7 @@ func TestHTTPServerLimits(t *testing.T) {
 
 	t.Run("idle", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
 		conn := dial(t, addr)
 		if _, err := io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: "+addr+"\r\n\r\n"); err != nil {
 			t.Fatal(err)
@@ -239,7 +239,7 @@ func TestHTTPServerLimits(t *testing.T) {
 
 	t.Run("large header", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/health", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -252,6 +252,110 @@ func TestHTTPServerLimits(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
 			t.Errorf("status = %d, want 431", resp.StatusCode)
+		}
+	})
+}
+
+// TestConnectionLimit checks that the listener listen returns holds at most
+// its cap of connections, that a cap of 0 holds any number, and that graceful
+// shutdown is not held up by a full cap.
+func TestConnectionLimit(t *testing.T) {
+	// health sends GET /health on conn and returns the reader its response
+	// arrives on.
+	health := func(t *testing.T, conn net.Conn, addr string) *bufio.Reader {
+		t.Helper()
+		if _, err := io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: "+addr+"\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		return bufio.NewReader(conn)
+	}
+	// statusWithin reads one response from br, waiting at most d.
+	statusWithin := func(conn net.Conn, br *bufio.Reader, d time.Duration) (int, error) {
+		conn.SetReadDeadline(time.Now().Add(d))
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			return 0, err
+		}
+		resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+
+	t.Run("cap of 2", func(t *testing.T) {
+		var calls atomic.Int32
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), defaultHTTPLimits, 2)
+		held := dial(t, addr)
+		dial(t, addr)
+
+		third := dial(t, addr)
+		br := health(t, third, addr)
+		if status, err := statusWithin(third, br, 500*time.Millisecond); err == nil {
+			t.Fatalf("third connection answered %d while the cap was full", status)
+		} else if ne, ok := errors.AsType[net.Error](err); !ok || !ne.Timeout() {
+			t.Fatalf("third connection: %v, want no answer", err)
+		}
+
+		held.Close()
+		status, err := statusWithin(third, br, 5*time.Second)
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("after one held connection closed: status = %d, err = %v; want 200", status, err)
+		}
+	})
+
+	t.Run("no cap", func(t *testing.T) {
+		var calls atomic.Int32
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), defaultHTTPLimits, 0)
+		for range 10 {
+			dial(t, addr)
+		}
+		conn := dial(t, addr)
+		br := health(t, conn, addr)
+		if status, err := statusWithin(conn, br, 2*time.Second); err != nil || status != http.StatusOK {
+			t.Fatalf("eleventh connection: status = %d, err = %v; want 200 at once", status, err)
+		}
+	})
+
+	t.Run("shutdown at the cap", func(t *testing.T) {
+		var calls atomic.Int32
+		const maxConns = 2
+		ln, err := listen("127.0.0.1:0", maxConns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		srv := newHTTPServer(addr, limitsHandler(t, 0, &calls), defaultHTTPLimits)
+		served := make(chan error, 1)
+		go func() { served <- srv.Serve(ln) }()
+
+		// Every slot is held by a connection that never completes a header,
+		// and one more waits to be accepted.
+		for range maxConns + 1 {
+			conn := dial(t, addr)
+			if _, err := io.WriteString(conn, "GET /health HTTP/1.1\r\nX-A: "); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		cfg := shutdown.DefaultConfig().
+			WithDrainTimeout(time.Second).
+			WithPhaseTimeout(time.Second).
+			WithTotalTimeout(3 * time.Second)
+		coord := shutdown.NewCoordinator(cfg, srv, nil, nil, shutdown.NewRequestTracker())
+
+		start := time.Now()
+		// The drain times out, since the held connections never finish a
+		// request; the coordinator goes on and returns.
+		coord.Shutdown(context.Background())
+		if elapsed := time.Since(start); elapsed > cfg.TotalTimeout+time.Second {
+			t.Errorf("shutdown took %s, want at most the total timeout %s", elapsed, cfg.TotalTimeout)
+		}
+		select {
+		case err := <-served:
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve = %v, want ErrServerClosed", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Serve did not return after shutdown")
 		}
 	})
 }
