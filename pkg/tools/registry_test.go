@@ -3,9 +3,12 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderrors "errors"
+	"flag"
 	"fmt"
 	"log/slog"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,7 +18,9 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
+	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -240,6 +245,187 @@ func TestToolsDeclareTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+// updateGolden rewrites the golden files the tests compare against.
+var updateGolden = flag.Bool("update", false, "rewrite golden files")
+
+// descriptionTexts returns every description in the tool definitions st, the
+// tool's own and each in its input schema, keyed by the tool name and the
+// path to it, such as "navigate" or "navigate.inputSchema.properties.url".
+func descriptionTexts(st []server.ServerTool) map[string]string {
+	texts := map[string]string{}
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for key, child := range v {
+				if desc, ok := child.(string); ok && key == "description" {
+					texts[path] = desc
+					continue
+				}
+				walk(path+"."+key, child)
+			}
+		case []any:
+			for i, child := range v {
+				walk(fmt.Sprintf("%s[%d]", path, i), child)
+			}
+		}
+	}
+	for _, tool := range st {
+		raw, err := json.Marshal(tool.Tool)
+		if err != nil {
+			panic(err)
+		}
+		var def map[string]any
+		if err := json.Unmarshal(raw, &def); err != nil {
+			panic(err)
+		}
+		delete(def, "name")
+		walk(tool.Tool.Name, def)
+	}
+	return texts
+}
+
+// TestDescriptionsUnchangedWithAllTools checks that, with every tool enabled,
+// each tool and parameter description is the text in the golden file. Run
+// with -update to rewrite it after a deliberate description change.
+func TestDescriptionsUnchangedWithAllTools(t *testing.T) {
+	mcperrors.SetEnabledTools(nil)
+	got := descriptionTexts(Registry(nil, nil, nil, nil, true, nil, nil, nil))
+	const golden = "testdata/descriptions_all_tools.golden.json"
+	if *updateGolden {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(got); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(golden, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want map[string]string
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	for key, text := range want {
+		if got[key] != text {
+			t.Errorf("%s changed:\n got: %q\nwant: %q", key, got[key], text)
+		}
+	}
+	for key := range got {
+		if _, ok := want[key]; !ok {
+			t.Errorf("%s is not in %s", key, golden)
+		}
+	}
+}
+
+// minTools reads the min-tools list, the tools task docker:up:min-tools
+// serves, from MIN_TOOLS in the Taskfile. TestToolDescriptionsNameEnabledTools
+// in e2e/error_handling_test.go parses it the same way; a change to how the
+// Taskfile writes MIN_TOOLS has to be made in both.
+func minTools(t *testing.T) []string {
+	t.Helper()
+	raw, err := os.ReadFile("../../Taskfile.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^\s*MIN_TOOLS:\s*'([^']+)'`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("Taskfile.yml does not set MIN_TOOLS")
+	}
+	return strings.Split(string(m[1]), ",")
+}
+
+// servedTools returns the tools in Registry that enabled names, built after
+// the enabled set is recorded, as the server builds them.
+func servedTools(enabled []string) []server.ServerTool {
+	mcperrors.SetEnabledTools(enabled)
+	var served []server.ServerTool
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
+		if slices.Contains(enabled, st.Tool.Name) {
+			served = append(served, st)
+		}
+	}
+	return served
+}
+
+// spaceBeforeStop matches a period that ends a sentence after a space, as a
+// dropped clause can leave, but not a period that starts a word such as .pdf.
+var spaceBeforeStop = regexp.MustCompile(` \.(\s|$)`)
+
+// namesTool reports whether text names tool as a whole word.
+func namesTool(text, tool string) bool {
+	return regexp.MustCompile(`\b` + regexp.QuoteMeta(tool) + `\b`).MatchString(text)
+}
+
+// TestDescriptionsNameOnlyEnabledTools checks that, for the min-tools set and
+// for each tool alone, no served description or parameter description names a
+// tool the server does not serve, and every description keeps the sentence
+// rule of TestToolDescriptions. Names with an underscore are checked
+// everywhere; single-word names that are also English words are checked
+// where the descriptions name them as tools.
+func TestDescriptionsNameOnlyEnabledTools(t *testing.T) {
+	t.Cleanup(func() { mcperrors.SetEnabledTools(nil) })
+
+	sets := map[string][]string{"min-tools": minTools(t)}
+	for _, name := range AllToolNames {
+		sets[name] = []string{name}
+	}
+	for setName, enabled := range sets {
+		t.Run(setName, func(t *testing.T) {
+			served := servedTools(enabled)
+			if len(served) != len(enabled) {
+				t.Fatalf("served %d tools, want %d", len(served), len(enabled))
+			}
+			for key, text := range descriptionTexts(served) {
+				for _, broken := range []string{"  ", " ,", " ;", " :", "()", ",,", ";;"} {
+					if strings.Contains(text, broken) {
+						t.Errorf("%s has %q left from a dropped clause: %q", key, broken, text)
+					}
+				}
+				if spaceBeforeStop.MatchString(text) {
+					t.Errorf("%s has a space before a sentence's period: %q", key, text)
+				}
+				if trimmed := strings.TrimRight(text, ".!?"); strings.HasSuffix(trimmed, " and") || strings.HasSuffix(trimmed, " or") || strings.HasSuffix(trimmed, ",") {
+					t.Errorf("%s ends with a dangling conjunction or comma: %q", key, text)
+				}
+				for _, name := range AllToolNames {
+					if strings.Contains(name, "_") && !slices.Contains(enabled, name) && namesTool(text, name) {
+						t.Errorf("%s names %s, which is not enabled: %q", key, name, text)
+					}
+				}
+			}
+			for _, st := range served {
+				desc := st.Tool.Description
+				if n := countSentences(desc); n < 2 || n > 4 || strings.TrimRight(desc, ".!?") == desc {
+					t.Errorf("%s description is %d sentences, want two to four: %q", st.Tool.Name, n, desc)
+				}
+			}
+		})
+	}
+
+	t.Run("single-word names", func(t *testing.T) {
+		texts := descriptionTexts(servedTools(minTools(t)))
+		for _, tc := range []struct{ key, tool string }{
+			{"navigate", "reload"},
+			{"get_links", "click"},
+		} {
+			text, ok := texts[tc.key]
+			if !ok {
+				t.Fatalf("%s is not served under min-tools", tc.key)
+			}
+			if namesTool(text, tc.tool) {
+				t.Errorf("%s names %s, which min-tools does not serve: %q", tc.key, tc.tool, text)
+			}
+		}
+	})
 }
 
 // blockingTool is a stub tool handler for the call limit tests. Each call

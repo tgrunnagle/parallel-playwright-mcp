@@ -195,7 +195,7 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
 
 Uses the `mcp-go` library for protocol handling, transport, and tool registration. `cmd/server/main.go` wires it in two functions:
 
-- **`newMCPServer`** creates `server.NewMCPServer("playwright-mcp", "0.1.0", server.WithToolCapabilities(true))`, then walks `tools.Registry(...)` and calls `AddTool` for each tool `cfg.ToolEnabled` accepts. `ToolEnabled` applies `enabled_tools` (`MCP_ENABLED_TOOLS`) and leaves out auth-only tools (`session_list`, `session_list_profiles`) when auth is off. The names it registered go to `errors.SetEnabledTools`, so error hints name only tools the server serves.
+- **`newMCPServer`** creates `server.NewMCPServer("playwright-mcp", "0.1.0", server.WithToolCapabilities(true))`, passes the names in `tools.AllToolNames` that `cfg.ToolEnabled` accepts to `errors.SetEnabledTools`, then walks `tools.Registry(...)` and calls `AddTool` for each of those tools. `ToolEnabled` applies `enabled_tools` (`MCP_ENABLED_TOOLS`) and leaves out auth-only tools (`session_list`, `session_list_profiles`) when auth is off. Setting the enabled set first means the descriptions `Registry` builds, like error hints, name only tools the server serves.
 - **`newHTTPHandler`** mounts `server.NewStreamableHTTPServer(mcpServer, server.WithAllowedHosts(...))` at `/mcp` on an `http.ServeMux`, with `/health` beside it, and with auth on wraps `/mcp` in `middleware.Auth` and mounts the protected resource metadata handler. The mux is wrapped as CORS → panic recovery → request tracking (§3.2). `main` serves the handler with its own `http.Server`.
 
 ### 4.2 Tool Registration Pattern
@@ -680,7 +680,7 @@ A limit that refuses a call at once is `[-32603]` naming the setting and its val
 
 Every `fetch` holds a fetch slot; one that waits past its `timeout` for a slot returns `[-32003]` with the operation `waiting for a fetch slot`.
 
-**Hints name only enabled tools.** A suggestion or hint that names a tool is a base sentence that reads on its own, plus a clause naming the tool, built with `errors.ToolClause`; the clause is left out when the server does not serve the tool. `newMCPServer` passes the names of the tools it registers (`enabled_tools` or `MCP_ENABLED_TOOLS`, less the auth-only tools when auth is off) to `errors.SetEnabledTools` before it accepts requests; with no set given, as in tests, every tool counts as enabled. The hints and their base sentences:
+**Hints name only enabled tools.** A suggestion or hint that names a tool is a base sentence that reads on its own, plus a clause naming the tool, built with `errors.ToolClause`; the clause is left out when the server does not serve the tool. `newMCPServer` passes the names of the tools it serves (`enabled_tools` or `MCP_ENABLED_TOOLS`, less the auth-only tools when auth is off) to `errors.SetEnabledTools` before it calls `tools.Registry` and before it accepts requests; with no set given, as in tests, every tool counts as enabled. The hints and their base sentences:
 
 | Hint | Base sentence | Clause |
 |------|---------------|--------|
@@ -692,7 +692,7 @@ Every `fetch` holds a fetch slot; one that waits past its `timeout` for a slot r
 | Snapshot cut (`includeSnapshot`) | `[truncated: <n> more characters` | `; call get_accessibility_tree with offset=<k>` |
 | Download started | `URL starts a download` | `; use fetch to read it` |
 
-Tool descriptions are not changed: a description is shown only for a registered tool.
+Tool and parameter descriptions follow the same rule. `Registry` builds them after the enabled set is recorded, and each part of a sentence that names another tool comes from `errors.ToolClause` or the helpers in `pkg/tools/descriptions.go` built on `errors.ToolEnabled` (a list such as `go_back, go_forward, or reload` keeps only the enabled names, and a workflow such as `navigate and extract_text` is named only when every tool in it is enabled), so it is left out when the server does not serve that tool. Each sentence reads on its own with its clauses left out, and every description stays two to four sentences whatever is enabled. Under the `min-tools` list (`MIN_TOOLS` in `Taskfile.yml`, served by `task docker:up:min-tools`), for example, `navigate` does not point to `go_back`, `go_forward`, or `reload`, and `extract_text` does not point to `get_accessibility_tree`. A description that names its own tool is not gated. With every tool enabled the text is unchanged; `TestDescriptionsUnchangedWithAllTools` compares it against `pkg/tools/testdata/descriptions_all_tools.golden.json`, and `TestDescriptionsNameOnlyEnabledTools` checks the `min-tools` list and each tool alone.
 
 The `retry` config section (§7) is loaded and validated but nothing uses it: no tool call is retried. If retry is later wired to `retry.retryableErrors` (default `[-32002, -32003]`), the stale-ref and multi-match errors must be excluded: retrying them cannot succeed.
 
@@ -918,6 +918,7 @@ pkg/
 ├── shutdown/              # shutdown.go, drain.go, emergency.go, sweeper.go, config.go (§9)
 └── tools/
     ├── registry.go        # Registry, AllToolNames
+    ├── descriptions.go    # Helpers that name only enabled tools in descriptions (§6.1)
     ├── limiter.go  calllimit.go  # principalLimiter (fetch and call slots); the call limit wrapper
     ├── annotations.go  timeout.go  results.go
     ├── session.go  profiles.go

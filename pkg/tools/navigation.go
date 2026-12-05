@@ -22,10 +22,38 @@ const navigationStatusDescription = "including the HTTP status of the document t
 
 // historyErrorsDescription lists the errors go_back, go_forward, and reload
 // return. It ends their third sentence, after a clause that leads into it.
-const historyErrorsDescription = "an unknown sessionId returns [-32001]; " +
-	"a waitUntil other than load, domcontentloaded, or networkidle returns [-32602]; " +
-	"a failed load, a download, or a PDF the browser shows in its viewer returns [-32004], the last two pointing to fetch; " +
-	"and running out of time returns [-32003], saying the page can be read as it is when its new document arrived."
+func historyErrorsDescription() string {
+	return "an unknown sessionId returns [-32001]; " +
+		"a waitUntil other than load, domcontentloaded, or networkidle returns [-32602]; " +
+		"a failed load, a download, or a PDF the browser shows in its viewer returns [-32004]" +
+		errors.ToolClause("fetch", ", the last two pointing to fetch") + "; " +
+		"and running out of time returns [-32003], saying the page can be read as it is when its new document arrived."
+}
+
+// reloadErrorsDescription is reload's third sentence: historyErrorsDescription,
+// led by the history tools that share it when any is enabled.
+func reloadErrorsDescription() string {
+	errs := historyErrorsDescription()
+	if lead := toolList("and", "go_back", "go_forward"); lead != "" {
+		return "As for " + lead + ", " + errs
+	}
+	return strings.ToUpper(errs[:1]) + errs[1:]
+}
+
+// navigateAlternativesDescription is navigate's second sentence, naming the
+// history tools and navigate_and_extract_text, or "" when none is enabled.
+// reload is listed only beside go_back or go_forward, since alone it does not
+// move through history.
+func navigateAlternativesDescription() string {
+	history := enabledTools("go_back", "go_forward")
+	if len(history) > 0 && errors.ToolEnabled("reload") {
+		history = append(history, "reload")
+	}
+	return wrapClause("Use ", joinClauses(", or ",
+		wrapClause("", joinList("or", history), " to move through history instead"),
+		errors.ToolClause("navigate_and_extract_text", "navigate_and_extract_text for a one-off read with no session"),
+	), ". ")
+}
 
 // NavigateTool returns the navigate MCP tool definition.
 // Navigate loads a URL in the browser session with configurable wait conditions.
@@ -33,10 +61,10 @@ func NavigateTool() mcp.Tool {
 	return mcp.NewTool("navigate",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, "+navigationStatusDescription+"; any other scheme, or a private network address the server refuses, returns [-32602]; a URL that starts a download, or a PDF the browser shows in its viewer, returns [-32004] pointing to fetch; and a load that times out after the page's document arrived returns [-32003] saying the page can be read as it is. "+
-			"Use go_back, go_forward, or reload to move through history instead, or navigate_and_extract_text for a one-off read with no session. "+
+		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, "+navigationStatusDescription+"; any other scheme, or a private network address the server refuses, returns [-32602]; a URL that starts a download, or a PDF the browser shows in its viewer, returns [-32004]"+errors.ToolClause("fetch", " pointing to fetch")+"; and a load that times out after the page's document arrived returns [-32003] saying the page can be read as it is. "+
+			navigateAlternativesDescription()+
 			"Set includeSnapshot to get element refs for the next action without another call."+
-			" "+openedTabDescription),
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -50,7 +78,7 @@ func NavigateTool() mcp.Tool {
 			mcp.Enum("load", "domcontentloaded", "networkidle"),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }
@@ -142,9 +170,12 @@ func GoBackTool() mcp.Tool {
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Go back one page in the session's history and return a state summary of the page reached, "+navigationStatusDescription+". "+
-			"Use navigate to load a specific URL instead, and go_forward to undo. "+
-			"With no previous page it reports 'No previous page in history' and leaves the page as it is; "+historyErrorsDescription+
-			" "+openedTabDescription),
+			wrapClause("Use ", joinClauses(", and ",
+				errors.ToolClause("navigate", "navigate to load a specific URL instead"),
+				errors.ToolClause("go_forward", "go_forward to undo"),
+			), ". ")+
+			"With no previous page it reports 'No previous page in history' and leaves the page as it is; "+historyErrorsDescription()+
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -154,7 +185,7 @@ func GoBackTool() mcp.Tool {
 			mcp.Enum("load", "domcontentloaded", "networkidle"),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }
@@ -232,9 +263,12 @@ func GoForwardTool() mcp.Tool {
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Go forward one page in the session's history and return a state summary of the page reached, "+navigationStatusDescription+". "+
-			"Use go_back to undo, or navigate to load a specific URL. "+
-			"With no next page it reports 'No forward page in history' and leaves the page as it is; "+historyErrorsDescription+
-			" "+openedTabDescription),
+			wrapClause("Use ", joinClauses(", or ",
+				errors.ToolClause("go_back", "go_back to undo"),
+				errors.ToolClause("navigate", "navigate to load a specific URL"),
+			), ". ")+
+			"With no next page it reports 'No forward page in history' and leaves the page as it is; "+historyErrorsDescription()+
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -244,7 +278,7 @@ func GoForwardTool() mcp.Tool {
 			mcp.Enum("load", "domcontentloaded", "networkidle"),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }
@@ -322,9 +356,10 @@ func ReloadTool() mcp.Tool {
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Reload the session's current page and return a state summary of the page after it loads, "+navigationStatusDescription+". "+
-			"Use it to pick up content that changed on the server, knowing that unsaved form input on the page is lost; use navigate to load a different URL. "+
-			"As for go_back and go_forward, "+historyErrorsDescription+
-			" "+openedTabDescription),
+			"Use it to pick up content that changed on the server, knowing that unsaved form input on the page is lost"+
+			errors.ToolClause("navigate", "; use navigate to load a different URL")+". "+
+			reloadErrorsDescription()+
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -334,7 +369,7 @@ func ReloadTool() mcp.Tool {
 			mcp.Enum("load", "domcontentloaded", "networkidle"),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }

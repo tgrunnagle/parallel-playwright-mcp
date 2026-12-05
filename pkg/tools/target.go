@@ -18,7 +18,11 @@ import (
 const targetParams = "selector, ref"
 
 // refParamDescription describes the ref argument of the interaction tools.
-const refParamDescription = "Element ref from get_accessibility_tree (or an action's includeSnapshot), such as e3 or f1e2. Use instead of selector"
+func refParamDescription() string {
+	return "Element ref from " +
+		toolClauseOr("get_accessibility_tree", "get_accessibility_tree (or an action's includeSnapshot)", "an action's includeSnapshot") +
+		", such as e3 or f1e2. Use instead of selector"
+}
 
 // interactionOutcomesDescription names the error codes an interaction tool
 // returns, as handleInteractionError and the target checks classify them. It
@@ -31,8 +35,11 @@ const interactionOutcomesDescription = "an invalid argument, a malformed selecto
 
 // targetDescription ends the description of each interaction tool that needs a
 // target element, before openedTabDescription.
-const targetDescription = "Target the element with exactly one of selector or ref, a ref coming from get_accessibility_tree and going stale " +
-	"once the page changes; " + interactionOutcomesDescription + "."
+func targetDescription() string {
+	return "Target the element with exactly one of selector or ref, a ref " +
+		errors.ToolClause("get_accessibility_tree", "coming from get_accessibility_tree and ") + "going stale " +
+		"once the page changes; " + interactionOutcomesDescription + "."
+}
 
 // selectorSyntaxDescription documents the selector syntax. Every selector
 // parameter goes through page.Locator, so they all share it.

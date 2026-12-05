@@ -412,7 +412,7 @@ func TestInteractionToolDescriptions(t *testing.T) {
 			if first, _, _ := strings.Cut(desc, ". "); !strings.Contains(first, stateSummaryDescription) {
 				t.Errorf("first sentence %q does not list the state summary fields", first)
 			}
-			if !strings.HasSuffix(desc, openedTabDescription) {
+			if !strings.HasSuffix(desc, openedTabDescription()) {
 				t.Errorf("description does not end with openedTabDescription: %q", desc)
 			}
 		})
@@ -814,7 +814,7 @@ func TestPressKeyTool(t *testing.T) {
 	if !foundKey {
 		t.Error("Expected 'key' to be in required properties")
 	}
-	assertParamDescription(t, props, "ref", refParamDescription, "at most one of selector or ref")
+	assertParamDescription(t, props, "ref", refParamDescription(), "at most one of selector or ref")
 }
 
 // TestClickHandler tests the click handler.

@@ -50,7 +50,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 |---------|---------|
 | [pkg/shutdown/](pkg/shutdown/) | Graceful shutdown coordination, request draining, idle session sweeper (`sweeper.go`) |
 | [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist, empty by default so no browser origin is trusted, no CORS headers without an `Origin`, and `Vary: Origin` on every response (`cors.go`), bearer-token auth on `/mcp` when `auth.enabled` (`auth.go`) |
-| [pkg/errors/](pkg/errors/) | Standardized MCP error formatting. A hint that names a tool is a base sentence that reads on its own plus `errors.ToolClause(tool, clause)`, so it names only tools the server serves ([hints.go](pkg/errors/hints.go)); `main.go` sets the enabled set with `SetEnabledTools` |
+| [pkg/errors/](pkg/errors/) | Standardized MCP error formatting. A hint that names a tool is a base sentence that reads on its own plus `errors.ToolClause(tool, clause)`, so it names only tools the server serves ([hints.go](pkg/errors/hints.go)). Tool and parameter descriptions follow the same rule, with list helpers in [descriptions.go](pkg/tools/descriptions.go); a shared description that names a tool is a function, not a constant. `main.go` sets the enabled set with `SetEnabledTools` before it calls `Registry` |
 
 ## Validation Commands
 
