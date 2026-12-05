@@ -748,7 +748,184 @@ func TestScreenshotHandler(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("clip over the limit", func(t *testing.T) {
+		page := &mockScreenshotPage{}
+		handler := ScreenshotHandler(sessionWithPage(page), DefaultTimeoutConfig())
+		result := callTool(t, handler, "screenshot", map[string]any{
+			"sessionId": "sess-test",
+			"viewport":  map[string]any{"x": 0.0, "y": 0.0, "width": 5000.0, "height": 5000.0},
+		})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.Contains(text, "[-32602]") || !strings.Contains(text, "viewport") ||
+			!strings.Contains(text, "5000x5000") || !strings.Contains(text, "16777216") {
+			t.Errorf("result = %q, want [-32602] on viewport naming 5000x5000 and the limit", text)
+		}
+		if page.captures != 0 {
+			t.Errorf("%d captures made, want none", page.captures)
+		}
+	})
+
+	t.Run("element over the limit", func(t *testing.T) {
+		element := &mockScreenshotElement{box: &playwright.Rect{Width: 500, Height: 40000}}
+		page := &mockScreenshotPage{element: element}
+		handler := ScreenshotHandler(sessionWithPage(page), DefaultTimeoutConfig())
+		result := callTool(t, handler, "screenshot", map[string]any{"sessionId": "sess-test", "selector": "#tall"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.Contains(text, "[-32602]") || !strings.Contains(text, "selector") ||
+			!strings.Contains(text, "500x40000") || !strings.Contains(text, "16777216") {
+			t.Errorf("result = %q, want [-32602] on selector naming 500x40000 and the limit", text)
+		}
+		if element.captures != 0 || page.captures != 0 {
+			t.Errorf("%d captures made, want none", element.captures+page.captures)
+		}
+	})
+
+	t.Run("element under the limit is captured", func(t *testing.T) {
+		element := &mockScreenshotElement{box: &playwright.Rect{Width: 500, Height: 400}}
+		page := &mockScreenshotPage{element: element}
+		handler := ScreenshotHandler(sessionWithPage(page), DefaultTimeoutConfig())
+		result := callTool(t, handler, "screenshot", map[string]any{"sessionId": "sess-test", "selector": "#box"})
+		if result.IsError || element.captures != 1 {
+			t.Errorf("result error = %v with %d captures, want one capture", result.IsError, element.captures)
+		}
+	})
+
+	t.Run("full page is captured with a clip", func(t *testing.T) {
+		tests := []struct {
+			name          string
+			width, height float64
+			clipW, clipH  float64
+			wantNotice    string
+		}{
+			{"under the limit", 1280, 5000, 1280, 5000, ""},
+			{"at the limit", 4096, 4096, 4096, 4096, ""},
+			{"taller than the limit", 1280, 50000, 1280, 13107, "[truncated: the page is 1280x50000 pixels; the image shows the top-left 1280x13107]"},
+			{"wider than the cut width", 10000, 3000, 4096, 3000, "[truncated: the page is 10000x3000 pixels; the image shows the top-left 4096x3000]"},
+			{"wide and short within the limit", 5000, 100, 5000, 100, ""},
+			{"wide and tall", 20000, 20000, 4096, 4096, "[truncated: the page is 20000x20000 pixels; the image shows the top-left 4096x4096]"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				page := &mockScreenshotPage{size: map[string]any{"width": tt.width, "height": tt.height}}
+				handler := ScreenshotHandler(sessionWithPage(page), DefaultTimeoutConfig())
+				result := callTool(t, handler, "screenshot", map[string]any{"sessionId": "sess-test", "fullPage": true})
+				if result.IsError {
+					t.Fatalf("screenshot failed: %s", extractTextContent(result.Content))
+				}
+				if page.captures != 1 || page.opts.Clip == nil || page.opts.FullPage == nil || !*page.opts.FullPage {
+					t.Fatalf("captures = %d with options %+v, want one full-page capture with a clip", page.captures, page.opts)
+				}
+				if c := page.opts.Clip; c.X != 0 || c.Y != 0 || c.Width != tt.clipW || c.Height != tt.clipH {
+					t.Errorf("clip = %+v, want 0,0 %vx%v", *c, tt.clipW, tt.clipH)
+				}
+				// The image result is a caption and the image; a cut adds the notice.
+				if tt.wantNotice == "" {
+					if len(result.Content) != 2 {
+						t.Errorf("result has %d blocks, want the caption and the image", len(result.Content))
+					}
+					return
+				}
+				if len(result.Content) != 3 {
+					t.Fatalf("result has %d blocks, want the caption, the image, and the notice", len(result.Content))
+				}
+				if _, ok := mcp.AsImageContent(result.Content[1]); !ok {
+					t.Errorf("block 1 is %T, want the image", result.Content[1])
+				}
+				if notice, ok := mcp.AsTextContent(result.Content[2]); !ok || notice.Text != tt.wantNotice {
+					t.Errorf("notice = %+v, want %q", result.Content[2], tt.wantNotice)
+				}
+			})
+		}
+	})
 }
+
+// mockScreenshotPage is a playwright.Page that answers fullPageSizeJS with
+// size, or sizeErr when set, lets its locators match element, and counts its
+// captures.
+type mockScreenshotPage struct {
+	playwright.Page
+	size     any
+	sizeErr  error
+	element  playwright.ElementHandle
+	captures int
+	opts     playwright.PageScreenshotOptions
+}
+
+func (m *mockScreenshotPage) Evaluate(expression string, arg ...any) (any, error) {
+	if expression != fullPageSizeJS {
+		return nil, fmt.Errorf("unexpected script %.40q", expression)
+	}
+	return m.size, m.sizeErr
+}
+
+func (m *mockScreenshotPage) Screenshot(options ...playwright.PageScreenshotOptions) ([]byte, error) {
+	m.captures++
+	if len(options) > 0 {
+		m.opts = options[0]
+	}
+	return []byte("png"), nil
+}
+
+func (m *mockScreenshotPage) Locator(selector string, options ...playwright.PageLocatorOptions) playwright.Locator {
+	return &mockLocator{
+		countFunc:         func() (int, error) { return 1, nil },
+		elementHandleFunc: func() (playwright.ElementHandle, error) { return m.element, nil },
+	}
+}
+
+// TestFullPageSize covers the values the page can return for its size.
+func TestFullPageSize(t *testing.T) {
+	tests := []struct {
+		name          string
+		size          any
+		sizeErr       error
+		width, height int
+		wantErr       string
+	}{
+		{"whole numbers", map[string]any{"width": 1280.0, "height": 5000.0}, nil, 1280, 5000, ""},
+		{"ints", map[string]any{"width": 1280, "height": 720}, nil, 1280, 720, ""},
+		{"fractions round up", map[string]any{"width": 1280.2, "height": 719.5}, nil, 1281, 720, ""},
+		{"zero counts as 1", map[string]any{"width": 0.0, "height": 0.0}, nil, 1, 1, ""},
+		{"missing or wrong types count as 1", map[string]any{"width": "wide"}, nil, 1, 1, ""},
+		{"not an object", 42.0, nil, 0, 0, "unexpected result type float64"},
+		{"a thrown error", string(boundedThrown) + boundedText("Error: boom"), nil, 0, 0, "Error: boom"},
+		{"the marker", pageAlteredMarker, nil, 0, 0, errPageAltered.Error()},
+		{"evaluate fails", nil, fmt.Errorf("page closed"), 0, 0, "page closed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			page := &mockScreenshotPage{size: tt.size, sizeErr: tt.sizeErr}
+			width, height, err := fullPageSize(context.Background(), page)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || width != tt.width || height != tt.height {
+				t.Errorf("fullPageSize = %d, %d, %v; want %d, %d, nil", width, height, err, tt.width, tt.height)
+			}
+		})
+	}
+}
+
+// mockScreenshotElement is a playwright.ElementHandle with a bounding box that
+// counts its captures.
+type mockScreenshotElement struct {
+	playwright.ElementHandle
+	box      *playwright.Rect
+	captures int
+}
+
+func (m *mockScreenshotElement) BoundingBox() (*playwright.Rect, error) { return m.box, nil }
+
+func (m *mockScreenshotElement) Screenshot(options ...playwright.ElementHandleScreenshotOptions) ([]byte, error) {
+	m.captures++
+	return []byte("png"), nil
+}
+
+func (m *mockScreenshotElement) Dispose() error { return nil }
 
 // TestExtractTextTool tests the extract_text tool definition.
 func TestExtractTextTool(t *testing.T) {
@@ -872,6 +1049,7 @@ func TestExtractTextHandler(t *testing.T) {
 	}
 
 	t.Run("pagination", testExtractTextPagination)
+	t.Run("text the page cut", testExtractTextCut)
 }
 
 // TestGetHTMLTool tests the get_html tool definition.
@@ -1911,7 +2089,7 @@ func TestGetLinksHandler(t *testing.T) {
 		t.Cleanup(func() { close(release) })
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
 			<-release
-			return []any{}, nil
+			return boundedText("[]"), nil
 		}}
 		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 		start := time.Now()
@@ -1929,7 +2107,7 @@ func TestGetLinksHandler(t *testing.T) {
 		t.Cleanup(func() { close(release) })
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
 			<-release
-			return []any{}, nil
+			return boundedText("[]"), nil
 		}}
 		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 		result := callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test", "selector": "#results", "timeout": float64(50)})
@@ -1946,7 +2124,9 @@ func TestGetLinksHandler(t *testing.T) {
 			want   string
 		}{
 			{"script error", nil, fmt.Errorf("boom"), "Failed to extract links: boom"},
-			{"not a list", "links", nil, "unexpected result type string"},
+			{"not flagged", "links", nil, "unexpected result without a flag"},
+			{"not a list", boundedText(`{"href":"x"}`), nil, "Failed to extract links: json"},
+			{"page altered", pageAlteredMarker, nil, "the page altered the functions the server reads results with"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return tc.result, tc.err }}
@@ -1969,7 +2149,7 @@ func TestGetLinksHandler(t *testing.T) {
 			}
 			expressions = append(expressions, expression)
 			args = append(args, arg...)
-			return []any{}, nil
+			return boundedText("[]"), nil
 		}}
 		handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
 
@@ -1978,7 +2158,8 @@ func TestGetLinksHandler(t *testing.T) {
 		if len(expressions) != 2 || expressions[0] != getLinksJS || expressions[1] != collectLinksJS {
 			t.Fatalf("evaluated %d scripts, want the page script then the element script", len(expressions))
 		}
-		if len(args) != 2 || args[0] != ".PDF" || args[1] != "annual" {
+		filterOf := func(arg any) any { m, _ := arg.(map[string]any); return m["filter"] }
+		if len(args) != 2 || filterOf(args[0]) != ".PDF" || filterOf(args[1]) != "annual" {
 			t.Errorf("script args = %v, want each call's filter", args)
 		}
 	})

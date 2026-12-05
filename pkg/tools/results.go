@@ -5,6 +5,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
@@ -23,14 +24,33 @@ func requiredParamResult(name string) *mcp.CallToolResult {
 	return errorResult(errors.NewInvalidParamsError(name, name+" is required"))
 }
 
-// paramErrorResult is the -32602 error for a parameter with a rejected value.
+// paramErrorResult is the -32602 error for a parameter with a rejected value,
+// the reason cut by cutErrorText.
 func paramErrorResult(name, reason string) *mcp.CallToolResult {
-	return errorResult(errors.NewInvalidParamsError(name, reason))
+	return errorResult(errors.NewInvalidParamsError(name, cutErrorText(reason)))
 }
 
-// internalErrorResult is the -32603 error for an unexpected server-side failure.
+// internalErrorResult is the -32603 error for an unexpected server-side
+// failure, its text cut by cutErrorText.
 func internalErrorResult(format string, args ...any) *mcp.CallToolResult {
-	return errorResult(fmt.Errorf(format, args...))
+	err := fmt.Errorf(format, args...)
+	if msg := err.Error(); utf8.RuneCountInString(msg) > maxErrorTextChars {
+		err = stderrors.New(cutErrorText(msg))
+	}
+	return errorResult(err)
+}
+
+// maxErrorTextChars is the most characters of an error's text a tool result
+// or log line carries. An error can hold text the page controls.
+const maxErrorTextChars = 4096
+
+// cutErrorText returns s cut to maxErrorTextChars characters, the last one
+// … when it cut.
+func cutErrorText(s string) string {
+	if utf8.RuneCountInString(s) <= maxErrorTextChars {
+		return s
+	}
+	return runeSlice(s, 0, maxErrorTextChars-1) + "…"
 }
 
 // noActivePageResult is the -32603 error for a session without an active page.

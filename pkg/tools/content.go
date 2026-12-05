@@ -197,6 +197,26 @@ func textPageResult(text string, offset, maxChars int) *mcp.CallToolResult {
 	return pagedResult(page, notice)
 }
 
+// readTextPageResult is textPageResult for text a server script read from the
+// page. When cut is set, the script cut the text at the transit cap, and the
+// last page's notice, also when the text fits one call, says the server read
+// only the start of a longer text in place of the end-of-content notice.
+func readTextPageResult(text string, offset, maxChars int, cut bool) *mcp.CallToolResult {
+	page, notice := truncateContent(text, offset, maxChars)
+	if cut {
+		if total := utf8.RuneCountInString(text); offset+maxChars >= total {
+			notice = pageCutNotice(total)
+		}
+	}
+	return pagedResult(page, notice)
+}
+
+// pageCutNotice is the last page's notice for text the page cut at the
+// transit cap after its first total characters.
+func pageCutNotice(total int) string {
+	return fmt.Sprintf("[truncated: the server read the first %d characters of a longer text; narrow with a selector]", total)
+}
+
 // sourceBlock is the trailing content block of a text tool's result. It says
 // where the content came from, so a caller can cite the page, see how fresh it
 // is, and tell from contentHash whether the page changed between paging calls.
@@ -220,6 +240,10 @@ type sourceBlock struct {
 	// ContentHash is "sha256:" plus the first 16 hex characters of the SHA-256
 	// of the full extraction.
 	ContentHash string `json:"contentHash"`
+	// Truncated is set by the browser text tools when the page's text was
+	// longer than the transit cap and the server read only its start;
+	// TotalChars and ContentHash then describe the text read.
+	Truncated bool `json:"truncated,omitempty"`
 	// SuspectedBlock is a short reason when the page looks like a bot challenge
 	// or block page rather than the content asked for; empty otherwise.
 	SuspectedBlock string `json:"suspectedBlock,omitempty"`
@@ -329,19 +353,23 @@ func newPageRef(page playwright.Page, status *int, suspected string) pageRef {
 // items came from.
 type pageListMeta struct {
 	listPageMeta
+	// Truncated is set by get_links when the page's links did not fit the
+	// transit cap and the listing stopped early; the pagination fields count
+	// the links read.
+	Truncated bool `json:"truncated,omitempty"`
 	pageRef
 }
 
 // withPageListMeta replaces the pagination block of a list tool's result, as
 // paginateItems built it, with one that also says which page the items came
 // from. It decodes the block rather than changing paginateItems, which the
-// log tools share.
-func withPageListMeta(result *mcp.CallToolResult, ref pageRef) (*mcp.CallToolResult, error) {
+// log tools share. truncated sets the block's truncated field.
+func withPageListMeta(result *mcp.CallToolResult, ref pageRef, truncated bool) (*mcp.CallToolResult, error) {
 	block, ok := mcp.AsTextContent(result.Content[1])
 	if !ok {
 		return nil, fmt.Errorf("pagination block is not text")
 	}
-	meta := pageListMeta{pageRef: ref}
+	meta := pageListMeta{pageRef: ref, Truncated: truncated}
 	if err := json.Unmarshal([]byte(block.Text), &meta.listPageMeta); err != nil {
 		return nil, err
 	}

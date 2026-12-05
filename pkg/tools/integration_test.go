@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -1893,6 +1894,57 @@ func TestScreenshotToolIntegration(t *testing.T) {
 			t.Errorf("screenshot took %v, want it bounded by the 1s call timeout", elapsed)
 		}
 	})
+
+	t.Run("full page over the limit", func(t *testing.T) {
+		navResult, err := navigateHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "navigate",
+				Arguments: map[string]any{
+					"sessionId": sessionID,
+					"url":       `data:text/html,<body style="margin:0"><div style="width:1280px;height:50000px;background:linear-gradient(red,blue)"></div></body>`,
+				},
+			},
+		})
+		if err != nil || navResult.IsError {
+			t.Fatalf("navigate failed: %v %s", err, extractTextContent(navResult.Content))
+		}
+		result, err := screenshotHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "screenshot",
+				Arguments: map[string]any{"sessionId": sessionID, "fullPage": true},
+			},
+		})
+		if err != nil || result.IsError {
+			t.Fatalf("screenshot failed: %v %s", err, extractTextContent(result.Content))
+		}
+		var img *mcp.ImageContent
+		var notice string
+		for _, c := range result.Content {
+			if ic, ok := mcp.AsImageContent(c); ok {
+				img = ic
+			}
+			if tc, ok := mcp.AsTextContent(c); ok && strings.HasPrefix(tc.Text, "[truncated:") {
+				notice = tc.Text
+			}
+		}
+		if img == nil {
+			t.Fatal("result has no image")
+		}
+		raw, err := base64.StdEncoding.DecodeString(img.Data)
+		if err != nil {
+			t.Fatalf("image is not base64: %v", err)
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("image is not a PNG: %v", err)
+		}
+		if cfg.Width != 1280 || cfg.Height != 13107 {
+			t.Errorf("PNG is %dx%d, want 1280x13107", cfg.Width, cfg.Height)
+		}
+		if want := "[truncated: the page is 1280x50000 pixels; the image shows the top-left 1280x13107]"; notice != want {
+			t.Errorf("notice = %q, want %q", notice, want)
+		}
+	})
 }
 
 // TestExtractTextToolIntegration tests the extract_text tool with real browser instances.
@@ -2509,6 +2561,56 @@ func TestEvaluateToolIntegration(t *testing.T) {
 			t.Errorf("Unexpected object values: %v", obj)
 		}
 	})
+
+	// evalText runs expression and returns the result's text and whether it
+	// is an error.
+	evalText := func(t *testing.T, expression string) (string, bool) {
+		t.Helper()
+		result, err := evaluateHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "evaluate",
+				Arguments: map[string]any{"sessionId": sessionID, "expression": expression},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Handler returned error: %v", err)
+		}
+		return extractTextContent(result.Content), result.IsError
+	}
+
+	t.Run("object JSON is exact", func(t *testing.T) {
+		if text, isErr := evalText(t, "({name:'test',value:42})"); isErr || text != `{"name":"test","value":42}` {
+			t.Errorf("result = %q, want {\"name\":\"test\",\"value\":42}", text)
+		}
+	})
+
+	t.Run("undefined is null", func(t *testing.T) {
+		if text, isErr := evalText(t, "undefined"); isErr || text != "null" {
+			t.Errorf("result = %q, want null", text)
+		}
+	})
+
+	t.Run("result text follows JSON.stringify", func(t *testing.T) {
+		for _, tc := range []struct {
+			expression string
+			want       string
+		}{
+			{`"<b>"`, `"<b>"`},
+			{"NaN", "null"},
+			{"Infinity", "null"},
+			{"new Date(0)", `"1970-01-01T00:00:00.000Z"`},
+			{"document.body", "{}"},
+		} {
+			if text, isErr := evalText(t, tc.expression); isErr || text != tc.want {
+				t.Errorf("%s = %q (error %v), want %s", tc.expression, text, isErr, tc.want)
+			}
+		}
+		for _, expression := range []string{"10n", "(() => { const o = {}; o.self = o; return o; })()"} {
+			if text, isErr := evalText(t, expression); !isErr || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: expression)") {
+				t.Errorf("%s = %q, want [-32602] on expression", expression, text)
+			}
+		}
+	})
 }
 
 // TestQuerySelectorToolIntegration tests the query_selector tool with real browser instances.
@@ -2894,6 +2996,71 @@ func TestGetConsoleLogsToolIntegration(t *testing.T) {
 		for _, log := range logs {
 			if log.Level != session.ConsoleLogLevelError {
 				t.Errorf("Expected error level, got %s", log.Level)
+			}
+		}
+	})
+
+	t.Run("long entries are cut", func(t *testing.T) {
+		result, err := evaluateHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "evaluate",
+				Arguments: map[string]any{
+					"sessionId":  sessionID,
+					"expression": "(() => { const s = 'x'.repeat(8*1024*1024); for (let i = 0; i < 100; i++) console.log(s); return 1; })()",
+					"timeout":    float64(120000),
+				},
+			},
+		})
+		if err != nil || result.IsError {
+			t.Fatalf("evaluate failed: %v %s", err, extractTextContent(result.Content))
+		}
+
+		sess, ok := mgr.GetSession(ctx, sessionID)
+		if !ok {
+			t.Fatal("session not found")
+		}
+		// Console events arrive after evaluate returns; wait for the last one.
+		cutEntries := func() (cut, chars int) {
+			for _, e := range sess.ConsoleLogs.Get(0, "") {
+				chars += utf8.RuneCountInString(e.Text)
+				if strings.HasSuffix(e.Text, "…") {
+					cut++
+				}
+			}
+			return cut, chars
+		}
+		deadline := time.Now().Add(60 * time.Second)
+		cut, chars := cutEntries()
+		for cut < session.DefaultConsoleLogBufferSize && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+			cut, chars = cutEntries()
+		}
+		if cut != session.DefaultConsoleLogBufferSize {
+			t.Fatalf("buffer holds %d cut entries, want %d", cut, session.DefaultConsoleLogBufferSize)
+		}
+		if chars > 1000000 {
+			t.Errorf("buffer holds %d characters of text, want at most 1000000", chars)
+		}
+
+		logsResult, err := consoleLogsHandler(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "get_console_logs",
+				Arguments: map[string]any{"sessionId": sessionID},
+			},
+		})
+		if err != nil || logsResult.IsError {
+			t.Fatalf("get_console_logs failed: %v %s", err, extractTextContent(logsResult.Content))
+		}
+		var logs []session.ConsoleLogEntry
+		if err := json.Unmarshal([]byte(extractTextContent(logsResult.Content)), &logs); err != nil {
+			t.Fatalf("Failed to parse console logs: %v", err)
+		}
+		if len(logs) == 0 {
+			t.Fatal("get_console_logs returned no entries")
+		}
+		for i, log := range logs {
+			if !strings.HasSuffix(log.Text, "…") {
+				t.Errorf("entry %d does not end with …", i)
 			}
 		}
 	})

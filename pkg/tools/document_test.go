@@ -58,11 +58,11 @@ func documentEval(contentType string, hasBody bool) func(string, ...any) (any, e
 	return func(expression string, arg ...any) (any, error) {
 		switch expression {
 		case documentInfoJS:
-			return map[string]any{"contentType": contentType, "hasBody": hasBody}, nil
+			return documentInfo(contentType, hasBody), nil
 		case detectSuspectedBlockJS:
 			return map[string]any{"reason": ""}, nil
 		}
-		return "viewer text", nil
+		return boundedText("viewer text"), nil
 	}
 }
 
@@ -123,6 +123,28 @@ func TestNonHTMLDocument(t *testing.T) {
 		}
 	}
 
+	t.Run("page altered", func(t *testing.T) {
+		alteredEval := func(expression string, arg ...any) (any, error) {
+			if expression == documentInfoJS {
+				return pageAlteredMarker, nil
+			}
+			return documentEval("text/html", true)(expression, arg...)
+		}
+		wantAltered := func(t *testing.T, result *mcp.CallToolResult) {
+			t.Helper()
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, errPageAltered.Error()) {
+				t.Errorf("result = %q, want [-32603] saying the page altered the functions", text)
+			}
+		}
+		nav := &documentNavPage{eval: alteredEval}
+		wantAltered(t, callTool(t, NavigateHandler(sessionWithPage(nav), DefaultTimeoutConfig(), DefaultResponseConfig(), nil), "navigate",
+			map[string]any{"sessionId": "sess-test", "url": "https://example.com/"}))
+		content := &mockContentPage{evaluateFunc: alteredEval}
+		wantAltered(t, callTool(t, ExtractTextHandler(sessionWithPage(content), DefaultTimeoutConfig(), DefaultResponseConfig()), "extract_text",
+			map[string]any{"sessionId": "sess-test"}))
+	})
+
 	t.Run("pdf", func(t *testing.T) {
 		wantRefused(t, navigate(pdfContentType, true), pdfContentType)
 		wantRefused(t, extractText(pdfContentType, true, map[string]any{}), pdfContentType)
@@ -182,11 +204,11 @@ func arrivalEval(markErr error, arrived bool) func(string, ...any) (any, error) 
 		case documentArrivedJS:
 			return arrived, nil
 		case documentInfoJS:
-			return map[string]any{"contentType": "text/html", "hasBody": true}, nil
+			return documentInfo("text/html", true), nil
 		case detectSuspectedBlockJS:
 			return map[string]any{"reason": ""}, nil
 		}
-		return "Article text", nil
+		return boundedText("Article text"), nil
 	}
 }
 
@@ -340,7 +362,7 @@ func TestExtractReadingTimeout(t *testing.T) {
 	page := &mockContentPage{url: "https://example.com", evaluateFunc: func(expression string, arg ...any) (any, error) {
 		switch expression {
 		case documentInfoJS:
-			return map[string]any{"contentType": "text/html", "hasBody": true}, nil
+			return documentInfo("text/html", true), nil
 		case detectSuspectedBlockJS:
 			return map[string]any{"reason": ""}, nil
 		}

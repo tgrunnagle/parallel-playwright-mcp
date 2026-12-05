@@ -2,9 +2,11 @@ package session
 
 import (
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestNewConsoleLogBuffer(t *testing.T) {
@@ -538,8 +540,35 @@ func TestConsoleLogBuffer_EdgeCases(t *testing.T) {
 			t.Fatalf("Got %d entries, want 1", len(entries))
 		}
 
-		if len(entries[0].Text) != 1024*1024 {
-			t.Errorf("Entry text length = %d, want %d", len(entries[0].Text), 1024*1024)
+		text := entries[0].Text
+		if n := utf8.RuneCountInString(text); n != MaxConsoleTextChars {
+			t.Errorf("Entry text length = %d characters, want %d", n, MaxConsoleTextChars)
+		}
+		if want := strings.Repeat("a", MaxConsoleTextChars-1) + "…"; text != want {
+			t.Errorf("Entry text is not the first %d characters followed by …", MaxConsoleTextChars-1)
+		}
+	})
+
+	t.Run("text at the limit is unchanged", func(t *testing.T) {
+		buf := NewConsoleLogBuffer(10)
+		// Multi-byte characters: the limit counts characters, not bytes.
+		atLimit := strings.Repeat("é", MaxConsoleTextChars)
+		buf.Add(ConsoleLogEntry{Level: ConsoleLogLevelLog, Text: atLimit, URL: "https://example.com/a.js"})
+		got := buf.Get(0, "")[0]
+		if got.Text != atLimit {
+			t.Errorf("text of exactly %d characters was changed", MaxConsoleTextChars)
+		}
+		if got.URL != "https://example.com/a.js" {
+			t.Errorf("URL = %q, want it unchanged", got.URL)
+		}
+	})
+
+	t.Run("very long URL", func(t *testing.T) {
+		buf := NewConsoleLogBuffer(10)
+		buf.Add(ConsoleLogEntry{Level: ConsoleLogLevelLog, Text: "x", URL: "https://example.com/" + strings.Repeat("u", 1024*1024)})
+		url := buf.Get(0, "")[0].URL
+		if n := utf8.RuneCountInString(url); n != MaxLogURLChars || !strings.HasSuffix(url, "…") {
+			t.Errorf("URL has %d characters (ends with …: %v), want %d ending with …", n, strings.HasSuffix(url, "…"), MaxLogURLChars)
 		}
 	})
 

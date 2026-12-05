@@ -85,30 +85,50 @@ func waitForContent(waitCtx, readCtx context.Context, sess *session.BrowserSessi
 // viewer shows as a page with no text to read.
 const pdfContentType = "application/pdf"
 
-// documentInfoJS reads the shown document's content type and whether it has a
-// body element. A document the browser does not render as HTML, such as XML
-// in Firefox, has none.
-const documentInfoJS = `() => ({contentType: document.contentType || '', hasBody: !!document.body})`
+// documentInfoJS reads whether the shown document has a body element and its
+// content type, and returns them through the bounded return, cut to the
+// transit cap it receives as its argument: '1' or '0' for the body, then the
+// content type. A document the browser does not render as HTML, such as XML
+// in Firefox, has no body.
+var documentInfoJS = boundedScript("(cap)", "(document.body ? '1' : '0') + (document.contentType || '')")
+
+// readDocumentInfo runs documentInfoJS on page within ctx and returns the
+// document's content type and whether it has a body.
+func readDocumentInfo(ctx context.Context, page playwright.Page) (contentType string, hasBody bool, err error) {
+	v, err := evaluateWithContext(ctx, page, documentInfoJS, minTransitCap)
+	if err != nil {
+		return "", false, err
+	}
+	info, _, err := decodeBounded(v)
+	if err != nil {
+		if stderrors.Is(err, errPageAltered) {
+			slog.Warn("the page altered the functions the server reads results with", "check", "document type", "url", page.URL())
+		}
+		return "", false, err
+	}
+	if info == "" || (info[0] != '0' && info[0] != '1') {
+		return "", false, fmt.Errorf("unexpected document info %.20q", info)
+	}
+	return info[1:], info[0] == '1', nil
+}
 
 // nonHTMLDocumentResult returns the [-32004] error pointing to fetch when page
 // shows a document the browser tools cannot read: a PDF, or, when needBody is
 // set, any document with no body element. JSON and plain text, which the
 // browser wraps in a body, pass. It returns false when the document passes, and
-// when the check fails or ctx ends first, so the page is read as before.
+// when the check fails or ctx ends first, so the page is read as before. A page
+// that altered the built-ins the check reads its result with gets the
+// [-32603] errPageAltered error.
 func nonHTMLDocumentResult(ctx context.Context, page playwright.Page, needBody bool) (*mcp.CallToolResult, bool) {
-	v, err := evaluateWithContext(ctx, page, documentInfoJS)
+	contentType, hasBody, err := readDocumentInfo(ctx, page)
+	if stderrors.Is(err, errPageAltered) {
+		return errorResult(err), true
+	}
 	if err != nil {
 		slog.Debug("document type check failed", "error", err)
 		return nil, false
 	}
-	info, ok := v.(map[string]any)
-	if !ok {
-		slog.Debug("document type check returned an unexpected result", "type", fmt.Sprintf("%T", v))
-		return nil, false
-	}
-	contentType, _ := info["contentType"].(string)
-	hasBody, known := info["hasBody"].(bool)
-	if contentType != pdfContentType && (!needBody || !known || hasBody) {
+	if contentType != pdfContentType && (!needBody || hasBody) {
 		return nil, false
 	}
 
@@ -132,13 +152,29 @@ func nonHTMLBodyResult(ctx context.Context, page playwright.Page, args map[strin
 	return nonHTMLDocumentResult(ctx, page, true)
 }
 
-// markDocumentJS marks the document the page shows. A document a later
-// navigation brings does not carry the mark.
-const markDocumentJS = `() => { document.__playwrightMcpEarlierDocument = true; }`
+// markDocumentJS marks the document the page shows and returns true. A
+// document a later navigation brings does not carry the mark. When the page
+// makes the mark throw it returns false, so the thrown value never leaves the
+// page.
+const markDocumentJS = `() => {
+	try {
+		document.__playwrightMcpEarlierDocument = true;
+		return true;
+	} catch (e) {
+		return false;
+	}
+}`
 
 // documentArrivedJS reports whether the page shows an unmarked document that
-// has a body element.
-const documentArrivedJS = `() => !document.__playwrightMcpEarlierDocument && !!document.body`
+// has a body element. When the page makes the check throw it returns false,
+// so the thrown value never leaves the page.
+const documentArrivedJS = `() => {
+	try {
+		return !document.__playwrightMcpEarlierDocument && !!document.body;
+	} catch (e) {
+		return false;
+	}
+}`
 
 // documentCheckTimeout bounds each of navigate's document checks: the mark
 // before its navigation, so a page that does not answer delays the navigation
@@ -151,8 +187,13 @@ const documentCheckTimeout = time.Second
 // that documentArrived can tell it from the document the navigation brings. It
 // reports whether the mark was set; a failure is logged and reported as false.
 func markShownDocument(ctx context.Context, page playwright.Page) bool {
-	if _, err := evaluateWithContext(ctx, page, markDocumentJS); err != nil {
+	v, err := evaluateWithContext(ctx, page, markDocumentJS)
+	if err != nil {
 		slog.Debug("could not mark the shown document", "error", err)
+		return false
+	}
+	if v == false {
+		slog.Debug("could not mark the shown document: the page threw")
 		return false
 	}
 	return true

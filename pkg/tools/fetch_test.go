@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -41,6 +42,8 @@ type fetchMockPage struct {
 	block chan struct{}
 	// err, when set, is returned by Evaluate.
 	err error
+	// raw, when set, is returned by Evaluate as is, in place of the user agent.
+	raw string
 }
 
 func (p *fetchMockPage) Evaluate(expression string, arg ...any) (any, error) {
@@ -50,7 +53,10 @@ func (p *fetchMockPage) Evaluate(expression string, arg ...any) (any, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
-	return p.userAgent, nil
+	if p.raw != "" {
+		return p.raw, nil
+	}
+	return boundedText(p.userAgent), nil
 }
 
 // TestSessionUserAgent checks each way the user-agent read ends, and that the
@@ -74,14 +80,19 @@ func TestSessionUserAgent(t *testing.T) {
 		wantWarn bool
 	}{
 		{"read", context.Background(), &fetchMockPage{userAgent: "UA/1"}, "UA/1", false},
+		{"page altered", context.Background(), &fetchMockPage{raw: pageAlteredMarker}, "", false},
 		{"evaluate error", context.Background(), &fetchMockPage{err: fmt.Errorf("page crashed")}, "", true},
 		{"cancelled call", cancelled, &fetchMockPage{block: block}, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs.Reset()
 			sess := &session.BrowserSession{ID: "s", ActiveTabID: "t", Pages: map[string]playwright.Page{"t": tc.page}}
-			if got := sessionUserAgent(tc.ctx, sess); got != tc.want {
+			got, err := sessionUserAgent(tc.ctx, sess)
+			if got != tc.want {
 				t.Errorf("user agent = %q, want %q", got, tc.want)
+			}
+			if wantAltered := tc.page.raw == pageAlteredMarker; stderrors.Is(err, errPageAltered) != wantAltered || (!wantAltered && err != nil) {
+				t.Errorf("err = %v, want errPageAltered only for the marker", err)
 			}
 			if warned := strings.Contains(logs.String(), "could not read session user agent"); warned != tc.wantWarn {
 				t.Errorf("warning logged = %v, want %v; logs: %q", warned, tc.wantWarn, logs.String())
@@ -815,6 +826,23 @@ func TestFetchHandler(t *testing.T) {
 		result := callFetch(t, busy, map[string]any{"url": ts.URL + "/data.json", "sessionId": "sess-fetch", "timeout": float64(5000)})
 		if result.IsError {
 			t.Fatalf("unexpected error: %s", extractTextContent(result.Content))
+		}
+	})
+
+	t.Run("page that altered the built-ins fails before the request", func(t *testing.T) {
+		ts, hits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "ok")
+		})
+		altered := fetchMockManager("", nil)
+		sess, _ := altered.GetSession(context.Background(), "sess-fetch")
+		sess.Pages["tab-1"] = &fetchMockPage{raw: pageAlteredMarker}
+		result := callFetch(t, altered, map[string]any{"url": ts.URL + "/data.txt", "sessionId": "sess-fetch"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, errPageAltered.Error()) {
+			t.Errorf("result = %q, want [-32603] saying the page altered the functions", text)
+		}
+		if n := hits.Load(); n != 0 {
+			t.Errorf("server got %d requests, want none", n)
 		}
 	})
 

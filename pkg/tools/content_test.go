@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -688,7 +689,7 @@ func testExtractTextPagination(t *testing.T) {
 	}
 
 	t.Run("maxChars above the budget is clamped to the budget", func(t *testing.T) {
-		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return longText, nil }}
+		page := &mockContentPage{evaluateFunc: textEval(longText, false)}
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 100})
 		result := callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test", "maxChars": float64(5000)})
 		blocks := textBlocks(t, result)
@@ -704,7 +705,7 @@ func testExtractTextPagination(t *testing.T) {
 	})
 
 	t.Run("offset returns the next slice", func(t *testing.T) {
-		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return longText, nil }}
+		page := &mockContentPage{evaluateFunc: textEval(longText, false)}
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
 		result := callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test", "maxChars": float64(100), "offset": float64(250)})
 		blocks := textBlocks(t, result)
@@ -714,7 +715,7 @@ func testExtractTextPagination(t *testing.T) {
 	})
 
 	t.Run("text within budget is one block plus the source block", func(t *testing.T) {
-		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return "short text", nil }}
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return boundedText("short text"), nil }}
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), nil)
 		result := callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"})
 		blocks := textBlocks(t, result)
@@ -728,7 +729,7 @@ func testExtractTextPagination(t *testing.T) {
 	})
 
 	t.Run("empty page still ends with the source block", func(t *testing.T) {
-		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return "  ", nil }, url: "https://example.com/empty"}
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return boundedText("  "), nil }, url: "https://example.com/empty"}
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
 		blocks := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"}))
 		if len(blocks) != 2 || blocks[0] != "No visible text found on the page." {
@@ -740,7 +741,7 @@ func testExtractTextPagination(t *testing.T) {
 	})
 
 	t.Run("empty selector match names the element", func(t *testing.T) {
-		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return "", nil }}
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return boundedText(""), nil }}
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
 		blocks := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test", "selector": "#x"}))
 		if len(blocks) != 2 || blocks[0] != "The element matched by the selector has no visible text." {
@@ -857,7 +858,8 @@ func TestSourceBlock(t *testing.T) {
 // testEvaluateTruncation covers maxChars for evaluate. It runs as a subtest of
 // TestEvaluateHandler.
 func testEvaluateTruncation(t *testing.T) {
-	large := strings.Repeat("x", 5000)
+	// large is the JSON evaluateJS writes for a 5000-character string.
+	large := boundedText(`"` + strings.Repeat("x", 5000) + `"`)
 
 	t.Run("over budget is cut with incomplete-JSON notice", func(t *testing.T) {
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return large, nil }}
@@ -885,11 +887,115 @@ func testEvaluateTruncation(t *testing.T) {
 	})
 
 	t.Run("within budget is unchanged", func(t *testing.T) {
-		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return float64(2), nil }}
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return boundedText("2"), nil }}
 		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
 		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "1+1"})
 		if blocks := textBlocks(t, result); len(blocks) != 1 || blocks[0] != "2" {
 			t.Errorf("blocks = %q", blocks)
+		}
+	})
+
+	t.Run("result cut exactly to maxChars runes", func(t *testing.T) {
+		// Multi-byte characters: the cut counts characters, not bytes.
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return boundedText(`"` + strings.Repeat("é", 300) + `"`), nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "s", "maxChars": float64(100)}))
+		if len(blocks) != 2 || utf8.RuneCountInString(blocks[0]) != 100 || blocks[0] != `"`+strings.Repeat("é", 99) || blocks[1] != evaluateTruncatedNotice {
+			t.Errorf("blocks = %q, want exactly 100 runes and the notice", blocks)
+		}
+	})
+
+	t.Run("result cut in the page gets the notice", func(t *testing.T) {
+		// Twice maxChars code units of astral characters are exactly maxChars
+		// runes, so only the page's flag says the result was cut.
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return string(boundedCut) + strings.Repeat("😀", 10), nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks := textBlocks(t, callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "s", "maxChars": float64(10)}))
+		if len(blocks) != 2 || blocks[0] != strings.Repeat("😀", 10) || blocks[1] != evaluateTruncatedNotice {
+			t.Errorf("blocks = %q, want the text and the notice", blocks)
+		}
+	})
+
+	t.Run("the script gets the normalized expression and twice maxChars", func(t *testing.T) {
+		var gotExpr string
+		var gotArg map[string]any
+		page := &mockContentPage{evaluateFunc: func(expression string, arg ...any) (any, error) {
+			gotExpr = expression
+			gotArg, _ = arg[0].(map[string]any)
+			return boundedText("3"), nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "\n  function f(){return 3}\t", "maxChars": float64(10)})
+		if gotExpr != evaluateJS || gotArg["expression"] != "(function f(){return 3})" || gotArg["cap"] != 20 {
+			t.Errorf("evaluated %.40q with %v, want evaluateJS with the wrapped expression and cap 20", gotExpr, gotArg)
+		}
+	})
+
+	t.Run("a value JSON cannot hold is [-32602]", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return evaluateRejectedPrefix + boundedText("Do not know how to serialize a BigInt"), nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "10n"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "(parameter: expression)") ||
+			!strings.Contains(text, "Do not know how to serialize a BigInt") {
+			t.Errorf("result = %q, want [-32602] on expression with the page's message", text)
+		}
+	})
+
+	t.Run("the marker is [-32603]", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return pageAlteredMarker, nil }}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "1"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, errPageAltered.Error()) {
+			t.Errorf("result = %q, want [-32603] saying the page altered the functions", text)
+		}
+	})
+
+	t.Run("a rejection message the page cut ends with an ellipsis", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return evaluateRejectedPrefix + string(boundedCut) + "Converting circular", nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "x"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "Converting circular…") {
+			t.Errorf("result = %q, want [-32602] with the cut message", text)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, thrown, wantCode string
+	}{
+		{"a syntax error the page caught is [-32602]", "SyntaxError: Unexpected token '}'", "[-32602]"},
+		{"a reference error the page caught is [-32602]", "ReferenceError: foo is not defined", "[-32602]"},
+		{"any other error the page caught is [-32603]", "Error: boom", "[-32603]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+				return string(boundedThrown) + boundedText(tc.thrown), nil
+			}}
+			handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+			result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "x"})
+			if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, tc.wantCode) || !strings.Contains(text, tc.thrown) {
+				t.Errorf("result = %q, want %s with %q", text, tc.wantCode, tc.thrown)
+			}
+		})
+	}
+
+	t.Run("a syntax error is still [-32602]", func(t *testing.T) {
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			return nil, fmt.Errorf("SyntaxError: Unexpected token '}'")
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "}"})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "expression") {
+			t.Errorf("result = %q, want [-32602] on expression", text)
 		}
 	})
 
@@ -924,7 +1030,7 @@ func pageInfoEvaluate(contentType string, hasBody bool, suspected string) func(s
 	return func(expression string, _ ...any) (any, error) {
 		switch expression {
 		case documentInfoJS:
-			return map[string]any{"contentType": contentType, "hasBody": hasBody}, nil
+			return documentInfo(contentType, hasBody), nil
 		case detectSuspectedBlockJS:
 			return map[string]any{"reason": suspected}, nil
 		}
@@ -945,17 +1051,38 @@ func (p pageInfo) Evaluate(expression string, arg ...any) (any, error) {
 	return pageInfoEvaluate(p.contentType, !p.noBody, p.suspected)(expression, arg...)
 }
 
-// mockHTMLPage is a playwright.Page whose Content returns canned HTML.
+// mockHTMLPage is a playwright.Page whose HTML scripts return canned HTML,
+// flagged as cut by the page when cut is set, or result when it is set; its
+// page checks answer from pageInfo.
 type mockHTMLPage struct {
 	playwright.Page
 	pageInfo
-	html string
+	html   string
+	cut    bool
+	result any
+	// expression and arg are what the page last evaluated with an HTML script.
+	expression string
+	arg        any
 }
 
-func (m *mockHTMLPage) Content() (string, error)                 { return m.html, nil }
-func (m *mockHTMLPage) URL() string                              { return m.pageInfo.URL() }
-func (m *mockHTMLPage) Title() (string, error)                   { return m.pageInfo.Title() }
-func (m *mockHTMLPage) Evaluate(e string, a ...any) (any, error) { return m.pageInfo.Evaluate(e, a...) }
+func (m *mockHTMLPage) URL() string            { return m.pageInfo.URL() }
+func (m *mockHTMLPage) Title() (string, error) { return m.pageInfo.Title() }
+func (m *mockHTMLPage) Evaluate(expression string, arg ...any) (any, error) {
+	if expression != pageHTMLJS && expression != elementHTMLJS {
+		return m.pageInfo.Evaluate(expression, arg...)
+	}
+	m.expression = expression
+	if len(arg) > 0 {
+		m.arg = arg[0]
+	}
+	if m.result != nil {
+		return m.result, nil
+	}
+	if m.cut {
+		return string(boundedCut) + m.html, nil
+	}
+	return boundedText(m.html), nil
+}
 
 // invalidTextParams are maxChars/offset values every text tool must reject with
 // [-32602] before it touches a session.
@@ -1012,6 +1139,55 @@ func testGetHTMLPagination(t *testing.T) {
 		}
 		if want := "[truncated: 120 more characters; call again with offset=200]"; blocks[1] != want {
 			t.Errorf("notice = %q, want %q", blocks[1], want)
+		}
+		if page.expression != pageHTMLJS || page.arg != textTransitCap(100) {
+			t.Errorf("evaluated %q with %v, want pageHTMLJS with the transit cap", page.expression, page.arg)
+		}
+	})
+
+	t.Run("text the page cut ends with the cut notice", func(t *testing.T) {
+		page := &mockHTMLPage{html: strings.Repeat("<p>x</p>", 40), cut: true} // 320 runes
+		handler := GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 100})
+		cutNotice := "[truncated: the server read the first 320 characters of a longer text; narrow with a selector]"
+		// checkSource checks the source block describes the text read and
+		// says it was cut.
+		checkSource := func(t *testing.T, block string) {
+			t.Helper()
+			if src := decodeSourceBlock(t, block); !src.Truncated || src.TotalChars != 320 || src.ContentHash != contentHash(page.html) {
+				t.Errorf("source block = %+v, want truncated with the read text's count and hash", src)
+			}
+		}
+
+		blocks := textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test"}))
+		if len(blocks) != 3 || blocks[1] != "[truncated: 220 more characters; call again with offset=100]" {
+			t.Fatalf("first page blocks = %q, want the usual notice before the last page", blocks)
+		}
+		checkSource(t, blocks[2])
+		blocks = textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test", "offset": float64(300)}))
+		if len(blocks) != 3 || blocks[0] != page.html[300:] || blocks[1] != cutNotice {
+			t.Errorf("last page blocks = %q, want the rest and %q", blocks, cutNotice)
+		}
+		blocks = textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test", "offset": float64(400)}))
+		if len(blocks) != 3 || blocks[0] != "" || blocks[1] != cutNotice {
+			t.Errorf("past-the-end blocks = %q, want %q", blocks, cutNotice)
+		}
+
+		// Text that fits one call still gets the notice.
+		handler = GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		blocks = textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test"}))
+		if len(blocks) != 3 || blocks[0] != page.html || blocks[1] != cutNotice {
+			t.Errorf("one-call blocks = %q, want the text and %q", blocks, cutNotice)
+		}
+		checkSource(t, blocks[2])
+	})
+
+	t.Run("the marker is [-32603]", func(t *testing.T) {
+		page := &mockHTMLPage{result: pageAlteredMarker}
+		handler := GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "the page altered the functions the server reads results with") {
+			t.Errorf("result = %q, want [-32603] saying the page altered the functions", text)
 		}
 	})
 
@@ -1094,7 +1270,7 @@ func TestNavigateAndExtractTextHTTPStatus(t *testing.T) {
 		t.Helper()
 		page := &mockNavPage{
 			mockContentPage: mockContentPage{
-				evaluateFunc: func(string, ...any) (any, error) { return "Access Denied", nil },
+				evaluateFunc: func(string, ...any) (any, error) { return boundedText("Access Denied"), nil },
 				url:          "https://example.com/final",
 			},
 			response: &mockResponse{statusFunc: func() int { return status }},
@@ -1162,7 +1338,7 @@ func testNavigateAndExtractTextPagination(t *testing.T) {
 	longText := strings.Repeat("0123456789", 30) // 300 runes
 	tempSession := func() (*mockSessionManager, *bool) {
 		closed := false
-		page := &mockNavPage{mockContentPage: mockContentPage{evaluateFunc: func(string, ...any) (any, error) { return longText, nil }}}
+		page := &mockNavPage{mockContentPage: mockContentPage{evaluateFunc: textEval(longText, false)}}
 		return &mockSessionManager{
 			createSessionFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
 				return &session.BrowserSession{
@@ -1360,9 +1536,12 @@ type mockElementHandle struct {
 	html string
 }
 
-func (m *mockElementHandle) InnerHTML() (string, error) { return m.html, nil }
-
+// Evaluate answers elementHTMLJS with html, as the page returns it, and any
+// other script, such as query_selector's, with info.
 func (m *mockElementHandle) Evaluate(expression string, arg ...any) (any, error) {
+	if expression == elementHTMLJS {
+		return boundedText(m.html), nil
+	}
 	return m.info, nil
 }
 
@@ -1373,7 +1552,7 @@ func (m *mockElementHandle) BoundingBox() (*playwright.Rect, error) {
 func (m *mockElementHandle) Dispose() error { return nil }
 
 // mockQueryPage is a playwright.Page whose locators match its mock elements
-// and whose Content returns html.
+// and whose page HTML script returns html.
 type mockQueryPage struct {
 	playwright.Page
 	pageInfo
@@ -1381,11 +1560,12 @@ type mockQueryPage struct {
 	html     string
 }
 
-func (m *mockQueryPage) Content() (string, error) { return m.html, nil }
-
 func (m *mockQueryPage) URL() string            { return m.pageInfo.URL() }
 func (m *mockQueryPage) Title() (string, error) { return m.pageInfo.Title() }
 func (m *mockQueryPage) Evaluate(e string, a ...any) (any, error) {
+	if e == pageHTMLJS {
+		return boundedText(m.html), nil
+	}
 	return m.pageInfo.Evaluate(e, a...)
 }
 
@@ -1486,6 +1666,7 @@ func testGetLinksPagination(t *testing.T) {
 	for i := range links {
 		links[i] = map[string]any{"href": fmt.Sprintf("http://host/%d", i), "label": fmt.Sprintf("Link %d", i)}
 	}
+	truncated := false
 	page := &mockContentPage{
 		url:   "http://host/links",
 		title: "Links",
@@ -1493,7 +1674,7 @@ func testGetLinksPagination(t *testing.T) {
 			if expression == detectSuspectedBlockJS {
 				return map[string]any{"reason": "element #px-captcha"}, nil
 			}
-			return links, nil
+			return boundedLinks(t, links, truncated), nil
 		},
 	}
 	handler := GetLinksHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
@@ -1517,6 +1698,46 @@ func testGetLinksPagination(t *testing.T) {
 	}
 	if page.evaluated != evaluated {
 		t.Errorf("page evaluated %d more times, want none (invalid call must not touch it)", page.evaluated-evaluated)
+	}
+
+	truncated = true
+	blocks = textBlocks(t, callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test"}))
+	want = `{"total":120,"offset":0,"returned":50,"hasMore":true,"truncated":true,"url":"http://host/links","title":"Links","suspectedBlock":"element #px-captcha"}`
+	if blocks[1] != want {
+		t.Errorf("meta of a cut listing = %s, want %s", blocks[1], want)
+	}
+}
+
+// testExtractTextCut covers text the page cut at the transit cap. It runs as
+// a subtest of TestExtractTextHandler.
+func testExtractTextCut(t *testing.T) {
+	text := strings.Repeat("0123456789", 30) // 300 runes
+	page := &mockContentPage{evaluateFunc: textEval(text, true)}
+	handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), &ResponseConfig{MaxResponseChars: 100})
+	cutNotice := "[truncated: the server read the first 300 characters of a longer text; narrow with a selector]"
+
+	first := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"}))
+	last := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test", "offset": float64(200)}))
+	if len(first) != 3 || first[1] != "[truncated: 200 more characters; call again with offset=100]" {
+		t.Errorf("first page blocks = %q, want the usual notice", first)
+	}
+	if len(last) != 3 || last[0] != text[200:] || last[1] != cutNotice {
+		t.Fatalf("last page blocks = %q, want the rest and %q", last, cutNotice)
+	}
+	for _, blocks := range [][]string{first, last} {
+		src := decodeSourceBlock(t, blocks[2])
+		if !src.Truncated || src.TotalChars != 300 || src.ContentHash != contentHash(text) {
+			t.Errorf("source block = %+v, want truncated with the read text's count and hash", src)
+		}
+	}
+	if !strings.Contains(last[2], `"truncated":true`) {
+		t.Errorf("source block %s does not say truncated", last[2])
+	}
+
+	whole := &mockContentPage{evaluateFunc: textEval(text, false)}
+	blocks := textBlocks(t, callTool(t, ExtractTextHandler(sessionWithPage(whole), DefaultTimeoutConfig(), DefaultResponseConfig()), "extract_text", map[string]any{"sessionId": "sess-test"}))
+	if len(blocks) != 2 || strings.Contains(blocks[1], "truncated") {
+		t.Errorf("whole text blocks = %q, want the text and a source block without truncated", blocks)
 	}
 }
 
@@ -1615,7 +1836,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 					if expression == detectSuspectedBlockJS {
 						return map[string]any{"reason": `title "Just a moment..."`}, nil
 					}
-					return "Checking your browser", nil
+					return boundedText("Checking your browser"), nil
 				},
 				url: "https://example.com/",
 			},
@@ -1650,7 +1871,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			if expression == detectSuspectedBlockJS {
 				return map[string]any{"reason": "element #px-captcha"}, nil
 			}
-			return "Press and hold", nil
+			return boundedText("Press and hold"), nil
 		}}
 		handler := ExtractTextHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
 		blocks := textBlocks(t, callTool(t, handler, "extract_text", map[string]any{"sessionId": "sess-test"}))
@@ -1661,4 +1882,34 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			t.Errorf("suspectedBlock = %q", src.SuspectedBlock)
 		}
 	})
+}
+
+// TestNormalizeExpression covers the forms normalizeExpression wraps and
+// leaves alone, as Playwright does.
+func TestNormalizeExpression(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"1 + 2", "1 + 2"},
+		{"  1 + 2\n", "1 + 2"},
+		{"function f(){return 1}", "(function f(){return 1})"},
+		{"function(){return 1}", "(function(){return 1})"},
+		{"async function f(){}", "(async function f(){})"},
+		{"async  function f(){}", "(async  function f(){})"},
+		{"async\u00a0function f(){}", "(async\u00a0function f(){})"},
+		{"\ufeff\u2003function f(){}\u3000", "(function f(){})"},
+		{"functionfoo()", "functionfoo()"},
+		{"() => 1", "() => 1"},
+		{"async () => 1", "async () => 1"},
+		{" \t\n", ""},
+	}
+	for _, tt := range tests {
+		if got := normalizeExpression(tt.in); got != tt.want {
+			t.Errorf("normalizeExpression(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	space := regexp.MustCompile(`^` + jsSpaceClass + `$`)
+	for r := rune(0); r <= 0xffff; r++ {
+		if space.MatchString(string(r)) != isJSSpace(r) {
+			t.Errorf("jsSpaceClass and isJSSpace disagree on %U", r)
+		}
+	}
 }
