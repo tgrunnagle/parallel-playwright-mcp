@@ -1233,22 +1233,25 @@ var notActionableMarkers = []string{
 	"element is outside of the viewport",
 }
 
-// actionableMarker is in the call log once the element passed Playwright's
-// actionability checks ("element is visible, enabled and stable").
-const actionableMarker = "element is visible"
+// performingMarker is in the call log when Playwright dispatches a pointer
+// action ("performing click action"), after the element passed its checks.
+const performingMarker = "performing "
 
 // neverActionable reports whether err's call log shows the action never ran
-// because its element stayed not actionable: a not-actionable line comes after
-// the last line saying the element passed the checks. A log that only says the
-// locator resolved is not enough, since Playwright logs that before every
-// action, including one that ran and then ran out of time, such as a slow type.
+// because its element stayed not actionable: the log has a not-actionable line
+// and no later line saying the action was performed. A retry cycle cut short
+// by the timeout, after "element is visible, enabled and stable" but before
+// the hit-target check of a covered element, still counts, since the action
+// was never dispatched. A log that only says the locator resolved is not
+// enough, since Playwright logs that before every action, including one that
+// ran and then ran out of time, such as a slow type.
 func neverActionable(err error) bool {
 	msg := strings.ToLower(err.Error())
 	blocked := -1
 	for _, marker := range notActionableMarkers {
 		blocked = max(blocked, strings.LastIndex(msg, marker))
 	}
-	return blocked > strings.LastIndex(msg, actionableMarker)
+	return blocked >= 0 && blocked > strings.LastIndex(msg, performingMarker)
 }
 
 // elementActionError returns the error result for an element action that

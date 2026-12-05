@@ -2405,6 +2405,10 @@ func TestElementActionError(t *testing.T) {
 		{"covered element after the deadline", expired,
 			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button>Go</button>\n  - attempting click action\n" +
 				"  - element is visible, enabled and stable\n  - <div class=\"overlay\"></div> intercepts pointer events\n  - retrying click action"), "[-32002]"},
+		{"covered element with the last retry cut short", expired,
+			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button>Go</button>\n  - attempting click action\n" +
+				"  - element is visible, enabled and stable\n  - <div class=\"overlay\"></div> intercepts pointer events\n  - retrying click action\n" +
+				"  - waiting 500ms\n  - waiting for element to be visible, enabled and stable\n  - element is visible, enabled and stable\n  - scrolling into view if needed"), "[-32002]"},
 		{"slow type after the deadline", expired,
 			errors.New("Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator('#q')\n  - locator resolved to <input id=\"q\"/>\n  - elementHandle.type(\"hello world\")"), "[-32003]"},
 		{"element became actionable then timed out", expired,
