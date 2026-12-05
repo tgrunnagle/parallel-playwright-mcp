@@ -62,10 +62,10 @@ var AllToolNames = []string{
 // its fetch slots; nil sets no limit on them. callLimits bounds the tool calls
 // in flight; nil sets no limit.
 //
-// Every handler is wrapped, outermost first, so a timeout argument outside 1
-// to MaxTimeoutMs is rejected before the handler runs, taking no call slot;
-// then so the call holds a call slot until the handler returns, a call over
-// callLimits being refused at once. One call limiter serves every handler.
+// withTimeoutCheck wraps every handler outermost: it rejects a timeout outside
+// 1 to MaxTimeoutMs before the handler runs, so a rejected call takes no call
+// slot. Inside it, one call limiter shared by every handler holds a call slot
+// until the handler returns and refuses a call over callLimits at once.
 func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool, urlPolicy *URLPolicy, fetchOptions *FetchOptions, callLimits *CallLimits) []server.ServerTool {
 	tools := []server.ServerTool{
 		// Session management
