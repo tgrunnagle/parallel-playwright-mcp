@@ -332,7 +332,7 @@ type ManagerOptions struct {
 
 ### 4.4 Browser Pool
 
-Manages browser instances for all three browser types. Browsers are lazily started on first use.
+Manages browser instances for the enabled browser types (Chromium by default; see Engines and the sandbox below). Browsers are lazily started on first use.
 
 ```go
 // pkg/browser/pool.go

@@ -1086,29 +1086,37 @@ func (c *Config) validateLaunchArgs() []error {
 	var errs []error
 	for _, engine := range c.engineArgs() {
 		for _, arg := range engine.args {
-			for _, row := range refusedLaunchArgs {
-				if !row.matches(arg) {
-					continue
-				}
-				if row.unsafe {
-					if c.Browser.AllowUnsafeArgs {
-						continue
-					}
-					errs = append(errs, fmt.Errorf("invalid browser.%s.args entry %q: it %s, and every session shares the browser; "+
-						"remove it, or set browser.allowUnsafeArgs: true to accept the risk", engine.name, arg, row.reason))
-					break
-				}
-				if c.Tools.AllowPrivateNetwork {
-					continue
-				}
-				errs = append(errs, fmt.Errorf("invalid browser.%s.args entry %q: it %s; "+
-					"remove it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy. "+
-					"To use an upstream proxy, set HTTP_PROXY or HTTPS_PROXY and tools.allowUpstreamProxy", engine.name, arg, row.reason))
-				break
+			if err := c.refusalFor(engine.name, arg); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
 	return errs
+}
+
+// refusalFor returns the error for the first row of refusedLaunchArgs that
+// matches arg in browser.<engine>.args and is not lifted by its setting, or
+// nil when no row refuses it.
+func (c *Config) refusalFor(engine, arg string) error {
+	for _, row := range refusedLaunchArgs {
+		if !row.matches(arg) {
+			continue
+		}
+		if row.unsafe {
+			if c.Browser.AllowUnsafeArgs {
+				continue
+			}
+			return fmt.Errorf("invalid browser.%s.args entry %q: it %s, and every session shares the browser; "+
+				"remove it, or set browser.allowUnsafeArgs: true to accept the risk", engine, arg, row.reason)
+		}
+		if c.Tools.AllowPrivateNetwork {
+			continue
+		}
+		return fmt.Errorf("invalid browser.%s.args entry %q: it %s; "+
+			"remove it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy. "+
+			"To use an upstream proxy, set HTTP_PROXY or HTTPS_PROXY and tools.allowUpstreamProxy", engine, arg, row.reason)
+	}
+	return nil
 }
 
 // UnsafeLaunchArgs returns each browser.<engine>.args entry an unsafe row of

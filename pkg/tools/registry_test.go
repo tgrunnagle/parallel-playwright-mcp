@@ -8,6 +8,8 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"regexp"
 	"slices"
@@ -20,6 +22,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
@@ -55,6 +58,54 @@ func TestAllToolNamesMatchesRegistry(t *testing.T) {
 		if !seen[name] {
 			t.Errorf("AllToolNames lists %q, which is not registered", name)
 		}
+	}
+}
+
+// TestRegistryPassesBrowserTypes checks that Registry hands its BrowserTypes
+// to the three tools that start sessions: each, called through the handler
+// Registry returns without a browserType, asks the manager for the
+// firefox-only server's default engine rather than Chromium.
+func TestRegistryPassesBrowserTypes(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		fmt.Fprint(w, "%PDF-1.4\n")
+	}))
+	defer ts.Close()
+
+	engines := &BrowserTypes{Enabled: []browser.BrowserType{browser.BrowserFirefox}, Default: browser.BrowserFirefox}
+	calls := map[string]map[string]any{
+		"session_create":            {},
+		"navigate_and_extract_text": {"url": "https://example.com"},
+		"fetch":                     {"url": ts.URL + "/doc.pdf"},
+	}
+	for name, args := range calls {
+		t.Run(name, func(t *testing.T) {
+			created := 0
+			mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+				created++
+				return nil, &session.LimitError{Limit: session.LimitMaxTotal, Value: 1}
+			}}
+			var handler server.ToolHandlerFunc
+			for _, st := range Registry(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, true, nil, nil, nil, engines) {
+				if st.Tool.Name == name {
+					handler = st.Handler
+				}
+			}
+			if handler == nil {
+				t.Fatalf("Registry does not register %s", name)
+			}
+			if _, err := handler(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: name, Arguments: args},
+			}); err != nil {
+				t.Fatalf("handler returned error: %v", err)
+			}
+			if created != 1 {
+				t.Fatalf("CreateSession called %d times, want once", created)
+			}
+			if got := mgr.lastCreateOpts.BrowserType; got != browser.BrowserFirefox {
+				t.Errorf("BrowserType = %q, want the server's default firefox", got)
+			}
+		})
 	}
 }
 
