@@ -481,6 +481,32 @@ func TestClickTool(t *testing.T) {
 	if _, ok := props["ref"]; !ok {
 		t.Error("Expected 'ref' property in input schema")
 	}
+	assertParamDescription(t, props, "button", "(default: left)")
+	assertParamDescription(t, props, "clickCount", "from 1 to 3", "(default: 1)")
+	assertParamRange(t, props, "clickCount", 1, 3)
+}
+
+// assertParamDescription checks that the named parameter's description
+// contains each of want.
+func assertParamDescription(t *testing.T, props map[string]any, name string, want ...string) {
+	t.Helper()
+	prop, _ := props[name].(map[string]any)
+	desc, _ := prop["description"].(string)
+	for _, w := range want {
+		if !strings.Contains(desc, w) {
+			t.Errorf("%s description %q does not contain %q", name, desc, w)
+		}
+	}
+}
+
+// assertParamRange checks that the named parameter's schema declares minimum
+// and maximum.
+func assertParamRange(t *testing.T, props map[string]any, name string, minimum, maximum float64) {
+	t.Helper()
+	prop, _ := props[name].(map[string]any)
+	if fmt.Sprint(prop["minimum"]) != fmt.Sprint(minimum) || fmt.Sprint(prop["maximum"]) != fmt.Sprint(maximum) {
+		t.Errorf("%s range = [%v, %v], want [%v, %v]", name, prop["minimum"], prop["maximum"], minimum, maximum)
+	}
 }
 
 // TestTypeTool tests the type tool definition.
@@ -547,6 +573,8 @@ func TestTypeTool(t *testing.T) {
 	if !foundText {
 		t.Error("Expected 'text' to be in required properties")
 	}
+	assertParamDescription(t, props, "delay", "from 0 to 1000", "(default: 0)")
+	assertParamRange(t, props, "delay", 0, 1000)
 }
 
 // TestFillTool tests the fill tool definition.
@@ -786,6 +814,7 @@ func TestPressKeyTool(t *testing.T) {
 	if !foundKey {
 		t.Error("Expected 'key' to be in required properties")
 	}
+	assertParamDescription(t, props, "ref", refParamDescription, "at most one of selector or ref")
 }
 
 // TestClickHandler tests the click handler.
@@ -850,6 +879,56 @@ func TestClickHandler(t *testing.T) {
 			},
 			expectError:    true,
 			expectedResult: "[-32602] Invalid parameters (parameter: selector, ref) (reason: exactly one of selector or ref is required)",
+		},
+		{
+			name: "bad clickCount 0",
+			arguments: map[string]any{
+				"sessionId":  "sess-123",
+				"selector":   "#button",
+				"clickCount": float64(0),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: clickCount) (reason: clickCount must be a whole number from 1 to 3)",
+		},
+		{
+			name: "bad clickCount 4",
+			arguments: map[string]any{
+				"sessionId":  "sess-123",
+				"selector":   "#button",
+				"clickCount": float64(4),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: clickCount) (reason: clickCount must be a whole number from 1 to 3)",
+		},
+		{
+			name: "bad clickCount 1.5",
+			arguments: map[string]any{
+				"sessionId":  "sess-123",
+				"selector":   "#button",
+				"clickCount": float64(1.5),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: clickCount) (reason: clickCount must be a whole number from 1 to 3)",
+		},
+		{
+			name: "bad clickCount 2 as a string",
+			arguments: map[string]any{
+				"sessionId":  "sess-123",
+				"selector":   "#button",
+				"clickCount": "2",
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: clickCount) (reason: clickCount must be a whole number from 1 to 3)",
+		},
+		{
+			name: "bad button",
+			arguments: map[string]any{
+				"sessionId": "sess-123",
+				"selector":  "#button",
+				"button":    "back",
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: button) (reason: button must be one of left, right, middle)",
 		},
 		{
 			name: "session not found",
@@ -1158,6 +1237,39 @@ func TestTypeHandler(t *testing.T) {
 			},
 			expectError:    true,
 			expectedResult: "[-32602] Invalid parameters (parameter: selector, ref)",
+		},
+		{
+			name: "bad delay -1",
+			arguments: map[string]any{
+				"sessionId": "sess-123",
+				"selector":  "#input",
+				"text":      "hello",
+				"delay":     float64(-1),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: delay) (reason: delay must be a whole number from 0 to 1000)",
+		},
+		{
+			name: "bad delay 1001",
+			arguments: map[string]any{
+				"sessionId": "sess-123",
+				"selector":  "#input",
+				"text":      "hello",
+				"delay":     float64(1001),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: delay) (reason: delay must be a whole number from 0 to 1000)",
+		},
+		{
+			name: "bad delay 2.5",
+			arguments: map[string]any{
+				"sessionId": "sess-123",
+				"selector":  "#input",
+				"text":      "hello",
+				"delay":     float64(2.5),
+			},
+			expectError:    true,
+			expectedResult: "[-32602] Invalid parameters (parameter: delay) (reason: delay must be a whole number from 0 to 1000)",
 		},
 		{
 			name: "missing text",
@@ -2122,6 +2234,16 @@ func TestBuildClickOptions(t *testing.T) {
 			},
 		},
 		{
+			name: "double click",
+			args: map[string]any{"clickCount": float64(2)},
+			checkOpts: func(opts playwright.LocatorClickOptions) error {
+				if opts.ClickCount == nil || *opts.ClickCount != 2 {
+					return errors.New("expected clickCount 2")
+				}
+				return nil
+			},
+		},
+		{
 			name: "with middle button",
 			args: map[string]any{
 				"button": "middle",
@@ -2137,7 +2259,10 @@ func TestBuildClickOptions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := buildClickOptions(tt.args)
+			opts, err := buildClickOptions(tt.args)
+			if err != nil {
+				t.Fatalf("buildClickOptions: %v", err)
+			}
 			if err := tt.checkOpts(opts); err != nil {
 				t.Error(err)
 			}
@@ -2166,6 +2291,16 @@ func TestBuildTypeOptions(t *testing.T) {
 			},
 		},
 		{
+			name: "zero delay",
+			args: map[string]any{"delay": float64(0)},
+			checkOpts: func(opts playwright.LocatorPressSequentiallyOptions) error {
+				if opts.Delay == nil || *opts.Delay != 0 {
+					return errors.New("expected delay 0")
+				}
+				return nil
+			},
+		},
+		{
 			name: "with delay and timeout",
 			args: map[string]any{
 				"delay":   float64(100),
@@ -2185,7 +2320,10 @@ func TestBuildTypeOptions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := buildTypeOptions(tt.args)
+			opts, err := buildTypeOptions(tt.args)
+			if err != nil {
+				t.Fatalf("buildTypeOptions: %v", err)
+			}
 			if err := tt.checkOpts(opts); err != nil {
 				t.Error(err)
 			}

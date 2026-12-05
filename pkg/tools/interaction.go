@@ -42,11 +42,13 @@ func ClickTool() mcp.Tool {
 			mcp.Description(refParamDescription),
 		),
 		mcp.WithString("button",
-			mcp.Description("Mouse button to use (left, right, middle)"),
-			mcp.Enum("left", "right", "middle"),
+			mcp.Description("Mouse button to use: left, right, or middle (default: left)"),
+			mcp.Enum(clickButtons...),
 		),
 		mcp.WithNumber("clickCount",
-			mcp.Description("Number of clicks (1 for single, 2 for double)"),
+			mcp.Description(fmt.Sprintf("Number of clicks, a whole number from 1 to %d: 2 for a double click, 3 for a triple click (default: 1)", maxClickCount)),
+			mcp.Min(1),
+			mcp.Max(maxClickCount),
 		),
 		mcp.WithBoolean("includeSnapshot",
 			mcp.Description(includeSnapshotDescription),
@@ -76,6 +78,12 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		}
 		label := target.Label
 
+		opts, err := buildClickOptions(args)
+		if err != nil {
+			slog.Error("invalid click options", "tool", "click", "sessionID", session.LogID(sessionID), "error", err)
+			return errorResult(err), nil
+		}
+
 		slog.Debug("clicking element", "tool", "click", "sessionID", session.LogID(sessionID), "target", label)
 
 		act, errResult := beginElementAction(ctx, mgr, sessionID, "click", target, args, timeoutConfig, responseConfig)
@@ -83,7 +91,6 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			return errResult, nil
 		}
 		locator, rec := act.locator, act.rec
-		opts := buildClickOptions(args)
 
 		// Propagate context deadline to Playwright if no explicit timeout was set
 		if opts.Timeout == nil {
@@ -124,7 +131,9 @@ func TypeTool() mcp.Tool {
 			mcp.Description("Text to type"),
 		),
 		mcp.WithNumber("delay",
-			mcp.Description("Delay between keystrokes in milliseconds"),
+			mcp.Description(fmt.Sprintf("Milliseconds to wait between keystrokes, a whole number from 0 to %d (default: 0)", maxTypeDelayMs)),
+			mcp.Min(0),
+			mcp.Max(maxTypeDelayMs),
 		),
 		mcp.WithBoolean("includeSnapshot",
 			mcp.Description(includeSnapshotDescription),
@@ -160,6 +169,12 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 			return requiredParamResult("text"), nil
 		}
 
+		opts, err := buildTypeOptions(args)
+		if err != nil {
+			slog.Error("invalid type options", "tool", "type", "sessionID", session.LogID(sessionID), "error", err)
+			return errorResult(err), nil
+		}
+
 		slog.Debug("typing into element", "tool", "type", "sessionID", session.LogID(sessionID), "target", label)
 
 		act, errResult := beginElementAction(ctx, mgr, sessionID, "type", target, args, timeoutConfig, responseConfig)
@@ -167,7 +182,6 @@ func TypeHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 			return errResult, nil
 		}
 		locator, rec := act.locator, act.rec
-		opts := buildTypeOptions(args)
 
 		if err := locator.PressSequentially(text, opts); err != nil {
 			return elementActionError(ctx, err, "type", sessionID, label, locator), nil
@@ -999,40 +1013,64 @@ func scrollError(ctx context.Context, sessionID, label, step string, err error, 
 	return errorResult(errors.WrapInteractionError("scroll", label, err))
 }
 
-// buildClickOptions constructs Playwright LocatorClickOptions from tool arguments.
-func buildClickOptions(args map[string]any) playwright.LocatorClickOptions {
+// clickButtons are the mouse buttons click accepts, left first as the default.
+var clickButtons = []string{"left", "right", "middle"}
+
+// maxClickCount is the largest clickCount click accepts: a triple click.
+const maxClickCount = 3
+
+// maxTypeDelayMs is the largest delay between keystrokes type accepts.
+const maxTypeDelayMs = 1000
+
+// buildClickOptions constructs Playwright LocatorClickOptions from tool
+// arguments. A button other than left, right, or middle, or a clickCount that
+// is not a whole number from 1 to maxClickCount, returns an
+// InvalidParamsError naming it. An argument left out sets no option, so
+// Playwright's default applies.
+func buildClickOptions(args map[string]any) (playwright.LocatorClickOptions, error) {
 	opts := playwright.LocatorClickOptions{}
 
-	if button, ok := args["button"].(string); ok && button != "" {
+	if raw, ok := args["button"]; ok && raw != nil {
+		button, _ := raw.(string)
+		if !slices.Contains(clickButtons, button) {
+			return opts, errors.NewInvalidParamsError("button", "button must be one of "+strings.Join(clickButtons, ", "))
+		}
 		btn := playwright.MouseButton(button)
 		opts.Button = &btn
 	}
 
-	if clickCount, ok := args["clickCount"].(float64); ok && clickCount > 0 {
-		count := int(clickCount)
-		opts.ClickCount = &count
+	clickCount, err := rangeIntParam(args, "clickCount", 1, maxClickCount)
+	if err != nil {
+		return opts, err
 	}
+	opts.ClickCount = clickCount
 
 	if timeout, ok := args["timeout"].(float64); ok && timeout > 0 {
 		opts.Timeout = playwright.Float(timeout)
 	}
 
-	return opts
+	return opts, nil
 }
 
-// buildTypeOptions constructs Playwright LocatorPressSequentiallyOptions from tool arguments.
-func buildTypeOptions(args map[string]any) playwright.LocatorPressSequentiallyOptions {
+// buildTypeOptions constructs Playwright LocatorPressSequentiallyOptions from
+// tool arguments. A delay that is not a whole number from 0 to maxTypeDelayMs
+// returns an InvalidParamsError naming it.
+func buildTypeOptions(args map[string]any) (playwright.LocatorPressSequentiallyOptions, error) {
 	opts := playwright.LocatorPressSequentiallyOptions{}
 
-	if delay, ok := args["delay"].(float64); ok && delay > 0 {
-		opts.Delay = playwright.Float(delay)
+	delay, err := rangeIntParam(args, "delay", 0, maxTypeDelayMs)
+	if err != nil {
+		return opts, err
+	}
+	if delay != nil {
+		opts.Delay = playwright.Float(float64(*delay))
 	}
 
 	if timeout, ok := args["timeout"].(float64); ok && timeout > 0 {
 		opts.Timeout = playwright.Float(timeout)
 	}
 
-	return opts
+	return opts, nil
 }
 
 // buildFillOptions constructs Playwright LocatorFillOptions from tool arguments.
