@@ -1726,6 +1726,25 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 	})
 }
 
+// TestFetchTransportAllowsProxyWithoutPolicy checks that tools.allowUpstreamProxy
+// has no effect while private addresses are allowed or there is no policy:
+// fetch uses Go's transport, which honours the environment proxy, rather than
+// the policy transport that refuses proxied requests.
+func TestFetchTransportAllowsProxyWithoutPolicy(t *testing.T) {
+	for name, p := range map[string]*URLPolicy{"nil policy": nil, "private network allowed": NewURLPolicy(true)} {
+		t.Run(name, func(t *testing.T) {
+			rt := p.fetchTransport()
+			tr, ok := rt.(*http.Transport)
+			if !ok {
+				t.Fatalf("fetchTransport() = %T, want *http.Transport", rt)
+			}
+			if tr.Proxy == nil {
+				t.Error("transport has no Proxy function; the environment proxy would be ignored")
+			}
+		})
+	}
+}
+
 func TestPDFPagesParam(t *testing.T) {
 	for _, tc := range []struct {
 		value any
