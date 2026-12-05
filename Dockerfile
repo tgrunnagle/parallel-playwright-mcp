@@ -2,7 +2,7 @@
 # Runs on the build machine's own platform and cross-compiles for the target,
 # so a multi-arch build (linux/amd64 + linux/arm64) only emulates the runtime
 # stage, not the Go compiler.
-FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
