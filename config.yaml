@@ -21,11 +21,12 @@ browser:
   defaultType: "chromium"  # Validated but not used yet: session_create defaults to chromium
   headless: true           # Run browsers in headless mode (no visible window)
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
-  # Shut down and exit with status 1 once a browser engine has been
-  # unresponsive (failed its probe) for 60 seconds, so a supervisor that
-  # restarts the server on exit (e.g. docker run --restart on-failure)
-  # replaces the engine. Ends every session. A crashed engine needs no
-  # restart: the next session relaunches it.
+  # Shut down and exit with status 1 once a browser engine has failed five
+  # probes in a row over at least 60 seconds (an unresponsive engine is
+  # reprobed every 10 seconds; one that answers starts the count over), so a
+  # supervisor that restarts the server on exit (e.g. docker run --restart
+  # on-failure) replaces the engine. Ends every session. A crashed engine
+  # needs no restart: the next session relaunches it.
   exitWhenUnresponsive: false
 
   # Browser-specific launch arguments and user agent overrides. Without a
