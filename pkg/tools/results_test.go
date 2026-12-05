@@ -75,6 +75,9 @@ func TestEngineErrorResult(t *testing.T) {
 			if strings.Contains(strings.ToLower(text), "increase the timeout") {
 				t.Errorf("result %q advises a longer timeout, which cannot help", text)
 			}
+			if want := "retry later; /health answers 503 until the engine answers again."; tt.prefix == "[-32003]" && !strings.HasSuffix(text, want) {
+				t.Errorf("result %q does not end with %q", text, want)
+			}
 		})
 	}
 }

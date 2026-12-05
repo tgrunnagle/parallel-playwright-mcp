@@ -54,6 +54,7 @@ task docker:gc -- --yes
 - **Deployment name.** The container is named `playwright-mcp-<dir>-<crc>` and its image is tagged `playwright-mcp:<name>`. `<dir>` is the checkout directory's name, lowercased, with each run of other characters than `a-z0-9` replaced by one `-`, and cut to 20 characters, with leading and trailing `-` trimmed (a name with nothing left gives `playwright-mcp-<crc>`); `<crc>` is 8 hex digits of the CRC-32 of the checkout's absolute path (lowercased on Windows). `C:\work\repo\worktrees\My Feature!` gives `playwright-mcp-my-feature-<crc>`.
 - **Port.** The deployment publishes on `127.0.0.1` only. The first `docker:up` lets Docker assign a free port, and later runs in the checkout keep it; if that port has since been taken, `docker:up` says so and lets Docker assign a new one. Pin one with `task docker:up MCP_PORT=3000`; when another running container already publishes it, `docker:up` names that container and starts nothing.
 - **Replacing.** `docker:up` rebuilds the image and replaces only this checkout's container, recognised by its labels (`io.github.tgrunnagle.parallel-playwright-mcp.checkout`, `.os`, `.created`), never any other container. It waits up to 90 seconds for `/health`; if the server does not answer, it prints the last 50 log lines and keeps the container for inspection. The container runs with `--restart unless-stopped`, so it comes back with Docker.
+- **Auth off.** The image binds `0.0.0.0`, which the server refuses with auth off unless told its callers are trusted (see [Deployment](#deployment)). `docker:up` publishes on `127.0.0.1` only, so it sets `MCP_ALLOW_UNAUTHENTICATED=true`.
 - **Host check.** `docker:up` sets `MCP_ALLOWED_HOSTS=localhost` (override with `MCP_ALLOWED_HOSTS=...`), so `/mcp` refuses a request whose `Host` is not `localhost` or a loopback IP; see [Host header check](#host-header-check).
 - **Orphan.** A deployment whose checkout path no longer exists, such as one left by `git worktree remove`. `task docker:gc` lists every deployment with its URL, age, and checkout, marked `live`, `ORPHAN`, or `foreign`; `task docker:gc -- --yes` removes the orphans, and `task docker:gc -- --yes --older-than <hours>` also removes live deployments created longer ago than that. Without `--yes`, `docker:gc` only reports.
 - **Foreign.** A deployment created from another operating system's view of the same Docker daemon (Windows and WSL share Docker Desktop's), recognised by its `os` label or a path that is not absolute here. `docker:gc` lists it but never removes it; run `docker:gc` from that side.
@@ -68,18 +69,24 @@ task docker:up MCP_PORT=3000
 
 #### Health and restarts
 
-`GET /health` answers `200` with `{"status":"ok","version":"...","engines":{"chromium":"ok"}}`, one entry under `engines` per browser engine launched so far (none before the first session). When an engine stops answering, a session creation on it that times out starts a probe; if the probe fails, the engine is reported as `"unresponsive"` and `/health` answers `503` with `"status":"unhealthy"`. While it is unresponsive, `session_create` and the temporary-session tools on that browser type fail at once with `[-32003]` and `the <type> engine is not responding`. Probes do not run on a timer: while the engine is unresponsive, a session creation on it starts a new probe at most every 30 seconds, and a probe or a session creation that succeeds clears the mark. With no traffic to that engine, `/health` keeps answering `503`.
+`GET /health` answers `200` with `{"status":"ok","version":"..."}`. To a caller on the same host, one whose connection comes from a loopback address, it also names the engines: `{"status":"ok","version":"...","engines":{"chromium":"ok"}}`, one entry per browser engine launched so far (none before the first session). Any other caller gets no `engines` key, whatever headers it sends, so for a container read it from inside: `docker exec <container> curl -s http://127.0.0.1:$MCP_PORT/health`. When a session creation on an engine times out and is still unanswered after 5 seconds, the server probes the engine; if the probe fails, the engine is reported as `"unresponsive"` and `/health` answers `503` with `"status":"unhealthy"` to every caller. A short `timeout` alone cannot cause this: a creation that finishes within 5 seconds starts no probe. While the engine is unresponsive, `session_create` and the temporary-session tools on that browser type fail at once with `[-32003]` and `the <type> engine is not responding`. The mark clears unaided: the server probes the engine again every 10 seconds until it answers, with no session traffic needed. A session creation that times out keeps its slot under `session.maxTotal` and `session.maxPerPrincipal` until it has finished in the background; a refused caller is told how many such creations are still finishing.
 
 The image's `HEALTHCHECK` requests `/health`, so `docker ps` shows the container as unhealthy, but a plain `docker run` restarts a container only when its process exits, never because it is unhealthy. A hung engine is not replaced while the server runs, so to recover from one without an orchestrator that acts on the health check, set `MCP_EXIT_WHEN_UNRESPONSIVE=true` (`browser.exitWhenUnresponsive`) and run with a restart policy. The image below is the one `task docker:build` tags; a release image from `ghcr.io` works the same way:
 
 ```bash
 task docker:build
-docker run -d --restart on-failure -p 127.0.0.1:3000:3000 -e MCP_EXIT_WHEN_UNRESPONSIVE=true playwright-mcp
+docker run -d --restart on-failure -p 127.0.0.1:3000:3000 -e MCP_ALLOW_UNAUTHENTICATED=true -e MCP_ALLOWED_HOSTS=localhost -e MCP_EXIT_WHEN_UNRESPONSIVE=true playwright-mcp
 ```
 
-The image binds `0.0.0.0` inside the container, and a connection through Docker's port mapping is not a loopback connection, so the [Host header check](#host-header-check) does not apply to it. Publish on `127.0.0.1` as above, or set `MCP_ALLOWED_HOSTS` and [auth](#authentication) before publishing on other interfaces.
+The image binds `0.0.0.0` inside the container, and a connection through Docker's port mapping is not a loopback connection, so the [Host header check](#host-header-check) does not apply to it unless `MCP_ALLOWED_HOSTS` is set, as above. With auth off the server refuses to start on `0.0.0.0` until `MCP_ALLOW_UNAUTHENTICATED=true` says its callers are trusted, which holds only because the port is published on `127.0.0.1`. To publish on other interfaces, turn [auth](#authentication) on instead; see [Deployment](#deployment).
 
-A deployment from `task docker:up` already runs with `--restart unless-stopped`; set `browser.exitWhenUnresponsive: true` in the file you pass as `MCP_CONFIG_PATH`. That file replaces the image's `config.yaml` entirely, and any key it leaves out takes the built-in default, which lacks the Chromium `channel` and the `--no-sandbox` and `--disable-dev-shm-usage` arguments containers need, so start from a copy of [config.yaml](config.yaml). The server then shuts down and exits with status 1 about 60 seconds after an engine is found unresponsive (it checks every 5 seconds). The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
+A deployment from `task docker:up` already runs with `--restart unless-stopped`; set `browser.exitWhenUnresponsive: true` in the file you pass as `MCP_CONFIG_PATH`. That file replaces the image's `config.yaml` entirely, and any key it leaves out takes the built-in default, which lacks the Chromium `channel` and the `--no-sandbox` and `--disable-dev-shm-usage` arguments containers need, so start from a copy of [config.yaml](config.yaml). The server then shuts down and exits with status 1 once an engine has failed five probes in a row over at least 60 seconds (it checks every 5 seconds); a single failed probe never causes an exit, and a probe that answers starts the count over. The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
+
+#### Deployment
+
+- **Auth off beyond loopback is refused.** With auth off, any caller that can reach the server can use every tool, and with `session.profileDir` set, load or overwrite every saved profile. So when `server.host` (`MCP_HOST`) binds beyond loopback, meaning anything but `localhost`, an address in `127.0.0.0/8`, or `::1` (the empty host, `0.0.0.0`, and `::` included), the server exits with status 1 and an `invalid server host` error naming `MCP_ALLOW_UNAUTHENTICATED`. Bind a loopback address, turn auth on, or set `server.allowUnauthenticated: true` (`MCP_ALLOW_UNAUTHENTICATED=true`) when only trusted callers can reach the address, as when a container's port is published on `127.0.0.1`. The server cannot tell `-p 3000:3000` from `-p 127.0.0.1:3000:3000`; whoever publishes the port says which. With the key set on such a bind, the server logs a warning at startup. A container from an earlier image run without the variable now exits at startup, and under `--restart on-failure` restarts in a loop logging the error; add the variable, or turn auth on.
+- **TLS.** The server speaks plain HTTP. With auth on beyond loopback, put a TLS-terminating proxy in front and set an `https` `auth.resource`, so bearer tokens never cross the network unencrypted; with an `http` resource on such a bind the server logs a warning at startup.
+- **Connection limits.** A connection must send its request headers within 10 seconds and its whole request within 30 seconds, or it is closed; a keep-alive connection idle for 120 seconds is closed; request headers over 64 KiB get `431`. None of these limits ends a long tool call or a stream once the request has arrived. The server holds at most `server.maxConnections` connections at once (default `1024`; `0` means no cap; set only in the config file): a connection over the cap waits until one closes, `/health` included, so a full server fails the image's `HEALTHCHECK`. One caller can still fill the cap; per-address limits belong to a proxy or firewall in front.
 
 ### Manual Setup
 
@@ -92,6 +99,21 @@ go build -o bin/playwright-mcp-server ./cmd/server   # add .exe to the name on W
 
 Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium `channel` or launch arguments, and log level `info`).
 
+### Updating browsers
+
+A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright driver downloads. One `playwright-go` version fixes all three, so the browser builds change only when the `playwright-go` version in `go.mod` changes, and then all at once. The current pin, `v0.6201.1` (Playwright 1.62.1), installs Chromium 151.0.7922.34, Firefox 153.0, and WebKit 26.5.
+
+[Dependabot](.github/dependabot.yml) checks weekly for newer Go modules, Docker base images, and GitHub Actions, and opens one pull request per update, so a `playwright-go` bump never shares a pull request with another change. The Dockerfile pins its base images by digest, so a patched base image also arrives as a pull request. To take a browser update:
+
+1. Review the Dependabot pull request. A new driver can change what the tools return, such as the element ref format `refPattern` pins in `pkg/tools/snapshot.go`. In the same pull request, update the pin and browser builds in the paragraph above from the new driver's `package/browsers.json` (under `ms-playwright-go/<version>/` in the user cache directory after `task playwright:install`).
+2. Wait for every job. Dependabot's pull requests are ready for review, so CI runs lint, build, and unit tests, runs the integration and e2e tests against the new browsers (those jobs install them with `task setup`), builds the image for `linux/amd64` and `linux/arm64`, and runs the security scan.
+3. Merge, tag a release (`vX.Y.Z` on `main`), and pull the new image from `ghcr.io`.
+4. In a local checkout, run `task playwright:install` after pulling the change.
+
+When a job fails, fix it in the same pull request: the bump cannot merge red, and the browsers stay at the old builds until it does.
+
+No scanner here reports CVEs in the browser builds: the security scans read Go modules, the repository files, and the image's OS packages, not Playwright's browser downloads. The weekly Dependabot pull request is the only signal that newer browsers exist. An operator who needs a browser fix sooner bumps `playwright-go` by hand (`go get github.com/mxschmitt/playwright-go@<version>`, then `task deps`) and follows the same steps.
+
 ## MCP Tools
 
 ### Session Management
@@ -101,7 +123,9 @@ Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `
 | `session_create` | Create a new isolated browser session; an invalid option returns `[-32602]`, a session limit or a creation that fails, such as when the browser engine is lost, `[-32603]`, and a creation that times out or finds the browser engine unresponsive `[-32003]` |
 | `session_close` | Close a browser session and release its resources; an unknown session ID returns `[-32001]` |
 | `session_save_profile` | Save a session's sign-in as a named profile (see [Profiles](#profiles)); an unknown session returns `[-32001]`, a bad profile name or a server with no `session.profileDir` `[-32602]`, and a save that fails `[-32603]` |
+| `session_delete_profile` | Delete a saved profile (see [Profiles](#profiles)); a bad profile name or a server with no `session.profileDir` returns `[-32602]`, and a delete that fails `[-32603]` |
 | `session_list` | List the sessions your token's subject owns; served only with [auth](#authentication) on |
+| `session_list_profiles` | List the profiles your token's subject has saved, with sizes and save times; served only with [auth](#authentication) on; a server with no `session.profileDir`, or a list that fails, returns `[-32603]` |
 
 `session_create` also takes `userAgent`, `extraHeaders`, `locale`, and `timezoneId`. Some research sites need them: SEC EDGAR, for one, refuses requests whose User-Agent does not name the requester with contact details (`"userAgent": "ResearchBot admin@example.com"`). `extraHeaders` go to every origin a page loads from, third-party hosts included, so never put credentials in them. `blockResources` (any of `image`, `media`, `font`, `stylesheet`) aborts those requests to load ad-heavy pages faster; blocked requests show in `get_network_logs` with `blocked: true` and are not reported as failed.
 
@@ -131,7 +155,26 @@ Two limits cap how many sessions are open at once:
 | `session.maxTotal` | `50` | Sessions across all clients, the temporary sessions of `navigate_and_extract_text` and of `fetch` reading a PDF included | `session_create`, `navigate_and_extract_text`, and a `fetch` of a PDF without `sessionId` return a `[-32603]` error naming `maxTotal`; close a session you no longer need, or retry later |
 | `session.maxPerPrincipal` | `10` | With auth on only: the sessions one principal holds, temporary ones included | The same tools return a `[-32603]` error naming `maxPerPrincipal`; close one of your sessions with `session_close` (`session_list` lists them) |
 
-`maxTotal` is the hard bound on browser resources. It also caps how many `fetch` calls without `sessionId` run at once, whatever their body; a call over that cap waits for a place within its `timeout`, then returns `[-32003]`. `maxPerPrincipal` keeps one caller from holding every slot; it limits one principal (`iss`, `sub`), so an issuer that mints subjects freely is still bounded only by `maxTotal`. With auth on, it must be at least 1 and at most `maxTotal`, so a server with `maxTotal` below 10 must set `maxPerPrincipal` explicitly before turning auth on, or it fails to start; with auth off it is not used or checked, and there is no per-client limit, since there is no client key to count by. `session.maxPerConnection` is removed, and a config file that still sets it logs a warning at startup and is otherwise ignored.
+`maxTotal` is the hard bound on browser resources. `maxPerPrincipal` keeps one caller from holding every slot; it limits one principal (`iss`, `sub`), so an issuer that mints subjects freely is still bounded only by `maxTotal`. With auth on, it must be at least 1 and at most `maxTotal`, so a server with `maxTotal` below 10 must set `maxPerPrincipal` explicitly before turning auth on, or it fails to start; with auth off it is not used or checked, and there is no per-client limit, since there is no client key to count by. `session.maxPerConnection` is removed, and a config file that still sets it logs a warning at startup and is otherwise ignored.
+
+The same two tiers bound `fetch` calls and tool calls in flight. Each limit has a server-wide total and, with auth on only, a **share**: the part of the total one principal may hold. A request with no principal, which with auth off is every request, counts against the total only.
+
+| Resource | Server-wide | Share (auth on only) | Over the limit |
+|---|---|---|---|
+| Sessions | `session.maxTotal` (50) | `session.maxPerPrincipal` (10) | `[-32603]` at once |
+| Fetch slots | `session.maxTotal` (50) | `session.maxPerPrincipal` (10) | Waits within the call's `timeout`, then `[-32003]` naming `waiting for a fetch slot` |
+| Call slots | `tools.maxConcurrentCalls` (100) | `tools.maxConcurrentCallsPerPrincipal` (20) | `[-32603]` at once |
+
+- **Fetch slots.** Every `fetch` holds one, with `sessionId` or without, from after its parameters and session are checked until it returns, PDF extraction included. Each fetch may hold a 20 MB body and 20 MB of text, so one principal at its share holds at most 10 × 40 MB = 400 MB plus copies, and all 50 slots 2 GB plus copies. A container memory limit is not a bound on this: reaching it kills the process, which ends every principal's sessions, so size it above these figures.
+- **Call slots.** Every tool call holds one, `session_close` and `fetch` included, from when it is admitted until its handler returns; a call whose `timeout` is refused takes none. A refused call runs nothing and returns one of:
+  - `[-32603] Call limit reached: you have your limit of tools.maxConcurrentCallsPerPrincipal (<n>) tool calls in flight. Wait for one to finish, then retry.`
+  - `[-32603] Call limit reached: the server-wide limit of tools.maxConcurrentCalls (<n>) tool calls is in flight. Retry shortly; the calls may belong to other clients.`
+
+  A share of 20 covers ten sessions with a call each, plus ten calls without a session. A `fetch` holds a call slot and a fetch slot, so at most a principal's call share of its fetches wait for fetch slots.
+- **Shares and totals.** In each row five principals at their share fill the total, and with auth off one caller can. The ratio is documented, not validated: `Validate` accepts a share equal to its total. With auth on, `tools.maxConcurrentCallsPerPrincipal` must be from 1 to `tools.maxConcurrentCalls`, which must be at least 1; with auth off the share is neither checked nor used. Neither key has an `MCP_*` override.
+- **Issuers with open sign-up.** A share limits one subject. An issuer that lets anyone mint a subject lets one person hold many shares, so on such a server lower the shares (and the totals) until the totals are what the host can afford, or trust only issuers that vet their subjects.
+
+Each refusal, and each fetch that times out waiting for a slot, is logged at `debug`. Each limit also logs at most one `warn` every 10 seconds, with `limit`, `value`, the count `refused` since its last warning, and with auth on the `ownerIssuer` and `ownerSubject` of the latest refused caller.
 
 `session_list` returns the caller's own sessions, oldest first, with each one's ID, browser type, active tab URL and title, and creation and last-use times. Temporary sessions are never listed, and listing does not reset a session's idle timer. It is served only with auth on: without an owner to scope it to, it would hand out every ID. With auth off, `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped. If `session_list` was the only tool listed, the server enables no tools. An empty list would enable every tool, which is more than was asked for.
 
@@ -139,14 +182,27 @@ Two limits cap how many sessions are open at once:
 
 A **profile** is a named, saved sign-in: the Playwright storage state (cookies, local storage, and IndexedDB) of a session, kept as `<session.profileDir>/<profile>.json`, or with auth on as `<session.profileDir>/<principal>/<profile>.json`. Profiles let a sign-in to a subscription site outlive the session that made it.
 
-1. Set `session.profileDir` (or `MCP_PROFILE_DIR`) to a directory. It is empty by default, which disables profiles: `profile` on either tool then returns a `[-32602]` error naming `session.profileDir`.
+1. Set `session.profileDir` (or `MCP_PROFILE_DIR`) to a directory. It is empty by default, which disables profiles: `profile` on `session_create`, `session_save_profile`, or `session_delete_profile` then returns a `[-32602]` error naming `session.profileDir`.
 2. Create a session with `"profile": "<name>"` and sign in. A name with no saved profile starts a clean session.
 3. Call `session_save_profile` with the session's ID and the name. It writes the file with mode `0600`, replacing any earlier profile of that name atomically.
 4. Later sessions created with `"profile": "<name>"` start signed in. Each loads its own copy; live sessions never share state.
 
 Names match `^[a-z0-9_-]{1,64}$`. `sessionStorage` is not part of the storage state, so a sign-in kept only there does not persist.
 
-> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: when `session_create` with `profile` or `session_save_profile` runs, the server refuses, with a `[-32603]` error, a `profileDir` that is a symlink, is not a directory, or that group or others can write to. Windows permission bits cannot express the last check, so on Windows only the symlink and directory checks apply and the `0600` and `0700` modes below have no effect; protect the directory with its ACL. With auth off, profiles are shared server-wide: **any client can load or overwrite any profile by name.** Enable them without auth only when every client of the server may use every saved sign-in.
+`session_delete_profile` deletes a profile by name and returns `Deleted profile: <name>`, or `No profile saved as <name>` when there is none (not an error). With auth off any client can delete any profile, as any client can overwrite one. `session_list_profiles`, served only with auth on, returns `{"profiles": [{"name", "bytes", "savedAt"}], "limit": <n>}` for the caller's own profiles, sorted by name.
+
+Two limits bound the disk profiles use. They bound bytes per principal, not across the server: the identity provider decides how many principals there are, so give `profileDir` a sized volume.
+
+| Setting | Default | Counts | Over the limit |
+|---------|---------|--------|----------------|
+| `session.maxProfileBytes` | `5242880` (5 MiB) | The size of one profile file, on save and on load | `session_save_profile` returns `[-32603] Profile limit reached: this session's sign-in state is <n> bytes, ...` and keeps any earlier profile; `session_create` with a larger profile creates no session |
+| `session.maxProfilesPerPrincipal` | `20` | Profiles one principal keeps with auth on; profiles in `profileDir` in total with auth off | `session_save_profile` under a new name returns `[-32603] Profile limit reached: ...`; replacing a profile under an existing name always works. Delete one with `session_delete_profile` |
+
+Both must be at least 1. **Upgrading:** with an unchanged config, an existing profile over 5 MiB stops loading until `session.maxProfileBytes` is raised, and a directory already holding 20 profiles refuses new names (each one still loads and can be replaced). Nothing is deleted.
+
+A profile tool's storage error never names a server path: it says `profile storage is unavailable; the server's log has the cause`, and the server logs the cause. A profile file that is a symlink or anything but a regular file is refused, and a profile the browser cannot read (such as a truncated file) fails `session_create` with `the saved profile could not be read; save it again or delete it with session_delete_profile`.
+
+> **Warning:** profile files hold live session cookies. Anyone who can read `profileDir` can use the sign-ins, so choose a directory only the server's user can read. The directory must also be writable only by that user: when `session_create` with `profile` or `session_save_profile` runs, the server refuses, with a `[-32603]` error, a `profileDir` that is a symlink, is not a directory, or that group or others can write to. Windows permission bits cannot express the last check, so on Windows only the symlink and directory checks apply and the `0600` and `0700` modes below have no effect; protect the directory with its ACL. With auth off, profiles are shared server-wide: **any client can load or overwrite any profile by name.** Enable them without auth only when every client of the server may use every saved sign-in. With auth off the server refuses to bind beyond loopback unless `MCP_ALLOW_UNAUTHENTICATED` is set, and its error then names saved profiles (see [Deployment](#deployment)); setting it with profiles on hands every saved sign-in to every caller that can reach the address.
 
 With auth on, profiles are per principal. Each principal's profiles live in its own directory, `<profileDir>/<hex SHA-256 of iss, a NUL byte, and sub>/`, created with mode `0700` and held to the same symlink and permission checks as `profileDir`. Names are unchanged, but `shop` for one principal and `shop` for another are different files, and no principal can load or overwrite another's. Profiles saved flat in `profileDir` while auth was off are not visible to any principal. To keep one, move it into its owner's directory by hand, for example (use `shasum -a 256` where `sha256sum` is missing, as on macOS):
 
@@ -167,7 +223,7 @@ mkdir -p -m 700 "$dir" && mv "$profileDir/shop.json" "$dir/"
 | `go_forward` | Go forward in browser history |
 | `reload` | Reload the current page |
 
-A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `tab_new`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. A PDF the browser shows in its viewer instead makes `navigate`, `go_back`, `go_forward`, `reload`, and `tab_new` return `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`. On a server that does not serve `fetch`, the reasons leave out the clause naming it; every error hint names only tools the server serves.
+Browser sessions refuse downloads: a page that starts one, a blob download included, writes nothing to the server's disk. A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `tab_new`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. A PDF the browser shows in its viewer instead makes `navigate`, `go_back`, `go_forward`, `reload`, and `tab_new` return `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`. On a server that does not serve `fetch`, the reasons leave out the clause naming it; every error hint names only tools the server serves.
 
 A `navigate`, `go_back`, `go_forward`, or `reload` that times out waiting for the page to load returns `[-32003]`. When the page's new document had already arrived, as on ad-heavy pages whose `load` event never fires, the hint says `The page loaded far enough to read; extract_text reads it as it is; waitUntil domcontentloaded avoids the wait`: the page stays usable, and `extract_text` reads what loaded.
 
@@ -299,22 +355,25 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | Variable | Override | Default |
 |----------|---------|---------|
 | `MCP_CONFIG_PATH` | Path of the config file | `config.yaml` in the working directory |
-| `MCP_HOST` | Server bind address (the Docker image sets `0.0.0.0`) | `127.0.0.1` |
+| `MCP_HOST` | Server bind address (the Docker image sets `0.0.0.0`). With auth off, a bind beyond loopback needs `MCP_ALLOW_UNAUTHENTICATED`; see [Deployment](#deployment) | `127.0.0.1` |
 | `MCP_PORT` | Server port | `3000` |
+| `MCP_ALLOW_UNAUTHENTICATED` | Let the server start with auth off on a bind beyond loopback, when only trusted callers can reach it (`server.allowUnauthenticated`; true/false, 1/0, yes/no, on/off); no effect with auth on or on a loopback bind; see [Deployment](#deployment) | `false` |
+| `MCP_ALLOWED_ORIGINS` | Comma-separated browser origins (`scheme://host[:port]`) allowed to call the server (`server.allowedOrigins`; an empty or misspelled entry is refused); see [Browser origins](#browser-origins) | empty (no browser origin) |
 | `MCP_ALLOWED_HOSTS` | Comma-separated `Host` header values (host or `host:port`) `/mcp` accepts besides the loopback names, checked on every connection (`server.allowedHosts`; an empty entry is refused); see [Host header check](#host-header-check) | empty (checked on loopback connections only) |
 | `MCP_BROWSER_HEADLESS` | Headless mode | `true` |
-| `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has been unresponsive for 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
+| `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has failed five probes in a row over at least 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
 | `MCP_TIMEOUT_SCRIPT` | Script timeout (ms) | `30000` |
-| `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` is served only with auth on, and skipped with a warning otherwise; see [Session lifecycle](#session-lifecycle)) | all tools |
+| `MCP_ENABLED_TOOLS` | Comma-separated list of enabled tools (`session_list` and `session_list_profiles` are served only with auth on, and skipped with a warning otherwise; see [Session lifecycle](#session-lifecycle)) | all tools |
 | `MCP_MAX_RESPONSE_CHARS` | Response budget for content tools, in characters (`tools.maxResponseChars`; positive integer) | `40000` |
 | `MCP_ALLOW_PRIVATE_NETWORK` | Let tools and pages reach private network addresses (`tools.allowPrivateNetwork`); see [URL policy](#url-policy) | `false` |
+| `MCP_ALLOW_UPSTREAM_PROXY` | Let `fetch` send requests through the proxy `HTTP_PROXY`/`HTTPS_PROXY` configure, which must deny private destinations itself (`tools.allowUpstreamProxy`); see [URL policy](#url-policy) | `false` |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); see [Profiles](#profiles) | empty (profiles disabled) |
 
-Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.script`, or its `MCP_TIMEOUT_*` variable) must be from 1 to 600000 ms, or the server refuses to start. The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins). The `Host` headers accepted on every connection are set under `server.allowedHosts`; see [Host header check](#host-header-check).
+Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.script`, or its `MCP_TIMEOUT_*` variable) must be from 1 to 600000 ms, or the server refuses to start. The session limits and the idle timeout are set in `config.yaml` under `session` (`maxTotal`, `maxPerPrincipal`, `idleTimeout`), and the call limits under `tools` (`maxConcurrentCalls`, `maxConcurrentCallsPerPrincipal`); see [Session lifecycle](#session-lifecycle). The browser origins allowed to call the server are set under `server.allowedOrigins`; see [Browser origins](#browser-origins). The connection cap is set under `server.maxConnections`; see [Deployment](#deployment). The `Host` headers accepted on every connection are set under `server.allowedHosts`; see [Host header check](#host-header-check).
 
 Some settings have no environment variable and are set only in the config file: `logging.format` (`json` or `text`, default `json`), `browser.slowMo`, and each engine's `browser.<engine>.channel`, `args`, and `userAgent`. A few keys are accepted and validated but have no effect yet: `browser.defaultType` (`session_create` defaults to Chromium), `session.defaultTimeout` (the per-category `session.timeout.*` settings apply instead), and the `retry` section (tools do not retry).
 
@@ -324,7 +383,7 @@ See [config.yaml](config.yaml) for the full configuration reference. A config fi
 
 `navigate`, `get_links` with `url`, `navigate_and_extract_text`, and `tab_new` with `url` load `http` and `https` URLs, `data:` URLs, and `about:blank`; `fetch` downloads `http` and `https` URLs only. Any other scheme (`javascript:`, `file:`, `chrome:`, `view-source:`) returns `[-32602]` before the browser sees it.
 
-Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, and a few other reserved ranges (such as `192.0.0.0/24`); the full list is in the [design doc](docs/design/architecture.md). A tool asked for one returns `[-32602]` naming the setting; `fetch` checks every address at the moment it connects, redirects included, and through a proxy refuses a host the server itself cannot resolve; and every browser session aborts the requests its pages make to one, by script, meta refresh, or subresource. Server redirects within a browser session are not refused, because Playwright does not route redirect hops. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`. Refusing private addresses routes every browser request, which turns off the browser's HTTP cache, and costs one lookup per new host per session (cached for 60 seconds); allowing them removes both costs.
+Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, multicast, broadcast, Teredo, Azure's WireServer (`168.63.129.16`), and a few other reserved ranges (such as `192.0.0.0/24` and `240.0.0.0/4`); the full list is in the [design doc](docs/design/architecture.md). A tool asked for one returns `[-32602]` naming the setting; `fetch` checks every address at the moment it connects, redirects included, and refuses any request `HTTP_PROXY` or `HTTPS_PROXY` would send through a proxy, since the proxy resolves the host again, unless `tools.allowUpstreamProxy: true` (or `MCP_ALLOW_UPSTREAM_PROXY=true`) states that the proxy denies private destinations itself, in which case it judges the host first and refuses one the server itself cannot resolve; and every browser session aborts the requests its pages make to one, by script, meta refresh, or subresource. Server redirects within a browser session are not refused, because Playwright does not route redirect hops. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`. Refusing private addresses routes every browser request, which turns off the browser's HTTP cache, and costs one lookup per new host per session (cached for 60 seconds); allowing them removes both costs.
 
 ### Authentication
 
@@ -346,7 +405,7 @@ auth:
 - **Getting a token.** Clients bring their own; the server runs no login flow and registers no clients. An access token works when your issuer sets `aud` to `resource`. To accept an OIDC client's ID tokens, whose `aud` is the client ID, add that client ID to the issuer's `audiences`.
 - `http` URLs are accepted only on a loopback host. The `auth` section has no environment variable overrides; mount a config file with `MCP_CONFIG_PATH`.
 
-- **Ownership.** With auth on, each browser session and saved profile belongs to the principal, the token's (`iss`, `sub`), that created it. Another principal presenting its ID gets the same error as for an unknown ID, `session_list` is served and lists only the caller's sessions, and `session.maxPerPrincipal` caps each principal's sessions. See [Session lifecycle](#session-lifecycle) and [Profiles](#profiles). Turning auth on hides profiles saved while it was off until you move them.
+- **Ownership.** With auth on, each browser session and saved profile belongs to the principal, the token's (`iss`, `sub`), that created it. Another principal presenting its ID gets the same error as for an unknown ID, `session_list` is served and lists only the caller's sessions, `session_list_profiles` lists only the caller's profiles, and `session.maxPerPrincipal` caps each principal's sessions. See [Session lifecycle](#session-lifecycle) and [Profiles](#profiles). Turning auth on hides profiles saved while it was off until you move them.
 
 ## Protocol and security
 
@@ -361,12 +420,16 @@ Browser sessions work the same for both, since a session's ID is its only handle
 
 ### Browser origins
 
-A browser page can only call the server from an allowed origin. `server.allowedOrigins` lists exact origins (`scheme://host[:port]`, written as a browser sends them: lowercase, with no default port; the server refuses to start on any other spelling); empty, the default, allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on any port, which covers MCP Inspector. A request whose `Origin` header is outside the list gets no CORS headers, and a request to `/mcp` with that `Origin` gets 403, so a page you visit cannot drive your sessions. Clients that send no `Origin`, which is every non-browser client, are unaffected.
+A browser page can only call the server from a listed origin. `server.allowedOrigins` (or `MCP_ALLOWED_ORIGINS`, comma-separated) lists exact origins (`scheme://host[:port]`, written as a browser sends them: lowercase, with no default port; the server refuses to start on any other spelling). Empty, the default, allows no browser origin, not even one on loopback, so a page served from your machine (a dev server, or a local app with an XSS hole) cannot drive the server. A request whose `Origin` header is outside the list gets no CORS headers, and a request to `/mcp` with that `Origin` gets 403 `Forbidden: origin not allowed; list it in server.allowedOrigins`. Clients that send no `Origin`, which is every non-browser client, are served with no CORS headers. Every response carries `Vary: Origin`.
+
+To use MCP Inspector, list its origin:
 
 ```yaml
 server:
-  allowedOrigins: ["https://app.example"]   # replaces the loopback default
+  allowedOrigins: ["http://localhost:6274"]   # or MCP_ALLOWED_ORIGINS=http://localhost:6274
 ```
+
+A deployment that relied on the former default, every `http` loopback origin, must now list its origin.
 
 ### Host header check
 

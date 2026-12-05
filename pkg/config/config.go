@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -38,6 +39,19 @@ const (
 	DefaultBackoffFactor    = 2.0
 	DefaultJitter           = 0.1
 	DefaultMaxResponseChars = tools.DefaultMaxResponseChars
+	DefaultMaxConnections   = 1024
+
+	DefaultMaxConcurrentCalls             = 100
+	DefaultMaxConcurrentCallsPerPrincipal = 20
+)
+
+// Default profile limits.
+const (
+	// DefaultMaxProfileBytes caps a saved profile at 5 MiB.
+	DefaultMaxProfileBytes = 5 << 20
+	// DefaultMaxProfilesPerPrincipal caps the profiles one profile directory
+	// holds.
+	DefaultMaxProfilesPerPrincipal = 20
 )
 
 // DefaultExitWhenUnresponsive leaves the server running when a browser engine
@@ -110,8 +124,8 @@ type ServerConfig struct {
 	Host string `yaml:"host"`
 	Port int    `yaml:"port"`
 	// AllowedOrigins lists the exact browser origins (scheme://host[:port])
-	// allowed to call the server. Empty, the default, allows the loopback
-	// origins http://localhost, http://127.0.0.1, and http://[::1] on any port.
+	// allowed to call the server. Empty, the default, allows no browser
+	// origin, loopback ones included.
 	AllowedOrigins []string `yaml:"allowedOrigins"`
 	// AllowedHosts lists the Host header values (host or host:port) /mcp
 	// accepts besides the loopback names. Empty, the default, checks the Host
@@ -120,6 +134,39 @@ type ServerConfig struct {
 	// address it arrived on, which protects a published port against DNS
 	// rebinding.
 	AllowedHosts []string `yaml:"allowedHosts"`
+	// MaxConnections caps the connections the server holds at once. A new
+	// connection over the cap waits in the kernel's accept queue until one
+	// closes. 0 means no cap; negative is invalid.
+	MaxConnections int `yaml:"maxConnections"`
+	// AllowUnauthenticated lets the server start with auth off on a
+	// non-loopback bind: Host other than localhost, a 127.0.0.0/8 address,
+	// or ::1. Set it only when every caller that can reach the address is
+	// trusted, as when a container's port is published on 127.0.0.1. It has
+	// no effect with auth on or on a loopback bind.
+	AllowUnauthenticated bool `yaml:"allowUnauthenticated"`
+}
+
+// BindHost returns Host as the address to bind, without one pair of
+// surrounding brackets, so an IPv6 host may be written either "::1" or
+// "[::1]".
+func (sc *ServerConfig) BindHost() string {
+	if len(sc.Host) >= 2 && strings.HasPrefix(sc.Host, "[") && strings.HasSuffix(sc.Host, "]") {
+		return sc.Host[1 : len(sc.Host)-1]
+	}
+	return sc.Host
+}
+
+// ListenAddr returns the host:port address to listen on, with an IPv6 host
+// bracketed, from BindHost and Port.
+func (sc *ServerConfig) ListenAddr() string {
+	return net.JoinHostPort(sc.BindHost(), strconv.Itoa(sc.Port))
+}
+
+// LoopbackBind reports whether Host binds only loopback: localhost, an IP
+// address in 127.0.0.0/8, or ::1 (bracketed or not). The empty host, 0.0.0.0,
+// ::, and any other name or address bind beyond loopback.
+func (sc *ServerConfig) LoopbackBind() bool {
+	return auth.IsLoopbackHost(sc.BindHost())
 }
 
 // BrowserConfig contains browser-related settings.
@@ -147,11 +194,11 @@ type BrowserLaunchConfig struct {
 type SessionConfig struct {
 	// MaxTotal caps the browser sessions the server holds at once, across all
 	// clients. It is the hard bound on browser resources. It also caps the
-	// fetch calls without a sessionId that run at once.
+	// fetch calls that run at once, with or without a sessionId.
 	MaxTotal int `yaml:"maxTotal"`
 	// MaxPerPrincipal caps the browser sessions one principal (iss, sub)
-	// holds at once, temporary sessions included. It applies, and is
-	// validated, only with auth enabled.
+	// holds at once, temporary sessions included, and the fetch calls it runs
+	// at once. It applies, and is validated, only with auth enabled.
 	MaxPerPrincipal int             `yaml:"maxPerPrincipal"`
 	DefaultTimeout  time.Duration   `yaml:"defaultTimeout"`
 	IdleTimeout     time.Duration   `yaml:"idleTimeout"`
@@ -159,12 +206,23 @@ type SessionConfig struct {
 	// ProfileDir is the directory saved sign-ins (profiles) are kept in.
 	// Empty, the default, disables profiles.
 	ProfileDir string `yaml:"profileDir"`
+	// MaxProfileBytes caps the size of a saved profile, on save and on load.
+	MaxProfileBytes int64 `yaml:"maxProfileBytes"`
+	// MaxProfilesPerPrincipal caps the profiles one principal keeps with auth
+	// enabled, or the server keeps in total with auth off. Replacing a
+	// profile is always allowed.
+	MaxProfilesPerPrincipal int `yaml:"maxProfilesPerPrincipal"`
 }
 
 // ToProfileConfig converts the session settings to tools.ProfileConfig for the
 // profile tools. With auth enabled, each principal's profiles are kept apart.
 func (c *Config) ToProfileConfig() *tools.ProfileConfig {
-	return &tools.ProfileConfig{Dir: c.Session.ProfileDir, PerPrincipal: c.Auth.Enabled}
+	return &tools.ProfileConfig{
+		Dir:          c.Session.ProfileDir,
+		PerPrincipal: c.Auth.Enabled,
+		MaxBytes:     c.Session.MaxProfileBytes,
+		MaxCount:     c.Session.MaxProfilesPerPrincipal,
+	}
 }
 
 // ToolsConfig contains settings shared by MCP tools.
@@ -174,19 +232,37 @@ func (c *Config) ToProfileConfig() *tools.ProfileConfig {
 //	tools:
 //	  maxResponseChars: 40000  # Response budget for content tools, in characters
 //	  allowPrivateNetwork: false  # Let tools and pages reach private network addresses
+//	  allowUpstreamProxy: false  # Let URL-policy requests go through an upstream proxy
+//	  maxConcurrentCalls: 100  # Tool calls in flight at once, server-wide
+//	  maxConcurrentCallsPerPrincipal: 20  # With auth on only: tool calls one principal has in flight
 type ToolsConfig struct {
 	MaxResponseChars int `yaml:"maxResponseChars"`
+	// MaxConcurrentCalls caps the tool calls in flight at once, across all
+	// clients; a call over it is refused at once. It must be at least 1.
+	MaxConcurrentCalls int `yaml:"maxConcurrentCalls"`
+	// MaxConcurrentCallsPerPrincipal caps the tool calls one principal (iss,
+	// sub) has in flight at once. It applies, and is validated, only with auth
+	// enabled.
+	MaxConcurrentCallsPerPrincipal int `yaml:"maxConcurrentCallsPerPrincipal"`
 	// AllowPrivateNetwork lets the tools, and the pages of browser sessions,
 	// reach private network addresses: loopback, RFC 1918, link-local,
 	// carrier-grade NAT, and unique local addresses. Off by default; while
 	// off, every browser session routes its requests to refuse them, which
 	// turns off the browser's HTTP cache.
 	AllowPrivateNetwork bool `yaml:"allowPrivateNetwork"`
+	// AllowUpstreamProxy lets outbound requests the URL policy governs go
+	// through an upstream proxy, which resolves host names itself and must
+	// deny private destinations. Off by default; while off and
+	// AllowPrivateNetwork is off, fetch refuses a request the environment
+	// (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) would send through a proxy.
+	AllowUpstreamProxy bool `yaml:"allowUpstreamProxy"`
 }
 
 // ToURLPolicy builds the URL policy the tools and the session manager share.
 func (tc *ToolsConfig) ToURLPolicy() *tools.URLPolicy {
-	return tools.NewURLPolicy(tc.AllowPrivateNetwork)
+	p := tools.NewURLPolicy(tc.AllowPrivateNetwork)
+	p.AllowUpstreamProxy = tc.AllowUpstreamProxy
+	return p
 }
 
 // ToResponseConfig converts ToolsConfig to tools.ResponseConfig for use by content tools.
@@ -290,8 +366,9 @@ func (ts *TimeoutSettings) ToTimeoutConfig() *tools.TimeoutConfig {
 func LoadWithDefaults() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Host: DefaultHost,
-			Port: DefaultPort,
+			Host:           DefaultHost,
+			Port:           DefaultPort,
+			MaxConnections: DefaultMaxConnections,
 		},
 		Browser: BrowserConfig{
 			DefaultType: DefaultBrowserType,
@@ -308,6 +385,9 @@ func LoadWithDefaults() *Config {
 			MaxPerPrincipal: DefaultMaxPerPrincipal,
 			DefaultTimeout:  DefaultTimeout,
 			IdleTimeout:     DefaultIdleTimeout,
+
+			MaxProfileBytes:         DefaultMaxProfileBytes,
+			MaxProfilesPerPrincipal: DefaultMaxProfilesPerPrincipal,
 			Timeout: TimeoutSettings{
 				DefaultMs:    30000, // 30 seconds
 				NavigationMs: 30000, // 30 seconds
@@ -328,7 +408,9 @@ func LoadWithDefaults() *Config {
 			RetryableErrors: []int{-32002, -32003}, // CodeElementNotFound, CodeTimeout
 		},
 		Tools: ToolsConfig{
-			MaxResponseChars: DefaultMaxResponseChars,
+			MaxResponseChars:               DefaultMaxResponseChars,
+			MaxConcurrentCalls:             DefaultMaxConcurrentCalls,
+			MaxConcurrentCallsPerPrincipal: DefaultMaxConcurrentCallsPerPrincipal,
 		},
 	}
 }
@@ -394,7 +476,8 @@ var removedSessionKeys = map[string]string{
 // authOnlyTools are tool names that are valid in enabled_tools but served only
 // with auth enabled. With auth off each is skipped with a warning saying why.
 var authOnlyTools = map[string]string{
-	"session_list": "session_list needs auth (auth.enabled): with no owner to scope it to, it would hand out every session handle; skipping it",
+	"session_list":          "session_list needs auth (auth.enabled): with no owner to scope it to, it would hand out every session handle; skipping it",
+	"session_list_profiles": "session_list_profiles needs auth (auth.enabled): with no principal to scope it to, it would list every saved profile name; skipping it",
 }
 
 // warnRemovedKeys logs one warning for each removed setting the config file
@@ -465,6 +548,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if origins := os.Getenv("MCP_ALLOWED_ORIGINS"); origins != "" {
+		// Empty entries are kept so Validate refuses them.
+		var parsed []string
+		for _, origin := range strings.Split(origins, ",") {
+			parsed = append(parsed, strings.TrimSpace(origin))
+		}
+		c.Server.AllowedOrigins = parsed
+	}
+
 	if hosts := os.Getenv("MCP_ALLOWED_HOSTS"); hosts != "" {
 		// Empty entries are kept so Validate refuses them.
 		var parsed []string
@@ -480,6 +572,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 			errs = append(errs, fmt.Errorf("invalid MCP_BROWSER_HEADLESS %q: must be true/false, 1/0, yes/no, or on/off", headless))
 		} else {
 			c.Browser.Headless = val
+		}
+	}
+
+	if allow := os.Getenv("MCP_ALLOW_UNAUTHENTICATED"); allow != "" {
+		val, ok := parseBool(allow)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_ALLOW_UNAUTHENTICATED %q: must be true/false, 1/0, yes/no, or on/off", allow))
+		} else {
+			c.Server.AllowUnauthenticated = val
 		}
 	}
 
@@ -555,6 +656,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if allow := os.Getenv("MCP_ALLOW_UPSTREAM_PROXY"); allow != "" {
+		val, ok := parseBool(allow)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_ALLOW_UPSTREAM_PROXY %q: must be true/false, 1/0, yes/no, or on/off", allow))
+		} else {
+			c.Tools.AllowUpstreamProxy = val
+		}
+	}
+
 	if enabledTools := os.Getenv("MCP_ENABLED_TOOLS"); enabledTools != "" {
 		var parsed []string
 		for _, name := range strings.Split(enabledTools, ",") {
@@ -584,14 +694,23 @@ func parseBool(s string) (bool, bool) {
 }
 
 // Validate checks configuration values and returns a slice of errors for all invalid values.
-// Note: Server.Host is not validated because empty string is valid (binds to all interfaces),
-// and any other string will be validated by the network stack when the server starts.
+// Server.Host is checked only for auth: with auth off, a host that binds
+// beyond loopback needs server.allowUnauthenticated. Its form is left to the
+// network stack when the server starts.
 func (c *Config) Validate() []error {
 	var errs []error
+
+	if err := c.validateUnauthenticatedBind(); err != nil {
+		errs = append(errs, err)
+	}
 
 	// Validate server port
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		errs = append(errs, fmt.Errorf("invalid server port %d: must be between 1 and 65535", c.Server.Port))
+	}
+
+	if c.Server.MaxConnections < 0 {
+		errs = append(errs, fmt.Errorf("invalid server maxConnections %d: must be 0 (no cap) or more", c.Server.MaxConnections))
 	}
 
 	// Validate allowed origins
@@ -626,6 +745,23 @@ func (c *Config) Validate() []error {
 	// lower maxTotal below its default still load.
 	if c.Auth.Enabled && (c.Session.MaxPerPrincipal < 1 || c.Session.MaxPerPrincipal > c.Session.MaxTotal) {
 		errs = append(errs, fmt.Errorf("invalid maxPerPrincipal %d: must be at least 1 and at most maxTotal (%d)", c.Session.MaxPerPrincipal, c.Session.MaxTotal))
+	}
+
+	// Validate the profile limits
+	if c.Session.MaxProfileBytes < 1 {
+		errs = append(errs, fmt.Errorf("invalid maxProfileBytes %d: must be at least 1", c.Session.MaxProfileBytes))
+	}
+	if c.Session.MaxProfilesPerPrincipal < 1 {
+		errs = append(errs, fmt.Errorf("invalid maxProfilesPerPrincipal %d: must be at least 1", c.Session.MaxProfilesPerPrincipal))
+	}
+
+	// Validate the call limits. The share, like maxPerPrincipal, applies only
+	// with auth.
+	if c.Tools.MaxConcurrentCalls < 1 {
+		errs = append(errs, fmt.Errorf("invalid tools.maxConcurrentCalls %d: must be at least 1", c.Tools.MaxConcurrentCalls))
+	}
+	if c.Auth.Enabled && (c.Tools.MaxConcurrentCallsPerPrincipal < 1 || c.Tools.MaxConcurrentCallsPerPrincipal > c.Tools.MaxConcurrentCalls) {
+		errs = append(errs, fmt.Errorf("invalid tools.maxConcurrentCallsPerPrincipal %d: must be at least 1 and at most tools.maxConcurrentCalls (%d)", c.Tools.MaxConcurrentCallsPerPrincipal, c.Tools.MaxConcurrentCalls))
 	}
 
 	// Validate timeout values
@@ -696,6 +832,23 @@ func (c *Config) Validate() []error {
 	errs = append(errs, c.Auth.validate()...)
 
 	return errs
+}
+
+// validateUnauthenticatedBind refuses auth off on a non-loopback bind unless
+// server.allowUnauthenticated says every caller that can reach it is trusted.
+// With auth off, any caller that can reach the server can use every tool, and
+// with session.profileDir set, every saved profile.
+func (c *Config) validateUnauthenticatedBind() error {
+	if c.Auth.Enabled || c.Server.AllowUnauthenticated || c.Server.LoopbackBind() {
+		return nil
+	}
+	reach := "use every tool"
+	if c.Session.ProfileDir != "" {
+		reach = "use every tool and load or overwrite every saved profile"
+	}
+	return fmt.Errorf("invalid server host %q with auth off: every caller that can reach this address could %s without a token. "+
+		"Bind a loopback address (127.0.0.1), turn auth on (auth.enabled), or set server.allowUnauthenticated (MCP_ALLOW_UNAUTHENTICATED=true) "+
+		"when only trusted callers can reach it, as when a container's port is published on 127.0.0.1", c.Server.Host, reach)
 }
 
 // validate checks the auth section. Nothing is checked while auth is off.

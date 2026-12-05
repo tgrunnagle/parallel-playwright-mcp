@@ -6,11 +6,13 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -85,6 +87,7 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 		"session_create",
 		"session_close",
 		"session_save_profile",
+		"session_delete_profile",
 		"navigate",
 		"go_back",
 		"go_forward",
@@ -124,8 +127,10 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 			t.Errorf("expected tool '%s' not found in tools list", expected)
 		}
 	}
-	if toolNames["session_list"] {
-		t.Error("tools/list includes session_list, which is served only with auth enabled")
+	for _, authOnly := range []string{"session_list", "session_list_profiles"} {
+		if toolNames[authOnly] {
+			t.Errorf("tools/list includes %s, which is served only with auth enabled", authOnly)
+		}
 	}
 	if len(tools) != len(expectedTools) {
 		t.Errorf("tools/list returned %d tools, want %d", len(tools), len(expectedTools))
@@ -936,7 +941,8 @@ func TestSessionCreateWithUserAgent(t *testing.T) {
 }
 
 // TestProfileSharedAcrossConnections verifies that a profile saved by one MCP
-// connection loads in a session created by a second connection.
+// connection loads in a session created by a second connection, and that with
+// auth off the second connection can delete it.
 func TestProfileSharedAcrossConnections(t *testing.T) {
 	t.Parallel()
 
@@ -1017,6 +1023,31 @@ func TestProfileSharedAcrossConnections(t *testing.T) {
 		}
 	default:
 		t.Fatal("fixture saw no request for /account")
+	}
+
+	// With auth off, tools/list offers delete but not list, and any
+	// connection can delete any profile by name.
+	tools, err := second.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("tools/list: %v", err)
+	}
+	listed := map[string]bool{}
+	for _, tool := range tools {
+		listed[tool.Name] = true
+	}
+	if !listed["session_delete_profile"] || listed["session_list_profiles"] {
+		t.Errorf("tools/list has session_delete_profile %v, session_list_profiles %v; want true, false",
+			listed["session_delete_profile"], listed["session_list_profiles"])
+	}
+	deleted, err := second.CallTool(ctx, "session_delete_profile", map[string]any{"profile": "shared"})
+	if err != nil {
+		t.Fatalf("session_delete_profile: %v", err)
+	}
+	if text := extractTextContent(deleted); deleted.IsError || text != "Deleted profile: shared" {
+		t.Errorf("session_delete_profile = %q (error %v), want Deleted profile: shared", text, deleted.IsError)
+	}
+	if _, err := os.Stat(filepath.Join(profileDir, "shared.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("profile file after delete: %v, want it gone", err)
 	}
 }
 
@@ -1213,9 +1244,50 @@ func TestDNSRebindingRejected(t *testing.T) {
 	})
 }
 
+// TestUnauthenticatedBindRefused verifies that the server binary, started with
+// MCP_HOST=0.0.0.0 and auth off, exits with a non-zero status before it
+// listens, and that its error names MCP_ALLOW_UNAUTHENTICATED.
+func TestUnauthenticatedBindRefused(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	port := helpers.FreePort(t)
+	cmd := exec.CommandContext(ctx, helpers.ServerBinary(t))
+	// No config file, and no MCP_* variable from the test's environment.
+	cmd.Dir = t.TempDir()
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(kv), "MCP_") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "MCP_HOST=0.0.0.0", fmt.Sprintf("MCP_PORT=%d", port))
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("the server did not exit: %v; stderr:\n%s", ctx.Err(), stderr.String())
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() == 0 {
+		t.Fatalf("exit = %v, want a non-zero status; stderr:\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "MCP_ALLOW_UNAUTHENTICATED") {
+		t.Errorf("stderr does not name MCP_ALLOW_UNAUTHENTICATED:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "server starting") {
+		t.Errorf("the server got as far as listening:\n%s", stderr.String())
+	}
+}
+
+// inspectorOrigin is MCP Inspector's browser origin.
+const inspectorOrigin = "http://localhost:6274"
+
 // TestCORSOriginAllowlist verifies that, with the default allowlist, a browser
-// request to /mcp from a foreign origin is refused with 403, while a loopback
-// origin such as MCP Inspector's and a request with no Origin are served.
+// request to /mcp from any origin, loopback ones included, is refused with 403
+// while a request with no Origin is served, and that an origin listed in
+// MCP_ALLOWED_ORIGINS is served with the origin echoed.
 func TestCORSOriginAllowlist(t *testing.T) {
 	t.Parallel()
 
@@ -1237,10 +1309,14 @@ func TestCORSOriginAllowlist(t *testing.T) {
 		}
 	})
 
-	t.Run("MCP Inspector origin", func(t *testing.T) {
-		status, body := postMCP(ctx, t, server.MCPURL(), "", http.Header{"Origin": {"http://localhost:6274"}}, initialize)
-		if status != http.StatusOK {
-			t.Errorf("status = %d, want 200; body: %s", status, body)
+	t.Run("loopback origin refused by default", func(t *testing.T) {
+		for _, origin := range []string{"http://localhost:9999", "http://127.0.0.1:3000", "null", inspectorOrigin} {
+			status, body := postMCP(ctx, t, server.MCPURL(), "", http.Header{"Origin": {origin}}, initialize)
+			// The refusal comes from the origin check, before the MCP
+			// handler runs.
+			if status != http.StatusForbidden || !strings.Contains(string(body), "server.allowedOrigins") {
+				t.Errorf("Origin %s: status = %d, body = %q; want 403 naming server.allowedOrigins", origin, status, body)
+			}
 		}
 	})
 
@@ -1248,6 +1324,45 @@ func TestCORSOriginAllowlist(t *testing.T) {
 		status, body := postMCP(ctx, t, server.MCPURL(), "", nil, initialize)
 		if status != http.StatusOK {
 			t.Errorf("status = %d, want 200; body: %s", status, body)
+		}
+	})
+
+	t.Run("listed origin", func(t *testing.T) {
+		listed := helpers.NewTestServer(t, helpers.WithEnv("MCP_ALLOWED_ORIGINS="+inspectorOrigin))
+		if err := listed.Start(ctx); err != nil {
+			t.Fatalf("failed to start server: %v", err)
+		}
+		defer listed.Stop()
+
+		for _, method := range []string{http.MethodPost, http.MethodOptions} {
+			req, err := http.NewRequestWithContext(ctx, method, listed.MCPURL(), strings.NewReader(initialize))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Origin", inspectorOrigin)
+			if method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+			} else {
+				req.Header.Set("Access-Control-Request-Method", "POST")
+				req.Header.Set("Access-Control-Request-Headers", "content-type")
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s /mcp: %v", method, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			want := http.StatusOK
+			if method == http.MethodOptions {
+				want = http.StatusNoContent
+			}
+			if resp.StatusCode != want {
+				t.Errorf("%s /mcp: status = %d, want %d; body: %s", method, resp.StatusCode, want, body)
+			}
+			if got := resp.Header.Get("Access-Control-Allow-Origin"); got != inspectorOrigin {
+				t.Errorf("%s /mcp: Access-Control-Allow-Origin = %q, want %q", method, got, inspectorOrigin)
+			}
 		}
 	})
 }

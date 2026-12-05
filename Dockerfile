@@ -2,7 +2,10 @@
 # Runs on the build machine's own platform and cross-compiles for the target,
 # so a multi-arch build (linux/amd64 + linux/arm64) only emulates the runtime
 # stage, not the Go compiler.
-FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
+# Both base images are pinned by their multi-platform index digest beside the
+# tag, so a patched base arrives as a Dependabot pull request rather than
+# silently on rebuild.
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -18,7 +21,7 @@ RUN export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH && \
     go build -o playwright-cli github.com/mxschmitt/playwright-go/cmd/playwright
 
 # Runtime stage - minimal image with Playwright browsers
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 # Install ca-certificates, Playwright browsers, and their system dependencies.
 # The playwright-cli binary (built from the project's pinned playwright-go version)

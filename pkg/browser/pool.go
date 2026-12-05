@@ -31,6 +31,10 @@ var (
 	ErrEngineLost = errors.New("the browser engine was lost")
 	// ErrEngineUnresponsive matches an *EngineUnresponsiveError.
 	ErrEngineUnresponsive = errors.New("browser engine is not responding")
+	// ErrStorageState indicates the saved storage state (profile) a context
+	// was to start from could not be loaded, for example because its file is
+	// malformed.
+	ErrStorageState = errors.New("failed to load storage state")
 )
 
 // EngineUnresponsiveError reports that NewContext refused a context because
@@ -51,6 +55,27 @@ func (e *EngineUnresponsiveError) Is(target error) bool {
 	return target == ErrEngineUnresponsive
 }
 
+// AbandonedError reports a context creation whose caller's context ended
+// before it finished. The creation goes on in the background, and closes any
+// context it gets. It wraps the context's error, so errors.Is matches
+// context.DeadlineExceeded or context.Canceled.
+type AbandonedError struct {
+	// Err is the caller's context error.
+	Err error
+	// Done is closed once the background creation has ended.
+	Done <-chan struct{}
+}
+
+// Error implements error.
+func (e *AbandonedError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the context's error.
+func (e *AbandonedError) Unwrap() error {
+	return e.Err
+}
+
 // EngineStatus is the health of one launched engine, as /health reports it.
 type EngineStatus string
 
@@ -62,13 +87,14 @@ const (
 )
 
 // Probe timing. A probe creates and closes an empty context on an engine
-// after a context creation on it was abandoned at its deadline.
+// after a context creation on it, abandoned by its caller, has gone
+// unanswered for probeTimeout.
 const (
 	// probeTimeout is how long a probe waits for the engine's new context.
 	probeTimeout = 5 * time.Second
-	// reprobeInterval is the least time between two probes of an
-	// unresponsive engine, which NewContext starts as it refuses contexts.
-	reprobeInterval = 30 * time.Second
+	// reprobeInterval is how long after a failed probe's result the pool
+	// probes an unresponsive engine again, by itself, until a probe answers.
+	reprobeInterval = 10 * time.Second
 )
 
 // ContextsLostHandler is told of the contexts a lost engine took with it, by
@@ -292,6 +318,11 @@ type BrowserPool interface {
 	// before the first context is created. It never waits on a browser
 	// launch.
 	Engines() map[BrowserType]EngineStatus
+
+	// ProbeFailures reports, for each unresponsive engine, its failed-probe
+	// streak and when the streak's first probe failed. It never waits on a
+	// browser launch.
+	ProbeFailures() map[BrowserType]ProbeFailure
 }
 
 // browserPool is the concrete implementation of BrowserPool.
@@ -309,9 +340,9 @@ type browserPool struct {
 	// engine stops or is lost, and it is read without mu, so
 	// LaunchedUserAgent never waits on a launch.
 	launchedUserAgents sync.Map
-	// health holds each launched engine's probe state. An engine with no
+	// health holds each launched browser's probe state. A browser with no
 	// entry has never been probed and counts as ok.
-	health          map[BrowserType]*engineHealth
+	health          map[playwright.Browser]*engineHealth
 	defaultHeadless bool
 	running         bool
 	// lostHandler is told of the contexts a lost engine took with it.
@@ -327,14 +358,17 @@ type browserPool struct {
 	// an engine is launched, lost, marked, or cleared, so Engines does not
 	// wait on a launch either.
 	engines atomic.Pointer[map[BrowserType]EngineStatus]
+	// failures is the snapshot ProbeFailures returns, published with engines.
+	failures atomic.Pointer[map[BrowserType]ProbeFailure]
 
 	// now, probeTimeout, and reprobeInterval are time.Now and the probe
-	// timing constants; tests shorten them.
+	// timing constants; tests replace them.
 	now             func() time.Time
 	probeTimeout    time.Duration
 	reprobeInterval time.Duration
 	// background counts the goroutines the pool starts for disconnect events
-	// and probes, so tests can wait for them.
+	// and probes, so tests can wait for them. A pending reprobe timer is not
+	// counted; the probe it starts is.
 	background sync.WaitGroup
 }
 
@@ -371,7 +405,7 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		contextTypes:    make(map[playwright.BrowserContext]BrowserType),
 		launchOptions:   launchOpts,
 		userAgents:      make(map[BrowserType]string),
-		health:          make(map[BrowserType]*engineHealth),
+		health:          make(map[playwright.Browser]*engineHealth),
 		lost:            make(map[playwright.BrowserContext]struct{}),
 		defaultHeadless: opts.DefaultHeadless,
 		now:             time.Now,
@@ -459,7 +493,10 @@ func (p *browserPool) Stop(ctx context.Context) error {
 	}
 	p.browsers = make(map[BrowserType]playwright.Browser)
 	p.userAgents = make(map[BrowserType]string)
-	p.health = make(map[BrowserType]*engineHealth)
+	for _, h := range p.health {
+		h.stopReprobe()
+	}
+	p.health = make(map[playwright.Browser]*engineHealth)
 	p.publishEnginesLocked()
 	p.lostMu.Lock()
 	p.lost = make(map[playwright.BrowserContext]struct{})
@@ -487,10 +524,11 @@ func (p *browserPool) Stop(ctx context.Context) error {
 // closed and ErrPoolNotRunning is returned.
 //
 // Playwright's calls take no context, so the creation runs in its own
-// goroutine and NewContext returns ctx's error as soon as ctx ends, whichever
-// step is waiting: the pool lock, browser.NewContext, or SetStorageState. The
-// abandoned creation finishes in the background, and a context it produces
-// after the caller gave up is closed there and never tracked.
+// goroutine and NewContext returns an *AbandonedError wrapping ctx's error as
+// soon as ctx ends, whichever step is waiting: the pool lock,
+// browser.NewContext, or SetStorageState. The abandoned creation finishes in
+// the background, and a context it produces after the caller gave up is
+// closed there and never tracked.
 func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, opts ContextOptions) (playwright.BrowserContext, error) {
 	slog.Debug("creating new browser context", "browserType", browserType)
 
@@ -506,7 +544,14 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	}
 	a := &creation{}
 	done := make(chan result, 1)
+	// ended is closed once the creation's work has ended, after it closed a
+	// context its caller abandoned.
+	ended := make(chan struct{})
+	// The real clock, not p.now: start sets a real timer in
+	// probeIfUnanswered.
+	start := time.Now()
 	go func() {
+		defer close(ended)
 		c, err := p.createContext(browserType, opts, a)
 		done <- result{c, err}
 	}()
@@ -522,16 +567,41 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 		r := <-done
 		return r.browserContext, r.err
 	}
-	slog.Warn("abandoned browser context creation: the call's deadline passed before the browser answered; it finishes in the background",
+	slog.Debug("abandoned browser context creation: the call's deadline passed before the browser answered; it finishes in the background",
 		"browserType", browserType, "error", ctx.Err())
-	// Check whether the engine answers at all. The pool lock may be what the
-	// creation waited on, so take it in the background.
+	// Check whether the engine answers at all, but only once the creation
+	// has gone unanswered as long as a probe would wait: the caller's
+	// deadline, which can be as short as a millisecond, says nothing about
+	// the engine.
 	p.background.Add(1)
 	go func() {
 		defer p.background.Done()
-		p.probeAfterAbandon(browserType)
+		p.probeIfUnanswered(browserType, start, ended)
 	}()
-	return nil, ctx.Err()
+	return nil, &AbandonedError{Err: ctx.Err(), Done: ended}
+}
+
+// probeIfUnanswered waits until the abandoned creation that began at start
+// has run for probeTimeout and then, if it has not ended, starts a probe of
+// browserType's engine. A creation that ends sooner starts none.
+func (p *browserPool) probeIfUnanswered(browserType BrowserType, start time.Time, ended <-chan struct{}) {
+	timer := time.NewTimer(p.probeTimeout - time.Since(start))
+	defer timer.Stop()
+	select {
+	case <-ended:
+		return
+	case <-timer.C:
+		// Both may be ready when the creation ran past probeTimeout before
+		// it was abandoned; one that has ended still counts as answered.
+		select {
+		case <-ended:
+			return
+		default:
+		}
+	}
+	// The pool lock may be what the creation waits on; this runs in the
+	// background, so waiting for it here holds up no caller.
+	p.probeAfterAbandon(browserType)
 }
 
 // creation coordinates one NewContext call with the goroutine doing its work,
@@ -600,7 +670,7 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 				return nil, lostErr
 			}
 			slog.Error("failed to load storage state", "browserType", browserType, "error", err)
-			return nil, fmt.Errorf("failed to load storage state: %w", err)
+			return nil, fmt.Errorf("%w: %w", ErrStorageState, err)
 		}
 	}
 
@@ -644,7 +714,9 @@ func (p *browserPool) createContext(browserType BrowserType, opts ContextOptions
 	}
 	p.stats[browserType].TotalCreated++
 	p.stats[browserType].ActiveContexts++
-	p.markRespondingLocked(browserType)
+	if h := p.health[browser]; h != nil {
+		p.markRespondingLocked(browserType, h)
+	}
 
 	slog.Debug("browser context created", "browserType", browserType, "activeContexts", p.stats[browserType].ActiveContexts)
 	return browserContext, nil
@@ -679,9 +751,11 @@ func (p *browserPool) lostSince(browserType BrowserType, browser playwright.Brow
 }
 
 // prepareContext checks the pool is running, launches the browser if needed,
-// and builds the context options, all under the pool lock.
+// and builds the context options, all under the pool lock. Every context
+// refuses downloads: otherwise the driver writes each one, a page's blob
+// downloads included, to a temporary directory on the server's disk.
 func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOptions) (playwright.Browser, playwright.BrowserNewContextOptions, error) {
-	contextOpts := playwright.BrowserNewContextOptions{}
+	contextOpts := playwright.BrowserNewContextOptions{AcceptDownloads: playwright.Bool(false)}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -727,11 +801,9 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 	}
 
 	// Refuse at once while the engine is unresponsive rather than let the
-	// caller wait out its deadline, probing again now and then.
-	if h := p.health[browserType]; h != nil && h.unresponsive {
-		if p.now().Sub(h.lastProbe) >= p.reprobeInterval {
-			p.startProbeLocked(browserType)
-		}
+	// caller wait out its deadline. The pool's reprobes, not callers, find
+	// out when it answers again.
+	if p.health[browser].unresponsive() {
 		return nil, contextOpts, &EngineUnresponsiveError{BrowserType: browserType}
 	}
 

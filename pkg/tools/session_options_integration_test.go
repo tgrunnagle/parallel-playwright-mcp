@@ -337,6 +337,61 @@ func TestProfilesIntegration(t *testing.T) {
 			t.Errorf("profile after second save = %q (%v), want the cookie", data, err)
 		}
 	})
+
+	t.Run("oversize state is refused", func(t *testing.T) {
+		limited := &ProfileConfig{Dir: filepath.Join(t.TempDir(), "profiles"), MaxBytes: 5 << 20, MaxCount: 20}
+		big := createSessionWith(t, create, map[string]any{})
+		defer mgr.CloseSession(context.Background(), big)
+		// 6 MiB of localStorage: 3 MiB in each of two origins, since an
+		// engine caps one origin's localStorage near 5 million characters.
+		const fill = `(() => { localStorage.setItem("k", "x".repeat(3 << 20)); return "filled"; })()`
+		for _, origin := range []string{ts.URL, strings.Replace(ts.URL, "127.0.0.1", "localhost", 1)} {
+			if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": big, "url": origin + "/big"}); r.IsError {
+				t.Fatalf("navigate %s/big failed: %s", origin, extractTextContent(r.Content))
+			}
+			if r := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": big, "expression": fill}); r.IsError || extractTextContent(r.Content) != `"filled"` {
+				t.Fatalf("filling localStorage on %s failed: %s", origin, extractTextContent(r.Content))
+			}
+		}
+		r := callTool(t, SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), limited), "session_save_profile", map[string]any{"sessionId": big, "profile": "big"})
+		text := extractTextContent(r.Content)
+		if !r.IsError || !strings.HasPrefix(text, "[-32603] Profile limit reached: this session's sign-in state is ") || !strings.Contains(text, "over session.maxProfileBytes (5242880).") {
+			t.Errorf("session_save_profile = %q, want the size limit error", text)
+		}
+		entries, err := os.ReadDir(limited.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Errorf("profile directory holds %v after the refused save, want nothing", names)
+		}
+	})
+
+	t.Run("malformed profile", func(t *testing.T) {
+		broken := filepath.Join(profiles.Dir, "broken.json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(broken, data[:len(data)/2], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := openContexts(pool)
+		r := callTool(t, create, "session_create", map[string]any{"profile": "broken"})
+		want := "[-32603] Failed to load profile broken: the saved profile could not be read; save it again or delete it with session_delete_profile"
+		if text := extractTextContent(r.Content); !r.IsError || text != want {
+			t.Errorf("session_create from a truncated profile = %q, want %q", text, want)
+		}
+		if after := openContexts(pool); after != before {
+			t.Errorf("open contexts = %d after the failed create, want %d", after, before)
+		}
+		next := createSessionWith(t, create, map[string]any{})
+		defer mgr.CloseSession(context.Background(), next)
+	})
 }
 
 func TestBlockResourcesIntegration(t *testing.T) {
