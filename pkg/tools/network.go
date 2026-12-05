@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"regexp"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -34,13 +35,14 @@ func GetNetworkLogsTool() mcp.Tool {
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return the session's captured network requests and responses as a JSON array with method, URL, status, and resource type, optionally filtered by URL or status; a request the session's blockResources aborted has status 0 and blocked: true. "+
 			"Use it to debug failed or unexpected requests; get_console_logs covers script errors and log output. "+
-			"Only the most recent 100 requests are kept."),
+			"Only the most recent 100 requests are kept. "+
+			"An unknown session returns [-32001], and a bad limit, offset, or filter, including a urlPattern that is not a valid regular expression or a status that is not a whole number, returns [-32602]."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID to retrieve logs from"),
 		),
 		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of entries to return (default: 50)"),
+			mcp.Description("Maximum number of entries to return (default: 50). It has no upper bound; output stops at the response budget"),
 		),
 		mcp.WithNumber("offset",
 			mcp.Description("Number of newest matching entries to skip (default: 0). Entries are selected newest first and returned oldest first; the buffer is live, so offsets and total shift as new entries arrive. Continue with offset + returned from the second content block while hasMore is true; fewer than limit items may be returned when the response budget is reached"),
@@ -53,15 +55,15 @@ func GetNetworkLogsTool() mcp.Tool {
 					"description": "Regex pattern to match request URLs",
 				},
 				"status": map[string]any{
-					"type":        "number",
+					"type":        "integer",
 					"description": "Filter by exact HTTP status code",
 				},
 				"statusMin": map[string]any{
-					"type":        "number",
+					"type":        "integer",
 					"description": "Minimum HTTP status code (inclusive)",
 				},
 				"statusMax": map[string]any{
-					"type":        "number",
+					"type":        "integer",
 					"description": "Maximum HTTP status code (inclusive)",
 				},
 			}),
@@ -158,8 +160,33 @@ func reverseNetworkEntries(entries []session.NetworkLogEntry) []session.NetworkL
 	return reversed
 }
 
+// filterStatus reads the status filter field name: nil when it is absent or
+// null, and an error when it is not a whole number.
+func filterStatus(filter map[string]any, name string) (*int, error) {
+	raw, ok := filter[name]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	var n int
+	switch v := raw.(type) {
+	case float64:
+		if v != math.Trunc(v) || v > math.MaxInt32 || v < math.MinInt32 {
+			return nil, fmt.Errorf("%s must be a whole number", name)
+		}
+		n = int(v)
+	case int:
+		n = v
+	case int64:
+		n = int(v)
+	default:
+		return nil, fmt.Errorf("%s must be a whole number", name)
+	}
+	return &n, nil
+}
+
 // applyNetworkFilters filters entries based on the provided filter criteria.
-// Returns an error if the urlPattern is an invalid regex.
+// Returns an error if the urlPattern is an invalid regex or a status field is
+// not a whole number.
 func applyNetworkFilters(entries []session.NetworkLogEntry, filter map[string]any) ([]session.NetworkLogEntry, error) {
 	// Compile URL pattern regex if provided
 	var urlRegex *regexp.Regexp
@@ -176,17 +203,15 @@ func applyNetworkFilters(entries []session.NetworkLogEntry, filter map[string]an
 	var statusMin *int
 	var statusMax *int
 
-	if status, ok := filter["status"].(float64); ok {
-		s := int(status)
-		exactStatus = &s
-	}
-	if min, ok := filter["statusMin"].(float64); ok {
-		m := int(min)
-		statusMin = &m
-	}
-	if max, ok := filter["statusMax"].(float64); ok {
-		m := int(max)
-		statusMax = &m
+	for _, field := range []struct {
+		name string
+		dst  **int
+	}{{"status", &exactStatus}, {"statusMin", &statusMin}, {"statusMax", &statusMax}} {
+		v, err := filterStatus(filter, field.name)
+		if err != nil {
+			return nil, err
+		}
+		*field.dst = v
 	}
 
 	// Filter entries
