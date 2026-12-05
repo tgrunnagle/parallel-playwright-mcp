@@ -1249,6 +1249,32 @@ func TestUnresponsiveEngine(t *testing.T) {
 		p.background.Wait()
 	}
 
+	t.Run("short deadline starts no probe", func(t *testing.T) {
+		// The creation outlives its caller's 1 ms deadline but answers well
+		// within probeTimeout.
+		b := &controlBrowser{answer: func(bool) (playwright.BrowserContext, error) {
+			time.Sleep(20 * time.Millisecond)
+			return &fakeBrowserContext{}, nil
+		}}
+		p, _ := newPool(b)
+
+		for range 20 {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+			if _, err := p.NewContext(ctx, BrowserChromium, ContextOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+				cancel()
+				t.Fatalf("NewContext error = %v, want %v", err, context.DeadlineExceeded)
+			}
+			cancel()
+		}
+		p.background.Wait()
+		if got := b.probeCount(); got != 0 {
+			t.Errorf("probes = %d, want 0 for creations that answered within probeTimeout", got)
+		}
+		if got := p.Engines()[BrowserChromium]; got != EngineOK {
+			t.Errorf("engine status = %q, want %q", got, EngineOK)
+		}
+	})
+
 	t.Run("marks engine", func(t *testing.T) {
 		release := hang(t)
 		b := &controlBrowser{answer: func(bool) (playwright.BrowserContext, error) {
@@ -1260,6 +1286,9 @@ func TestUnresponsiveEngine(t *testing.T) {
 		abandon(t, p)
 		if got := p.Engines()[BrowserChromium]; got != EngineUnresponsive {
 			t.Fatalf("engine status = %q, want %q", got, EngineUnresponsive)
+		}
+		if got := b.probeCount(); got != 1 {
+			t.Errorf("probes = %d, want 1", got)
 		}
 
 		// The fake never answers, so a NewContext that waited on it would hit
@@ -1275,6 +1304,30 @@ func TestUnresponsiveEngine(t *testing.T) {
 		}
 		if want := "the chromium engine is not responding"; err.Error() != want {
 			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("deadline past probeTimeout marks engine", func(t *testing.T) {
+		// A caller that waited longer than probeTimeout has already seen
+		// the creation go unanswered that long, so the probe starts at once.
+		release := hang(t)
+		b := &controlBrowser{answer: func(bool) (playwright.BrowserContext, error) {
+			<-release
+			return &fakeBrowserContext{}, nil
+		}}
+		p, _ := newPool(b)
+
+		ctx, cancel := context.WithTimeout(context.Background(), p.probeTimeout+50*time.Millisecond)
+		defer cancel()
+		if _, err := p.NewContext(ctx, BrowserChromium, ContextOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("NewContext error = %v, want %v", err, context.DeadlineExceeded)
+		}
+		p.background.Wait()
+		if got := p.Engines()[BrowserChromium]; got != EngineUnresponsive {
+			t.Errorf("engine status = %q, want %q", got, EngineUnresponsive)
+		}
+		if got := b.probeCount(); got != 1 {
+			t.Errorf("probes = %d, want 1", got)
 		}
 	})
 

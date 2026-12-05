@@ -62,7 +62,8 @@ const (
 )
 
 // Probe timing. A probe creates and closes an empty context on an engine
-// after a context creation on it was abandoned at its deadline.
+// after a context creation on it, abandoned by its caller, has gone
+// unanswered for probeTimeout.
 const (
 	// probeTimeout is how long a probe waits for the engine's new context.
 	probeTimeout = 5 * time.Second
@@ -506,7 +507,12 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	}
 	a := &creation{}
 	done := make(chan result, 1)
+	// ended is closed once the creation's work has ended, after it closed a
+	// context its caller abandoned.
+	ended := make(chan struct{})
+	start := time.Now()
 	go func() {
+		defer close(ended)
 		c, err := p.createContext(browserType, opts, a)
 		done <- result{c, err}
 	}()
@@ -522,16 +528,41 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 		r := <-done
 		return r.browserContext, r.err
 	}
-	slog.Warn("abandoned browser context creation: the call's deadline passed before the browser answered; it finishes in the background",
+	slog.Debug("abandoned browser context creation: the call's deadline passed before the browser answered; it finishes in the background",
 		"browserType", browserType, "error", ctx.Err())
-	// Check whether the engine answers at all. The pool lock may be what the
-	// creation waited on, so take it in the background.
+	// Check whether the engine answers at all, but only once the creation
+	// has gone unanswered as long as a probe would wait: the caller's
+	// deadline, which can be as short as a millisecond, says nothing about
+	// the engine.
 	p.background.Add(1)
 	go func() {
 		defer p.background.Done()
-		p.probeAfterAbandon(browserType)
+		p.probeIfUnanswered(browserType, start, ended)
 	}()
 	return nil, ctx.Err()
+}
+
+// probeIfUnanswered waits until the abandoned creation that began at start
+// has run for probeTimeout and then, if it has not ended, starts a probe of
+// browserType's engine. A creation that ends sooner starts none.
+func (p *browserPool) probeIfUnanswered(browserType BrowserType, start time.Time, ended <-chan struct{}) {
+	timer := time.NewTimer(p.probeTimeout - time.Since(start))
+	defer timer.Stop()
+	select {
+	case <-ended:
+		return
+	case <-timer.C:
+		// Both may be ready when the creation ran past probeTimeout before
+		// it was abandoned; one that has ended still counts as answered.
+		select {
+		case <-ended:
+			return
+		default:
+		}
+	}
+	// The pool lock may be what the creation waits on; this runs in the
+	// background, so waiting for it here holds up no caller.
+	p.probeAfterAbandon(browserType)
 }
 
 // creation coordinates one NewContext call with the goroutine doing its work,

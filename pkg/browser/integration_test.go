@@ -721,3 +721,50 @@ func TestEngineRelaunchIntegration(t *testing.T) {
 		t.Errorf("engine status = %q, want %q", got, EngineOK)
 	}
 }
+
+// TestProbeIntegration checks that callers with 1 ms deadlines cannot mark a
+// healthy engine unresponsive: twenty NewContext calls abandoned at once
+// leave Chromium ok, and the next NewContext succeeds.
+func TestProbeIntegration(t *testing.T) {
+	pool := NewBrowserPool()
+	ctx := context.Background()
+	if err := pool.Start(ctx); err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer pool.Stop(ctx)
+	p := pool.(*browserPool)
+
+	// Launch the engine first, so the short deadlines meet context creation
+	// rather than the launch.
+	first, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{})
+	if err != nil {
+		t.Fatalf("NewContext failed: %v", err)
+	}
+	if err := pool.CloseContext(ctx, first); err != nil {
+		t.Fatalf("CloseContext failed: %v", err)
+	}
+
+	for range 20 {
+		short, cancel := context.WithTimeout(ctx, time.Millisecond)
+		c, err := pool.NewContext(short, BrowserChromium, ContextOptions{})
+		cancel()
+		if err == nil {
+			// The engine answered within the millisecond.
+			_ = pool.CloseContext(ctx, c)
+		}
+	}
+	// Wait out the abandoned creations and any probe they start.
+	p.background.Wait()
+
+	if got := pool.Engines()[BrowserChromium]; got != EngineOK {
+		t.Fatalf("engine status after 20 abandoned creations = %q, want %q", got, EngineOK)
+	}
+	next, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{})
+	if err != nil {
+		t.Fatalf("NewContext after the abandoned creations failed: %v", err)
+	}
+	if err := pool.CloseContext(ctx, next); err != nil {
+		t.Errorf("CloseContext failed: %v", err)
+	}
+}
