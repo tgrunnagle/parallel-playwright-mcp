@@ -2,7 +2,9 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2093,78 +2095,223 @@ func (c *hangingPageContext) Close(...playwright.BrowserContextCloseOptions) err
 
 // TestCreateSessionDeadline checks that CreateSession returns the deadline
 // error when the pool's context creation or the first page does not finish
-// in time, and that the slot it reserved is released either way.
+// in time, that the slot it reserved stays held, counted toward the limits,
+// until the creation's background work ends, and that the abandoned creation
+// is logged once, with its owner when ownership is enforced.
 func TestCreateSessionDeadline(t *testing.T) {
 	const deadline = 100 * time.Millisecond
+	const finishingNote = "1 of them are session creations that timed out and are still finishing; retry shortly."
 
-	tests := []struct {
-		name string
-		// first returns the context for the create that times out; a nil
-		// context means the pool blocks until the call's ctx ends.
-		first func() playwright.BrowserContext
-		// check runs after the timed-out create, with its context.
-		check func(t *testing.T, c playwright.BrowserContext)
-	}{
-		{
-			name:  "pool context creation blocks",
-			first: func() playwright.BrowserContext { return nil },
-		},
-		{
-			name:  "NewPage blocks",
-			first: func() playwright.BrowserContext { return &hangingPageContext{closedCh: make(chan struct{})} },
-			check: func(t *testing.T, c playwright.BrowserContext) {
-				select {
-				case <-c.(*hangingPageContext).closedCh:
-				case <-time.After(5 * time.Second):
-					t.Error("context of the abandoned create was not closed")
+	// abandoningPool returns a pool whose first NewContext waits for its
+	// caller's ctx to end and returns an *AbandonedError whose Done closes
+	// when the returned function is called, as the real pool does; later
+	// calls succeed at once.
+	abandoningPool := func() (*mockBrowserPool, func()) {
+		var mu sync.Mutex
+		calls := 0
+		ended := make(chan struct{})
+		pool := &mockBrowserPool{
+			newContextFunc: func(ctx context.Context, _ browser.BrowserType, _ browser.ContextOptions) (playwright.BrowserContext, error) {
+				mu.Lock()
+				calls++
+				first := calls == 1
+				mu.Unlock()
+				if !first {
+					return &mockBrowserContext{}, nil
 				}
+				<-ctx.Done()
+				return nil, &browser.AbandonedError{Err: ctx.Err(), Done: ended}
 			},
-		},
+		}
+		var once sync.Once
+		return pool, func() { once.Do(func() { close(ended) }) }
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			firstCtx := tt.first()
-			calls := 0
-			pool := &mockBrowserPool{
-				newContextFunc: func(ctx context.Context, _ browser.BrowserType, _ browser.ContextOptions) (playwright.BrowserContext, error) {
-					calls++
-					if calls > 1 {
-						return &mockBrowserContext{}, nil
-					}
-					if firstCtx == nil {
-						// The real pool returns ctx's error once ctx ends.
-						<-ctx.Done()
-						return nil, ctx.Err()
-					}
-					return firstCtx, nil
-				},
-			}
-			mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1}).(*manager)
 
-			ctx, cancel := context.WithTimeout(context.Background(), deadline)
-			defer cancel()
-			start := time.Now()
-			s, err := mgr.CreateSession(ctx, SessionOptions{})
-			if elapsed := time.Since(start); elapsed > time.Second {
-				t.Errorf("CreateSession returned after %v, want about %v", elapsed, deadline)
-			}
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("CreateSession error = %v, want %v", err, context.DeadlineExceeded)
-			}
-			if s != nil {
-				t.Errorf("CreateSession returned session %v, want nil", s)
-			}
-			if tt.check != nil {
-				tt.check(t, firstCtx)
-			}
-
-			// maxTotal is 1, so this succeeds only if the slot was released.
-			if _, err := mgr.CreateSession(context.Background(), SessionOptions{}); err != nil {
-				t.Errorf("CreateSession after the timed-out one failed: %v; its slot was not released", err)
-			}
-		})
+	// createTimesOut calls CreateSession for ctx's principal with the short
+	// deadline and expects the deadline error.
+	createTimesOut := func(t *testing.T, mgr *manager, owner context.Context) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(owner, deadline)
+		defer cancel()
+		start := time.Now()
+		s, err := mgr.CreateSession(ctx, SessionOptions{})
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("CreateSession returned after %v, want about %v", elapsed, deadline)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CreateSession error = %v, want %v", err, context.DeadlineExceeded)
+		}
+		if s != nil {
+			t.Errorf("CreateSession returned session %v, want nil", s)
+		}
 	}
+
+	// waitReleased waits until no abandoned creation holds a slot.
+	waitReleased := func(t *testing.T, mgr *manager) {
+		t.Helper()
+		for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
+			mgr.mu.RLock()
+			finishing := mgr.finishing
+			mgr.mu.RUnlock()
+			if finishing == 0 {
+				return
+			}
+			if time.Since(start) > 5*time.Second {
+				t.Fatal("the abandoned creation's slot was not released")
+			}
+		}
+	}
+
+	t.Run("pool context creation blocks", func(t *testing.T) {
+		pool, finish := abandoningPool()
+		t.Cleanup(finish)
+		mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1}).(*manager)
+
+		createTimesOut(t, mgr, context.Background())
+		// maxTotal is 1 and the creation is still finishing.
+		_, err := mgr.CreateSession(context.Background(), SessionOptions{})
+		if !errors.Is(err, ErrSessionLimit) || !strings.HasSuffix(err.Error(), finishingNote) {
+			t.Fatalf("CreateSession while the creation finishes = %v, want a limit error ending %q", err, finishingNote)
+		}
+
+		finish()
+		waitReleased(t, mgr)
+		if _, err := mgr.CreateSession(context.Background(), SessionOptions{}); err != nil {
+			t.Errorf("CreateSession after the abandoned creation ended failed: %v; its slot was not released", err)
+		}
+	})
+
+	t.Run("NewPage blocks", func(t *testing.T) {
+		hanging := &hangingPageContext{closedCh: make(chan struct{})}
+		var mu sync.Mutex
+		calls := 0
+		pool := &mockBrowserPool{
+			newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls++
+				if calls == 1 {
+					return hanging, nil
+				}
+				return &mockBrowserContext{}, nil
+			},
+		}
+		mgr := NewManagerWithOptions(pool, ManagerOptions{MaxTotal: 1}).(*manager)
+
+		createTimesOut(t, mgr, context.Background())
+		select {
+		case <-hanging.closedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("context of the abandoned create was not closed")
+		}
+		// The slot is released once the background close returns.
+		waitReleased(t, mgr)
+		if _, err := mgr.CreateSession(context.Background(), SessionOptions{}); err != nil {
+			t.Errorf("CreateSession after the timed-out one failed: %v; its slot was not released", err)
+		}
+	})
+
+	t.Run("slot held until the creation ends", func(t *testing.T) {
+		pool, finish := abandoningPool()
+		t.Cleanup(finish)
+		mgr := NewManagerWithOptions(pool, ManagerOptions{EnforceOwnership: true, MaxPerPrincipal: 1}).(*manager)
+
+		createTimesOut(t, mgr, as(alice))
+		_, err := mgr.CreateSession(as(alice), SessionOptions{})
+		var limitErr *LimitError
+		if !errors.As(err, &limitErr) || limitErr.Limit != LimitMaxPerPrincipal || limitErr.Finishing != 1 {
+			t.Fatalf("alice's CreateSession while her creation finishes = %v, want the maxPerPrincipal limit with 1 finishing", err)
+		}
+		if !strings.HasSuffix(err.Error(), finishingNote) {
+			t.Errorf("limit error = %q, want it to end %q", err.Error(), finishingNote)
+		}
+		if _, err := mgr.CreateSession(as(bob), SessionOptions{}); err != nil {
+			t.Errorf("bob's CreateSession = %v, want it to succeed: the held slot is alice's", err)
+		}
+
+		finish()
+		waitReleased(t, mgr)
+		if _, err := mgr.CreateSession(as(alice), SessionOptions{}); err != nil {
+			t.Errorf("alice's CreateSession after her creation ended = %v, want it to succeed", err)
+		}
+	})
+
+	t.Run("abandoned creation is logged with its owner", func(t *testing.T) {
+		var mu sync.Mutex
+		var records []map[string]any
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(writerFunc(func(b []byte) (int, error) {
+			var rec map[string]any
+			if err := json.Unmarshal(b, &rec); err != nil {
+				return 0, err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.HasPrefix(rec["msg"].(string), "abandoned session creation") {
+				records = append(records, rec)
+			}
+			return len(b), nil
+		}), &slog.HandlerOptions{Level: slog.LevelWarn})))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+		take := func() []map[string]any {
+			mu.Lock()
+			defer mu.Unlock()
+			got := records
+			records = nil
+			return got
+		}
+
+		for _, tt := range []struct {
+			name      string
+			opts      ManagerOptions
+			ctx       context.Context
+			wantOwner bool
+		}{
+			{"auth on", ManagerOptions{EnforceOwnership: true}, as(alice), true},
+			{"auth off", ManagerOptions{}, context.Background(), false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				pool, finish := abandoningPool()
+				t.Cleanup(finish)
+				mgr := NewManagerWithOptions(pool, tt.opts).(*manager)
+
+				createTimesOut(t, mgr, tt.ctx)
+				got := take()
+				if len(got) != 1 {
+					t.Fatalf("logged %d abandoned-creation warnings, want 1: %v", len(got), got)
+				}
+				rec := got[0]
+				if rec["level"] != "WARN" || rec["browserType"] != string(browser.BrowserChromium) || rec["stage"] != "context" {
+					t.Errorf("warning = %v, want level WARN, browserType chromium, stage context", rec)
+				}
+				if _, ok := rec["waited"]; !ok {
+					t.Errorf("warning = %v, want a waited key", rec)
+				}
+				_, hasIssuer := rec["ownerIssuer"]
+				_, hasSubject := rec["ownerSubject"]
+				if tt.wantOwner {
+					if rec["ownerIssuer"] != alice.Issuer || rec["ownerSubject"] != alice.Subject {
+						t.Errorf("warning = %v, want ownerIssuer %q and ownerSubject %q", rec, alice.Issuer, alice.Subject)
+					}
+				} else if hasIssuer || hasSubject {
+					t.Errorf("warning = %v, want no owner keys with auth off", rec)
+				}
+
+				// The background work ending logs nothing more.
+				finish()
+				waitReleased(t, mgr)
+				if got := take(); len(got) != 0 {
+					t.Errorf("logged %v after the creation ended, want nothing", got)
+				}
+			})
+		}
+	})
 }
+
+// writerFunc adapts a function to io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
 
 // TestDropLostContexts checks that the sessions whose context a lost engine
 // took with it are removed and release their slots, matched by context, with

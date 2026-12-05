@@ -56,6 +56,9 @@ func sessionLimitResult(err error) (*mcp.CallToolResult, bool) {
 		text = fmt.Sprintf("[%d] Session limit reached: the server-wide limit of %s (%d) browser sessions is in use. %s",
 			errors.CodeInternalError, limitErr.Limit, limitErr.Value, errors.SessionLimitSuggestion(false))
 	}
+	if note := limitErr.FinishingNote(); note != "" {
+		text += " " + note
+	}
 	return mcp.NewToolResultError(text), true
 }
 

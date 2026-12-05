@@ -51,6 +51,27 @@ func (e *EngineUnresponsiveError) Is(target error) bool {
 	return target == ErrEngineUnresponsive
 }
 
+// AbandonedError reports a context creation whose caller's context ended
+// before it finished. The creation goes on in the background, and closes any
+// context it gets. It wraps the context's error, so errors.Is matches
+// context.DeadlineExceeded or context.Canceled.
+type AbandonedError struct {
+	// Err is the caller's context error.
+	Err error
+	// Done is closed once the background creation has ended.
+	Done <-chan struct{}
+}
+
+// Error implements error.
+func (e *AbandonedError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the context's error.
+func (e *AbandonedError) Unwrap() error {
+	return e.Err
+}
+
 // EngineStatus is the health of one launched engine, as /health reports it.
 type EngineStatus string
 
@@ -499,10 +520,11 @@ func (p *browserPool) Stop(ctx context.Context) error {
 // closed and ErrPoolNotRunning is returned.
 //
 // Playwright's calls take no context, so the creation runs in its own
-// goroutine and NewContext returns ctx's error as soon as ctx ends, whichever
-// step is waiting: the pool lock, browser.NewContext, or SetStorageState. The
-// abandoned creation finishes in the background, and a context it produces
-// after the caller gave up is closed there and never tracked.
+// goroutine and NewContext returns an *AbandonedError wrapping ctx's error as
+// soon as ctx ends, whichever step is waiting: the pool lock,
+// browser.NewContext, or SetStorageState. The abandoned creation finishes in
+// the background, and a context it produces after the caller gave up is
+// closed there and never tracked.
 func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, opts ContextOptions) (playwright.BrowserContext, error) {
 	slog.Debug("creating new browser context", "browserType", browserType)
 
@@ -550,7 +572,7 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 		defer p.background.Done()
 		p.probeIfUnanswered(browserType, start, ended)
 	}()
-	return nil, ctx.Err()
+	return nil, &AbandonedError{Err: ctx.Err(), Done: ended}
 }
 
 // probeIfUnanswered waits until the abandoned creation that began at start
