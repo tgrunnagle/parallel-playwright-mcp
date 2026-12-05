@@ -12,7 +12,7 @@ Key capabilities:
 
 ## Prerequisites
 
-- [Go 1.25+](https://go.dev/dl/)
+- [Go 1.26+](https://go.dev/dl/)
 - [Task](https://taskfile.dev/installation/) (recommended task runner)
 
 ## Quick Start

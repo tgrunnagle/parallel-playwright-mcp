@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -418,8 +419,14 @@ func TestNavigateHandler(t *testing.T) {
 						if opts.WaitUntil == nil {
 							return nil, errors.New("expected WaitUntil to be set")
 						}
-						if opts.Timeout == nil || *opts.Timeout != 5000 {
-							return nil, errors.New("expected Timeout to be 5000")
+						// navigate passes what is left of the call's
+						// timeout after the document mark, so any value in
+						// (0, 5000] is right.
+						if opts.Timeout == nil {
+							return nil, errors.New("expected Timeout in (0, 5000], got none")
+						}
+						if *opts.Timeout <= 0 || *opts.Timeout > 5000 {
+							return nil, fmt.Errorf("expected Timeout in (0, 5000], got %v", *opts.Timeout)
 						}
 						return nil, nil
 					},
