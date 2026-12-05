@@ -894,6 +894,8 @@ Manual checks: connect MCP Inspector (its loopback origin is allowed by default,
 | `gopkg.in/yaml.v3` | Config file parsing |
 | pdf.js (legacy build, vendored in `pkg/tools/assets/pdfjs/`) | PDF text extraction for `fetch`, run in a browser page |
 
+Versions are kept current by Dependabot (`.github/dependabot.yml`), which opens one weekly pull request per update for Go modules, the Dockerfile's digest-pinned base images, and GitHub Actions. The browser builds follow `playwright-go` (see README "Updating browsers"). pdf.js is vendored and updated by hand.
+
 ---
 
 ## 13. Design Decisions Summary

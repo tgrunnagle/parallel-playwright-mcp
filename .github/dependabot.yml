@@ -1,0 +1,35 @@
+# Dependabot opens one pull request per outdated dependency. There are no
+# groups, so a playwright-go bump (which changes all three browser builds; see
+# README "Updating browsers") never shares a pull request with another change.
+# labels: [] keeps Dependabot from creating its own labels.
+# TestDependabotConfig in cmd/devdocker pins this file's shape.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    labels: []
+
+  # The Dockerfile pins its base images by digest; each new digest is a pull
+  # request. The Go version follows go.mod and the Ubuntu release follows
+  # Playwright's supported list, so their minor and major updates are made by
+  # hand.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    labels: []
+    ignore:
+      - dependency-name: golang
+        update-types: [version-update:semver-minor, version-update:semver-major]
+      - dependency-name: ubuntu
+        update-types: [version-update:semver-minor, version-update:semver-major]
+
+  # Workflow actions stay pinned by commit SHA with the version in a trailing
+  # comment; Dependabot updates both.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    labels: []
