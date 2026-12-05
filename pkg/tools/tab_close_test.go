@@ -101,7 +101,7 @@ func TestTabCloseTool(t *testing.T) {
 	if tool.Name != "tab_close" {
 		t.Errorf("Name = %q, want tab_close", tool.Name)
 	}
-	for _, want := range []string{"Close a tab", "closedTabId", "remainingTabs", "newActiveTabId", "last open tab", "[-32001]", "[-32602]", "[-32003]", "[-32603]"} {
+	for _, want := range []string{"Close a tab", "closedTabId", "remainingTabs", "newActiveTabId", "last open tab", "[-32001]", "[-32602]", "[-32003]", "[-32603]", "get_accessibility_tree", "ref"} {
 		if !strings.Contains(tool.Description, want) {
 			t.Errorf("Description = %q, want it to contain %q", tool.Description, want)
 		}

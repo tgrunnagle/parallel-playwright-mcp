@@ -12,7 +12,7 @@ Key capabilities:
 
 ## Prerequisites
 
-- [Go 1.25+](https://go.dev/dl/)
+- [Go 1.26+](https://go.dev/dl/)
 - [Task](https://taskfile.dev/installation/) (recommended task runner)
 
 ## Quick Start
@@ -167,7 +167,7 @@ mkdir -p -m 700 "$dir" && mv "$profileDir/shop.json" "$dir/"
 | `go_forward` | Go forward in browser history |
 | `reload` | Reload the current page |
 
-A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `tab_new`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. A PDF the browser shows in its viewer instead makes `navigate`, `go_back`, `go_forward`, and `reload` return `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`. On a server that does not serve `fetch`, the reasons leave out the clause naming it; every error hint names only tools the server serves.
+A URL the browser downloads instead of rendering, such as a PDF, makes every navigation tool (`navigate`, `go_back`, `go_forward`, `reload`, `get_links`, `navigate_and_extract_text`, and `tab_new`) return `[-32004]` with the reason `URL starts a download; use fetch to read it`. A PDF the browser shows in its viewer instead makes `navigate`, `go_back`, `go_forward`, `reload`, and `tab_new` return `[-32004]` with the reason `the document is application/pdf, not an HTML page; use fetch to read it`. On a server that does not serve `fetch`, the reasons leave out the clause naming it; every error hint names only tools the server serves.
 
 A `navigate`, `go_back`, `go_forward`, or `reload` that times out waiting for the page to load returns `[-32003]`. When the page's new document had already arrived, as on ad-heavy pages whose `load` event never fires, the hint says `The page loaded far enough to read; extract_text reads it as it is; waitUntil domcontentloaded avoids the wait`: the page stays usable, and `extract_text` reads what loaded.
 
@@ -175,8 +175,8 @@ A `navigate`, `go_back`, `go_forward`, or `reload` that times out waiting for th
 
 | Tool | Description |
 |------|-------------|
-| `tab_new` | Open a new tab in a session, optionally loading `url` in it, and return `{"tabId": ..., "url": ...}`. The tab shares the session's cookies and storage and does not become the active tab, so the other tools keep acting on the tab they acted on before. An unknown `sessionId` returns `[-32001]`; a `url` the [URL policy](#url-policy) refuses returns `[-32602]`; a `url` that fails to load returns `[-32004]` (`[-32003]` when it runs out of time) and closes the tab; a session already holding 20 tabs returns `[-32603]` |
-| `tab_list` | List a session's tabs, oldest first, as a JSON array of `{"tabId": ..., "url": ..., "title": ..., "isActive": ...}`; `isActive` is `true` for the one tab the other tools act on. A title the page does not give within 2 seconds, or before the call's `timeout`, is left empty. An unknown `sessionId` returns `[-32001]` |
+| `tab_new` | Open a new tab in a session, optionally loading `url` in it (waiting for `waitUntil`, as `navigate` does), and return `{"tabId": ..., "url": ...}`; with `url`, the result adds `httpStatus`, the status of the document the tab shows (omitted when it had no response), and `suspectedBlock` when the page looks like a bot challenge or block page. An error page is returned, not refused. The tab shares the session's cookies and storage and does not become the active tab, so the other tools keep acting on the tab they acted on before until `tab_switch` makes it active. An unknown `sessionId` returns `[-32001]`; a `url` the [URL policy](#url-policy) refuses, or a bad `waitUntil`, returns `[-32602]`; a `url` that fails to load, or shows a PDF in the browser's viewer, returns `[-32004]` (`[-32003]` when it runs out of time) and closes the tab; a session already holding 20 tabs returns `[-32603]` |
+| `tab_list` | List a session's tabs, oldest first, as `{"tabs": [...]}`, each tab `{"tabId": ..., "url": ..., "title": ..., "isActive": ...}` (`{"tabs": []}` for none); `isActive` is `true` for the one tab the other tools act on. A title the page does not give within 2 seconds, or before the call's `timeout`, is left empty. An unknown `sessionId` returns `[-32001]` |
 | `tab_switch` | Make a tab the session's active tab, the one the other tools act on, bring it to the front, and return `{"tabId": ..., "url": ..., "title": ...}`. `title` is omitted when the page does not give it within 2 seconds, or before the call's `timeout`. Switching to the tab already active succeeds and changes nothing. An unknown `sessionId` returns `[-32001]`; a `tabId` the session does not have open returns `[-32602]`, running out of time `[-32003]`, and any other browser failure `[-32603]`, each leaving the active tab unchanged |
 | `tab_close` | Close a tab and return `{"closedTabId": ..., "newActiveTabId": ..., "remainingTabs": ...}`. Closing the active tab makes another tab active, the tab that opened it if still open and otherwise the most recently opened one, brings it to the front, and names it in `newActiveTabId`, which is omitted when the closed tab was not active. A session keeps at least one tab: closing its last open tab returns `[-32602]` and closes nothing, so use `session_close` to end the session. An unknown `sessionId` returns `[-32001]`; a `tabId` the session does not have open returns `[-32602]`; running out of time returns `[-32003]`, though the tab may still close; any other browser failure returns `[-32603]` and leaves the tab open |
 
@@ -195,7 +195,7 @@ A `navigate`, `go_back`, `go_forward`, or `reload` that times out waiting for th
 
 Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one). `wait_for` takes exactly one of `selector`, `ref`, or `text`; `scroll` takes a `selector` or `ref`, or `to` (`down`, `up`, `bottom`, `top`), and scrolls `down` when given none.
 
-A tab the page opens while an action runs, such as a `target="_blank"` link, becomes the active tab, and the action's summary reports it as `openedTab`; tabs a page script opens on its own are tracked but do not take over. A session tracks at most 20 tabs.
+A tab the page opens while an action runs, such as a `target="_blank"` link, becomes the active tab, and the action's summary reports its URL as `openedTab` and its ID as `openedTabId`; the tab the action ran on stays open, and `tab_switch` returns to it. Tabs a page script opens on its own are tracked but do not take over. A session tracks at most 20 tabs.
 
 ### Selectors
 

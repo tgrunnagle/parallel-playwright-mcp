@@ -25,6 +25,13 @@ type TabNewResult struct {
 	// URL is the tab's URL: about:blank without a url argument, and otherwise
 	// the URL loaded, after any redirects.
 	URL string `json:"url"`
+	// HTTPStatus is the response status of the document the tab shows, after
+	// any script redirect; omitted without a url argument and when the
+	// document had no response, as for about:blank or a data: URL.
+	HTTPStatus *int `json:"httpStatus,omitempty"`
+	// SuspectedBlock is a short reason when the loaded page looks like a bot
+	// challenge or block page; omitted otherwise.
+	SuspectedBlock string `json:"suspectedBlock,omitempty"`
 }
 
 // TabNewTool returns the tab_new MCP tool definition.
@@ -32,15 +39,20 @@ func TabNewTool() mcp.Tool {
 	return mcp.NewTool("tab_new",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Open a new tab in an existing browser session, sharing its cookies and storage, optionally load a URL in it, and return the new tab's tabId and url. "+
-			"The new tab does not become the active tab: the session's other tools keep acting on the tab they acted on before. "+
-			fmt.Sprintf("A session holds at most %d tabs; a url the server refuses returns [-32602] before the tab opens, and one that fails to load returns [-32004], or [-32003] when it runs out of time, and closes the new tab; a session at the limit returns [-32603].", session.MaxTabs)),
+		mcp.WithDescription("Open a new tab in an existing browser session, sharing its cookies and storage, optionally load a URL in it, and return the new tab's tabId and url, plus, when a url was loaded, the httpStatus of the document the tab shows and a suspectedBlock reason when the page looks like a bot challenge or block page. "+
+			"The new tab does not become the active tab: the session's other tools keep acting on the tab they acted on before until tab_switch makes the new tab active. "+
+			fmt.Sprintf("Before any tab opens, an unknown sessionId returns [-32001], a url the server refuses or a bad waitUntil returns [-32602], and a session already holding %d tabs, the most it may, returns [-32603]. ", session.MaxTabs)+
+			"After the tab opens, a url that fails to load, starts a download, or shows a PDF in the browser's viewer returns [-32004], pointing to fetch for a download or a PDF, and running out of time returns [-32003], each closing the new tab."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID to open the tab in"),
 		),
 		mcp.WithString("url",
-			mcp.Description("URL to load in the new tab, waiting for its load event; omit to open a blank tab. Accepts an "+browserURLParamDescription),
+			mcp.Description("URL to load in the new tab, waiting for the waitUntil condition; omit to open a blank tab. Accepts an "+browserURLParamDescription),
+		),
+		mcp.WithString("waitUntil",
+			mcp.Description("Wait condition: load (default), domcontentloaded, or networkidle"),
+			mcp.Enum("load", "domcontentloaded", "networkidle"),
 		),
 	)
 }
@@ -73,6 +85,12 @@ func TabNewHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 				return errorResult(err), nil
 			}
 		}
+		// A bad waitUntil is rejected before the session is looked up, as
+		// navigate rejects it.
+		waitUntil, err := waitUntilArg(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
 
 		sess, ok := mgr.GetSession(ctx, sessionID)
 		if !ok {
@@ -85,13 +103,22 @@ func TabNewHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			return newTabErrorResult(ctx, sessionID, err), nil
 		}
 
+		result := TabNewResult{TabID: tabID}
 		if url != "" {
-			if result := loadNewTab(ctx, sess, tabID, page, url); result != nil {
-				return result, nil
+			resp, failed := loadNewTab(ctx, sess, tabID, page, url, waitUntil)
+			if failed != nil {
+				return failed, nil
 			}
+			// An error page is returned with its status, not refused, as
+			// navigate returns it. The block check is bounded like the PDF
+			// check, so a page busy running script leaves it out.
+			result.HTTPStatus = shownStatus(sess, page, resp)
+			checkCtx, cancelCheck := context.WithTimeout(ctx, documentCheckTimeout)
+			result.SuspectedBlock = detectSuspectedBlock(checkCtx, page, result.HTTPStatus)
+			cancelCheck()
 		}
+		result.URL = page.URL()
 
-		result := TabNewResult{TabID: tabID, URL: page.URL()}
 		data, err := json.Marshal(result)
 		if err != nil {
 			slog.Error("failed to serialize result", "tool", "tab_new", "sessionID", session.LogID(sessionID), "error", err)
@@ -118,16 +145,28 @@ func newTabErrorResult(ctx context.Context, sessionID string, err error) *mcp.Ca
 	return internalErrorResult("%v", err)
 }
 
-// loadNewTab loads url in the new tab page, and returns nil when it loads.
-// When it fails, the tab leaves the session and is closed in the background,
-// since the browser may not be answering, and the error result is returned:
-// [-32004] for a navigation the session's host policy refused or that failed,
-// [-32003] for one that ran out of time.
-func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string, page playwright.Page, url string) *mcp.CallToolResult {
+// loadNewTab loads url in the new tab page, waiting for waitUntil (nil for
+// load), and returns the navigation's response and a nil result when it
+// loads. When it fails, the tab leaves the session and is closed in the
+// background, since the browser may not be answering, and the error result is
+// returned: [-32004] for a navigation the session's host policy refused, that
+// failed, or that shows a PDF in the browser's viewer, [-32003] for one that
+// ran out of time.
+func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string, page playwright.Page, url string, waitUntil *playwright.WaitUntilState) (playwright.Response, *mcp.CallToolResult) {
 	sess.TakeRefusedNavigation(page)
-	_, err := page.Goto(url, playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(ctx)})
+	resp, err := page.Goto(url, playwright.PageGotoOptions{Timeout: PlaywrightTimeoutFromContext(ctx), WaitUntil: waitUntil})
 	if err == nil {
-		return nil
+		// A PDF the browser shows in its viewer, rather than downloading, has
+		// no text to read, so it is pointed to fetch like a download. A check
+		// that does not answer in time leaves the tab open.
+		checkCtx, cancelCheck := context.WithTimeout(ctx, documentCheckTimeout)
+		result, nonHTML := nonHTMLDocumentResult(checkCtx, page, false)
+		cancelCheck()
+		if !nonHTML {
+			return resp, nil
+		}
+		discardNewTab(sess, tabID, page)
+		return nil, result
 	}
 
 	var result *mcp.CallToolResult
@@ -140,16 +179,21 @@ func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string,
 		slog.Error("navigation failed", "tool", "tab_new", "sessionID", session.LogID(sess.ID), "url", url, "error", err)
 		result = handleNavigationError(err, url)
 	}
+	discardNewTab(sess, tabID, page)
+	return nil, result
+}
 
-	// RemoveTab, unlike RemovePage, moves the active tab off this one, which
-	// it became if the active tab closed while it loaded.
+// discardNewTab removes the tab whose load failed from the session and closes
+// it in the background, since the browser may not be answering. RemoveTab,
+// unlike RemovePage, moves the active tab off this one, which it became if the
+// active tab closed while it loaded.
+func discardNewTab(sess *session.BrowserSession, tabID string, page playwright.Page) {
 	sess.RemoveTab(tabID)
 	go func() {
 		if err := page.Close(); err != nil {
-			slog.Debug("failed to close tab after its navigation failed", "tool", "tab_new", "sessionID", session.LogID(sess.ID), "tabID", tabID, "error", err)
+			slog.Debug("failed to close tab after its load failed", "tool", "tab_new", "sessionID", session.LogID(sess.ID), "tabID", tabID, "error", err)
 		}
 	}()
-	return result
 }
 
 // tabTitleWait caps how long tab_list and tab_switch wait for a tab's title;
@@ -159,12 +203,20 @@ func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string,
 // design doc state it too.
 const tabTitleWait = 2 * time.Second
 
+// TabListResult is the result of tab_list, shaped like session_list's
+// {"sessions": [...]}.
+type TabListResult struct {
+	// Tabs lists the session's open tabs, oldest first; empty, not null, when
+	// it has none.
+	Tabs []session.TabInfo `json:"tabs"`
+}
+
 // TabListTool returns the tab_list MCP tool definition.
 func TabListTool() mcp.Tool {
 	return mcp.NewTool("tab_list",
 		readOnlyLocalHints.option(),
 		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("List the tabs open in a browser session, oldest first, as a JSON array: each tab's tabId, url, title, and isActive, which is true for the one tab the session's other tools act on. "+
+		mcp.WithDescription(`List the tabs open in a browser session, oldest first, as {"tabs": [...]}: each tab's tabId, url, title, and isActive, which is true for the one tab the session's other tools act on. `+
 			fmt.Sprintf("A title the page does not give within %d seconds, or before the call's timeout, is left empty. ", int(tabTitleWait.Seconds()))+
 			"Listing does not change the tabs or the active tab. An unknown sessionId returns [-32001]."),
 		mcp.WithString("sessionId",
@@ -198,13 +250,14 @@ func TabListHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 		if tabs == nil {
 			tabs = []session.TabInfo{}
 		}
-		data, err := json.Marshal(tabs)
+		result := TabListResult{Tabs: tabs}
+		data, err := json.Marshal(result)
 		if err != nil {
 			slog.Error("failed to serialize result", "tool", "tab_list", "sessionID", session.LogID(sessionID), "error", err)
 			return internalErrorResult("failed to serialize tab_list result: %v", err), nil
 		}
 		slog.Debug("tabs listed", "tool", "tab_list", "sessionID", session.LogID(sessionID), "count", len(tabs))
-		return mcp.NewToolResultText(string(data)), nil
+		return mcp.NewToolResultStructured(result, string(data)), nil
 	}
 }
 
@@ -227,8 +280,9 @@ func TabSwitchTool() mcp.Tool {
 	return mcp.NewTool("tab_switch",
 		tabSwitchHints.option(),
 		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("Make a tab the active tab of a browser session, the tab the session's other tools act on, bring it to the front, and return its tabId, url, and title. "+
-			fmt.Sprintf("A title the page does not give within %d seconds, or before the call's timeout, is omitted. ", int(tabTitleWait.Seconds()))+
+		mcp.WithDescription("Make a tab the active tab of a browser session, the tab the session's other tools act on, bring it to the front, and return its tabId, url, and title, "+
+			fmt.Sprintf("the title omitted when the page does not give it within %d seconds, or before the call's timeout. ", int(tabTitleWait.Seconds()))+
+			"Element refs belong to the tab they came from, so take a new snapshot with get_accessibility_tree before acting by ref on the tab now active. "+
 			"Switching to the tab that is already active succeeds and changes nothing. "+
 			"An unknown sessionId returns [-32001]; a tabId the session does not have open returns [-32602]; running out of time returns [-32003] and any other browser failure [-32603], each leaving the active tab unchanged."),
 		mcp.WithString("sessionId",
@@ -325,9 +379,9 @@ func TabCloseTool() mcp.Tool {
 	return mcp.NewTool("tab_close",
 		tabCloseHints.option(),
 		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("Close a tab in a browser session and return its closedTabId and remainingTabs, the number of tabs still open. "+
+		mcp.WithDescription("Close a tab in a browser session and return its closedTabId and remainingTabs, the number of tabs still open; a session keeps at least one tab, so closing its last open tab returns [-32602] and closes nothing. "+
 			"Closing the active tab makes another tab active, the tab that opened it if still open and otherwise the most recently opened one, brings it to the front, and returns it as newActiveTabId; closing any other tab leaves the active tab unchanged. "+
-			"A session keeps at least one tab, so closing its last open tab returns [-32602] and closes nothing. "+
+			"Element refs belong to the tab they came from, so take a new snapshot with get_accessibility_tree before acting by ref on the new active tab. "+
 			"An unknown sessionId returns [-32001]; a tabId the session does not have open returns [-32602]; running out of time returns [-32003], though the tab may still close; any other browser failure returns [-32603] and leaves the tab open."),
 		mcp.WithString("sessionId",
 			mcp.Required(),

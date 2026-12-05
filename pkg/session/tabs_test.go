@@ -71,16 +71,17 @@ func TestPageOpenedDuringActionBecomesActive(t *testing.T) {
 	if sess.ActivePage() != popup {
 		t.Error("a tab opened during an action did not become the active tab")
 	}
-	if got := sess.EndTabWatch(watch); got != popup {
-		t.Errorf("EndTabWatch = %v, want the opened page", got)
+	popupID := tabIDOf(sess, popup)
+	if id, got := sess.EndTabWatch(watch); got != popup || id != popupID {
+		t.Errorf("EndTabWatch = %q, %v; want the opened tab %q and its page", id, got, popupID)
 	}
 	if sess.WatchingTabs() {
 		t.Error("WatchingTabs = true after the only watch ended")
 	}
 	// A deadline can end the watch before the summary does; the summary must
 	// still learn which tab the action opened.
-	if got := sess.EndTabWatch(watch); got != popup {
-		t.Errorf("EndTabWatch on an ended watch = %v, want the opened page", got)
+	if id, got := sess.EndTabWatch(watch); got != popup || id != popupID {
+		t.Errorf("EndTabWatch on an ended watch = %q, %v; want the opened tab %q and its page", id, got, popupID)
 	}
 
 	// After the watch ends, a new tab leaves the active tab alone.
@@ -92,8 +93,8 @@ func TestPageOpenedDuringActionBecomesActive(t *testing.T) {
 
 func TestEndTabWatchWithoutTab(t *testing.T) {
 	_, sess, _, first := newTabSession(t)
-	if got := sess.EndTabWatch(sess.WatchTabs(first)); got != nil {
-		t.Errorf("EndTabWatch with no tab opened = %v, want nil", got)
+	if id, got := sess.EndTabWatch(sess.WatchTabs(first)); got != nil || id != "" {
+		t.Errorf("EndTabWatch with no tab opened = %q, %v; want no tab", id, got)
 	}
 }
 
@@ -103,8 +104,8 @@ func TestEndTabWatchAfterTabClosed(t *testing.T) {
 	popup := &mockPage{opener: first}
 	ctx.openPage(popup)
 	popup.fireClose()
-	if got := sess.EndTabWatch(watch); got != nil {
-		t.Errorf("EndTabWatch after the opened tab closed = %v, want nil", got)
+	if id, got := sess.EndTabWatch(watch); got != nil || id != "" {
+		t.Errorf("EndTabWatch after the opened tab closed = %q, %v; want no tab", id, got)
 	}
 }
 
@@ -175,10 +176,10 @@ func TestConcurrentActionsClaimOnlyTheirTabs(t *testing.T) {
 	popup := &mockPage{url: "http://h/popup", opener: first}
 	ctx.openPage(popup)
 
-	if got := sess.EndTabWatch(hover); got != nil {
+	if _, got := sess.EndTabWatch(hover); got != nil {
 		t.Errorf("the hover's watch claimed %v, want no tab", got)
 	}
-	if got := sess.EndTabWatch(click); got != popup {
+	if _, got := sess.EndTabWatch(click); got != popup {
 		t.Errorf("the click's watch claimed %v, want the popup", got)
 	}
 	if sess.ActivePage() != popup {
@@ -195,7 +196,9 @@ func TestTabWithoutRunningOpenerClaimedByAll(t *testing.T) {
 	b := sess.WatchTabs(first)
 	popup := &mockPage{url: "http://h/popup"}
 	ctx.openPage(popup)
-	if sess.EndTabWatch(a) != popup || sess.EndTabWatch(b) != popup {
+	_, gotA := sess.EndTabWatch(a)
+	_, gotB := sess.EndTabWatch(b)
+	if gotA != popup || gotB != popup {
 		t.Error("a tab with no opener was not claimed by every running action")
 	}
 }

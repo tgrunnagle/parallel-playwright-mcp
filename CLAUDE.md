@@ -4,7 +4,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 ## Tech Stack
 
-- **Language**: Go 1.25+
+- **Language**: Go 1.26+
 - **MCP Framework**: [mcp-go](https://github.com/mark3labs/mcp-go)
 - **Browser Automation**: [playwright-go](https://github.com/mxschmitt/playwright-go)
 - **Task Runner**: [Task](https://taskfile.dev/)

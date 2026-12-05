@@ -36,7 +36,8 @@ const includeSnapshotDescription = "When true, append a second content block wit
 // openedTabDescription ends the description of every tool that returns a state
 // summary, since a tab the action opens changes what later tools act on.
 const openedTabDescription = "If the action opens a new tab, that tab becomes the active tab that later tools act on, " +
-	"and the summary reports it as openedTab, with url and title describing it."
+	"and the summary reports its URL as openedTab and its ID as openedTabId, with url and title describing it; " +
+	"the previous tab stays open, and tab_switch returns to it."
 
 // stateSummary describes the page after an action tool ran.
 type stateSummary struct {
@@ -52,6 +53,9 @@ type stateSummary struct {
 	// active tab that URL and Title describe; omitted when no tab opened. It
 	// can be about:blank when the tab did not load in time.
 	OpenedTab string `json:"openedTab,omitempty"`
+	// OpenedTabID is the ID of the tab the action opened, set exactly when
+	// OpenedTab is, so tab_switch can return to it or to the tab before it.
+	OpenedTabID string `json:"openedTabId,omitempty"`
 	// Navigated reports whether the action moved the page to another document or URL.
 	Navigated bool `json:"navigated"`
 	// HTTPStatus is the response status of the document the navigated page
@@ -97,6 +101,8 @@ type actionRecorder struct {
 	watch *session.TabWatch
 	// opened is the tab the action opened, nil when it opened none.
 	opened playwright.Page
+	// openedID is the ID of opened, empty when it is nil.
+	openedID string
 }
 
 // startAction records the page state before an action and starts watching for a
@@ -205,8 +211,8 @@ func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 	if !waited && r.page.URL() != r.urlBefore {
 		r.waitForDOMContentLoaded(ctx, r.page)
 	}
-	if opened := r.sess.EndTabWatch(r.watch); opened != nil {
-		r.opened = opened
+	if openedID, opened := r.sess.EndTabWatch(r.watch); opened != nil {
+		r.opened, r.openedID = opened, openedID
 		r.waitForDOMContentLoaded(ctx, opened)
 	}
 	summary := buildStateSummary(r)
@@ -265,6 +271,7 @@ func buildStateSummary(r *actionRecorder) stateSummary {
 	}
 	if r.opened != nil {
 		summary.OpenedTab = summary.URL
+		summary.OpenedTabID = r.openedID
 	}
 	if title, err := reported.Title(); err == nil {
 		summary.Title = &title
