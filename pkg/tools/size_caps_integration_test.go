@@ -66,6 +66,16 @@ Object.defineProperty(Element.prototype, 'outerHTML', {get() { throw big; }});
 Element.prototype.getAttribute = function () { throw new Error(big); };
 </script></body></html>`
 
+// throwingChecksPage makes the getters the suspected-block and document
+// checks read (document.title, document.body, and the document mark) throw a
+// 50 MB string.
+const throwingChecksPage = `<!DOCTYPE html><html><body><p>checks</p><script>
+const big = 'x'.repeat(50 * 1024 * 1024);
+const thrower = {get() { throw big; }, set() { throw big; }, configurable: true};
+Object.defineProperty(Document.prototype, 'title', thrower);
+Object.defineProperty(Document.prototype, '__playwrightMcpEarlierDocument', thrower);
+</script></body></html>`
+
 // startSizeCapsServer serves the size-cap fixtures; /csp is served with a
 // Content-Security-Policy that forbids eval.
 func startSizeCapsServer(t *testing.T) *httptest.Server {
@@ -76,6 +86,7 @@ func startSizeCapsServer(t *testing.T) *httptest.Server {
 		"/altered":      alteredBuiltinsPage,
 		"/altered-json": alteredJSONPage,
 		"/throwing":     throwingPage,
+		"/checks":       throwingChecksPage,
 		"/csp":          `<!DOCTYPE html><html><body><p>csp</p><script>window.inlineRan = true;</script></body></html>`,
 	}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -329,6 +340,47 @@ func TestSizeCapsIntegration(t *testing.T) {
 			result = callIntegrationTool(t, GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil), "get_links", map[string]any{"sessionId": sessionID})
 		}))
 		isShortError(t, "get_links", result, "[-32603]", "Error: xxx")
+	})
+
+	t.Run("best-effort checks catch what they throw", func(t *testing.T) {
+		sessionID := openSessionAt(t, mgr, ts.URL+"/checks")
+		sess, ok := mgr.GetSession(context.Background(), sessionID)
+		if !ok {
+			t.Fatal("session not found")
+		}
+		page := sess.ActivePage()
+		for _, tc := range []struct {
+			name, script string
+			arg          any
+			want         any
+		}{
+			{"markDocumentJS", markDocumentJS, nil, false},
+			{"documentArrivedJS", documentArrivedJS, nil, false},
+			{"detectSuspectedBlockJS", detectSuspectedBlockJS, map[string]any{
+				"markers":            []any{map[string]any{"kind": "title", "value": "Access Denied"}},
+				"maxBodyChars":       suspectedBlockMaxBodyChars,
+				"maxStatusBodyChars": suspectedBlockStatusMaxBodyChars,
+				"status":             nil,
+			}, map[string]any{"reason": ""}},
+		} {
+			var args []any
+			if tc.arg != nil {
+				args = append(args, tc.arg)
+			}
+			v, err := page.Evaluate(tc.script, args...)
+			if err != nil {
+				t.Errorf("%s threw to Go: %.200v", tc.name, err)
+				continue
+			}
+			if fmt.Sprint(v) != fmt.Sprint(tc.want) {
+				t.Errorf("%s = %v, want %v", tc.name, v, tc.want)
+			}
+		}
+
+		result := callIntegrationTool(t, ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "extract_text", map[string]any{"sessionId": sessionID})
+		if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, "checks") {
+			t.Errorf("extract_text = %.200q, want the page text", text)
+		}
 	})
 
 	t.Run("altered built-ins", func(t *testing.T) {

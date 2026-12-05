@@ -616,45 +616,52 @@ var suspectedBlockMarkers = []struct {
 // returns {reason}, where reason names the first marker that matched, or is
 // empty when none did. status is the shown document's HTTP status, or null.
 // The body text is counted in code points, once, and only when a marker needs it.
+// An error the page makes it throw, such as from a redefined document.title,
+// is caught and returns the empty reason, so the thrown value never leaves
+// the page.
 const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, status}) => {
-	const title = document.title || '';
-	const path = location.pathname || '';
-	let n = -1;
-	const bodyChars = () => {
-		if (n < 0) n = document.body ? Array.from(document.body.innerText || '').length : 0;
-		return n;
-	};
-	const short = () => bodyChars() < maxBodyChars;
-	const withBody = (reason) => reason + ' with ' + bodyChars() + ' characters of body text';
-	for (const m of markers) {
-		switch (m.kind) {
-		case 'title':
-			if (title === m.value) return {reason: 'title "' + m.value + '"'};
-			break;
-		case 'titlePrefix':
-			if (title.startsWith(m.value)) return {reason: 'title starts with "' + m.value + '"'};
-			break;
-		case 'selector':
-			if (document.querySelector(m.value)) return {reason: 'element ' + m.value};
-			break;
-		case 'shortPageSelector':
-			if (document.querySelector(m.value) && short()) return {reason: 'element ' + m.value};
-			break;
-		case 'shortPageTitle':
-			if (title === m.value && short()) return {reason: withBody('title "' + m.value + '"')};
-			break;
-		case 'shortPageTitleContains':
-			if (title.includes(m.value) && short()) return {reason: withBody('title contains "' + m.value + '"')};
-			break;
-		case 'shortPagePath':
-			if (path.startsWith(m.value) && short()) return {reason: withBody('path starts with "' + m.value + '"')};
-			break;
-		case 'status':
-			if (status === Number(m.value) && bodyChars() < maxStatusBodyChars) return {reason: withBody('HTTP ' + m.value)};
-			break;
+	try {
+		const title = document.title || '';
+		const path = location.pathname || '';
+		let n = -1;
+		const bodyChars = () => {
+			if (n < 0) n = document.body ? Array.from(document.body.innerText || '').length : 0;
+			return n;
+		};
+		const short = () => bodyChars() < maxBodyChars;
+		const withBody = (reason) => reason + ' with ' + bodyChars() + ' characters of body text';
+		for (const m of markers) {
+			switch (m.kind) {
+			case 'title':
+				if (title === m.value) return {reason: 'title "' + m.value + '"'};
+				break;
+			case 'titlePrefix':
+				if (title.startsWith(m.value)) return {reason: 'title starts with "' + m.value + '"'};
+				break;
+			case 'selector':
+				if (document.querySelector(m.value)) return {reason: 'element ' + m.value};
+				break;
+			case 'shortPageSelector':
+				if (document.querySelector(m.value) && short()) return {reason: 'element ' + m.value};
+				break;
+			case 'shortPageTitle':
+				if (title === m.value && short()) return {reason: withBody('title "' + m.value + '"')};
+				break;
+			case 'shortPageTitleContains':
+				if (title.includes(m.value) && short()) return {reason: withBody('title contains "' + m.value + '"')};
+				break;
+			case 'shortPagePath':
+				if (path.startsWith(m.value) && short()) return {reason: withBody('path starts with "' + m.value + '"')};
+				break;
+			case 'status':
+				if (status === Number(m.value) && bodyChars() < maxStatusBodyChars) return {reason: withBody('HTTP ' + m.value)};
+				break;
+			}
 		}
+		return {reason: ''};
+	} catch (e) {
+		return {reason: ''};
 	}
-	return {reason: ''};
 }`
 
 // evaluateWithContext runs page.Evaluate, which takes no timeout, in a

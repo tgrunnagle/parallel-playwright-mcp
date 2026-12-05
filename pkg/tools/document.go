@@ -152,13 +152,29 @@ func nonHTMLBodyResult(ctx context.Context, page playwright.Page, args map[strin
 	return nonHTMLDocumentResult(ctx, page, true)
 }
 
-// markDocumentJS marks the document the page shows. A document a later
-// navigation brings does not carry the mark.
-const markDocumentJS = `() => { document.__playwrightMcpEarlierDocument = true; }`
+// markDocumentJS marks the document the page shows and returns true. A
+// document a later navigation brings does not carry the mark. When the page
+// makes the mark throw it returns false, so the thrown value never leaves the
+// page.
+const markDocumentJS = `() => {
+	try {
+		document.__playwrightMcpEarlierDocument = true;
+		return true;
+	} catch (e) {
+		return false;
+	}
+}`
 
 // documentArrivedJS reports whether the page shows an unmarked document that
-// has a body element.
-const documentArrivedJS = `() => !document.__playwrightMcpEarlierDocument && !!document.body`
+// has a body element. When the page makes the check throw it returns false,
+// so the thrown value never leaves the page.
+const documentArrivedJS = `() => {
+	try {
+		return !document.__playwrightMcpEarlierDocument && !!document.body;
+	} catch (e) {
+		return false;
+	}
+}`
 
 // documentCheckTimeout bounds each of navigate's document checks: the mark
 // before its navigation, so a page that does not answer delays the navigation
@@ -171,8 +187,13 @@ const documentCheckTimeout = time.Second
 // that documentArrived can tell it from the document the navigation brings. It
 // reports whether the mark was set; a failure is logged and reported as false.
 func markShownDocument(ctx context.Context, page playwright.Page) bool {
-	if _, err := evaluateWithContext(ctx, page, markDocumentJS); err != nil {
+	v, err := evaluateWithContext(ctx, page, markDocumentJS)
+	if err != nil {
 		slog.Debug("could not mark the shown document", "error", err)
+		return false
+	}
+	if v == false {
+		slog.Debug("could not mark the shown document: the page threw")
 		return false
 	}
 	return true
