@@ -34,6 +34,11 @@ server:
 
 # Browser Configuration
 browser:
+  # Accept launch arguments that weaken isolation between sessions, such as
+  # --remote-debugging-port, --disable-web-security, or --user-data-dir. Off,
+  # the server refuses to start with one in any engine's args; on, it starts
+  # and logs a warning listing them. No environment variable.
+  allowUnsafeArgs: false
   defaultType: "chromium"  # Validated but not used yet: session_create defaults to chromium
   headless: true           # Run browsers in headless mode (no visible window)
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)

@@ -30,3 +30,14 @@ func logStartupNotices(logger *slog.Logger, cfg *config.Config, addr string) {
 			"addr", addr, "resource", cfg.Auth.Resource)
 	}
 }
+
+// logLaunchNotices logs, once at startup, the warnings the browser launch
+// settings call for. Startup goes on in every case.
+//   - With browser.allowUnsafeArgs on and a launch argument that weakens
+//     isolation configured, one warn lists every such argument.
+func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
+	if unsafe := cfg.UnsafeLaunchArgs(); cfg.Browser.AllowUnsafeArgs && len(unsafe) > 0 {
+		logger.Warn("starting with browser launch arguments that weaken isolation between sessions, as browser.allowUnsafeArgs allows",
+			"args", unsafe, "setting", "browser.allowUnsafeArgs")
+	}
+}

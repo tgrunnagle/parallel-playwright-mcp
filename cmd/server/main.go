@@ -188,6 +188,7 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 	addr := cfg.Server.ListenAddr()
 	logStartupNotices(slog.Default(), cfg, addr)
+	logLaunchNotices(slog.Default(), cfg)
 
 	// While private network addresses are refused, every browser connection
 	// goes through the egress proxy: each launch gets its sink listener,

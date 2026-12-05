@@ -1284,6 +1284,51 @@ func TestUnauthenticatedBindRefused(t *testing.T) {
 	}
 }
 
+// TestUnsafeBrowserArgRefused verifies that the server binary, given a config
+// file whose Chromium args open a remote debugging port, exits with a non-zero
+// status before it listens, and that its error names the argument and
+// browser.allowUnsafeArgs.
+func TestUnsafeBrowserArgRefused(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	config := "browser:\n  chromium:\n    args: [\"--disable-dev-shm-usage\", \"--remote-debugging-port=0\"]\n"
+	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	port := helpers.FreePort(t)
+	cmd := exec.CommandContext(ctx, helpers.ServerBinary(t))
+	cmd.Dir = dir
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(kv), "MCP_") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "MCP_CONFIG_PATH="+configPath, fmt.Sprintf("MCP_PORT=%d", port))
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("the server did not exit: %v; stderr:\n%s", ctx.Err(), stderr.String())
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() == 0 {
+		t.Fatalf("exit = %v, want a non-zero status; stderr:\n%s", err, stderr.String())
+	}
+	for _, want := range []string{"--remote-debugging-port=0", "browser.chromium.args", "browser.allowUnsafeArgs"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr does not name %s:\n%s", want, stderr.String())
+		}
+	}
+	if strings.Contains(stderr.String(), "server starting") {
+		t.Errorf("the server got as far as listening:\n%s", stderr.String())
+	}
+}
+
 // inspectorOrigin is MCP Inspector's browser origin.
 const inspectorOrigin = "http://localhost:6274"
 

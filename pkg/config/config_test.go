@@ -2134,7 +2134,11 @@ func TestValidateBrowserProxyArgs(t *testing.T) {
 		"webkit":   func(c *Config) *[]string { return &c.Browser.WebKit.Args },
 	}
 	var args []string
-	for _, refused := range refusedLaunchArgs {
+	for _, row := range refusedLaunchArgs {
+		if row.unsafe {
+			continue
+		}
+		refused := row.name
 		args = append(args,
 			"--"+refused, "-"+refused, "--"+refused+"=http://proxy:3128", "-"+refused+"=x", "/"+refused+"=x")
 	}
@@ -2199,6 +2203,117 @@ func TestValidateBrowserProxyArgs(t *testing.T) {
 	t.Run("shipped config.yaml loads", func(t *testing.T) {
 		if _, err := Load(filepath.Join("..", "..", "config.yaml")); err != nil {
 			t.Errorf("Load(config.yaml) = %v", err)
+		}
+	})
+}
+
+// TestValidateUnsafeBrowserArgs checks that every launch argument that
+// weakens isolation between sessions fails Validate, with one dash or two and
+// with or without a value, in every engine's args, naming the engine, the
+// argument, and browser.allowUnsafeArgs; that ordinary arguments load; and
+// that with browser.allowUnsafeArgs the same configs load while the proxy
+// arguments are still refused.
+func TestValidateUnsafeBrowserArgs(t *testing.T) {
+	engines := map[string]func(*Config) *[]string{
+		"chromium": func(c *Config) *[]string { return &c.Browser.Chromium.Args },
+		"firefox":  func(c *Config) *[]string { return &c.Browser.Firefox.Args },
+		"webkit":   func(c *Config) *[]string { return &c.Browser.WebKit.Args },
+	}
+	unsafeArgs := []string{
+		"--remote-debugging-port=0", "-remote-debugging-port=9222", "--remote-debugging-pipe", "-remote-debugging-address",
+		"--remote-allow-origins=*", "-remote-allow-origins",
+		"--start-debugger-server", "-start-debugger-server=6000",
+		"--marionette", "-marionette-port=2828",
+		"--disable-web-security", "-disable-web-security=1",
+		"--disable-site-isolation-trials", "-disable-site-isolation-trials=1",
+		"--single-process", "-single-process=1",
+		"--allow-file-access-from-files", "-allow-file-access-from-files=1",
+		"--disable-features=IsolateOrigins", "-disable-features=Translate,site-per-process",
+		"--disable-features=SitePerProcess", "--disable-features=isolateorigins,Translate",
+		"--user-data-dir=/tmp/shared", "-user-data-dir",
+		"--load-extension=/srv/ext", "-load-extension",
+		"--disable-extensions-except=/srv/ext", "-disable-extensions-except",
+	}
+	for engine, field := range engines {
+		for _, arg := range unsafeArgs {
+			t.Run(engine+"/"+arg, func(t *testing.T) {
+				cfg := LoadWithDefaults()
+				*field(cfg) = []string{"--disable-gpu", arg}
+				errs := cfg.Validate()
+				if len(errs) != 1 {
+					t.Fatalf("Validate() = %v, want one error", errs)
+				}
+				for _, want := range []string{arg, "browser." + engine + ".args", "browser.allowUnsafeArgs"} {
+					if !strings.Contains(errs[0].Error(), want) {
+						t.Errorf("Validate() = %v, want it to name %q", errs[0], want)
+					}
+				}
+				if got, want := cfg.UnsafeLaunchArgs(), []string{engine + ": " + arg}; !slices.Equal(got, want) {
+					t.Errorf("UnsafeLaunchArgs() = %q, want %q", got, want)
+				}
+			})
+			t.Run("allowed/"+engine+"/"+arg, func(t *testing.T) {
+				cfg := LoadWithDefaults()
+				cfg.Browser.AllowUnsafeArgs = true
+				*field(cfg) = []string{"--disable-gpu", arg}
+				if errs := cfg.Validate(); len(errs) != 0 {
+					t.Errorf("Validate() with allowUnsafeArgs = %v, want none", errs)
+				}
+			})
+		}
+	}
+
+	t.Run("ordinary arguments load", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		args := []string{"--disable-features=Translate", "--disable-gpu", "--disable-dev-shm-usage", "--disable-features", "--remote-debugging", "--user-data"}
+		cfg.Browser.Chromium.Args = args
+		cfg.Browser.Firefox.Args = args
+		cfg.Browser.WebKit.Args = args
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("Validate() = %v, want none", errs)
+		}
+		if got := cfg.UnsafeLaunchArgs(); len(got) != 0 {
+			t.Errorf("UnsafeLaunchArgs() = %q, want none", got)
+		}
+	})
+
+	t.Run("allowed/proxy arguments still fail", func(t *testing.T) {
+		for engine, field := range engines {
+			cfg := LoadWithDefaults()
+			cfg.Browser.AllowUnsafeArgs = true
+			*field(cfg) = []string{"--remote-debugging-port=0", "--proxy-server=http://proxy:3128"}
+			errs := cfg.Validate()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "--proxy-server=http://proxy:3128") || !strings.Contains(errs[0].Error(), "tools.allowPrivateNetwork") {
+				t.Errorf("%s: Validate() with allowUnsafeArgs = %v, want one error naming the proxy argument", engine, errs)
+			}
+		}
+	})
+
+	t.Run("allowed/from the file", func(t *testing.T) {
+		yamlContent := `
+browser:
+  allowUnsafeArgs: true
+  chromium:
+    args: ["--remote-debugging-port=0", "--single-process"]
+`
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(yamlContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() = %v, want nil", err)
+		}
+		want := []string{"chromium: --remote-debugging-port=0", "chromium: --single-process"}
+		if got := cfg.UnsafeLaunchArgs(); !slices.Equal(got, want) {
+			t.Errorf("UnsafeLaunchArgs() = %q, want %q", got, want)
+		}
+
+		if err := os.WriteFile(path, []byte(strings.Replace(yamlContent, "allowUnsafeArgs: true", "allowUnsafeArgs: false", 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "--remote-debugging-port=0") || !strings.Contains(err.Error(), "--single-process") {
+			t.Errorf("Load() without allowUnsafeArgs = %v, want an error naming both arguments", err)
 		}
 	})
 }
