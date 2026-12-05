@@ -28,9 +28,12 @@ func ClickTool() mcp.Tool {
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Click an element and return "+stateSummaryDescription+". "+
-			"Use hover to reveal a menu without activating anything, and select_option for <select> dropdowns. "+
-			targetDescription+
-			" "+openedTabDescription),
+			wrapClause("Use ", joinClauses(", and ",
+				errors.ToolClause("hover", "hover to reveal a menu without activating anything"),
+				errors.ToolClause("select_option", "select_option for <select> dropdowns"),
+			), ". ")+
+			targetDescription()+
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -39,7 +42,7 @@ func ClickTool() mcp.Tool {
 			mcp.Description("Element to click. Provide exactly one of selector or ref. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
-			mcp.Description(refParamDescription),
+			mcp.Description(refParamDescription()),
 		),
 		mcp.WithString("button",
 			mcp.Description("Mouse button to use: left, right, or middle (default: left)"),
@@ -51,7 +54,7 @@ func ClickTool() mcp.Tool {
 			mcp.Max(maxClickCount),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }
@@ -113,9 +116,10 @@ func TypeTool() mcp.Tool {
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Type text into an element one key at a time, firing key and input events for each character, and return "+stateSummaryDescription+". "+
-			"Use it only when the page needs keystroke events, such as autocomplete or key handlers; fill is faster for ordinary inputs. "+
-			targetDescription+
-			" "+openedTabDescription),
+			"Use it only when the page needs keystroke events, such as autocomplete or key handlers"+
+			errors.ToolClause("fill", "; fill is faster for ordinary inputs")+". "+
+			targetDescription()+
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -124,7 +128,7 @@ func TypeTool() mcp.Tool {
 			mcp.Description("Input element. Provide exactly one of selector or ref. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
-			mcp.Description(refParamDescription),
+			mcp.Description(refParamDescription()),
 		),
 		mcp.WithString("text",
 			mcp.Required(),
@@ -136,7 +140,7 @@ func TypeTool() mcp.Tool {
 			mcp.Max(maxTypeDelayMs),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }
@@ -199,9 +203,9 @@ func FillTool() mcp.Tool {
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Set the value of an input, textarea, or contenteditable element in one step and return "+stateSummaryDescription+". "+
-			"Prefer it to type for ordinary inputs; use type only when the page reacts to individual keystrokes. "+
-			targetDescription+
-			" "+openedTabDescription),
+			errors.ToolClause("type", "Prefer it to type for ordinary inputs; use type only when the page reacts to individual keystrokes. ")+
+			targetDescription()+
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -210,14 +214,14 @@ func FillTool() mcp.Tool {
 			mcp.Description("Input element. Provide exactly one of selector or ref. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
-			mcp.Description(refParamDescription),
+			mcp.Description(refParamDescription()),
 		),
 		mcp.WithString("value",
 			mcp.Required(),
 			mcp.Description("Value to fill into the input"),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }
@@ -272,9 +276,9 @@ func SelectOptionTool() mcp.Tool {
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Choose an option in a <select> element by value, label, or index, and return "+stateSummaryDescription+". "+
-			"Use click instead for custom dropdowns that are not <select> elements. "+
-			targetDescription+
-			" "+openedTabDescription),
+			errors.ToolClause("click", "Use click instead for custom dropdowns that are not <select> elements. ")+
+			targetDescription()+
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -283,7 +287,7 @@ func SelectOptionTool() mcp.Tool {
 			mcp.Description("The <select> element. Provide exactly one of selector or ref. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
-			mcp.Description(refParamDescription),
+			mcp.Description(refParamDescription()),
 		),
 		mcp.WithString("value",
 			mcp.Required(),
@@ -294,7 +298,7 @@ func SelectOptionTool() mcp.Tool {
 			mcp.Enum("value", "label", "index"),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }
@@ -378,9 +382,9 @@ func HoverTool() mcp.Tool {
 		pageChangeHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Move the mouse over an element, for example to open a menu or show a tooltip, and return "+stateSummaryDescription+". "+
-			"Use click to activate the element instead. "+
-			targetDescription+
-			" "+openedTabDescription),
+			errors.ToolClause("click", "Use click to activate the element instead. ")+
+			targetDescription()+
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -389,10 +393,10 @@ func HoverTool() mcp.Tool {
 			mcp.Description("Element to hover over. Provide exactly one of selector or ref. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
-			mcp.Description(refParamDescription),
+			mcp.Description(refParamDescription()),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }
@@ -444,10 +448,13 @@ func PressKeyTool() mcp.Tool {
 		pageActionHints.option(),
 		timeoutParam(TimeoutElement),
 		mcp.WithDescription("Press a key such as Enter, Tab, Escape, or ArrowDown, optionally holding modifiers, and return "+stateSummaryDescription+". "+
-			"Use type to enter text and fill to set a field's value. "+
+			wrapClause("Use ", joinClauses(" and ",
+				errors.ToolClause("type", "type to enter text"),
+				errors.ToolClause("fill", "fill to set a field's value"),
+			), ". ")+
 			"Focus an element first with at most one of selector or ref; with neither, the key goes to the focused element of the page; "+
 			interactionOutcomesDescription+"."+
-			" "+openedTabDescription),
+			" "+openedTabDescription()),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -460,7 +467,7 @@ func PressKeyTool() mcp.Tool {
 			mcp.Description("Optional element to focus before pressing key. Give at most one of selector or ref; with neither, the key goes to the page. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
-			mcp.Description("Optional element to focus before pressing key; give at most one of selector or ref. "+refParamDescription),
+			mcp.Description("Optional element to focus before pressing key; give at most one of selector or ref. "+refParamDescription()),
 		),
 		mcp.WithArray("modifiers",
 			mcp.Description("Modifier keys to hold during press"),
@@ -470,7 +477,7 @@ func PressKeyTool() mcp.Tool {
 			}),
 		),
 		mcp.WithBoolean("includeSnapshot",
-			mcp.Description(includeSnapshotDescription),
+			mcp.Description(includeSnapshotDescription()),
 		),
 	)
 }
@@ -572,7 +579,7 @@ func WaitForTool() mcp.Tool {
 			mcp.Description("Element to wait for. Provide exactly one of selector, ref, or text. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
-			mcp.Description("Element ref from get_accessibility_tree, such as e3 or f1e2. Use instead of selector or text"),
+			mcp.Description("Element ref"+errors.ToolClause("get_accessibility_tree", " from get_accessibility_tree")+", such as e3 or f1e2. Use instead of selector or text"),
 		),
 		mcp.WithString("text",
 			mcp.Description("Wait for an element whose text contains this string, ignoring case and collapsing whitespace. Use instead of selector or ref"),
@@ -861,7 +868,7 @@ func ScrollTool() mcp.Tool {
 			mcp.Description("Element to scroll into view; the first match is used, and a selector matching nothing fails at once. Give at most one of selector or ref, and not with to. "+selectorSyntaxDescription),
 		),
 		mcp.WithString("ref",
-			mcp.Description("Element ref from get_accessibility_tree to scroll into view, such as e3 or f1e2. Use instead of selector"),
+			mcp.Description("Element ref"+errors.ToolClause("get_accessibility_tree", " from get_accessibility_tree")+" to scroll into view, such as e3 or f1e2. Use instead of selector"),
 		),
 		mcp.WithString("to",
 			mcp.Description("Where to scroll the page (or, when the document cannot scroll, its largest scrollable inner element) when no element is given: down (default) or up by one viewport or element height, bottom, or top"),

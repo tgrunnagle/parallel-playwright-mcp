@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -646,5 +647,59 @@ func TestErrorHintsRespectEnabledTools(t *testing.T) {
 	}
 	if strings.Contains(text, "get_accessibility_tree") {
 		t.Errorf("error = %q, names get_accessibility_tree, which the server does not serve", text)
+	}
+}
+
+// TestToolDescriptionsNameEnabledTools verifies that a server serving the
+// min-tools list (MIN_TOOLS in the Taskfile) describes its tools without
+// naming the tools it does not serve.
+func TestToolDescriptionsNameEnabledTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// minTools in pkg/tools/registry_test.go parses MIN_TOOLS the same way; a
+	// change to how the Taskfile writes it has to be made in both.
+	taskfile, err := os.ReadFile(filepath.Join("..", "Taskfile.yml"))
+	if err != nil {
+		t.Fatalf("failed to read Taskfile.yml: %v", err)
+	}
+	m := regexp.MustCompile(`(?m)^\s*MIN_TOOLS:\s*'([^']+)'`).FindSubmatch(taskfile)
+	if m == nil {
+		t.Fatal("Taskfile.yml does not set MIN_TOOLS")
+	}
+
+	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_ENABLED_TOOLS="+string(m[1])))
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start test server: %v", err)
+	}
+	defer server.Stop()
+
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize MCP client: %v", err)
+	}
+	defer client.Close(ctx)
+
+	tools, err := client.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("failed to list tools: %v", err)
+	}
+	descriptions := map[string]string{}
+	for _, tool := range tools {
+		descriptions[tool.Name] = tool.Description
+	}
+	for tool, absent := range map[string][]string{
+		"navigate":     {"go_back", "go_forward", "reload", "get_accessibility_tree"},
+		"extract_text": {"get_accessibility_tree"},
+	} {
+		desc, ok := descriptions[tool]
+		if !ok {
+			t.Fatalf("tools/list does not include %s", tool)
+		}
+		for _, name := range absent {
+			if regexp.MustCompile(`\b` + name + `\b`).MatchString(desc) {
+				t.Errorf("%s description names %s, which the server does not serve: %q", tool, name, desc)
+			}
+		}
 	}
 }
