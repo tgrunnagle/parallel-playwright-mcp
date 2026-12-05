@@ -199,7 +199,7 @@ func TestToolErrorCodesDescribed(t *testing.T) {
 		"query_selector":         {"httpStatus", "suspectedBlock"},
 	}
 	descriptions := map[string]string{}
-	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 		descriptions[st.Tool.Name] = st.Tool.Description
 	}
 	for name, codes := range want {
