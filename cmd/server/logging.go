@@ -86,8 +86,9 @@ func safeText(text func() string) (s string) {
 //     dropped and a query becomes "?[redacted]". A run that does not parse
 //     becomes "scheme://[redacted]". A query may hold a literal space, so a
 //     value that starts with a run, as a url attribute does, is one run to
-//     the end of its line, and within a value a space followed by a word
-//     holding '=' stays in the query.
+//     the end of its line, and within a value a space in a query stays in
+//     it while a later word on the line, before a quote, '<', '>', '\', or
+//     another URL, holds '='.
 //   - Each "data:" run within the value becomes "data:[redacted]". A data URL
 //     may hold white space, quotes, and markup, so the run extends to the end
 //     of its line.
@@ -149,8 +150,8 @@ func isLetter(c byte) bool {
 // It returns the run's bounds: from the scheme to the first white space,
 // quote, '<', '>', or '\', with two exceptions for a query's literal spaces:
 // a run at the start of the value extends to the end of its line, and within
-// a query a space followed by a word holding '=' does not end the run. The
-// bytes from i to start are not part of the run.
+// a query a space does not end the run while a later word on the line holds
+// '=' (queryContinues). The bytes from i to start are not part of the run.
 func urlRunAt(s string, i int) (start, end int, ok bool) {
 	if !isSchemeByte(s[i]) || (i > 0 && isSchemeByte(s[i-1])) {
 		return 0, 0, false
@@ -184,9 +185,11 @@ func urlRunAt(s string, i int) (start, end int, ok bool) {
 		if r == '?' {
 			inQuery = true
 		}
-		// Within a query, a space followed by a word holding '=' is still
-		// the query ("?q=a b&token=x"), not the text after the URL.
-		if inQuery && (r == ' ' || r == '\t') && wordHasEquals(s[end+size:]) {
+		// Within a query, a space is still the query ("?q=a b c&token=x")
+		// while a later word on the line holds '=', up to a quote, '<',
+		// '>', '\', or the next URL. Over-redacting the words between is the
+		// safe direction.
+		if inQuery && isSoftSpace(r) && queryContinues(s[end+size:]) {
 			end += size
 			continue
 		}
@@ -201,21 +204,41 @@ func urlRunAt(s string, i int) (start, end int, ok bool) {
 // isRunEnd reports whether r ends a "scheme://" run within a value: white
 // space, a quote, '<', '>', or '\'.
 func isRunEnd(r rune) bool {
-	return unicode.IsSpace(r) || strings.ContainsRune("\"'`<>\\", r)
+	return unicode.IsSpace(r) || isHardRunEnd(r)
 }
 
-// wordHasEquals reports whether the word s starts with, up to the next
-// character that ends a run, holds '='.
-func wordHasEquals(s string) bool {
-	for _, r := range s {
-		if r == '=' {
-			return true
-		}
-		if isRunEnd(r) {
+// isHardRunEnd reports whether r ends a run even within a query: a line
+// break, a quote, '<', '>', or '\'.
+func isHardRunEnd(r rune) bool {
+	return r == '\r' || r == '\n' || strings.ContainsRune("\"'`<>\\", r)
+}
+
+// isSoftSpace reports whether r is white space other than a line break.
+func isSoftSpace(r rune) bool {
+	return unicode.IsSpace(r) && r != '\r' && r != '\n'
+}
+
+// queryContinues reports whether the text s, which follows a space inside a
+// query, still belongs to the query: some word before the next hard run end
+// (isHardRunEnd) holds '=', and no word before it starts another URL.
+func queryContinues(s string) bool {
+	for _, word := range strings.FieldsFunc(s[:hardRunEnd(s)], isSoftSpace) {
+		if strings.Contains(word, "://") {
 			return false
+		}
+		if strings.Contains(word, "=") {
+			return true
 		}
 	}
 	return false
+}
+
+// hardRunEnd returns the index of the first hard run end in s, or len(s).
+func hardRunEnd(s string) int {
+	if n := strings.IndexFunc(s, isHardRunEnd); n >= 0 {
+		return n
+	}
+	return len(s)
 }
 
 // redactURLRun rewrites one "scheme://" run to its scheme, host, port, and

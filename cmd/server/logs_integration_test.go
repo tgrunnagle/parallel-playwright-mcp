@@ -187,7 +187,7 @@ func TestLogsRedactURLs(t *testing.T) {
 	for i, call := range []map[string]any{
 		{"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/fail?token=SECRET"}},
 		// A query with a literal space, which the error text repeats.
-		{"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/spacefail?q=a b&token=SECRET"}},
+		{"name": "navigate", "arguments": map[string]any{"sessionId": sessionID, "url": fixture.URL + "/spacefail?q=a b c&token=SECRET"}},
 		// The fetch also gives the failed navigations' error pages time to
 		// load before the data: navigation.
 		{"name": "fetch", "arguments": map[string]any{"url": fixture.URL + "/fetchfail?token=SECRET"}},
