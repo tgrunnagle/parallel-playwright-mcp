@@ -182,6 +182,10 @@ func TestToolErrorCodesDescribed(t *testing.T) {
 		"session_close":        {"[-32001]"},
 		"session_save_profile": {"[-32001]", "[-32602]", "[-32603]"},
 		"screenshot":           {"[-32001]", "[-32602]", "[-32002]", "[-32003]", "[-32603]"},
+		// The page readers name the PDF refusal and the page fields they report.
+		"get_html":               {"[-32004]", "httpStatus", "suspectedBlock"},
+		"get_accessibility_tree": {"[-32004]", "httpStatus", "suspectedBlock"},
+		"query_selector":         {"httpStatus", "suspectedBlock"},
 	}
 	descriptions := map[string]string{}
 	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {

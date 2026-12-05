@@ -880,14 +880,14 @@ func testEvaluateTruncation(t *testing.T) {
 }
 
 // pageInfoEvaluate answers the page checks the page readers run: the
-// document check (documentInfoJS) with contentType and a body, and block
+// document check (documentInfoJS) with contentType and hasBody, and block
 // detection (detectSuspectedBlockJS) with suspected as its reason. Any other
 // expression fails.
-func pageInfoEvaluate(contentType, suspected string) func(string, ...any) (any, error) {
+func pageInfoEvaluate(contentType string, hasBody bool, suspected string) func(string, ...any) (any, error) {
 	return func(expression string, _ ...any) (any, error) {
 		switch expression {
 		case documentInfoJS:
-			return map[string]any{"contentType": contentType, "hasBody": true}, nil
+			return map[string]any{"contentType": contentType, "hasBody": hasBody}, nil
 		case detectSuspectedBlockJS:
 			return map[string]any{"reason": suspected}, nil
 		}
@@ -896,15 +896,16 @@ func pageInfoEvaluate(contentType, suspected string) func(string, ...any) (any, 
 }
 
 // pageInfo is the URL, title, content type, and suspected-block reason a mock
-// page reports to the page checks.
+// page reports to the page checks. Its document has a body unless noBody.
 type pageInfo struct {
 	url, title, contentType, suspected string
+	noBody                             bool
 }
 
 func (p pageInfo) URL() string            { return p.url }
 func (p pageInfo) Title() (string, error) { return p.title, nil }
 func (p pageInfo) Evaluate(expression string, arg ...any) (any, error) {
-	return pageInfoEvaluate(p.contentType, p.suspected)(expression, arg...)
+	return pageInfoEvaluate(p.contentType, !p.noBody, p.suspected)(expression, arg...)
 }
 
 // mockHTMLPage is a playwright.Page whose Content returns canned HTML.
@@ -1004,6 +1005,27 @@ func testGetHTMLPagination(t *testing.T) {
 			t.Errorf("matchedElements = %d, want none without a selector", src.MatchedElements)
 		}
 	})
+
+	for _, n := range []int{1, 3} {
+		t.Run(fmt.Sprintf("selector matching %d reports matchedElements above one", n), func(t *testing.T) {
+			page := &mockQueryPage{pageInfo: pageInfo{url: "https://example.com/list"}}
+			for i := 0; i < n; i++ {
+				page.elements = append(page.elements, &mockElementHandle{html: fmt.Sprintf("<b>%d</b>", i)})
+			}
+			handler := GetHTMLHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+			blocks := textBlocks(t, callTool(t, handler, "get_html", map[string]any{"sessionId": "sess-test", "selector": "li"}))
+			if len(blocks) != 2 || blocks[0] != "<b>0</b>" {
+				t.Fatalf("blocks = %q, want the first match's HTML and the source block", blocks)
+			}
+			want := n
+			if n == 1 {
+				want = 0 // omitted for a single match
+			}
+			if src := decodeSourceBlock(t, blocks[1]); src.MatchedElements != want || src.URL != "https://example.com/list" {
+				t.Errorf("source block = %+v, want matchedElements %d", src, want)
+			}
+		})
+	}
 
 	t.Run("within budget is the HTML and the source block", func(t *testing.T) {
 		page := &mockHTMLPage{html: "<p>hi</p>"}
@@ -1293,11 +1315,15 @@ func testConsoleLogsPagination(t *testing.T) {
 	})
 }
 
-// mockElementHandle is a playwright.ElementHandle with canned info.
+// mockElementHandle is a playwright.ElementHandle with canned info and inner
+// HTML.
 type mockElementHandle struct {
 	playwright.ElementHandle
 	info map[string]any
+	html string
 }
+
+func (m *mockElementHandle) InnerHTML() (string, error) { return m.html, nil }
 
 func (m *mockElementHandle) Evaluate(expression string, arg ...any) (any, error) {
 	return m.info, nil
@@ -1309,12 +1335,16 @@ func (m *mockElementHandle) BoundingBox() (*playwright.Rect, error) {
 
 func (m *mockElementHandle) Dispose() error { return nil }
 
-// mockQueryPage is a playwright.Page whose locators match its mock elements.
+// mockQueryPage is a playwright.Page whose locators match its mock elements
+// and whose Content returns html.
 type mockQueryPage struct {
 	playwright.Page
 	pageInfo
 	elements []playwright.ElementHandle
+	html     string
 }
+
+func (m *mockQueryPage) Content() (string, error) { return m.html, nil }
 
 func (m *mockQueryPage) URL() string            { return m.pageInfo.URL() }
 func (m *mockQueryPage) Title() (string, error) { return m.pageInfo.Title() }

@@ -570,6 +570,22 @@ func TestGetAccessibilityTreeHandler(t *testing.T) {
 		if result.IsError || len(result.Content) != 2 || extractTextContent(result.Content) != "No accessible elements found." {
 			t.Fatalf("unexpected result: %+v", result.Content)
 		}
+		src := decodeSourceBlock(t, textBlocks(t, result)[1])
+		if src.TotalChars != 2 || src.ContentHash != contentHash("  ") {
+			t.Errorf("totalChars/contentHash = %d/%s, want the snapshot's 2/%s", src.TotalChars, src.ContentHash, contentHash("  "))
+		}
+	})
+
+	t.Run("empty snapshot with an offset is a page and the source block", func(t *testing.T) {
+		result := call(t, &mockSnapshotPage{snapshot: "  "}, nil, map[string]any{"offset": float64(1)})
+		if result.IsError || extractTextContent(result.Content) == "No accessible elements found." {
+			t.Fatalf("unexpected result: %+v", result.Content)
+		}
+		blocks := textBlocks(t, result)
+		src := decodeSourceBlock(t, blocks[len(blocks)-1])
+		if src.TotalChars != 2 || src.ContentHash != contentHash("  ") {
+			t.Errorf("totalChars/contentHash = %d/%s, want the snapshot's 2/%s", src.TotalChars, src.ContentHash, contentHash("  "))
+		}
 	})
 
 	t.Run("snapshot failure is formatted", func(t *testing.T) {
