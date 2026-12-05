@@ -42,9 +42,15 @@ func reloadErrorsDescription() string {
 
 // navigateAlternativesDescription is navigate's second sentence, naming the
 // history tools and navigate_and_extract_text, or "" when none is enabled.
+// reload is listed only beside go_back or go_forward, since alone it does not
+// move through history.
 func navigateAlternativesDescription() string {
+	history := enabledTools("go_back", "go_forward")
+	if len(history) > 0 && errors.ToolEnabled("reload") {
+		history = append(history, "reload")
+	}
 	return wrapClause("Use ", joinClauses(", or ",
-		wrapClause("", toolList("or", "go_back", "go_forward", "reload"), " to move through history instead"),
+		wrapClause("", joinList("or", history), " to move through history instead"),
 		errors.ToolClause("navigate_and_extract_text", "navigate_and_extract_text for a one-off read with no session"),
 	), ". ")
 }

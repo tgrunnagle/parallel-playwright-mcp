@@ -281,33 +281,32 @@ func parseClipRegion(raw any) (*playwright.Rect, error) {
 // descriptions. loadTimedOut is set only by navigate_and_extract_text, so it is
 // left out when that tool is not enabled.
 func sourceBlockDescription() string {
-	return "The last content block is the source block, a JSON object saying where the text came from: url (final page URL), title, httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL), fetchedAt (RFC 3339 UTC), totalChars (length of the full text before slicing), contentHash, which changes between paging calls when the page changed, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, " +
-		toolClauseOr("navigate_and_extract_text", "", "and ") +
-		"matchedElements, given only when a supplied selector matched more than one element, of which only the first is read" +
-		errors.ToolClause("navigate_and_extract_text", ", and loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing") +
-		"."
+	fields := []string{
+		"url (final page URL)",
+		"title",
+		"httpStatus (the response status of the document the page shows, after any script redirect; omitted when it had none, as for a data: URL)",
+		"fetchedAt (RFC 3339 UTC)",
+		"totalChars (length of the full text before slicing)",
+		"contentHash, which changes between paging calls when the page changed",
+		"suspectedBlock, a reason given only when the page looks like a bot challenge or block page",
+		"matchedElements, given only when a supplied selector matched more than one element, of which only the first is read",
+	}
+	if errors.ToolEnabled("navigate_and_extract_text") {
+		fields = append(fields, "loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing")
+	}
+	return "The last content block is the source block, a JSON object saying where the text came from: " + joinList("and", fields) + "."
 }
 
 // screenshotAlternativesClause names the cheaper readers in screenshot's
 // second sentence, or is "" when neither is enabled.
 func screenshotAlternativesClause() string {
-	readers := enabledTools("extract_text", "get_accessibility_tree")
-	verb := " read"
-	if len(readers) == 1 {
-		verb = " reads"
-	}
-	return wrapClause("; ", joinList("and", readers), verb+" content in far fewer tokens")
+	return wrapClause("; ", agreeingToolList("and", "read", "reads", "extract_text", "get_accessibility_tree"), " content in far fewer tokens")
 }
 
 // evaluateReadersClause ends evaluate's second sentence with the read tools
 // that cover most reads, or is "" when none is enabled.
 func evaluateReadersClause() string {
-	readers := enabledTools("extract_text", "get_html", "query_selector")
-	verb := " cover"
-	if len(readers) == 1 {
-		verb = " covers"
-	}
-	return wrapClause(": ", joinList("and", readers), verb+" most reads, and the interaction tools cover actions")
+	return wrapClause(": ", agreeingToolList("and", "cover", "covers", "extract_text", "get_html", "query_selector"), " most reads, and the interaction tools cover actions")
 }
 
 // ExtractTextTool returns the extract_text MCP tool definition.
@@ -2300,7 +2299,7 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		timeoutParam(TimeoutNavigation),
 		mcp.WithDescription("Open a URL in a temporary browser session that starts without the cookies of earlier calls, return its visible text as markdown"+errors.ToolClause("extract_text", " in the extract_text format")+" (cut at the response budget; read the rest with offset), and close the session; "+
 			"use it for a one-off read with no session to manage"+
-			wrapClause(", and ", toolList("and", "session_create", "navigate", "extract_text"), " to interact with a page, stay signed in, or read several pages")+". "+
+			wrapClause(", and ", workflowList("and", "session_create", "navigate", "extract_text"), " to interact with a page, stay signed in, or read several pages")+". "+
 			"A URL of another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602] before any session is created; "+
 			"a page answering HTTP 400 or above, checked after any waitForSelector wait so that a challenge page that clears itself is read as the page it becomes, returns a [-32004] error naming the status and final URL instead of its text, saying when the page looks like a bot challenge, with a hint for the status. "+
 			"Without a selector, a document that is not an HTML page, such as a PDF or an XML document with no body, returns [-32004]"+errors.ToolClause("fetch", " pointing to fetch")+". "+

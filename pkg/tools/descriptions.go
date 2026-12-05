@@ -43,6 +43,30 @@ func toolList(conj string, names ...string) string {
 	return joinList(conj, enabledTools(names...))
 }
 
+// workflowList returns names as an English list joined with conj when every
+// one is enabled, or "" otherwise, for advice that needs all of the tools
+// together: a list reduced to some of them would recommend a tool that cannot
+// do the job alone.
+func workflowList(conj string, names ...string) string {
+	if len(enabledTools(names...)) != len(names) {
+		return ""
+	}
+	return joinList(conj, names)
+}
+
+// agreeingToolList returns the enabled tools in names as an English list
+// joined with conj, followed by plural, or by singular when only one tool is
+// enabled, so the verb agrees with the list. It returns "" when none is
+// enabled.
+func agreeingToolList(conj, plural, singular string, names ...string) string {
+	enabled := enabledTools(names...)
+	verb := plural
+	if len(enabled) == 1 {
+		verb = singular
+	}
+	return wrapClause("", joinList(conj, enabled), " "+verb)
+}
+
 // joinClauses joins the parts that are not empty with sep.
 func joinClauses(sep string, parts ...string) string {
 	var kept []string
