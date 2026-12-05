@@ -150,7 +150,7 @@ func TestSizeCapsIntegration(t *testing.T) {
 		checkSysGrowth(t, "get_html", sysGrowth(func() {
 			result = callIntegrationTool(t, getHTML, "get_html", map[string]any{"sessionId": sessionID})
 		}))
-		checkText(t, "get_html", result, false)
+		checkText(t, "get_html", result, true)
 
 		checkSysGrowth(t, "navigate_and_extract_text", sysGrowth(func() {
 			result = callIntegrationTool(t, navExtract, "navigate_and_extract_text", map[string]any{"url": ts.URL + "/huge-text"})
@@ -163,9 +163,9 @@ func TestSizeCapsIntegration(t *testing.T) {
 		if len(blocks) != 3 || utf8.RuneCountInString(blocks[0]) != 10 || blocks[1] != cutNotice {
 			t.Errorf("extract_text last page = %d blocks, notice %q; want 10 characters and %q", len(blocks), blocks[1], cutNotice)
 		}
-		blocks = checkText(t, "get_html", callIntegrationTool(t, getHTML, "get_html", map[string]any{"sessionId": sessionID, "offset": offset}), false)
-		if len(blocks) != 2 || utf8.RuneCountInString(blocks[0]) != 10 || blocks[1] != cutNotice {
-			t.Errorf("get_html last page = %d blocks, notice %q; want 10 characters and %q", len(blocks), blocks[len(blocks)-1], cutNotice)
+		blocks = checkText(t, "get_html", callIntegrationTool(t, getHTML, "get_html", map[string]any{"sessionId": sessionID, "offset": offset}), true)
+		if len(blocks) != 3 || utf8.RuneCountInString(blocks[0]) != 10 || blocks[1] != cutNotice {
+			t.Errorf("get_html last page = %d blocks, notice %q; want 10 characters and %q", len(blocks), blocks[1], cutNotice)
 		}
 		blocks = checkText(t, "navigate_and_extract_text", callIntegrationTool(t, navExtract, "navigate_and_extract_text", map[string]any{"url": ts.URL + "/huge-text", "offset": offset}), true)
 		if len(blocks) != 3 || blocks[1] != cutNotice {
