@@ -58,12 +58,15 @@ var AllToolNames = []string{
 // is the server's browser.headless setting, which session_create's headless
 // argument must match. urlPolicy decides which URLs and addresses the tools
 // that load a URL may reach; nil applies the scheme rules only and allows
-// private network addresses. fetchOptions configures fetch's session-less
-// requests; nil sets no limit on them.
+// private network addresses. fetchOptions configures fetch's user agent and
+// its fetch slots; nil sets no limit on them. callLimits bounds the tool calls
+// in flight; nil sets no limit.
 //
-// Every handler is wrapped so a timeout argument outside 1 to MaxTimeoutMs
-// is rejected before the handler runs.
-func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool, urlPolicy *URLPolicy, fetchOptions *FetchOptions) []server.ServerTool {
+// Every handler is wrapped, outermost first, so a timeout argument outside 1
+// to MaxTimeoutMs is rejected before the handler runs, taking no call slot;
+// then so the call holds a call slot until the handler returns, a call over
+// callLimits being refused at once. One call limiter serves every handler.
+func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool, urlPolicy *URLPolicy, fetchOptions *FetchOptions, callLimits *CallLimits) []server.ServerTool {
 	tools := []server.ServerTool{
 		// Session management
 		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles, headless)},
@@ -106,8 +109,9 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: WaitForTool(), Handler: WaitForHandler(mgr, timeoutConfig)},
 		{Tool: ScrollTool(), Handler: ScrollHandler(mgr, timeoutConfig)},
 	}
+	calls := newCallLimiter(callLimits)
 	for i := range tools {
-		tools[i].Handler = withTimeoutCheck(tools[i].Handler)
+		tools[i].Handler = withTimeoutCheck(calls.wrap(tools[i].Handler))
 	}
 	return tools
 }

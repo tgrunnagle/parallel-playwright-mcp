@@ -31,3 +31,20 @@ func TestNewFetchOptions(t *testing.T) {
 		t.Errorf("user agent before Chromium launches = %q, want the built-in %q", got, want)
 	}
 }
+
+// TestNewCallLimits checks that the call limits come from the configuration:
+// the total from tools.maxConcurrentCalls, and the share from
+// tools.maxConcurrentCallsPerPrincipal with auth on and 0 with auth off.
+func TestNewCallLimits(t *testing.T) {
+	cfg := config.LoadWithDefaults()
+	cfg.Tools.MaxConcurrentCalls = 7
+	cfg.Tools.MaxConcurrentCallsPerPrincipal = 3
+
+	if got := newCallLimits(cfg); got.Total != 7 || got.PerPrincipal != 0 {
+		t.Errorf("auth off: %+v, want Total 7 and PerPrincipal 0", *got)
+	}
+	cfg.Auth.Enabled = true
+	if got := newCallLimits(cfg); got.Total != 7 || got.PerPrincipal != 3 {
+		t.Errorf("auth on: %+v, want Total 7 and PerPrincipal 3", *got)
+	}
+}

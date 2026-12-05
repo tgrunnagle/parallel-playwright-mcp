@@ -320,6 +320,18 @@ func newFetchOptions(cfg *config.Config, pool browser.BrowserPool) *tools.FetchO
 	}
 }
 
+// newCallLimits builds the tool call limits from cfg: tools.maxConcurrentCalls
+// server-wide and, with auth on, tools.maxConcurrentCallsPerPrincipal per
+// principal. With auth off there is no principal to count by, so the share is
+// 0 and every caller shares the server-wide limit.
+func newCallLimits(cfg *config.Config) *tools.CallLimits {
+	limits := &tools.CallLimits{Total: cfg.Tools.MaxConcurrentCalls}
+	if cfg.Auth.Enabled {
+		limits.PerPrincipal = cfg.Tools.MaxConcurrentCallsPerPrincipal
+	}
+	return limits
+}
+
 // newMCPServer builds the MCP server with the tools the configuration enables.
 // pool supplies the user agent of session-less fetches; nil sends the
 // built-in one.
@@ -340,7 +352,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 	// registered must stay non-nil: SetEnabledTools(nil) counts every tool as
 	// enabled, and the list is empty when the config names only auth-only tools.
 	registered := []string{}
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool)) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool), newCallLimits(cfg)) {
 		// ToolEnabled also leaves out the auth-only tools, such as
 		// session_list, when auth is off.
 		if !cfg.ToolEnabled(st.Tool.Name) {
