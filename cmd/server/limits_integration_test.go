@@ -22,12 +22,20 @@ import (
 )
 
 // testLimits are short limits, so the tests can watch each one end a
-// connection.
+// connection. The read timeout is well above the header and idle timeouts:
+// net/http falls back to ReadTimeout when either is 0, so a close well before
+// the read timeout shows the named limit made it.
 var testLimits = httpLimits{
 	ReadHeaderTimeout: 300 * time.Millisecond,
-	ReadTimeout:       500 * time.Millisecond,
-	IdleTimeout:       500 * time.Millisecond,
+	ReadTimeout:       1500 * time.Millisecond,
+	IdleTimeout:       400 * time.Millisecond,
 	MaxHeaderBytes:    maxHeaderBytes,
+}
+
+// beforeReadTimeout is the latest a close made by the header or idle timeout
+// d may come: halfway between d and the read timeout.
+func beforeReadTimeout(d time.Duration) time.Duration {
+	return (d + testLimits.ReadTimeout) / 2
 }
 
 // serveLimited serves handler on a new 127.0.0.1 listener from listen,
@@ -130,24 +138,28 @@ func slowCallHead(addr string) string {
 
 // TestHTTPServerLimits checks each limit newHTTPServer sets on a real
 // listener with shortened limits, and that none of them ends a long tool call
-// or a stream.
+// or a stream. The listener is capped at the default maxConnections, as the
+// server's is.
 func TestHTTPServerLimits(t *testing.T) {
 	t.Run("partial header", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, config.DefaultMaxConnections)
 		conn := dial(t, addr)
 		if _, err := io.WriteString(conn, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-A: "); err != nil {
 			t.Fatal(err)
 		}
-		elapsed := waitClosed(t, conn, 10*testLimits.ReadHeaderTimeout)
+		elapsed := waitClosed(t, conn, 10*testLimits.ReadTimeout)
 		if elapsed < testLimits.ReadHeaderTimeout/2 {
 			t.Errorf("closed after %s, before the header timeout %s", elapsed, testLimits.ReadHeaderTimeout)
+		}
+		if limit := beforeReadTimeout(testLimits.ReadHeaderTimeout); elapsed > limit {
+			t.Errorf("closed after %s, past %s: the read timeout %s closed it, not the header timeout", elapsed, limit, testLimits.ReadTimeout)
 		}
 	})
 
 	t.Run("stalled body", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, config.DefaultMaxConnections)
 		conn := dial(t, addr)
 		half := slowCallBody[:len(slowCallBody)/2]
 		if _, err := io.WriteString(conn, slowCallHead(addr)+half); err != nil {
@@ -165,7 +177,7 @@ func TestHTTPServerLimits(t *testing.T) {
 	t.Run("long call", func(t *testing.T) {
 		var calls atomic.Int32
 		sleep := 3 * testLimits.ReadTimeout
-		addr := serveLimited(t, limitsHandler(t, sleep, &calls), testLimits, 0)
+		addr := serveLimited(t, limitsHandler(t, sleep, &calls), testLimits, config.DefaultMaxConnections)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+"/mcp", strings.NewReader(slowCallBody))
 		if err != nil {
 			t.Fatal(err)
@@ -195,7 +207,7 @@ func TestHTTPServerLimits(t *testing.T) {
 
 	t.Run("stream", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, config.DefaultMaxConnections)
 		conn := dial(t, addr)
 		// A legacy client's standalone GET stream.
 		if _, err := io.WriteString(conn, "GET /mcp HTTP/1.1\r\nHost: "+addr+"\r\nAccept: text/event-stream\r\n\r\n"); err != nil {
@@ -215,7 +227,7 @@ func TestHTTPServerLimits(t *testing.T) {
 
 	t.Run("idle", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, config.DefaultMaxConnections)
 		conn := dial(t, addr)
 		if _, err := io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: "+addr+"\r\n\r\n"); err != nil {
 			t.Fatal(err)
@@ -231,15 +243,18 @@ func TestHTTPServerLimits(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || resp.Close {
 			t.Fatalf("GET /health: status = %d, close = %v; want 200 on a kept-alive connection", resp.StatusCode, resp.Close)
 		}
-		elapsed := waitClosed(t, conn, 10*testLimits.IdleTimeout)
+		elapsed := waitClosed(t, conn, 10*testLimits.ReadTimeout)
 		if elapsed < testLimits.IdleTimeout/2 {
 			t.Errorf("idle connection closed after %s, before the idle timeout %s", elapsed, testLimits.IdleTimeout)
+		}
+		if limit := beforeReadTimeout(testLimits.IdleTimeout); elapsed > limit {
+			t.Errorf("idle connection closed after %s, past %s: the read timeout %s closed it, not the idle timeout", elapsed, limit, testLimits.ReadTimeout)
 		}
 	})
 
 	t.Run("large header", func(t *testing.T) {
 		var calls atomic.Int32
-		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, 0)
+		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, config.DefaultMaxConnections)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/health", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -325,16 +340,23 @@ func TestConnectionLimit(t *testing.T) {
 		srv := newHTTPServer(addr, limitsHandler(t, 0, &calls), defaultHTTPLimits)
 		served := make(chan error, 1)
 		go func() { served <- srv.Serve(ln) }()
+		t.Cleanup(func() { srv.Close() })
 
-		// Every slot is held by a connection that never completes a header,
-		// and one more waits to be accepted.
-		for range maxConns + 1 {
+		// Every slot is held by a connection that never completes a header.
+		for range maxConns {
 			conn := dial(t, addr)
 			if _, err := io.WriteString(conn, "GET /health HTTP/1.1\r\nX-A: "); err != nil {
 				t.Fatal(err)
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		// One more waits to be accepted: its request gets no answer.
+		waiting := dial(t, addr)
+		br := health(t, waiting, addr)
+		if status, err := statusWithin(waiting, br, 500*time.Millisecond); err == nil {
+			t.Fatalf("a connection past the cap answered %d", status)
+		} else if ne, ok := errors.AsType[net.Error](err); !ok || !ne.Timeout() {
+			t.Fatalf("a connection past the cap: %v, want no answer", err)
+		}
 
 		cfg := shutdown.DefaultConfig().
 			WithDrainTimeout(time.Second).

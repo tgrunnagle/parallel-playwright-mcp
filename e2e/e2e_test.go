@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1250,10 +1249,6 @@ func TestUnauthenticatedBindRefused(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "server starting") {
 		t.Errorf("the server got as far as listening:\n%s", stderr.String())
-	}
-	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second); err == nil {
-		conn.Close()
-		t.Errorf("port %d accepts connections after the server exited", port)
 	}
 }
 

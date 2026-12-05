@@ -789,11 +789,32 @@ func TestBindHost(t *testing.T) {
 		"[::]":      "::",
 		"":          "",
 		"[":         "[",
+		"[]":        "",
+		"[::1":      "[::1",
+		"::1]":      "::1]",
 		"localhost": "localhost",
 	} {
 		sc := ServerConfig{Host: host}
 		if got := sc.BindHost(); got != want {
 			t.Errorf("BindHost(%q) = %q, want %q", host, got, want)
+		}
+	}
+}
+
+// TestListenAddr checks the address the server listens on: an IPv6 host,
+// bracketed in the config or not, is bracketed once, and the empty host
+// listens on every address.
+func TestListenAddr(t *testing.T) {
+	for host, want := range map[string]string{
+		"127.0.0.1": "127.0.0.1:3000",
+		"::1":       "[::1]:3000",
+		"[::1]":     "[::1]:3000",
+		"":          ":3000",
+		"localhost": "localhost:3000",
+	} {
+		sc := ServerConfig{Host: host, Port: 3000}
+		if got := sc.ListenAddr(); got != want {
+			t.Errorf("ListenAddr() with host %q = %q, want %q", host, got, want)
 		}
 	}
 }

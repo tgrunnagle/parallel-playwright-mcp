@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -141,6 +142,12 @@ func (sc *ServerConfig) BindHost() string {
 		return sc.Host[1 : len(sc.Host)-1]
 	}
 	return sc.Host
+}
+
+// ListenAddr returns the host:port address to listen on, with an IPv6 host
+// bracketed, from BindHost and Port.
+func (sc *ServerConfig) ListenAddr() string {
+	return net.JoinHostPort(sc.BindHost(), strconv.Itoa(sc.Port))
 }
 
 // LoopbackBind reports whether Host binds only loopback: localhost, an IP

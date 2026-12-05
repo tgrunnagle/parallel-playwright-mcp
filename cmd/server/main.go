@@ -7,12 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 
 	"github.com/mark3labs/mcp-go/server"
@@ -165,7 +163,7 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 	slog.SetDefault(slog.New(logHandler))
 
-	addr := net.JoinHostPort(cfg.Server.BindHost(), strconv.Itoa(cfg.Server.Port))
+	addr := cfg.Server.ListenAddr()
 	logStartupNotices(slog.Default(), cfg, addr)
 
 	// Create and start browser pool with configured launch options
