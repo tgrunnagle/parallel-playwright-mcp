@@ -95,9 +95,10 @@ func safeText(text func() string) (s string) {
 // caller gave it may hold white space, quotes, '<', '>', '\', and line breaks
 // (see queryScan.urlRunAt). A value that starts with a URL, as a url
 // attribute does, is one run. Within a value, a run ends at white space, a
-// quote, '<', '>', or '\', except that its path runs on to a query ahead
-// and its query runs to the next URL that begins a word, or, in a quoted
-// URL, to the closing quote after the query's last '=' or '&'.
+// quote, '<', '>', or '\', except that its path runs on to a query ahead,
+// a URL opened by a quote or '<' runs to its closing quote, and a query
+// runs to the next URL that begins a word (see queryScan.stretch), or, in a
+// quoted URL, to its closing quote (see quoting.closesAt).
 //
 // The result is never longer than maxLogValueBytes plus the marker.
 func redactLogValue(s string) string {
@@ -172,16 +173,17 @@ func isLetter(c byte) bool {
 // forward, so each byte is looked at a bounded number of times and
 // redaction stays linear in the value's length.
 type queryScan struct {
-	// clip is the end of the current stretch: the start of the next URL
-	// that begins a word (clipsAt), or the end of the value. A query never
-	// runs past it.
+	// clip is the end of the current stretch: the start of the next URL or
+	// data URL that ends a query before it (see stretch), or the end of the
+	// value. An unquoted query never runs past it.
 	clip int
 	// last is the index of the last '=' or '&' in the current stretch, or
 	// -1.
 	last int
-	// nextQuery and nextScheme are the index of the next '?' and the next
+	// nextQuery and nextScheme cache the index of the next '?' and the next
 	// "://" at or after the position last asked about, or the length of
-	// the value when there is none; -1 before the first ask.
+	// the value when there is none; -1 before the first ask. Read them
+	// through nextQueryAt and nextSchemeAt.
 	nextQuery, nextScheme int
 	// scanned counts the bytes the searches above have read, for tests.
 	scanned int
@@ -193,33 +195,84 @@ func newQueryScan() queryScan {
 }
 
 // stretch makes the current stretch the one that holds s[at], computing it
-// when at is past the last one.
+// when at is past the last one. A stretch ends where a URL or a data URL
+// begins a word (clipsAt). A data URL always ends it. A "scheme://" URL
+// ends it when its first word holds a '?', or when no '=' or '&' lies
+// between it and the next URL that begins a word; otherwise the '=' and
+// '&' after it belong to the query it sits in ("?q=see http://x/
+// now&token=x"), and the stretch runs on.
 func (q *queryScan) stretch(s string, at int) {
 	if at < q.clip {
 		return
 	}
 	q.clip = len(s)
+	held := -1
 	for from := at; ; {
-		n := strings.Index(s[from:], "://")
-		if n < 0 {
+		w, past, data := nextWordURL(s, from, at)
+		q.scanned += past - from
+		if held >= 0 && !strings.ContainsAny(s[held:w], "=&") {
+			q.clip = held
 			break
 		}
-		n += from
-		w := n
-		for w > at && isSchemeByte(s[w-1]) {
-			w--
+		if w == len(s) {
+			break
 		}
-		if w < n && clipsAt(s, w) {
+		if data || q.firstWordHasQuery(s, past) {
 			q.clip = w
 			break
 		}
-		from = n + len("://")
+		held, from = w, past
 	}
 	q.last = -1
 	if n := strings.LastIndexAny(s[at:q.clip], "=&"); n >= 0 {
 		q.last = at + n
 	}
 	q.scanned += q.clip - at
+}
+
+// nextWordURL returns where the next URL or data URL that begins a word
+// (clipsAt) starts at or after s[from], with its scheme not reaching
+// before s[floor], the index past its "://" or "data:", and whether it is
+// a data URL. When there is none, all three are len(s), len(s), false.
+func nextWordURL(s string, from, floor int) (w, past int, data bool) {
+	for {
+		n := strings.IndexByte(s[from:], ':')
+		if n < 0 {
+			return len(s), len(s), false
+		}
+		n += from
+		from = n + 1
+		if strings.HasPrefix(s[n:], "://") {
+			w := n
+			for w > floor && isSchemeByte(s[w-1]) {
+				w--
+			}
+			if w < n && clipsAt(s, w) {
+				return w, n + len("://"), false
+			}
+			continue
+		}
+		w := n - len("data")
+		if w >= floor && hasPrefixFold(s[w:], "data") && (w == 0 || !isSchemeByte(s[w-1])) &&
+			n+1 < len(s) && !startsWithSpace(s[n+1:]) && clipsAt(s, w) {
+			return w, n + 1, true
+		}
+	}
+}
+
+// firstWordHasQuery reports whether the text from s[i] to the first white
+// space, quote, '<', '>', or '\' holds a '?'.
+func (q *queryScan) firstWordHasQuery(s string, i int) bool {
+	for j := i; j < len(s); {
+		r, size := utf8.DecodeRuneInString(s[j:])
+		if r == '?' || isRunEnd(r) {
+			q.scanned += j - i
+			return r == '?'
+		}
+		j += size
+	}
+	q.scanned += len(s) - i
+	return false
 }
 
 // clipsAt reports whether the scheme that starts at s[w] begins a word, so
@@ -242,8 +295,21 @@ func clipsAt(s string, w int) bool {
 	return p == 0 || s[p-1] != '='
 }
 
+// nextQueryAt returns the index of the next '?' at or after s[pos], or
+// len(s).
+func (q *queryScan) nextQueryAt(s string, pos int) int {
+	return q.next(s, pos, &q.nextQuery, "?")
+}
+
+// nextSchemeAt returns the index of the next "://" at or after s[pos], or
+// len(s).
+func (q *queryScan) nextSchemeAt(s string, pos int) int {
+	return q.next(s, pos, &q.nextScheme, "://")
+}
+
 // next returns the index of the next sub at or after s[pos], or len(s),
-// through the cache *at.
+// through the cache *at, which must be the cache kept for sub; call it
+// through nextQueryAt or nextSchemeAt.
 func (q *queryScan) next(s string, pos int, at *int, sub string) int {
 	if *at < pos {
 		*at = len(s)
@@ -267,6 +333,61 @@ func closingQuote(r rune) rune {
 	return 0
 }
 
+// quoting is how a URL within a value was opened: closing is the byte that
+// closes it, 0 when no quote or '<' opened it, and escaped reports that the
+// opening quote was escaped with '\', as Go's %q writes a quote inside a
+// quoted string.
+type quoting struct {
+	closing byte
+	escaped bool
+}
+
+// openedBy returns how the URL that starts at s[start] was opened.
+func openedBy(s string, start int) quoting {
+	r, size := utf8.DecodeLastRuneInString(s[:start])
+	c := closingQuote(r)
+	if c == 0 {
+		return quoting{}
+	}
+	p := start - size
+	return quoting{closing: byte(c), escaped: c != '>' && p > 0 && s[p-1] == '\\'}
+}
+
+// quoteAt reports whether a quote of the opening kind begins at s[i]: for
+// an escaped opening quote, '\' and the quote, not itself after a '\';
+// otherwise the quote not after a '\', which would escape it.
+func (o quoting) quoteAt(s string, i int) bool {
+	if o.escaped {
+		return s[i] == '\\' && i+1 < len(s) && s[i+1] == o.closing && (i == 0 || s[i-1] != '\\')
+	}
+	return s[i] == o.closing && (i == 0 || s[i-1] != '\\')
+}
+
+// closesAt reports whether the URL's closing quote begins at s[i]. An
+// escaped opening quote is closed by the next escaped quote. A raw quote
+// may be part of a query's value (`"http://h/?f={"a":"x"}"`), so it closes
+// the URL only when the end of the value or white space follows it,
+// directly or after one of ",;:.)]}".
+func (o quoting) closesAt(s string, i int) bool {
+	if !o.quoteAt(s, i) {
+		return false
+	}
+	if o.escaped {
+		return true
+	}
+	j := i + 1
+	if j < len(s) && strings.IndexByte(",;:.)]}", s[j]) >= 0 {
+		j++
+	}
+	return j == len(s) || startsWithSpace(s[j:])
+}
+
+// startsWithSpace reports whether s starts with white space.
+func startsWithSpace(s string) bool {
+	r, _ := utf8.DecodeRuneInString(s)
+	return unicode.IsSpace(r)
+}
+
 // urlRunAt reports whether a "scheme://" run is found at s[i]: s[i] begins a
 // word of scheme characters (none before it) that is followed by "://". The
 // scheme starts at the word's first letter, since a scheme cannot start with
@@ -275,10 +396,8 @@ func closingQuote(r rune) rune {
 //
 // A run at the start of the value is the whole value: the value is a URL, as
 // a url attribute is, and its query may hold anything. Within a value, the
-// run ends at white space, a quote, '<', '>', or '\', with two exceptions.
-// A path that meets one still runs on when a '?' with a later '=' or '&' in
-// the same stretch lies ahead of any other "://" ("navigation to
-// http://h/a b?k=x"). A query runs to queryEnd.
+// run ends at white space, a quote, '<', '>', or '\', except where pathEnd
+// runs the path on, and a query runs to queryEnd.
 func (q *queryScan) urlRunAt(s string, i int) (start, end int, ok bool) {
 	if !isSchemeByte(s[i]) || (i > 0 && isSchemeByte(s[i-1])) {
 		return 0, 0, false
@@ -300,49 +419,94 @@ func (q *queryScan) urlRunAt(s string, i int) (start, end int, ok bool) {
 	if start == 0 {
 		return 0, len(s), true
 	}
-	opened, _ := utf8.DecodeLastRuneInString(s[:start])
+	o := openedBy(s, start)
 	end = j + len("://")
 	for end < len(s) {
 		r, size := utf8.DecodeRuneInString(s[end:])
 		if r == '?' {
-			return start, q.queryEnd(s, end, closingQuote(opened)), true
+			return start, q.queryEnd(s, end, o), true
 		}
 		if isRunEnd(r) {
-			q.stretch(s, end)
-			at := q.next(s, end, &q.nextQuery, "?")
-			if at < q.clip && at < q.next(s, end, &q.nextScheme, "://") && q.last > at {
-				end = at
-				continue
+			e, query := q.pathEnd(s, end, o)
+			if !query {
+				return start, e, true
 			}
-			break
+			end = e
+			continue
 		}
 		end += size
 	}
 	return start, end, true
 }
 
+// pathEnd returns where a path that meets white space, a quote, '<', '>',
+// or '\' at s[p] ends, or the index of the '?' it runs on to (query true).
+// It never runs past the stretch or another "://". In an unquoted URL it
+// runs on to a '?' with a later '=' or '&' in the stretch ("navigation to
+// http://h/a b?k=x"), and otherwise ends at p. In a URL opened by a quote
+// or '<', a path that meets its own closing quote ends there; at anything
+// else it runs on to a '?' or to its closing quote, whichever comes first,
+// so white space before a query, a fragment, or an '@' does not end it.
+func (q *queryScan) pathEnd(s string, p int, o quoting) (int, bool) {
+	q.stretch(s, p)
+	at := q.nextQueryAt(s, p)
+	bound := min(q.clip, q.nextSchemeAt(s, p))
+	if o.closing == 0 {
+		if at < bound && q.last > at {
+			return at, true
+		}
+		return p, false
+	}
+	if o.quoteAt(s, p) {
+		return p, false
+	}
+	c := bound
+	for i := p; i < bound; i++ {
+		if o.closesAt(s, i) {
+			c = i
+			break
+		}
+	}
+	q.scanned += c - p
+	if at < c {
+		return at, true
+	}
+	if c < bound {
+		return c, false
+	}
+	return p, false
+}
+
 // queryEnd returns where a query whose '?' is at s[at] ends. In a URL opened
 // by a quote or '<' (Playwright's call log, Go's %q), it ends at the first
-// closing quote, or '>', after the stretch's last '=' or '&', leaving out a
-// '\' that escapes it. Otherwise, or when no closing quote follows, it runs
-// to the end of the stretch, leaving out white space, quotes, '<', '>', and
-// '\' at its end, which belong to the next URL or close the line.
-func (q *queryScan) queryEnd(s string, at int, closing rune) int {
+// closing quote (quoting.closesAt) after the stretch's last '=' or '&', or,
+// when none follows, at the last quote of the opening kind in the rest of
+// the value, or at the value's end. Otherwise it runs to the end of the
+// stretch. A query that runs to the end of the stretch or the value leaves
+// out white space, quotes, '<', '>', and '\' at its end, which belong to
+// the next URL or close the line.
+func (q *queryScan) queryEnd(s string, at int, o quoting) int {
 	q.stretch(s, at)
-	if closing != 0 {
-		from := max(at, q.last)
-		n := strings.IndexRune(s[from:q.clip], closing)
-		if n >= 0 {
-			q.scanned += n
-			e := from + n
-			if e > at+1 && s[e-1] == '\\' {
-				e--
-			}
-			return e
-		}
-		q.scanned += q.clip - from
-	}
 	e := q.clip
+	if o.closing != 0 {
+		from := max(at+1, q.last)
+		e = len(s)
+		quote := -1
+		for i := from; i < len(s); i++ {
+			if !o.quoteAt(s, i) {
+				continue
+			}
+			if o.closesAt(s, i) {
+				q.scanned += i - from
+				return i
+			}
+			quote = i
+		}
+		q.scanned += len(s) - from
+		if quote >= 0 {
+			return quote
+		}
+	}
 	for e > at+1 {
 		r, size := utf8.DecodeLastRuneInString(s[:e])
 		if !isRunEnd(r) {

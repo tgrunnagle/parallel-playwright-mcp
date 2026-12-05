@@ -87,11 +87,14 @@ func TestRedactLogValue(t *testing.T) {
 		{"query and fragment", "https://h/p?x=1#y", "https://h/p?[redacted]"},
 		{"empty query", "https://h/p?", "https://h/p?[redacted]"},
 		{"userinfo only", "ftp://user:pw@h/f", "ftp://h/f"},
-		{"two URLs", "from http://a/?k=1 to http://b/c?k=2", "from http://a/?[redacted] http://b/c?[redacted]"},
+		// Cases whose names end "over-redacted" pin text after a query, or
+		// after an unparseable URL, redacted with it: the rule errs that way,
+		// so a change that redacts less fails them on purpose.
+		{"two URLs, text between them over-redacted", "from http://a/?k=1 to http://b/c?k=2", "from http://a/?[redacted] http://b/c?[redacted]"},
 		{"quoted", `navigating to "http://h/p?t=1", waiting`, `navigating to "http://h/p?[redacted]", waiting`},
 		{"angle brackets", "<http://h/p?t=1>", "<http://h/p?[redacted]>"},
 		{"backslash", `{\"u\":\"http://h/p?t=1\"}`, `{\"u\":\"http://h/p?[redacted]\"}`},
-		{"unparseable", "see http://h/%zz?t=1 tail", "see http://[redacted]"},
+		{"unparseable, text after it over-redacted", "see http://h/%zz?t=1 tail", "see http://[redacted]"},
 		{"unparseable path, no query", "see http://h/%zz tail", "see http://[redacted] tail"},
 		{"value is a URL with a space in its query", "https://h/p?q=a b&token=SECRET", "https://h/p?[redacted]"},
 		{"value is a URL, then a line", "https://h/p?q=a b\nnext line", "https://h/p?[redacted]"},
@@ -107,14 +110,14 @@ func TestRedactLogValue(t *testing.T) {
 		{"Go-quoted URL inside a query", `at http://h/?u=\"http://x/\"&k=SECRET`, "at http://h/?[redacted]"},
 		{"bracketed URL inside a query", "at http://h/?u=<http://x/>&k=SECRET", "at http://h/?[redacted]"},
 		{"query, then a quoted URL", `see http://a/?k=1 then "http://b/?k=2"`, `see http://a/?[redacted] "http://b/?[redacted]"`},
-		{"later URL inside the stretch", `at "http://a/p" x(http://b/?t=SECRET) end`, `at "http://a/p" x(http://b/?[redacted]`},
+		{"later URL inside the stretch, text after its query over-redacted", `at "http://a/p" x(http://b/?t=SECRET) end`, `at "http://a/p" x(http://b/?[redacted]`},
 		{"space in a query inside text", "Frame.Goto https://h/p?q=a b&token=SECRET playwright: net::ERR_FAILED", "Frame.Goto https://h/p?[redacted]"},
 		{"several spaces in a query inside text", "Frame.Goto https://h/p?q=a b c&token=SECRET playwright: net::ERR_FAILED", "Frame.Goto https://h/p?[redacted]"},
 		{"double space in a query", "see https://h/p?q=a  b&token=SECRET", "see https://h/p?[redacted]"},
 		{"no-break space in a query", "see https://h/p?q=a b&token=SECRET", "see https://h/p?[redacted]"},
 		{"quoted call log", `navigating to "https://h/p?q=hello world foo&token=SECRET", waiting until "load"`, `navigating to "https://h/p?[redacted]", waiting until "load"`},
 		{"query, then text, then another URL", "Frame.Goto http://h/fail?token=SECRET playwright: net::ERR_EMPTY_RESPONSE at http://h/fail?token=SECRET\nCall log:", "Frame.Goto http://h/fail?[redacted] http://h/fail?[redacted]"},
-		{"space after a query inside text", "at https://h/p?x=1 now", "at https://h/p?[redacted]"},
+		{"space after a query inside text, text after it over-redacted", "at https://h/p?x=1 now", "at https://h/p?[redacted]"},
 		{"quote in a query inside text", `at http://h/p?f={"a":1}&k=SECRET`, "at http://h/p?[redacted]"},
 		{"escaped quote in a quoted query", `Get "http://h/p?f={\"a\":1}&k=SECRET": x`, `Get "http://h/p?[redacted]": x`},
 		{"single quotes in a query", "at http://h/p?q='x'&k=SECRET", "at http://h/p?[redacted]"},
@@ -126,6 +129,18 @@ func TestRedactLogValue(t *testing.T) {
 		{"digit before scheme", "200http://h/?t=1", "200http://h/?[redacted]"},
 		{"no letter in scheme", "12://h/?t=1", "12://[redacted]"},
 		{"upper-case scheme", "HTTP://h/p?t=1", "HTTP://h/p?[redacted]"},
+		{"quote in the last value of a Go-quoted query", `Get "http://h/?f={\"a\":\"SECRET\"}": EOF`, `Get "http://h/?[redacted]": EOF`},
+		{"quote in the last value of a quoted query", `navigating to "http://h/?f={"a":"SECRET"}", waiting until "load"`, `navigating to "http://h/?[redacted]", waiting until "load"`},
+		{"raw quote with no closing quote after it, over-redacted to the last quote", `{"u":"http://h/?f=1","v":2}`, `{"u":"http://h/?[redacted]":2}`},
+		{"unclosed quoted URL with a query", `Get "http://h/s?q=a b`, `Get "http://h/s?[redacted]`},
+		{"URL after a space inside a query", "navigation to https://h/s?q=see http://x/ now&token=SECRET", "navigation to https://h/s?[redacted]"},
+		{"URL after a space inside a quoted query", `navigating to "https://h/s?q=see http://x/ now&token=SECRET", waiting until "load"`, `navigating to "https://h/s?[redacted]", waiting until "load"`},
+		{"space before a bare query in a quoted URL", `navigating to "http://h/a b?SECRET"`, `navigating to "http://h/a%20b?[redacted]"`},
+		{"space before a fragment in a quoted URL", `navigating to "http://h/a b#access_token=SECRET"`, `navigating to "http://h/a%20b"`},
+		{"space in quoted userinfo", `parse "http://user:pa ss@h/p": net/url: invalid userinfo`, `parse "http://[redacted]": net/url: invalid userinfo`},
+		{"path, line break, then a data URL with a query", "at http://h/a\n - navigating to \"data:text/html,<p>SECRET</p><a href=?x=1>\"", "at http://h/a\n - navigating to \"data:[redacted]"},
+		{"value is a URL with a tab before its query", "http://h/p\t?k=1", "http://h/p?[redacted]"},
+		{"bare host inside text", "see https://h", "see https://h"},
 		{"value is a data URL", "data:text/html,<p>SECRET here</p>", "data:[redacted]"},
 		{"value is an upper-case data URL", "DATA:text/plain,SECRET", "data:[redacted]"},
 		{"data URL inside text", "navigating to \"data:text/html,<p class='a'>SECRET</p>\", waiting\nnext line", "navigating to \"data:[redacted]\nnext line"},
@@ -169,14 +184,11 @@ func TestRedactLogValueCut(t *testing.T) {
 	// A URL that crosses the cut is redacted as one that may go on: a cut
 	// inside its userinfo, which would parse as a host and port, redacts its
 	// authority, and a cut between two words of a query redacts both.
-	for _, tt := range []struct{ name, url, want string }{
-		{"userinfo", " https://user:12345@h/p?t=1", " https://[redacted]"},
-		{"spaced query", " https://h/p?q=hello world&token=SECRET", " https://h/p?[redacted]"},
+	for _, tt := range []struct{ name, url, cutAfter, want string }{
+		{"userinfo", " https://user:12345@h/p?t=1", "12345", " https://[redacted]"},
+		{"spaced query", " https://h/p?q=hello world&token=SECRET", " wor", " https://h/p?[redacted]"},
 	} {
-		keep := strings.Index(tt.url, "12345") + len("12345")
-		if tt.name == "spaced query" {
-			keep = strings.Index(tt.url, " wor") + len(" wor")
-		}
+		keep := strings.Index(tt.url, tt.cutAfter) + len(tt.cutAfter)
 		pad := strings.Repeat("x", maxLogValueBytes-keep)
 		if got, want := redactLogValue(pad+tt.url), pad+tt.want+logCutMarker; got != want {
 			t.Errorf("cut inside the %s: value ends %q, want %q", tt.name, got[len(pad):], want[len(pad):])
@@ -207,17 +219,22 @@ func TestRedactLogValueLinear(t *testing.T) {
 
 	// The scan reads each byte a bounded number of times, however many URLs
 	// share a line, and whether a later URL starts a new stretch or falls
-	// inside the earlier one (after "(", which does not begin a word).
+	// inside the earlier one (after "(", which does not begin a word). Each
+	// stretch is walked, checked for '=' and '&', and searched for its last
+	// one, so a byte may be read a few times, but never once per URL.
 	for _, tt := range []struct{ name, in string }{
 		{"spaced query", spacedQuery},
 		{"many URLs that begin words", manyURLs},
 		{"many URLs inside one stretch", "x " + strings.Repeat(`"a://h/p" (a://h/?k=1) `, 300)},
 		{"many paths that meet a space", "x " + strings.Repeat("(a://h/p q", 800)},
+		{"many quoted paths that meet a space", "x " + strings.Repeat(`"a://h/p q `, 800)},
+		{"many unclosed quoted queries", "x " + strings.Repeat(`"a://h/?p q=1 `, 800)},
+		{"many URLs inside queries", "x " + strings.Repeat("a://h/p &k=1 ", 800)},
 	} {
 		q := newQueryScan()
 		q.redact(tt.in, false)
-		if q.scanned > 2*len(tt.in) {
-			t.Errorf("%s: the scan read %d bytes of a %d-byte value, want at most twice its length", tt.name, q.scanned, len(tt.in))
+		if q.scanned > 5*len(tt.in) {
+			t.Errorf("%s: the scan read %d bytes of a %d-byte value, want at most five times its length", tt.name, q.scanned, len(tt.in))
 		}
 	}
 }
