@@ -10,6 +10,7 @@ e2e/
 ├── e2e_test.go                 # Server, protocol, session, tool, and transport-security tests
 ├── auth_test.go                # Bearer-token auth, protected resource metadata, per-principal ownership and profiles
 ├── error_handling_test.go      # Error codes, error response structure, hints naming only enabled tools
+├── multitab_test.go            # Multi-tab workflows: opening, switching, per-tab state, closing
 ├── parallel_sessions_test.go   # Concurrent sessions across browsers, isolation, cleanup
 ├── workflow_test.go            # Multi-step automation workflows, screenshots, new tabs
 ├── helpers/

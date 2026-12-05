@@ -866,7 +866,7 @@ A failed phase is logged and the next one still runs. A panic in the main gorout
 |------|-------|----------|
 | Unit | `_test.go` in each package; no browsers needed | `task test` (`task test:race` for the race detector) |
 | Integration | `//go:build integration` tests beside the code (mostly `pkg/tools`, also `pkg/session`, `pkg/browser`, `pkg/errors`, `cmd/server`); drive real browsers | `task test:integration` (after `task setup`) |
-| End-to-end | `e2e/` (`//go:build e2e`); start `bin/playwright-mcp-server` as a subprocess and speak MCP over HTTP, legacy and 2026-07-28 clients and auth included | `task test:e2e` (builds the binary first); see [e2e/README.md](../../e2e/README.md) |
+| End-to-end | `e2e/` (`//go:build e2e`); start `bin/playwright-mcp-server` as a subprocess and speak MCP over HTTP, legacy and 2026-07-28 clients and auth included, and multi-tab workflows within one session | `task test:e2e` (builds the binary first); see [e2e/README.md](../../e2e/README.md) |
 
 Manual checks: connect MCP Inspector (its loopback origin is allowed by default, §7) or an MCP client to `http://127.0.0.1:3000/mcp`.
 
