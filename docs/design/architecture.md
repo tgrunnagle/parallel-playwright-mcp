@@ -892,6 +892,8 @@ Manual checks: connect MCP Inspector (its loopback origin is allowed by default,
 | `gopkg.in/yaml.v3` | Config file parsing |
 | pdf.js (legacy build, vendored in `pkg/tools/assets/pdfjs/`) | PDF text extraction for `fetch`, run in a browser page |
 
+Versions are kept current by Dependabot (`.github/dependabot.yml`), which checks weekly and opens one pull request per update for Go modules, the Dockerfile's base images, and GitHub Actions; a person merges each one. The base images are pinned by multi-platform digest, so a patched base is a pull request too; minor and major `golang` and `ubuntu` updates are ignored, since the Go version follows `go.mod` and the Ubuntu release follows Playwright's supported list. The browser builds are not a separate dependency: the `playwright-go` version fixes the Chromium, Firefox, and WebKit revisions, so they change only with its bump, which runs the full CI before it merges (README "Updating browsers"). pdf.js is vendored and updated by hand.
+
 ---
 
 ## 13. Design Decisions Summary

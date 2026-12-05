@@ -92,6 +92,21 @@ go build -o bin/playwright-mcp-server ./cmd/server   # add .exe to the name on W
 
 Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium `channel` or launch arguments, and log level `info`).
 
+### Updating browsers
+
+A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright driver downloads. One `playwright-go` version fixes all three, so the browser builds change only when the `playwright-go` version in `go.mod` changes, and then all at once. The current pin, `v0.6201.1` (Playwright 1.62.1), installs Chromium 151.0.7922.34, Firefox 153.0, and WebKit 26.5.
+
+[Dependabot](.github/dependabot.yml) checks weekly for newer Go modules, Docker base images, and GitHub Actions, and opens one pull request per update, so a `playwright-go` bump never shares a pull request with another change. The Dockerfile pins its base images by digest, so a patched base image also arrives as a pull request. To take a browser update:
+
+1. Review the Dependabot pull request. A new driver can change what the tools return, such as the element ref format `refPattern` pins in `pkg/tools/snapshot.go`.
+2. Wait for every job. Dependabot's pull requests are ready for review, so CI runs lint, build, unit, integration, and e2e tests against the new browsers (each job installs them with `task setup`), builds the image for `linux/amd64` and `linux/arm64`, and runs the security scan.
+3. Merge, tag a release (`vX.Y.Z` on `main`), and pull the new image from `ghcr.io`.
+4. In a local checkout, run `task playwright:install` after pulling the change.
+
+When a job fails, fix it in the same pull request: the bump cannot merge red, and the browsers stay at the old builds until it does.
+
+No scanner here reports CVEs in the browser builds: the security scans read Go modules, the repository files, and the image's OS packages, not Playwright's browser downloads. The weekly Dependabot pull request is the only signal that newer browsers exist. An operator who needs a browser fix sooner bumps `playwright-go` by hand (`go get github.com/mxschmitt/playwright-go@<version>`, then `task deps`) and follows the same steps.
+
 ## MCP Tools
 
 ### Session Management

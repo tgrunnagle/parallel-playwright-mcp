@@ -57,6 +57,8 @@ Use `task` for all final validation. Run `task --list` to see available tasks.
 
 Draft PRs run only lint, build, and unit tests in CI, so run `task test:integration` and `task test:e2e` locally or mark the PR ready for review.
 
+Dependabot ([.github/dependabot.yml](.github/dependabot.yml)) raises a pull request per outdated Go module, Docker base image digest, and GitHub Action; a `playwright-go` bump changes all three browser builds, so it needs the integration and e2e tests (see README "Updating browsers").
+
 ```bash
 # Full validation (lint + test + build)
 task check
