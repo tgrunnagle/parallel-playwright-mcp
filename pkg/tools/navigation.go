@@ -3,7 +3,6 @@ package tools
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -97,18 +96,8 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		rec := startAction(ctx, sess, page, "navigate", "", args, timeoutConfig, responseConfig)
 
-		// Mark the document the tab shows, so a timeout can tell whether the
-		// navigation brought a new one. A page that does not answer delays the
-		// navigation by at most documentCheckTimeout, and is left unmarked.
-		markCtx, cancelMark := context.WithTimeout(ctx, documentCheckTimeout)
-		marked := markShownDocument(markCtx, page)
-		cancelMark()
-
-		// The navigation gets what is left of the call's timeout after the
-		// mark, even when the caller set one.
-		if remaining := PlaywrightTimeoutFromContext(ctx); remaining != nil && (opts.Timeout == nil || *remaining < *opts.Timeout) {
-			opts.Timeout = remaining
-		}
+		marked := markBeforeNavigation(ctx, page)
+		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute navigation
 		sess.TakeRefusedNavigation(page)
@@ -117,26 +106,8 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			if result, ok := navigationRefusedResult(sess, page, url); ok {
 				return result, nil
 			}
-			operation := fmt.Sprintf("navigation to %s", url)
-			if ctxErr := HandleContextError(ctx, operation); ctxErr != nil {
-				slog.Error("navigation context error", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", ctxErr)
-				var timeoutErr *errors.TimeoutError
-				if stderrors.As(ctxErr, &timeoutErr) {
-					addReadableHint(ctx, page, marked, timeoutErr)
-				}
-				return errorResult(ctxErr), nil
-			}
-			if result, ok := downloadStartedResult(err, url); ok {
-				return result, nil
-			}
-			if isTimeoutError(err) {
-				slog.Error("navigation timeout", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", err)
-				timeoutErr := errors.WrapTimeoutError(operation, 0, err)
-				addReadableHint(ctx, page, marked, timeoutErr)
-				return errorResult(timeoutErr), nil
-			}
 			slog.Error("navigation failed", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", err)
-			return handleNavigationError(err, url), nil
+			return navigationErrorResult(ctx, page, marked, fmt.Sprintf("navigation to %s", url), url, err), nil
 		}
 		rec.navigated(resp)
 
