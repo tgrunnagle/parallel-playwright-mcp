@@ -63,9 +63,13 @@ func TestShutdownWithin(t *testing.T) {
 // otherwise checks on each tick, exits once an engine's failed-probe streak
 // is long and old enough, and returns when its context ends.
 func TestUnresponsiveExitRun(t *testing.T) {
+	// The streak began well past the limit: check reads its clock before
+	// the report, so a Since exactly unresponsiveLimit before the report
+	// would be a few nanoseconds short on a fine-grained clock.
+	since := time.Now().Add(-2 * unresponsiveLimit)
 	unresponsive := func() map[browser.BrowserType]browser.ProbeFailure {
 		return map[browser.BrowserType]browser.ProbeFailure{
-			browser.BrowserChromium: {Streak: unresponsiveStreak, Since: time.Now().Add(-unresponsiveLimit)},
+			browser.BrowserChromium: {Streak: unresponsiveStreak, Since: since},
 		}
 	}
 
