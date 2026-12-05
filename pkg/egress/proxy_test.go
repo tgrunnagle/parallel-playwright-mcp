@@ -126,16 +126,17 @@ type recorder struct {
 }
 
 type recorded struct {
+	method string
 	host   string
 	port   int
 	reason egress.Reason
 	err    error
 }
 
-func (r *recorder) Refused(host string, port int, reason egress.Reason, err error) {
+func (r *recorder) Refused(method, host string, port int, reason egress.Reason, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.entries = append(r.entries, recorded{host, port, reason, err})
+	r.entries = append(r.entries, recorded{method, host, port, reason, err})
 }
 
 func (r *recorder) all() []recorded {
@@ -284,8 +285,9 @@ func TestProxyResolvesOncePerConnection(t *testing.T) {
 			if n := f.hits("/once"); n != 1 {
 				t.Errorf("fixture got %d requests after the flip, want 1", n)
 			}
-			if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonPrivate || got[0].host != "flip.test" || got[0].port != f.port() {
-				t.Errorf("recorded %+v, want one private refusal of flip.test:%d", got, f.port())
+			wantMethod := map[string]string{"CONNECT": http.MethodConnect, "plain": http.MethodGet}[mode]
+			if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonPrivate || got[0].host != "flip.test" || got[0].port != f.port() || got[0].method != wantMethod {
+				t.Errorf("recorded %+v, want one private refusal of %s flip.test:%d", got, wantMethod, f.port())
 			}
 		})
 	}
@@ -864,8 +866,8 @@ func TestProxyUpstream(t *testing.T) {
 		if status, _, _ := connect(t, l, "public.test:443"); status != http.StatusBadGateway {
 			t.Errorf("CONNECT the upstream refuses = %d, want 502", status)
 		}
-		if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonConnect || !strings.Contains(got[0].err.Error(), "through the upstream proxy: the upstream proxy answered 403") {
-			t.Errorf("recorded %+v, want a connect failure naming the upstream's 403", got)
+		if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonConnect || got[0].method != http.MethodConnect || !strings.Contains(got[0].err.Error(), "through the upstream proxy: the upstream proxy answered 403") {
+			t.Errorf("recorded %+v, want a CONNECT failure naming the upstream's 403", got)
 		}
 	})
 

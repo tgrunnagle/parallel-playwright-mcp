@@ -25,6 +25,12 @@ func IsHostNotFound(err error) bool {
 // as refused.
 const refusalWindow = 5 * time.Second
 
+// reportWindow is how long repeats of a target's refusal, or of its failed
+// connection, add nothing to the session's network log and debug log after
+// the one that did. Firefox retries a refused plain request 10 times, and a
+// page can loop.
+const reportWindow = 10 * time.Second
+
 // targetRefusal is one entry of a refusal record.
 type targetRefusal struct {
 	reason egress.Reason
@@ -38,23 +44,36 @@ type targetRefusal struct {
 // listener refused or could not reach in the last refusalWindow, with the
 // reason, and of the main-frame navigations that failed for one of them. The
 // proxy writes a target's entry before it closes the browser's connection,
-// so the entry is there when the browser reports the failed request.
+// so the entry is there when the browser reports the failed request. It also
+// adds each refused target to the session's network log as a connection
+// entry, at most once per reportWindow.
 type refusalRecord struct {
 	sessionID string
 	now       func() time.Time
+	// network is the session's network log, which gets the connection
+	// entries; nil adds none.
+	network *NetworkLogBuffer
 
 	mu          sync.Mutex
 	targets     map[string]targetRefusal
 	navigations map[playwright.Page]targetRefusal
+	// reported holds when each target's refusal, or failed connection, was
+	// last logged, keyed by reportKey.
+	reported map[string]time.Time
+	// closed is set when the session closes; refusals after it are dropped.
+	closed bool
 }
 
-// newRefusalRecord returns the empty record of session sessionID.
-func newRefusalRecord(sessionID string) *refusalRecord {
+// newRefusalRecord returns the empty record of session sessionID, which adds
+// its connection entries to network.
+func newRefusalRecord(sessionID string, network *NetworkLogBuffer) *refusalRecord {
 	return &refusalRecord{
 		sessionID:   sessionID,
 		now:         time.Now,
+		network:     network,
 		targets:     make(map[string]targetRefusal),
 		navigations: make(map[playwright.Page]targetRefusal),
+		reported:    make(map[string]time.Time),
 	}
 }
 
@@ -65,25 +84,71 @@ func targetKey(host string, port int) string {
 }
 
 // Refused implements egress.Recorder: it records that the session's listener
-// refused, or could not make, a connection to host on port.
-func (r *refusalRecord) Refused(host string, port int, reason egress.Reason, err error) {
+// refused, or could not make, a connection to host on port. The first time
+// in reportWindow for the target it logs a debug line, and for a refusal,
+// not a failed connection to an allowed target, it adds a connection entry
+// to the session's network log: the target as host:port, method, status 0,
+// blocked. Nothing is recorded once the session has closed.
+func (r *refusalRecord) Refused(method, host string, port int, reason egress.Reason, err error) {
 	if reason == egress.ReasonNone {
 		return
 	}
-	slog.Debug("egress proxy refused a connection", "host", host, "port", port, "reason", reason.String(), "sessionID", LogID(r.sessionID), "error", err)
 	var detail string
 	if reason == egress.ReasonConnect && err != nil {
 		detail = err.Error()
 	}
+	key := targetKey(host, port)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
 	now := r.now()
-	for key, old := range r.targets {
+	for k, old := range r.targets {
 		if now.Sub(old.at) >= refusalWindow {
-			delete(r.targets, key)
+			delete(r.targets, k)
 		}
 	}
-	r.targets[targetKey(host, port)] = targetRefusal{reason: reason, detail: detail, at: now}
+	r.targets[key] = targetRefusal{reason: reason, detail: detail, at: now}
+
+	for k, at := range r.reported {
+		if now.Sub(at) >= reportWindow {
+			delete(r.reported, k)
+		}
+	}
+	rk := reportKey(key, reason)
+	if _, seen := r.reported[rk]; seen {
+		return
+	}
+	r.reported[rk] = now
+	slog.Debug("egress proxy refused a connection", "host", host, "port", port, "reason", reason.String(), "sessionID", LogID(r.sessionID), "error", err)
+	if reason != egress.ReasonConnect && r.network != nil {
+		r.network.Add(NetworkLogEntry{
+			Timestamp:    now,
+			Method:       method,
+			URL:          key,
+			ResourceType: ResourceTypeConnection,
+			Blocked:      true,
+		})
+	}
+}
+
+// reportKey is the reported map's key for a target: refusals and failed
+// connections to an allowed target are collapsed apart.
+func reportKey(target string, reason egress.Reason) string {
+	if reason == egress.ReasonConnect {
+		return "connect " + target
+	}
+	return "refused " + target
+}
+
+// close drops every refusal from now on, so nothing is added to the
+// session's network log after the session closes. The proxy may still be
+// handling a connection when the session's listener closes.
+func (r *refusalRecord) close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
 }
 
 // lookup returns the entry for rawURL's host and port, when one was recorded

@@ -1,13 +1,20 @@
 package session
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mxschmitt/playwright-go"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/egress"
 )
 
 // webSocketPage is a closePage that emits WebSocket events from any
@@ -110,6 +117,64 @@ func TestNetworkLoggingAfterClose(t *testing.T) {
 			if e.ResourceType != ResourceTypeWebSocket || e.URL != "wss://example.com/loop" {
 				t.Errorf("entry = %+v, want only the loop's websocket entries", e)
 			}
+		}
+	})
+
+	t.Run("closing a session while the proxy refuses connections for it", func(t *testing.T) {
+		const ports = 50
+		policy := &portPolicy{private: map[int]bool{}}
+		for p := range ports {
+			policy.private[43000+p] = true
+		}
+		proxy := egress.New(policy)
+		t.Cleanup(func() { proxy.Close() })
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{Egress: proxy})
+		sess, err := mgr.CreateSession(context.Background(), SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		addr := sess.egress.Addr()
+
+		// Each refusal is of a new target, so none is collapsed.
+		var next atomic.Int32
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					conn, err := net.DialTimeout("tcp", addr, time.Second)
+					if err != nil {
+						continue
+					}
+					port := 43000 + int(next.Add(1))%ports
+					conn.SetDeadline(time.Now().Add(2 * time.Second))
+					fmt.Fprintf(conn, "CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n", port, port)
+					http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+					conn.Close()
+				}
+			}()
+		}
+		waitFor(t, func() bool { return sess.NetworkLogs.Total() > 0 })
+
+		if err := mgr.CloseSession(context.Background(), sess.ID); err != nil {
+			t.Fatalf("CloseSession: %v", err)
+		}
+		after := sess.NetworkLogs.Total()
+		// A connection the proxy was still handling when the listener
+		// closed reports its refusal late.
+		sess.refusals.Refused(http.MethodConnect, "127.0.0.1", 44000, egress.ReasonPrivate, errors.New("refused"))
+		time.Sleep(50 * time.Millisecond)
+		close(stop)
+		wg.Wait()
+		if n := sess.NetworkLogs.Total() - after; n != 0 {
+			t.Errorf("%d entries were appended after CloseSession returned, want 0", n)
 		}
 	})
 }
