@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
@@ -2866,10 +2868,11 @@ func TestClickToolIntegration(t *testing.T) {
 	})
 }
 
-// TestInteractionErrorCodesIntegration checks that click returns the error
-// codes its description states: [-32003] for a selector that matches nothing
-// before the timeout, and [-32002] for an element that matched but cannot take
-// the action.
+// TestInteractionErrorCodesIntegration checks that the element actions return
+// the error codes their descriptions state, from Playwright's real call log:
+// [-32003] for a selector that matches nothing before the timeout or an action
+// that started and ran out of time, and [-32002] for an element that matched
+// but cannot take the action.
 func TestInteractionErrorCodesIntegration(t *testing.T) {
 	pool, mgr := setupPoolAndManager(t)
 	defer pool.Stop(context.Background())
@@ -2877,6 +2880,8 @@ func TestInteractionErrorCodesIntegration(t *testing.T) {
 	createHandler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)
 	navigateHandler := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 	clickHandler := ClickHandler(mgr, DefaultTimeoutConfig(), nil)
+	fillHandler := FillHandler(mgr, DefaultTimeoutConfig(), nil)
+	typeHandler := TypeHandler(mgr, DefaultTimeoutConfig(), nil)
 	ctx := context.Background()
 
 	createResult, err := createHandler(ctx, mcp.CallToolRequest{
@@ -2892,10 +2897,18 @@ func TestInteractionErrorCodesIntegration(t *testing.T) {
 	sessionID := strings.TrimPrefix(extractTextContent(createResult.Content), "Created session: ")
 	defer mgr.CloseSession(ctx, sessionID)
 
+	page := `<html><body>` +
+		`<button id="off" disabled>Off</button>` +
+		`<div style="position:relative"><button id="covered">Covered</button>` +
+		`<div style="position:absolute;inset:0;background:gray"></div></div>` +
+		`<button id="hidden" style="display:none">Hidden</button>` +
+		`<input id="locked" disabled>` +
+		`<input id="q">` +
+		`</body></html>`
 	navResult, err := navigateHandler(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{
 			"sessionId": sessionID,
-			"url":       `data:text/html,<html><body><button id="off" disabled>Off</button></body></html>`,
+			"url":       "data:text/html," + page,
 		}},
 	})
 	if err != nil || navResult.IsError {
@@ -2904,26 +2917,32 @@ func TestInteractionErrorCodesIntegration(t *testing.T) {
 
 	for _, tc := range []struct {
 		name     string
-		selector string
+		handler  server.ToolHandlerFunc
+		tool     string
+		args     map[string]any
 		wantCode string
 	}{
-		{"missing element", "#missing", "[-32003]"},
-		{"disabled element", "#off", "[-32002]"},
+		{"missing element", clickHandler, "click", map[string]any{"selector": "#missing"}, "[-32003]"},
+		{"disabled element", clickHandler, "click", map[string]any{"selector": "#off"}, "[-32002]"},
+		{"covered element", clickHandler, "click", map[string]any{"selector": "#covered"}, "[-32002]"},
+		{"hidden element", clickHandler, "click", map[string]any{"selector": "#hidden"}, "[-32002]"},
+		{"fill on a disabled input", fillHandler, "fill", map[string]any{"selector": "#locked", "value": "x"}, "[-32002]"},
+		// The typed text holds a not-actionable phrase, which Playwright echoes
+		// into the call log; the action still started, so it is a timeout.
+		{"slow type", typeHandler, "type", map[string]any{"selector": "#q", "text": "the element is not saved", "delay": float64(200)}, "[-32003]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := clickHandler(ctx, mcp.CallToolRequest{
-				Params: mcp.CallToolParams{Name: "click", Arguments: map[string]any{
-					"sessionId": sessionID,
-					"selector":  tc.selector,
-					"timeout":   float64(500),
-				}},
+			args := map[string]any{"sessionId": sessionID, "timeout": float64(500)}
+			maps.Copy(args, tc.args)
+			result, err := tc.handler(ctx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: tc.tool, Arguments: args},
 			})
 			if err != nil {
 				t.Fatalf("Handler returned error: %v", err)
 			}
 			text := extractTextContent(result.Content)
 			if !result.IsError || !strings.HasPrefix(text, tc.wantCode) {
-				t.Errorf("click on %s = %q, want an error starting with %s", tc.selector, text, tc.wantCode)
+				t.Errorf("%s with %v = %q, want an error starting with %s", tc.tool, tc.args, text, tc.wantCode)
 			}
 		})
 	}

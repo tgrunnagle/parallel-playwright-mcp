@@ -2414,6 +2414,9 @@ func TestElementActionError(t *testing.T) {
 		{"element became actionable then timed out", expired,
 			errors.New("Timeout 500ms exceeded.\nCall log:\n  - locator resolved to <button>Go</button>\n  - element is not stable\n  - retrying click action\n" +
 				"  - element is visible, enabled and stable\n  - scrolling into view if needed\n  - performing click action"), "[-32003]"},
+		{"slow type of text naming a state after the deadline", expired,
+			errors.New("Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator('#q')\n    - locator resolved to <input id=\"q\"/>\n" +
+				"  - elementHandle.type(\"the element is not saved\")"), "[-32003]"},
 		{"missing element after the deadline", expired,
 			errors.New("Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#missing')"), "[-32003]"},
 		{"other failure before the deadline", context.Background(), errors.New("target crashed"), "[-32005]"},
@@ -2422,6 +2425,85 @@ func TestElementActionError(t *testing.T) {
 			result := elementActionError(tc.ctx, tc.err, "click", "sess-123", "#off", &mockLocator{})
 			if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, tc.want) {
 				t.Errorf("elementActionError = %q, want an error starting with %s", text, tc.want)
+			}
+		})
+	}
+}
+
+// callLog builds a Playwright timeout error whose call log has the given
+// entries, written as Playwright writes them.
+func callLog(entries ...string) error {
+	return errors.New("playwright: timeout: Timeout 500ms exceeded.\nCall log:\n" + strings.Join(entries, "\n"))
+}
+
+// TestNeverActionable checks neverActionable against the call log of each
+// element action, as Playwright 1.62 writes it.
+func TestNeverActionable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"click on a disabled button", callLog(
+			"  - waiting for locator('#off')", "    - locator resolved to <button id=\"off\" disabled>Off</button>",
+			"  - attempting click action", "    2 × waiting for element to be visible, enabled and stable",
+			"      - element is not enabled", "    - retrying click action", "    - waiting 20ms",
+			"    - waiting for element to be visible, enabled and stable", "    - element is not enabled",
+			"  - retrying click action", "    - waiting 500ms"), true},
+		{"click on a covered button", callLog(
+			"  - waiting for locator('#covered')", "    - locator resolved to <button id=\"covered\">Covered</button>",
+			"  - attempting click action", "    - waiting for element to be visible, enabled and stable",
+			"    - element is visible, enabled and stable", "    - scrolling into view if needed", "    - done scrolling",
+			"    - <div></div> intercepts pointer events", "  - retrying click action", "    - waiting 500ms"), true},
+		{"click on a covered button with the last retry cut short", callLog(
+			"  - attempting click action", "    - <div></div> intercepts pointer events", "  - retrying click action",
+			"    - waiting 500ms", "    - waiting for element to be visible, enabled and stable",
+			"    - element is visible, enabled and stable", "    - scrolling into view if needed"), true},
+		{"click outside of the viewport", callLog(
+			"  - attempting click action", "    - element is visible, enabled and stable", "    - scrolling into view if needed",
+			"    - done scrolling", "    - element is outside of the viewport", "  - retrying click action"), true},
+		{"hover on a hidden element", callLog(
+			"  - waiting for locator('#hidden')", "    - locator resolved to <button id=\"hidden\">Hidden</button>",
+			"  - attempting hover action", "    2 × waiting for element to be visible and stable",
+			"      - element is not visible", "    - retrying hover action", "    - waiting 100ms"), true},
+		{"fill on a disabled input", callLog(
+			"  - waiting for locator('#locked')", "    - locator resolved to <input disabled id=\"locked\"/>",
+			"    - fill(\"x\")", "  - attempting fill action", "    2 × waiting for element to be visible, enabled and editable",
+			"      - element is not enabled", "  - retrying fill action", "    - waiting 500ms"), true},
+		{"fill on a read-only input", callLog(
+			"  - attempting fill action", "    - waiting for element to be visible, enabled and editable",
+			"    - element is not editable", "  - retrying fill action"), true},
+		{"select_option on a disabled select", callLog(
+			"  - attempting select option action", "    - waiting for element to be visible and enabled",
+			"    - element is not enabled", "  - retrying select option action"), true},
+		{"select_option on a select enabled since, lacking the option", callLog(
+			"  - attempting select option action", "    - waiting for element to be visible and enabled",
+			"    - element is not enabled", "  - retrying select option action", "    - waiting 100ms",
+			"    - waiting for element to be visible and enabled", "    - did not find some options",
+			"  - retrying select option action"), false},
+		{"a repeated not-actionable entry", callLog(
+			"  - attempting click action", "    2 × element is not stable", "  - retrying click action"), true},
+		{"a not-actionable entry, then the action performed", callLog(
+			"  - attempting click action", "    - element is not stable", "  - retrying click action",
+			"    - element is visible, enabled and stable", "    - scrolling into view if needed", "    - done scrolling",
+			"    - performing click action"), false},
+		{"the action performed, then a not-actionable entry", callLog(
+			"  - attempting click action", "    - performing click action", "  - retrying click action",
+			"    - element is not stable"), true},
+		{"press on an element, which checks no state", callLog(
+			"  - waiting for locator('#q')", "    - locator resolved to <input id=\"q\"/>", "  - elementHandle.press(\"Enter\")"), false},
+		{"typed text naming a state", callLog(
+			"  - waiting for locator('#q')", "    - locator resolved to <input id=\"q\"/>",
+			"  - elementHandle.type(\"the element is not saved\")"), false},
+		{"a selector and element preview naming a state", callLog(
+			"  - waiting for locator('text=element is not enabled')",
+			"    - locator resolved to <p>the element is outside of the viewport</p>"), false},
+		{"a missing element", callLog("  - waiting for locator('#missing')"), false},
+		{"no call log", errors.New("element is not enabled"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := neverActionable(tc.err); got != tc.want {
+				t.Errorf("neverActionable = %v, want %v for %q", got, tc.want, tc.err)
 			}
 		})
 	}

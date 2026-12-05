@@ -1223,35 +1223,71 @@ func isElementStateError(err error) bool {
 	return false
 }
 
-// notActionableMarkers are in the call log Playwright writes while it retries
-// an action on an element that is not actionable yet: a state it lacks
-// ("element is not enabled", "element is not stable", ...), another element
-// in the way, or a position it cannot scroll to.
-var notActionableMarkers = []string{
-	"element is not ",
-	"intercepts pointer events",
-	"element is outside of the viewport",
+// callLogMarker separates a Playwright error's message from its call log,
+// which playwright-go appends one entry per line.
+const callLogMarker = "\nCall log:\n"
+
+// callLogRepeatRe matches the count Playwright puts before an entry it
+// collapsed from repeats ("2 × waiting for element to be visible, ...").
+var callLogRepeatRe = regexp.MustCompile(`^\d+ × `)
+
+// callLogLines returns the lower-cased entries of err's Playwright call log,
+// each without its indent, list dash, or repeat count, or nil when err has no
+// call log.
+func callLogLines(err error) []string {
+	_, log, found := strings.Cut(err.Error(), callLogMarker)
+	if !found {
+		return nil
+	}
+	lines := strings.Split(log, "\n")
+	for i, line := range lines {
+		line = strings.TrimPrefix(strings.TrimSpace(line), "-")
+		line = callLogRepeatRe.ReplaceAllString(strings.TrimSpace(line), "")
+		lines[i] = strings.ToLower(line)
+	}
+	return lines
 }
 
-// performingMarker is in the call log when Playwright dispatches a pointer
-// action ("performing click action"), after the element passed its checks.
-const performingMarker = "performing "
+// isNotActionableLine reports whether a call log entry is one Playwright writes
+// while it retries an action on an element that is not actionable yet: a state
+// it lacks ("element is not enabled", "element is not stable", ...), another
+// element in the way, or a position it cannot scroll to.
+func isNotActionableLine(line string) bool {
+	return strings.HasPrefix(line, "element is not ") ||
+		strings.HasPrefix(line, "element is outside of the viewport") ||
+		strings.HasSuffix(line, " intercepts pointer events")
+}
+
+// isActionableLine reports whether a call log entry shows the element passed
+// its checks on that attempt: Playwright dispatched a pointer action
+// ("performing click action"), or select_option found the element ready but
+// lacking a requested option ("did not find some options").
+func isActionableLine(line string) bool {
+	return (strings.HasPrefix(line, "performing ") && strings.HasSuffix(line, " action")) ||
+		line == "did not find some options"
+}
 
 // neverActionable reports whether err's call log shows the action never ran
-// because its element stayed not actionable: the log has a not-actionable line
-// and no later line saying the action was performed. A retry cycle cut short
-// by the timeout, after "element is visible, enabled and stable" but before
-// the hit-target check of a covered element, still counts, since the action
-// was never dispatched. A log that only says the locator resolved is not
-// enough, since Playwright logs that before every action, including one that
-// ran and then ran out of time, such as a slow type.
+// because its element stayed not actionable: the log has a not-actionable entry
+// and no later entry showing the element passed its checks. A retry cycle cut
+// short by the timeout, after "element is visible, enabled and stable" but
+// before the hit-target check of a covered element, still counts, since the
+// action was never dispatched. An entry that only says the locator resolved is
+// not enough, since Playwright logs that before every action, including one
+// that ran and then ran out of time, such as a slow type. Entries are matched
+// whole, so text the log echoes from the request or the page, such as the
+// selector, an element preview, or the typed text, never matches.
 func neverActionable(err error) bool {
-	msg := strings.ToLower(err.Error())
-	blocked := -1
-	for _, marker := range notActionableMarkers {
-		blocked = max(blocked, strings.LastIndex(msg, marker))
+	blocked, passed := -1, -1
+	for i, line := range callLogLines(err) {
+		switch {
+		case isNotActionableLine(line):
+			blocked = i
+		case isActionableLine(line):
+			passed = i
+		}
 	}
-	return blocked >= 0 && blocked > strings.LastIndex(msg, performingMarker)
+	return blocked > passed
 }
 
 // elementActionError returns the error result for an element action that
