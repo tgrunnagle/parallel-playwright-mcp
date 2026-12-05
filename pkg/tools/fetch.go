@@ -194,18 +194,19 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		// opened only once the body is known to be a PDF.
 		var bctx playwright.BrowserContext
 		sessionID := req.GetString("sessionId", "")
-		if sessionID != "" {
+		getSession := func() (*session.BrowserSession, *mcp.CallToolResult) {
 			sess, ok := mgr.GetSession(ctx, sessionID)
 			if !ok {
 				slog.Error("session not found", "tool", "fetch", "sessionID", session.LogID(sessionID))
-				return errorResult(errors.NewSessionNotFoundError(sessionID)), nil
+				return nil, errorResult(errors.NewSessionNotFoundError(sessionID))
 			}
-			fr.userAgent = sessionUserAgent(ctx, sess)
-			fr.headers = sess.ExtraHeaders
-			fr.cookies = sess.Context
-			bctx = sess.Context
-		} else {
-			fr.userAgent = sessionlessUserAgent(userAgent)
+			return sess, nil
+		}
+		// An unknown session is refused before the wait for a slot.
+		if sessionID != "" {
+			if _, notFound := getSession(); notFound != nil {
+				return notFound, nil
+			}
 		}
 
 		// Every fetch holds a slot, with a session or without, from here until
@@ -216,6 +217,22 @@ func FetchHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			return errorResult(err), nil
 		}
 		defer release()
+
+		if sessionID != "" {
+			// Looked up again after the wait, which can last the call's whole
+			// timeout: a session closed meanwhile is not found, rather than
+			// fetched for without its cookies.
+			sess, notFound := getSession()
+			if notFound != nil {
+				return notFound, nil
+			}
+			fr.userAgent = sessionUserAgent(ctx, sess)
+			fr.headers = sess.ExtraHeaders
+			fr.cookies = sess.Context
+			bctx = sess.Context
+		} else {
+			fr.userAgent = sessionlessUserAgent(userAgent)
+		}
 
 		resp, err := doFetch(ctx, fr)
 		if err != nil {

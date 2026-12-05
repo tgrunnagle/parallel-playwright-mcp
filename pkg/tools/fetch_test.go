@@ -1046,6 +1046,39 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 		wantOK(t, <-held, "held")
 	})
 
+	t.Run("session closed while waiting", func(t *testing.T) {
+		mgr := fetchMockManager("", nil)
+		var closed atomic.Bool
+		lookup := mgr.getSessionFunc
+		mgr.getSessionFunc = func(id string) (*session.BrowserSession, bool) {
+			if closed.Load() {
+				return nil, false
+			}
+			return lookup(id)
+		}
+		handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 1})
+		held := make(chan *mcp.CallToolResult, 1)
+		go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
+		<-started
+		waiting := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			waiting <- call(handler, map[string]any{"url": ts.URL + "/hold", "sessionId": "sess-fetch", "timeout": float64(10000)})
+		}()
+		time.Sleep(100 * time.Millisecond)
+		closed.Store(true)
+		release <- struct{}{}
+		wantOK(t, <-held, "held")
+		select {
+		case r := <-waiting:
+			if text := extractTextContent(r.Content); !r.IsError || !strings.HasPrefix(text, "[-32001]") {
+				t.Fatalf("fetch for a session closed while it waited = %q (error %v), want [-32001] session not found", text, r.IsError)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the waiting fetch did not return")
+		}
+		noneStarted(t)
+	})
+
 	t.Run("one principal cannot take every slot", func(t *testing.T) {
 		handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 5, MaxConcurrentPerPrincipal: 2})
 		a := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "alice"})
