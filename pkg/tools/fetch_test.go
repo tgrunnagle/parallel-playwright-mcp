@@ -569,6 +569,34 @@ func TestFetchHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("extra headers on a redirect to another host", func(t *testing.T) {
+		second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprintf(w, "host=%s key=%q auth=%q", r.Host, r.Header.Get("X-Api-Key"), r.Header.Get("Authorization"))
+		}))
+		defer second.Close()
+		_, port, err := net.SplitHostPort(second.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://localhost:"+port+"/landing", http.StatusFound)
+		}))
+		defer first.Close()
+		if !strings.HasPrefix(first.URL, "http://127.0.0.1:") {
+			t.Fatalf("first server at %s, want 127.0.0.1", first.URL)
+		}
+
+		redirectMgr := fetchMockManager("TestAgent/1.0", map[string]string{"Authorization": "Bearer secret", "X-Api-Key": "key-1"})
+		result := callFetch(t, redirectMgr, map[string]any{"url": first.URL + "/start", "sessionId": "sess-fetch"})
+		if result.IsError {
+			t.Fatalf("fetch failed: %v", resultTexts(result))
+		}
+		if got, want := resultTexts(result)[0], fmt.Sprintf(`host=localhost:%s key="key-1" auth=""`, port); got != want {
+			t.Errorf("second host saw %q, want %q", got, want)
+		}
+	})
+
 	t.Run("session-less user agent", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string

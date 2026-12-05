@@ -445,8 +445,15 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 `session_create` context options:
 
 - `userAgent` sets the `User-Agent` header and `navigator.userAgent`. Without it, the session uses `browser.<type>.userAgent` from config, then the server's default for the browser. For Chromium and Firefox that default is built from the major version `browser.Version()` reports at launch (`Chrome/<major>.0.0.0`, `rv:<major>.0 ... Firefox/<major>.0`), so it agrees with the browser's own client hints; WebKit, and a version that cannot be parsed (logged as a warning once per launch), use a fixed string.
-- `extraHeaders` (header name to string value) is sent with every request, to every origin the page loads from, third-party hosts included, so it must not carry credentials. A non-string value returns `[-32602]` naming the header.
+- `extraHeaders` (header name to string value) is sent with every request, to every origin the page loads from, third-party hosts included, and all three engines resend it on a redirect to another host, so it must not carry credentials. `parseExtraHeaders` (`pkg/tools/headers.go`) refuses, before the manager is called, a **refused header**: one that routes or frames a request, matched without regard to case: `Host`, `Content-Length`, `Transfer-Encoding`, `Trailer`, `TE`, `Expect`, `Connection`, `Keep-Alive`, `Upgrade`, and any name starting `Proxy-`. Chromium fails every navigation with most of them, but Firefox and WebKit put them on the wire, and WebKit sends a value's CR LF as a header line of its own. So it also refuses a name `httpguts.ValidHeaderFieldName` rejects and a value `httpguts.ValidHeaderFieldValue` rejects (CR, LF, NUL, and other controls; tab and non-ASCII text are accepted). Each is `[-32602]` on `extraHeaders`, for the entry whose name sorts first, with the name quoted and cut to 64 characters and the value never repeated:
+  - `extraHeaders may not set "<name>": the server refuses headers that route or frame a request`
+  - `extraHeaders name "<name>" is not a valid HTTP header name`
+  - `extraHeaders value for "<name>" must be a string`
+  - `extraHeaders value for "<name>" contains a control character`
+
+  Each refusal logs one `debug` line with `tool` and the cut name. No setting lifts it. `Authorization`, `Cookie`, `Origin`, `Referer`, and `X-Forwarded-For` are accepted. `fetch` with a session sends the session's headers too; Go's client resends them on a redirect to another host but drops `Authorization` and `Cookie`, so it is no looser than the browser.
 - `locale` (for example `en-US`) sets `navigator.language` and `Accept-Language`.
+- `userAgent` and `locale` become request headers, so each passes the same value check as an `extraHeaders` value: one holding a control character returns `[-32602]` on that parameter with the reason `<parameter> contains a control character`, without repeating the value.
 - `timezoneId` (for example `America/New_York`) sets the page's time zone. A zone Playwright rejects returns `[-32602]`.
 - `viewport` is `{width, height}` in pixels, each a whole number from 100 to 4096 inclusive. Omitted (or null), the session uses 1280x720. A value outside the range, a non-number, a viewport with only one dimension, or a viewport that is not an object returns `[-32602]` naming `viewport` and the range, before any browser call. The size goes to the browser as is, and an oversized one can stall the engine every session shares.
 - `headless` is set by the server's `browser.headless` setting, since the browser is launched once for every session. Omit it; a value that differs from the setting returns `[-32602]` saying so, and one that matches it is accepted.
@@ -910,7 +917,7 @@ pkg/
     ├── descriptions.go    # Helpers that name only enabled tools in descriptions (§6.1)
     ├── limiter.go  calllimit.go  # principalLimiter (fetch and call slots); the call limit wrapper
     ├── annotations.go  timeout.go  results.go
-    ├── session.go  profiles.go
+    ├── session.go  profiles.go  headers.go  # headers.go: extraHeaders, userAgent, and locale checks (§5.1)
     ├── navigation.go  document.go  tabs.go
     ├── interaction.go  target.go  snapshot.go  summary.go
     ├── inspection.go  content.go  network.go

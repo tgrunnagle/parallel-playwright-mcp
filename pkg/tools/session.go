@@ -71,7 +71,9 @@ func SessionCreateTool() mcp.Tool {
 		),
 		mcp.WithObject("extraHeaders",
 			mcp.Description("Extra HTTP headers, as header name to string value, sent with every request the session makes. "+
-				"They go to every origin a page loads from, third-party hosts included, so never put credentials or tokens here"),
+				"They go to every origin a page loads from, third-party hosts included, and follow redirects to other hosts, so never put credentials or tokens here. "+
+				"Headers that route or frame a request are refused with [-32602]: "+refusedHeaderList+". "+
+				"So is a name that is not a valid HTTP header name, or a value with a control character such as a line break"),
 			mcp.AdditionalProperties(map[string]any{"type": "string"}),
 		),
 		mcp.WithString("locale",
@@ -515,10 +517,10 @@ func listCallerProfiles(profiles *ProfileConfig, dir string) (profileListRespons
 // profile to load. It returns a tool error result for the first bad argument.
 func parseContextOptions(ctx context.Context, args map[string]any, opts *session.SessionOptions, profiles *ProfileConfig) *mcp.CallToolResult {
 	var bad *mcp.CallToolResult
-	if opts.UserAgent, bad = optionalString(args, "userAgent"); bad != nil {
+	if opts.UserAgent, bad = headerValueString(args, "userAgent"); bad != nil {
 		return bad
 	}
-	if opts.Locale, bad = optionalString(args, "locale"); bad != nil {
+	if opts.Locale, bad = headerValueString(args, "locale"); bad != nil {
 		return bad
 	}
 	if opts.TimezoneID, bad = optionalString(args, "timezoneId"); bad != nil {
@@ -550,32 +552,6 @@ func optionalString(args map[string]any, name string) (string, *mcp.CallToolResu
 		return "", paramErrorResult(name, fmt.Sprintf("%s must be a string", name))
 	}
 	return s, nil
-}
-
-// parseExtraHeaders returns the extraHeaders argument as a header map, or nil
-// when it is absent. A value that is not an object, or a header whose value is
-// not a string, is a -32602 error naming the header.
-func parseExtraHeaders(args map[string]any) (map[string]string, *mcp.CallToolResult) {
-	v, ok := args["extraHeaders"]
-	if !ok || v == nil {
-		return nil, nil
-	}
-	raw, ok := v.(map[string]any)
-	if !ok {
-		return nil, paramErrorResult("extraHeaders", "extraHeaders must be an object of header name to string value")
-	}
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	headers := make(map[string]string, len(raw))
-	for name, value := range raw {
-		s, ok := value.(string)
-		if !ok {
-			return nil, paramErrorResult("extraHeaders", fmt.Sprintf("extraHeaders value for %q must be a string", name))
-		}
-		headers[name] = s
-	}
-	return headers, nil
 }
 
 // parseBlockResources returns the blockResources argument without duplicates,
