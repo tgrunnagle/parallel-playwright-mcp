@@ -2,7 +2,6 @@ package session
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"strconv"
@@ -21,59 +20,6 @@ func IsHostNotFound(err error) bool {
 	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
-// Refusal is whether, and why, the egress proxy refused, or could not make,
-// the connection a session's request needed.
-type Refusal int
-
-const (
-	// NotRefused means the request was not refused.
-	NotRefused Refusal = iota
-	// RefusedPrivate means the request's target is a private network
-	// address.
-	RefusedPrivate
-	// RefusedUnchecked means the request's host could not be judged: its
-	// lookup failed, timed out, or found no such name.
-	RefusedUnchecked
-	// RefusedUpstream means the environment would send the request through
-	// an upstream proxy, which tools.allowUpstreamProxy does not allow.
-	RefusedUpstream
-	// RefusedConnect means the target was allowed but the proxy could not
-	// connect to it.
-	RefusedConnect
-)
-
-// String returns the constant's name.
-func (r Refusal) String() string {
-	switch r {
-	case NotRefused:
-		return "NotRefused"
-	case RefusedPrivate:
-		return "RefusedPrivate"
-	case RefusedUnchecked:
-		return "RefusedUnchecked"
-	case RefusedUpstream:
-		return "RefusedUpstream"
-	case RefusedConnect:
-		return "RefusedConnect"
-	}
-	return fmt.Sprintf("Refusal(%d)", int(r))
-}
-
-// refusalOf maps the proxy's reason to a Refusal.
-func refusalOf(reason egress.Reason) Refusal {
-	switch reason {
-	case egress.ReasonPrivate:
-		return RefusedPrivate
-	case egress.ReasonUnresolved:
-		return RefusedUnchecked
-	case egress.ReasonUpstream:
-		return RefusedUpstream
-	case egress.ReasonConnect:
-		return RefusedConnect
-	}
-	return NotRefused
-}
-
 // refusalWindow is how long a refusal stays in a session's record. A request
 // that fails later than this after the proxy refused its target is not read
 // as refused.
@@ -81,9 +27,9 @@ const refusalWindow = 5 * time.Second
 
 // targetRefusal is one entry of a refusal record.
 type targetRefusal struct {
-	refusal Refusal
-	// detail is the tool's reason for a RefusedConnect: "could not connect
-	// to <host>:<port>: <cause>".
+	reason egress.Reason
+	// detail is the tool's reason for egress.ReasonConnect: "could not
+	// connect to <host>:<port>: <cause>".
 	detail string
 	at     time.Time
 }
@@ -121,13 +67,12 @@ func targetKey(host string, port int) string {
 // Refused implements egress.Recorder: it records that the session's listener
 // refused, or could not make, a connection to host on port.
 func (r *refusalRecord) Refused(host string, port int, reason egress.Reason, err error) {
-	refusal := refusalOf(reason)
-	if refusal == NotRefused {
+	if reason == egress.ReasonNone {
 		return
 	}
 	slog.Debug("egress proxy refused a connection", "host", host, "port", port, "reason", reason.String(), "sessionID", LogID(r.sessionID), "error", err)
 	var detail string
-	if refusal == RefusedConnect && err != nil {
+	if reason == egress.ReasonConnect && err != nil {
 		detail = err.Error()
 	}
 	r.mu.Lock()
@@ -138,7 +83,7 @@ func (r *refusalRecord) Refused(host string, port int, reason egress.Reason, err
 			delete(r.targets, key)
 		}
 	}
-	r.targets[targetKey(host, port)] = targetRefusal{refusal: refusal, detail: detail, at: now}
+	r.targets[targetKey(host, port)] = targetRefusal{reason: reason, detail: detail, at: now}
 }
 
 // lookup returns the entry for rawURL's host and port, when one was recorded
@@ -175,21 +120,22 @@ func (r *refusalRecord) requestFailed(request playwright.Request) bool {
 			r.mu.Unlock()
 		}
 	}
-	return entry.refusal != RefusedConnect
+	return entry.reason != egress.ReasonConnect
 }
 
 // takeRefusedNavigation reports why a main-frame navigation of page failed
-// for a refused or unreachable target since the last call, NotRefused when
-// none did, and forgets it. The string is the RefusedConnect detail.
-func (r *refusalRecord) takeRefusedNavigation(page playwright.Page) (Refusal, string) {
+// for a refused or unreachable target since the last call, egress.ReasonNone
+// when none did, and forgets it. The string is the egress.ReasonConnect
+// detail.
+func (r *refusalRecord) takeRefusedNavigation(page playwright.Page) (egress.Reason, string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry, ok := r.navigations[page]
 	delete(r.navigations, page)
 	if !ok {
-		return NotRefused, ""
+		return egress.ReasonNone, ""
 	}
-	return entry.refusal, entry.detail
+	return entry.reason, entry.detail
 }
 
 // forgetPage drops page's recorded navigation, when it leaves the session.

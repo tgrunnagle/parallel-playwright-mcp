@@ -39,6 +39,28 @@ func egressFor(t *testing.T, policy *URLPolicy) session.EgressProxy {
 	return proxy
 }
 
+// startSinkPool starts a pool whose browsers are launched with an egress
+// sink as their proxy, as the server launches them while it refuses private
+// network addresses, and stops it when the test ends. The sink refuses
+// everything whatever its proxy's policy, so one serves every session proxy
+// the test builds.
+func startSinkPool(t *testing.T) browser.BrowserPool {
+	t.Helper()
+	proxy := egress.New(NewURLPolicy(false))
+	t.Cleanup(func() { proxy.Close() })
+	sink, err := proxy.ListenSink()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true, Proxy: sink.URL()})
+	if err := pool.Start(context.Background()); err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("Failed to start pool: %v", err)
+	}
+	t.Cleanup(func() { pool.Stop(context.Background()) })
+	return pool
+}
+
 // hitServer is an httptest server on 127.0.0.1 that counts requests by path.
 type hitServer struct {
 	*httptest.Server
@@ -224,8 +246,12 @@ func wantError(t *testing.T, result *mcp.CallToolResult, code, reason string) {
 }
 
 func TestURLPolicyIntegration(t *testing.T) {
-	pool, _ := setupPoolAndManager(t)
-	defer pool.Stop(context.Background())
+	// Sessions that refuse private addresses run on a pool launched with
+	// the sink, as the server runs them; sessions that allow them run on a
+	// pool launched with no proxy, as the server runs those.
+	pool := startSinkPool(t)
+	openPool, _ := setupPoolAndManager(t)
+	defer openPool.Stop(context.Background())
 
 	private := newPrivateFixture(t)
 	privatePort := private.port(t)
@@ -426,7 +452,7 @@ func TestURLPolicyIntegration(t *testing.T) {
 		if !ok {
 			t.Fatal("session not found")
 		}
-		if refusal, _ := sess.TakeRefusedNavigation(sess.ActivePage()); refusal != session.NotRefused {
+		if refusal, _ := sess.TakeRefusedNavigation(sess.ActivePage()); refusal != egress.ReasonNone {
 			t.Error("the refusal was still recorded after navigate reported it")
 		}
 
@@ -539,16 +565,17 @@ func TestURLPolicyIntegration(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
+		pool   browser.BrowserPool
 		policy *URLPolicy
 	}{
-		{"allowed network keeps the cache", NewURLPolicy(true)},
+		{"allowed network keeps the cache", openPool, NewURLPolicy(true)},
 		// No route is registered without blockResources, so the proxy
 		// leaves the browser's HTTP cache on.
-		{"refusing sessions keep the cache", policyByPort(privatePort)},
+		{"refusing sessions keep the cache", pool, policyByPort(privatePort)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cached := newCachedServer(t)
-			h := newPolicyHandlers(t, pool, tc.policy)
+			h := newPolicyHandlers(t, tc.pool, tc.policy)
 			id := h.newSession(t, browser.BrowserChromium)
 			for _, path := range []string{"/first", "/second"} {
 				if r := h.navigate(map[string]any{"sessionId": id, "url": cached.URL + path}); r.IsError {

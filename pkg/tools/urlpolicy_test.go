@@ -102,7 +102,7 @@ func TestURLPolicyCheck(t *testing.T) {
 // hosts that are private network addresses, while the policy refuses them:
 // each is refused before a session is created or looked up. A host whose
 // lookup fails, or that does not exist, passes the check and is left to the
-// session's route.
+// session's egress proxy, which judges it again when the browser connects.
 func TestURLPolicyPrivateHost(t *testing.T) {
 	policy := NewURLPolicy(false)
 	policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
@@ -459,5 +459,36 @@ func TestUpstreamProxyAndDialControl(t *testing.T) {
 	}
 	if err := NewURLPolicy(true).DialControl("tcp4", "10.0.0.1:80", nil); err != nil {
 		t.Errorf("DialControl with private addresses allowed = %v, want nil", err)
+	}
+}
+
+// TestRefusedNavigationError checks the [-32004] error a navigation gets for
+// each reason the egress proxy records, and that a navigation it did not
+// refuse gets none.
+func TestRefusedNavigationError(t *testing.T) {
+	const target = "http://example.com/"
+	connectDetail := "could not connect to example.com:80: connection refused"
+	for _, tc := range []struct {
+		refusal egress.Reason
+		want    string
+	}{
+		{egress.ReasonPrivate, refusedNavigationReason},
+		{egress.ReasonUnresolved, uncheckedNavigationReason},
+		{egress.ReasonUpstream, "tools.allowUpstreamProxy"},
+		{egress.ReasonConnect, connectDetail},
+	} {
+		t.Run(tc.refusal.String(), func(t *testing.T) {
+			result, ok := refusedNavigationError(target, tc.refusal, connectDetail)
+			if !ok {
+				t.Fatal("refusedNavigationError reported no refusal")
+			}
+			text := extractTextContent(result.Content)
+			if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, tc.want) || !strings.Contains(text, target) {
+				t.Errorf("result = %q, want [-32004] naming %s with %q", text, target, tc.want)
+			}
+		})
+	}
+	if result, ok := refusedNavigationError(target, egress.ReasonNone, ""); ok || result != nil {
+		t.Errorf("refusedNavigationError(ReasonNone) = %v, %v; want nil, false", result, ok)
 	}
 }

@@ -90,11 +90,6 @@ func (p *URLPolicy) RefusesPrivateNetwork() bool {
 	return p != nil && !p.AllowPrivateNetwork
 }
 
-// refusesPrivateNetwork is RefusesPrivateNetwork.
-func (p *URLPolicy) refusesPrivateNetwork() bool {
-	return p.RefusesPrivateNetwork()
-}
-
 // privateNetworkError is the [-32602] refusal of a private network address.
 func privateNetworkError() error {
 	return errors.NewInvalidParamsError("url", privateNetworkReason)
@@ -119,7 +114,7 @@ func (p *URLPolicy) isPrivate(addr netip.Addr, port int) bool {
 // (a *net.DNSError with IsNotFound), and the caller decides: fetch refuses it
 // through a proxy.
 func (p *URLPolicy) RefusesHost(ctx context.Context, host string, port int) (bool, error) {
-	if !p.refusesPrivateNetwork() {
+	if !p.RefusesPrivateNetwork() {
 		return false, nil
 	}
 	addrs, err := p.resolveHost(ctx, host)
@@ -148,7 +143,7 @@ func (p *URLPolicy) ConnectAddrs(ctx context.Context, host string, port int) ([]
 	if len(addrs) == 0 {
 		return nil, fmt.Errorf("%w: %s has no address", egress.ErrUnresolved, host)
 	}
-	if p.refusesPrivateNetwork() {
+	if p.RefusesPrivateNetwork() {
 		for _, addr := range addrs {
 			if p.isPrivate(addr, port) {
 				return nil, fmt.Errorf("%w: %s resolves to %s", egress.ErrPrivate, host, addr)
@@ -162,7 +157,7 @@ func (p *URLPolicy) ConnectAddrs(ctx context.Context, host string, port int) ([]
 // network address, with an error wrapping egress.ErrPrivate, before the
 // connection is made.
 func (p *URLPolicy) DialControl(network, address string, c syscall.RawConn) error {
-	if !p.refusesPrivateNetwork() {
+	if !p.RefusesPrivateNetwork() {
 		return nil
 	}
 	if err := p.dialControl(network, address, c); err != nil {
@@ -185,7 +180,7 @@ func (p *URLPolicy) UpstreamProxy(target *url.URL) (*url.URL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", egress.ErrUnresolved, err)
 	}
-	if u != nil && p.refusesPrivateNetwork() && !p.AllowUpstreamProxy {
+	if u != nil && p.RefusesPrivateNetwork() && !p.AllowUpstreamProxy {
 		return nil, fmt.Errorf("%w: %s", egress.ErrUpstreamNotAllowed, upstreamProxyReason)
 	}
 	return u, nil
@@ -364,7 +359,7 @@ func parseIPv4Number(s string) (uint64, bool) {
 // may find it. The proxy's own address is not judged.
 func (p *URLPolicy) fetchTransport() http.RoundTripper {
 	base := http.DefaultTransport.(*http.Transport).Clone()
-	if !p.refusesPrivateNetwork() {
+	if !p.RefusesPrivateNetwork() {
 		return base
 	}
 	proxy := p.ProxyFunc
@@ -490,7 +485,7 @@ func (p *URLPolicy) checkURL(ctx context.Context, rawURL string, use urlUse) (*u
 		// address; testing the host here too gives the common case a clear
 		// [-32602]. A host that cannot be judged is left to the proxy, which
 		// refuses the connection.
-		if (u.Scheme == "http" || u.Scheme == "https") && p.refusesPrivateNetwork() {
+		if (u.Scheme == "http" || u.Scheme == "https") && p.RefusesPrivateNetwork() {
 			if refused, err := p.RefusesHost(ctx, u.Hostname(), session.URLPort(u)); err == nil && refused {
 				return nil, privateNetworkError()
 			}
@@ -580,20 +575,30 @@ func checkFetchURL(u *url.URL) error {
 // sess.TakeRefusedNavigation(page) before the navigation, so an earlier
 // refusal is not read as this one's.
 func navigationRefusedResult(sess *session.BrowserSession, page playwright.Page, target string) (*mcp.CallToolResult, bool) {
-	var reason string
 	refusal, detail := sess.TakeRefusedNavigation(page)
+	result, ok := refusedNavigationError(target, refusal, detail)
+	if ok {
+		slog.Warn("navigation refused by the URL policy", "target", target, "reason", refusal.String(), "sessionID", session.LogID(sess.ID))
+	}
+	return result, ok
+}
+
+// refusedNavigationError returns the [-32004] error for a navigation of
+// target the egress proxy refused for refusal, and false for
+// egress.ReasonNone. detail is the reason for egress.ReasonConnect.
+func refusedNavigationError(target string, refusal egress.Reason, detail string) (*mcp.CallToolResult, bool) {
+	var reason string
 	switch refusal {
-	case session.RefusedPrivate:
+	case egress.ReasonPrivate:
 		reason = refusedNavigationReason
-	case session.RefusedUnchecked:
+	case egress.ReasonUnresolved:
 		reason = uncheckedNavigationReason
-	case session.RefusedUpstream:
+	case egress.ReasonUpstream:
 		reason = upstreamProxyReason
-	case session.RefusedConnect:
+	case egress.ReasonConnect:
 		reason = detail
 	default:
 		return nil, false
 	}
-	slog.Warn("navigation refused by the URL policy", "target", target, "reason", reason, "sessionID", session.LogID(sess.ID))
 	return errorResult(errors.NewNavigationError(target, reason)), true
 }

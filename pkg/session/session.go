@@ -718,15 +718,15 @@ func waitTitles(ctx context.Context, wait time.Duration, reads []*titleRead) []s
 
 // TakeRefusedNavigation reports why a main-frame navigation of page failed
 // since the last call because the egress proxy refused its target or could
-// not connect to it, NotRefused when none did, and forgets it. For
-// RefusedConnect the string is the reason to report, "could not connect to
+// not connect to it, egress.ReasonNone when none did, and forgets it. For
+// egress.ReasonConnect the string is the reason to report, "could not connect to
 // <host>:<port>: <cause>". A tool calls it before a navigation, to clear an
 // old refusal, and after the navigation fails, to tell a refusal from any
-// other failure. It is always NotRefused for a session without an egress
-// listener.
-func (s *BrowserSession) TakeRefusedNavigation(page playwright.Page) (Refusal, string) {
+// other failure. It is always egress.ReasonNone for a session without an
+// egress listener.
+func (s *BrowserSession) TakeRefusedNavigation(page playwright.Page) (egress.Reason, string) {
 	if s.refusals == nil {
-		return NotRefused, ""
+		return egress.ReasonNone, ""
 	}
 	return s.refusals.takeRefusedNavigation(page)
 }

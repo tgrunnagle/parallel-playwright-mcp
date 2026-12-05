@@ -83,12 +83,12 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 		after       time.Duration
 		url         string
 		wantBlocked bool
-		wantRefusal Refusal
+		wantRefusal egress.Reason
 	}{
-		{name: "private target", host: "127.0.0.1", port: 8080, reason: egress.ReasonPrivate, after: time.Second, url: "http://127.0.0.1:8080/", wantBlocked: true, wantRefusal: RefusedPrivate},
-		{name: "unresolved name, default port, any case", host: "missing.test", port: 80, reason: egress.ReasonUnresolved, after: time.Second, url: "http://Missing.TEST/page", wantBlocked: true, wantRefusal: RefusedUnchecked},
-		{name: "upstream refused, https", host: "example.com", port: 443, reason: egress.ReasonUpstream, after: time.Second, url: "https://example.com/", wantBlocked: true, wantRefusal: RefusedUpstream},
-		{name: "IPv6 literal", host: "::1", port: 9000, reason: egress.ReasonPrivate, after: time.Second, url: "http://[::1]:9000/", wantBlocked: true, wantRefusal: RefusedPrivate},
+		{name: "private target", host: "127.0.0.1", port: 8080, reason: egress.ReasonPrivate, after: time.Second, url: "http://127.0.0.1:8080/", wantBlocked: true, wantRefusal: egress.ReasonPrivate},
+		{name: "unresolved name, default port, any case", host: "missing.test", port: 80, reason: egress.ReasonUnresolved, after: time.Second, url: "http://Missing.TEST/page", wantBlocked: true, wantRefusal: egress.ReasonUnresolved},
+		{name: "upstream refused, https", host: "example.com", port: 443, reason: egress.ReasonUpstream, after: time.Second, url: "https://example.com/", wantBlocked: true, wantRefusal: egress.ReasonUpstream},
+		{name: "IPv6 literal", host: "::1", port: 9000, reason: egress.ReasonPrivate, after: time.Second, url: "http://[::1]:9000/", wantBlocked: true, wantRefusal: egress.ReasonPrivate},
 		{name: "record older than 5 seconds", host: "127.0.0.1", port: 8080, reason: egress.ReasonPrivate, after: 5 * time.Second, url: "http://127.0.0.1:8080/"},
 		{name: "no record for the port", host: "127.0.0.1", port: 8080, reason: egress.ReasonPrivate, after: time.Second, url: "http://127.0.0.1:8081/"},
 		{name: "no record for the host", host: "127.0.0.1", port: 80, reason: egress.ReasonPrivate, after: time.Second, url: "http://127.0.0.2/"},
@@ -105,8 +105,8 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 			if got, _ := sess.TakeRefusedNavigation(page); got != tc.wantRefusal {
 				t.Errorf("TakeRefusedNavigation = %v, want %v", got, tc.wantRefusal)
 			}
-			if got, _ := sess.TakeRefusedNavigation(page); got != NotRefused {
-				t.Errorf("second TakeRefusedNavigation = %v, want NotRefused", got)
+			if got, _ := sess.TakeRefusedNavigation(page); got != egress.ReasonNone {
+				t.Errorf("second TakeRefusedNavigation = %v, want egress.ReasonNone", got)
 			}
 		})
 	}
@@ -120,8 +120,8 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 			t.Error("an unreachable target's entry is blocked, want failed")
 		}
 		refusal, detail := sess.TakeRefusedNavigation(page)
-		if refusal != RefusedConnect || detail != "could not connect to 127.0.0.1:9999: connection refused" {
-			t.Errorf("TakeRefusedNavigation = %v, %q; want RefusedConnect and the connect error", refusal, detail)
+		if refusal != egress.ReasonConnect || detail != "could not connect to 127.0.0.1:9999: connection refused" {
+			t.Errorf("TakeRefusedNavigation = %v, %q; want egress.ReasonConnect and the connect error", refusal, detail)
 		}
 	})
 
@@ -135,8 +135,8 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 				t.Errorf("entry %s not blocked", e.URL)
 			}
 		}
-		if got, _ := sess.TakeRefusedNavigation(page); got != NotRefused {
-			t.Errorf("TakeRefusedNavigation = %v, want NotRefused", got)
+		if got, _ := sess.TakeRefusedNavigation(page); got != egress.ReasonNone {
+			t.Errorf("TakeRefusedNavigation = %v, want egress.ReasonNone", got)
 		}
 	})
 
@@ -153,8 +153,8 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 	})
 
 	t.Run("a session without a listener reports nothing", func(t *testing.T) {
-		if got, detail := (&BrowserSession{}).TakeRefusedNavigation(&mockNetworkPage{}); got != NotRefused || detail != "" {
-			t.Errorf("TakeRefusedNavigation = %v, %q; want NotRefused", got, detail)
+		if got, detail := (&BrowserSession{}).TakeRefusedNavigation(&mockNetworkPage{}); got != egress.ReasonNone || detail != "" {
+			t.Errorf("TakeRefusedNavigation = %v, %q; want egress.ReasonNone", got, detail)
 		}
 	})
 }
@@ -409,8 +409,8 @@ func TestSessionListenerLifecycle(t *testing.T) {
 		for i, sess := range sessions {
 			sess.refusals.mu.Lock()
 			for key, entry := range sess.refusals.targets {
-				if key != fmt.Sprintf("127.0.0.1:%d", ports[i]) || entry.refusal != RefusedPrivate {
-					t.Errorf("session %d holds %s = %v, want only its own private target", i, key, entry.refusal)
+				if key != fmt.Sprintf("127.0.0.1:%d", ports[i]) || entry.reason != egress.ReasonPrivate {
+					t.Errorf("session %d holds %s = %v, want only its own private target", i, key, entry.reason)
 				}
 			}
 			if len(sess.refusals.targets) != 1 {
