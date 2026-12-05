@@ -437,8 +437,11 @@ func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.M
 	// A legacy GET, the standalone stream, answers 405. mcp-go hands that
 	// stream to anyone who presents its Mcp-Session-Id, which is tied to no
 	// principal, and the server sends nothing on it, since it declares only
-	// the tools capability. A legacy DELETE still answers 200; with no stream
-	// state it removes nothing another caller holds.
+	// the tools capability. A legacy DELETE still answers 200 for any caller
+	// and drops mcp-go's per-MCP-session bookkeeping for the ID, which the
+	// server does not use; no browser session or stream is affected.
+	// Per-MCP-session state or session hooks would need a session ID manager
+	// bound to the principal first.
 	var mcpHandler http.Handler = server.NewStreamableHTTPServer(mcpServer,
 		server.WithAllowedHosts(cfg.Server.AllowedHosts...),
 		server.WithDisableStreaming(true),

@@ -125,8 +125,8 @@ func slowCallHead(addr string) string {
 
 // TestHTTPServerLimits checks each limit newHTTPServer sets on a real
 // listener with shortened limits, that none of them ends a long tool call, and
-// that a legacy GET stream is refused rather than held open. The listener is capped at the default maxConnections, as the
-// server's is.
+// that a legacy GET stream is refused rather than held open. The listener is
+// capped at the default maxConnections, as the server's is.
 func TestHTTPServerLimits(t *testing.T) {
 	t.Run("partial header", func(t *testing.T) {
 		var calls atomic.Int32
@@ -192,7 +192,7 @@ func TestHTTPServerLimits(t *testing.T) {
 		}
 	})
 
-	t.Run("stream", func(t *testing.T) {
+	t.Run("legacy GET answers 405", func(t *testing.T) {
 		var calls atomic.Int32
 		addr := serveLimited(t, limitsHandler(t, 0, &calls), testLimits, config.DefaultMaxConnections)
 		conn := dial(t, addr)
