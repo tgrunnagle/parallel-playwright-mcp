@@ -109,7 +109,8 @@ tools:
 # its audiences. Clients bring their own token. The RFC 9728 metadata is served
 # at /.well-known/oauth-protected-resource plus the resource's path. With auth
 # on, each browser session and saved profile belongs to the principal (iss, sub)
-# that created it, session_list is served, and session.maxPerPrincipal applies.
+# that created it, session_list and session_list_profiles are served, and
+# session.maxPerPrincipal applies.
 # No environment variable overrides; mount a config file with MCP_CONFIG_PATH.
 # auth:
 #   enabled: true

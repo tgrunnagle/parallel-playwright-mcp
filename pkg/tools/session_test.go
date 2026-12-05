@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1057,6 +1058,12 @@ func TestSessionListProfilesHandler(t *testing.T) {
 	}
 	if err := os.Mkdir(filepath.Join(dir, "sub.json"), 0o700); err != nil {
 		t.Fatal(err)
+	}
+	// A <name>.json symlink is not a profile file, so it is not listed.
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join(dir, "shop.json"), filepath.Join(dir, "link.json")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	list := SessionListProfilesHandler(DefaultTimeoutConfig(), &ProfileConfig{Dir: dir, MaxCount: 20})
 

@@ -361,7 +361,7 @@ auth:
 - **Getting a token.** Clients bring their own; the server runs no login flow and registers no clients. An access token works when your issuer sets `aud` to `resource`. To accept an OIDC client's ID tokens, whose `aud` is the client ID, add that client ID to the issuer's `audiences`.
 - `http` URLs are accepted only on a loopback host. The `auth` section has no environment variable overrides; mount a config file with `MCP_CONFIG_PATH`.
 
-- **Ownership.** With auth on, each browser session and saved profile belongs to the principal, the token's (`iss`, `sub`), that created it. Another principal presenting its ID gets the same error as for an unknown ID, `session_list` is served and lists only the caller's sessions, and `session.maxPerPrincipal` caps each principal's sessions. See [Session lifecycle](#session-lifecycle) and [Profiles](#profiles). Turning auth on hides profiles saved while it was off until you move them.
+- **Ownership.** With auth on, each browser session and saved profile belongs to the principal, the token's (`iss`, `sub`), that created it. Another principal presenting its ID gets the same error as for an unknown ID, `session_list` is served and lists only the caller's sessions, `session_list_profiles` lists only the caller's profiles, and `session.maxPerPrincipal` caps each principal's sessions. See [Session lifecycle](#session-lifecycle) and [Profiles](#profiles). Turning auth on hides profiles saved while it was off until you move them.
 
 ## Protocol and security
 

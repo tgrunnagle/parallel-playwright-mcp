@@ -56,12 +56,12 @@ var AllToolNames = []string{
 // Registry returns every MCP tool the server offers, each paired with its
 // handler. The server registers tools from this list, so it is the one place a
 // new tool is added. session_list and session_list_profiles are in it, but the
-// server serves them only with auth enabled. profiles locates saved sign-ins; nil disables them. headless
-// is the server's browser.headless setting, which session_create's headless
-// argument must match. urlPolicy decides which URLs and addresses the tools
-// that load a URL may reach; nil applies the scheme rules only and allows
-// private network addresses. fetchOptions configures fetch's session-less
-// requests; nil sets no limit on them.
+// server serves them only with auth enabled. profiles locates saved sign-ins;
+// nil disables them. headless is the server's browser.headless setting, which
+// session_create's headless argument must match. urlPolicy decides which URLs
+// and addresses the tools that load a URL may reach; nil applies the scheme
+// rules only and allows private network addresses. fetchOptions configures
+// fetch's session-less requests; nil sets no limit on them.
 //
 // Every handler is wrapped so a timeout argument outside 1 to MaxTimeoutMs
 // is rejected before the handler runs.

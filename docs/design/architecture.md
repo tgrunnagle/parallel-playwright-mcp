@@ -752,7 +752,7 @@ retry:                    # Loaded and validated, but unused: no tool call is re
   jitter: 0.1
   retryableErrors: [-32002, -32003]
 
-# enabled_tools: [navigate, extract_text]  # Tools to serve; omitted or empty serves every tool (session_list only with auth on)
+# enabled_tools: [navigate, extract_text]  # Tools to serve; omitted or empty serves every tool (session_list and session_list_profiles only with auth on)
 
 tools:
   maxResponseChars: 40000  # Response budget for content tools, in characters

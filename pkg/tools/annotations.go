@@ -39,8 +39,10 @@ var (
 	// sessionCloseHints is for session_close: it discards the session's state for
 	// good, and closing a closed session changes nothing further.
 	sessionCloseHints = toolHints{destructive: true, idempotent: true}
-	// sessionSaveProfileHints is for session_save_profile: it replaces an earlier
-	// saved sign-in, and saving the same session again changes nothing further.
+	// sessionSaveProfileHints is for session_save_profile and
+	// session_delete_profile: each replaces or removes a saved sign-in, and
+	// saving the same session again, or deleting a missing name, changes nothing
+	// further.
 	sessionSaveProfileHints = toolHints{destructive: true, idempotent: true}
 	// tabSwitchHints is for tab_switch: it changes which tab the session's
 	// tools act on, and switching to the same tab again changes nothing

@@ -31,6 +31,9 @@ type storageStateContext struct {
 	playwright.BrowserContext
 	content string
 	err     error
+	// written, when set, runs after the state file is written and before
+	// StorageState returns.
+	written func()
 }
 
 func (c *storageStateContext) StorageState(opts ...playwright.BrowserContextStorageStateOptions) (*playwright.StorageState, error) {
@@ -38,6 +41,9 @@ func (c *storageStateContext) StorageState(opts ...playwright.BrowserContextStor
 		if err := os.WriteFile(*opts[0].Path, []byte(c.content), 0o644); err != nil {
 			return nil, err
 		}
+	}
+	if c.written != nil {
+		c.written()
 	}
 	return &playwright.StorageState{}, c.err
 }
@@ -514,6 +520,13 @@ func TestProfileLimits(t *testing.T) {
 		if created {
 			t.Error("CreateSession was called for a profile over the limit")
 		}
+
+		if err := os.WriteFile(filepath.Join(dir, "ok.json"), []byte(strings.Repeat("a", 16)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r, created := createFrom(t, cfg, "ok"); !created {
+			t.Errorf("a profile of exactly session.maxProfileBytes was not loaded: %s", extractTextContent(r.Content))
+		}
 	})
 
 	t.Run("count", func(t *testing.T) {
@@ -590,12 +603,21 @@ func TestProfileLimits(t *testing.T) {
 	t.Run("concurrent saves", func(t *testing.T) {
 		dir := t.TempDir()
 		cfg := &ProfileConfig{Dir: dir, MaxCount: 3}
+		// Every save waits, with its temporary file written, until all ten
+		// have written theirs, so all ten reach the count together.
+		const saves = 10
+		var written sync.WaitGroup
+		written.Add(saves)
+		barrier := func() {
+			written.Done()
+			written.Wait()
+		}
 		mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) {
-			return &session.BrowserSession{ID: "sess-1", Context: &storageStateContext{content: "{}"}}, true
+			return &session.BrowserSession{ID: "sess-1", Context: &storageStateContext{content: "{}", written: barrier}}, true
 		}}
 		save := SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), cfg)
 		var wg sync.WaitGroup
-		for i := range 10 {
+		for i := range saves {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
