@@ -360,9 +360,13 @@ func TestStateSummaryOpenedTab(t *testing.T) {
 			urlFunc:   func() string { return "https://b/report" },
 			titleFunc: func() (string, error) { return "Report", nil },
 		}
+		rec.openedID = "tab-2"
 		got := buildStateSummary(rec)
 		if got.OpenedTab != "https://b/report" || got.URL != "https://b/report" {
 			t.Errorf("openedTab = %q, url = %q, want both the new tab's URL", got.OpenedTab, got.URL)
+		}
+		if got.OpenedTabID != "tab-2" {
+			t.Errorf("openedTabId = %q, want tab-2", got.OpenedTabID)
 		}
 		if got.Title == nil || *got.Title != "Report" {
 			t.Errorf("title = %v, want the new tab's title", got.Title)
@@ -378,8 +382,25 @@ func TestStateSummaryOpenedTab(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// "openedTab" also matches "openedTabId".
 		if strings.Contains(string(data), "openedTab") {
-			t.Errorf("summary %s has openedTab, want it omitted", data)
+			t.Errorf("summary %s has openedTab or openedTabId, want both omitted", data)
+		}
+	})
+
+	// A tab that closed before the summary was built is not reported:
+	// EndTabWatch returns no tab for it (TestEndTabWatchAfterTabClosed in
+	// pkg/session), so summarize leaves opened unset and both keys out.
+	t.Run("closed tab", func(t *testing.T) {
+		page := &mockInteractionPage{}
+		rec := startAction(context.Background(), summarySession(page), page, "click", "#go", nil, nil, nil)
+		rec.openedID = "tab-2" // the ID alone, with no page, is not an opened tab
+		data, err := json.Marshal(buildStateSummary(rec))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "openedTab") {
+			t.Errorf("summary %s has openedTab or openedTabId, want both omitted", data)
 		}
 	})
 
@@ -391,8 +412,8 @@ func TestStateSummaryOpenedTab(t *testing.T) {
 			t.Fatal("startAction did not start a tab watch")
 		}
 		got := rec.summarize(context.Background())
-		if got.OpenedTab != "" || rec.opened != nil {
-			t.Errorf("summary reports an opened tab %q with none opened", got.OpenedTab)
+		if got.OpenedTab != "" || got.OpenedTabID != "" || rec.opened != nil {
+			t.Errorf("summary reports an opened tab %q (%q) with none opened", got.OpenedTab, got.OpenedTabID)
 		}
 		if sess.WatchingTabs() {
 			t.Error("the tab watch is still running after summarize")
@@ -418,4 +439,38 @@ func TestStateSummaryOpenedTab(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	})
+}
+
+// TestOpenedTabDescription checks that the shared closing sentence of the
+// tools that return a state summary is one sentence naming openedTabId and
+// tab_switch, and that it ends the description of each of those tools.
+func TestOpenedTabDescription(t *testing.T) {
+	if n := countSentences(openedTabDescription); n != 1 {
+		t.Errorf("openedTabDescription is %d sentences, want one: %q", n, openedTabDescription)
+	}
+	for _, want := range []string{"openedTabId", "tab_switch"} {
+		if !strings.Contains(openedTabDescription, want) {
+			t.Errorf("openedTabDescription = %q, want it to contain %q", openedTabDescription, want)
+		}
+	}
+	wantEnding := map[string]bool{}
+	for _, name := range []string{"navigate", "go_back", "go_forward", "reload", "click", "type", "fill", "select_option", "hover"} {
+		wantEnding[name] = true
+	}
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil) {
+		if !wantEnding[st.Tool.Name] {
+			continue
+		}
+		delete(wantEnding, st.Tool.Name)
+		desc := st.Tool.Description
+		if !strings.HasSuffix(desc, " "+openedTabDescription) {
+			t.Errorf("%s description does not end with openedTabDescription: %q", st.Tool.Name, desc)
+		}
+		if n := countSentences(desc); n < 2 || n > 4 {
+			t.Errorf("%s description is %d sentences, want two to four", st.Tool.Name, n)
+		}
+	}
+	for name := range wantEnding {
+		t.Errorf("tool %s is not in Registry", name)
+	}
 }

@@ -109,6 +109,25 @@ func TestNewTabIntegration(t *testing.T) {
 		if !strings.Contains(text, "Annual report body") {
 			t.Errorf("extract_text after the click = %q, want the new tab", text)
 		}
+
+		// openedTabId names the tab tab_list reports, and tab_switch with the
+		// first tab's ID returns to the opener.
+		tabs := tabListResult(t, h.mustCall("tab_list", map[string]any{}))
+		if len(tabs) != 2 {
+			t.Fatalf("tab_list = %+v, want two tabs", tabs)
+		}
+		if summary.OpenedTabID == "" || summary.OpenedTabID != tabs[1].TabID || !tabs[1].IsActive {
+			t.Errorf("click summary openedTabId = %q, want the new, active tab %+v", summary.OpenedTabID, tabs[1])
+		}
+		h.mustCall("tab_switch", map[string]any{"tabId": tabs[0].TabID})
+		tabs = tabListResult(t, h.mustCall("tab_list", map[string]any{}))
+		if !tabs[0].IsActive || tabs[1].IsActive {
+			t.Errorf("tab_list after tab_switch = %+v, want the first tab active", tabs)
+		}
+		text = extractTextContent(h.mustCall("extract_text", map[string]any{}).Content)
+		if !strings.Contains(text, "Filing index") {
+			t.Errorf("extract_text after tab_switch = %q, want the opener", text)
+		}
 	})
 
 	t.Run("logging attached", func(t *testing.T) {

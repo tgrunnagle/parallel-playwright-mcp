@@ -195,7 +195,7 @@ A `navigate` that times out waiting for the page to load returns `[-32003]`. Whe
 
 Interaction tools take exactly one of `selector` or `ref` (an element ref from a snapshot; `press_key` takes at most one). `wait_for` takes exactly one of `selector`, `ref`, or `text`; `scroll` takes a `selector` or `ref`, or `to` (`down`, `up`, `bottom`, `top`), and scrolls `down` when given none.
 
-A tab the page opens while an action runs, such as a `target="_blank"` link, becomes the active tab, and the action's summary reports it as `openedTab`; tabs a page script opens on its own are tracked but do not take over. A session tracks at most 20 tabs.
+A tab the page opens while an action runs, such as a `target="_blank"` link, becomes the active tab, and the action's summary reports its URL as `openedTab` and its ID as `openedTabId`; the tab the action ran on stays open, and `tab_switch` returns to it. Tabs a page script opens on its own are tracked but do not take over. A session tracks at most 20 tabs.
 
 ### Selectors
 
