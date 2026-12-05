@@ -251,6 +251,32 @@ func TestSizeCapsIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("cut between the halves of a surrogate pair", func(t *testing.T) {
+		sessionID := openSessionAt(t, mgr, ts.URL+"/csp")
+		sess, ok := mgr.GetSession(context.Background(), sessionID)
+		if !ok {
+			t.Fatal("session not found")
+		}
+		// The JSON text is a quote and then surrogate pairs, so a cap of 4
+		// code units falls inside the second pair, whose high half is dropped,
+		// and a cap of 5 ends after it.
+		for _, tc := range []struct {
+			cap  int
+			want string
+		}{
+			{4, string(boundedCut) + "\"\U0001F600"},
+			{5, string(boundedCut) + "\"\U0001F600\U0001F600"},
+		} {
+			v, err := sess.ActivePage().Evaluate(evaluateJS, map[string]any{"expression": `'\u{1F600}'.repeat(20)`, "cap": tc.cap})
+			if err != nil {
+				t.Fatalf("evaluateJS failed: %v", err)
+			}
+			if v != tc.want {
+				t.Errorf("cap %d: result = %+q, want %+q", tc.cap, v, tc.want)
+			}
+		}
+	})
+
 	t.Run("altered built-ins", func(t *testing.T) {
 		sessionID := openSessionAt(t, mgr, ts.URL+"/altered")
 		result := callIntegrationTool(t, GetHTMLHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "get_html", map[string]any{"sessionId": sessionID})
