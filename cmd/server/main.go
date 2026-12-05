@@ -165,6 +165,9 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 	slog.SetDefault(slog.New(logHandler))
 
+	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
+	logStartupNotices(slog.Default(), cfg, addr)
+
 	// Create and start browser pool with configured launch options
 	poolOpts := browser.PoolOptions{
 		DefaultHeadless: cfg.Browser.Headless,
@@ -238,8 +241,6 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	requestTracker := shutdown.NewRequestTracker()
 
 	handler := newHTTPHandler(ctx, cfg, newMCPServer(cfg, sessionMgr, pool), requestTracker, pool.Engines)
-
-	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
 
 	// Create the HTTP server with its time and size limits
 	httpServer := newHTTPServer(addr, handler, defaultHTTPLimits)

@@ -67,6 +67,11 @@ func TestUpRunsLabelledContainer(t *testing.T) {
 	if !slices.Contains(envs, "MCP_ALLOWED_HOSTS=localhost") {
 		t.Errorf("-e = %q, want MCP_ALLOWED_HOSTS=localhost", envs)
 	}
+	// The port is published on 127.0.0.1 only, so the server may run with
+	// auth off on the container's 0.0.0.0.
+	if !slices.Contains(envs, "MCP_ALLOW_UNAUTHENTICATED=true") {
+		t.Errorf("-e = %q, want MCP_ALLOW_UNAUTHENTICATED=true beside -p 127.0.0.1:...", envs)
+	}
 	for _, v := range envs {
 		if strings.HasPrefix(v, "MCP_ENABLED_TOOLS=") {
 			t.Errorf("-e %q: every tool should be enabled", v)

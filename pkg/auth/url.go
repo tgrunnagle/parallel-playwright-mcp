@@ -15,13 +15,14 @@ func SecureTransport(u *url.URL) bool {
 	case "https":
 		return true
 	case "http":
-		return isLoopbackHost(u.Hostname())
+		return IsLoopbackHost(u.Hostname())
 	}
 	return false
 }
 
-// isLoopbackHost reports whether host is localhost or a loopback IP address.
-func isLoopbackHost(host string) bool {
+// IsLoopbackHost reports whether host is localhost or a loopback IP address:
+// one in 127.0.0.0/8, or ::1.
+func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}

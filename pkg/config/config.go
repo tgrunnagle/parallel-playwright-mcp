@@ -125,6 +125,19 @@ type ServerConfig struct {
 	// connection over the cap waits in the kernel's accept queue until one
 	// closes. 0 means no cap; negative is invalid.
 	MaxConnections int `yaml:"maxConnections"`
+	// AllowUnauthenticated lets the server start with auth off on a
+	// non-loopback bind: Host other than localhost, a 127.0.0.0/8 address,
+	// or ::1. Set it only when every caller that can reach the address is
+	// trusted, as when a container's port is published on 127.0.0.1. It has
+	// no effect with auth on or on a loopback bind.
+	AllowUnauthenticated bool `yaml:"allowUnauthenticated"`
+}
+
+// LoopbackBind reports whether Host binds only loopback: localhost, an IP
+// address in 127.0.0.0/8, or ::1. The empty host, 0.0.0.0, ::, and any other
+// name or address bind beyond loopback.
+func (sc *ServerConfig) LoopbackBind() bool {
+	return auth.IsLoopbackHost(sc.Host)
 }
 
 // BrowserConfig contains browser-related settings.
@@ -498,6 +511,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if allow := os.Getenv("MCP_ALLOW_UNAUTHENTICATED"); allow != "" {
+		val, ok := parseBool(allow)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_ALLOW_UNAUTHENTICATED %q: must be true/false, 1/0, yes/no, or on/off", allow))
+		} else {
+			c.Server.AllowUnauthenticated = val
+		}
+	}
+
 	if exit := os.Getenv("MCP_EXIT_WHEN_UNRESPONSIVE"); exit != "" {
 		val, ok := parseBool(exit)
 		if !ok {
@@ -599,10 +621,15 @@ func parseBool(s string) (bool, bool) {
 }
 
 // Validate checks configuration values and returns a slice of errors for all invalid values.
-// Note: Server.Host is not validated because empty string is valid (binds to all interfaces),
-// and any other string will be validated by the network stack when the server starts.
+// Server.Host is checked only for auth: with auth off, a host that binds
+// beyond loopback needs server.allowUnauthenticated. Its form is left to the
+// network stack when the server starts.
 func (c *Config) Validate() []error {
 	var errs []error
+
+	if err := c.validateUnauthenticatedBind(); err != nil {
+		errs = append(errs, err)
+	}
 
 	// Validate server port
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
@@ -715,6 +742,23 @@ func (c *Config) Validate() []error {
 	errs = append(errs, c.Auth.validate()...)
 
 	return errs
+}
+
+// validateUnauthenticatedBind refuses auth off on a non-loopback bind unless
+// server.allowUnauthenticated says every caller that can reach it is trusted.
+// With auth off, any caller that can reach the server can use every tool, and
+// with session.profileDir set, every saved profile.
+func (c *Config) validateUnauthenticatedBind() error {
+	if c.Auth.Enabled || c.Server.AllowUnauthenticated || c.Server.LoopbackBind() {
+		return nil
+	}
+	reach := "use every tool"
+	if c.Session.ProfileDir != "" {
+		reach = "use every tool and load or overwrite every saved profile"
+	}
+	return fmt.Errorf("invalid server host %q with auth off: every caller that can reach this address could %s without a token. "+
+		"Bind a loopback address (127.0.0.1), turn auth on (auth.enabled), or set server.allowUnauthenticated (MCP_ALLOW_UNAUTHENTICATED=true) "+
+		"when only trusted callers can reach it, as when a container's port is published on 127.0.0.1", c.Server.Host, reach)
 }
 
 // validate checks the auth section. Nothing is checked while auth is off.

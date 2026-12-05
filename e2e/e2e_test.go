@@ -6,11 +6,14 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1211,6 +1214,47 @@ func TestDNSRebindingRejected(t *testing.T) {
 			t.Errorf("status = %d, want 200; body: %s", status, body)
 		}
 	})
+}
+
+// TestUnauthenticatedBindRefused verifies that the server binary, started with
+// MCP_HOST=0.0.0.0 and auth off, exits with a non-zero status before it
+// listens, and that its error names MCP_ALLOW_UNAUTHENTICATED.
+func TestUnauthenticatedBindRefused(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	port := helpers.FreePort(t)
+	cmd := exec.CommandContext(ctx, helpers.ServerBinary(t))
+	// No config file, and no MCP_* variable from the test's environment.
+	cmd.Dir = t.TempDir()
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(kv), "MCP_") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "MCP_HOST=0.0.0.0", fmt.Sprintf("MCP_PORT=%d", port))
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("the server did not exit: %v; stderr:\n%s", ctx.Err(), stderr.String())
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() == 0 {
+		t.Fatalf("exit = %v, want a non-zero status; stderr:\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "MCP_ALLOW_UNAUTHENTICATED") {
+		t.Errorf("stderr does not name MCP_ALLOW_UNAUTHENTICATED:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "server starting") {
+		t.Errorf("the server got as far as listening:\n%s", stderr.String())
+	}
+	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second); err == nil {
+		conn.Close()
+		t.Errorf("port %d accepts connections after the server exited", port)
+	}
 }
 
 // inspectorOrigin is MCP Inspector's browser origin.

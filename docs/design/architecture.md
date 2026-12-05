@@ -683,10 +683,12 @@ A navigation error's suggestion is `Verify the URL is accessible and correctly f
 ```yaml
 # config.yaml
 server:
-  host: "127.0.0.1"
+  host: "127.0.0.1"       # A loopback bind; any other host with auth off needs allowUnauthenticated
   port: 3000
-  allowedOrigins: []      # Browser origins allowed to call /mcp; empty = http loopback origins on any port
+  allowedOrigins: []      # Browser origins allowed to call /mcp; empty = no browser origin
   allowedHosts: []        # Host values /mcp accepts besides loopback names, on every connection; empty = check Host on loopback connections only
+  maxConnections: 1024    # Connections held at once; 0 = no cap
+  allowUnauthenticated: false  # Let auth off bind beyond loopback, when only trusted callers can reach it
 
 browser:
   defaultType: "chromium"  # Validated but unused: session_create's browserType defaults to chromium
@@ -756,9 +758,17 @@ Private network addresses (`tools`):
 
 - `allowPrivateNetwork` (default `false`). Off, the URL policy (§5.4) refuses private network addresses in `navigate`, `get_links`, `navigate_and_extract_text`, `tab_new`, and `fetch`, and every browser session routes its requests to refuse them. Routing turns off the browser's HTTP cache for every session, and each new host costs one lookup per session (cached 60 seconds). On, nothing is refused for its address and no route is installed for the policy. A client that browses `localhost` sites needs it on; the refusal names the setting.
 
+Binding and connections (`server`):
+
+- A **loopback bind** is a `host` of `localhost`, an IP address in `127.0.0.0/8`, or `::1`. Every other value binds beyond loopback: the empty host, `0.0.0.0`, `::`, and any other name or address. `run` joins host and port with `net.JoinHostPort`, so an IPv6 host binds.
+- `allowUnauthenticated` (default `false`; `MCP_ALLOW_UNAUTHENTICATED`). With auth off, any caller that can reach the server can use every tool, since a session ID is the only handle (§3.1), and with `session.profileDir` set, every saved profile. So with auth off on a non-loopback bind and this key false, `Validate` fails with `invalid server host "<host>" with auth off: ...` naming `auth.enabled`, `server.allowUnauthenticated`, and `MCP_ALLOW_UNAUTHENTICATED`, and the server exits with status 1 before it listens. The server cannot tell a container port published on every interface from one published on `127.0.0.1`, so whoever publishes it sets the key. It has no effect with auth on or on a loopback bind. The Docker image binds `0.0.0.0` and never sets it; `task docker:up` always does (§10).
+- On a non-loopback bind only, `run` logs one `warn` at startup: with auth off and the key set, that every caller that can reach the address can use every tool (with `profiles`, whether `session.profileDir` is set); with auth on and an `http` `auth.resource`, that bearer tokens cross the network unencrypted. The server speaks plain HTTP and expects a TLS-terminating proxy in front when auth is on beyond loopback.
+- Each connection is bounded in time: request headers within 10 s (`ReadHeaderTimeout`), the whole request within 30 s (`ReadTimeout`), and 120 s idle between keep-alive requests (`IdleTimeout`); headers over 64 KiB (`MaxHeaderBytes`) get `431`. There is no `WriteTimeout`: `net/http` clears the read deadline once the request body is read, so a tool call of up to `MaxTimeoutMs` and a legacy `GET /mcp` stream are not cut. The values are constants in `cmd/server/httpserver.go` (`newHTTPServer`).
+- `maxConnections` (default `1024`; `0` means no cap; negative fails `Validate`; no environment override) caps the connections held at once with `netutil.LimitListener`. A connection over the cap waits in the kernel's accept queue until one closes, `/health` included, so the image's `HEALTHCHECK` fails while the server is full. Nothing is logged per connection. It does not limit one client address; a proxy or firewall does that.
+
 Origins and logs:
 
-- `server.allowedOrigins` lists the exact browser origins (`scheme://host[:port]`) that may call the server. Empty, the default, allows `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on any port, which covers MCP Inspector. A request whose `Origin` is outside the list gets no `Access-Control-Allow-*` headers, and a request to `/mcp` with that `Origin` gets 403, so a page in a browser on the host cannot drive sessions. A request with no `Origin`, a non-browser client, is unaffected. Preflights allow `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and, for legacy clients, `Mcp-Session-Id`.
+- `server.allowedOrigins` (`MCP_ALLOWED_ORIGINS`, comma-separated) lists the exact browser origins (`scheme://host[:port]`) that may call the server; each is checked by `validateOrigin`. Empty, the default, allows no browser origin, loopback ones included, so a page served from the host cannot drive sessions; MCP Inspector needs `http://localhost:6274` listed. A request whose `Origin` is outside the list gets no `Access-Control-*` headers, and a request to `/mcp` with that `Origin` gets 403 `Forbidden: origin not allowed; list it in server.allowedOrigins`. A request with no `Origin`, a non-browser client, passes through with no `Access-Control-*` header, and an `OPTIONS` without one reaches the mux. Every response carries `Vary: Origin`. Preflights from a listed origin get 204 and allow `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and, for legacy clients, `Mcp-Session-Id`.
 - `server.allowedHosts` lists `Host` header values (host or `host:port`) `/mcp` accepts besides `localhost` and loopback IPs; it is passed to mcp-go's `WithAllowedHosts`. Empty, the default, the `Host` header is checked only on loopback connections, so a request arriving through a container's published port is not checked. Non-empty, `/mcp` answers 403 to any other `Host` whatever address the request arrived on, which keeps the DNS-rebinding check behind a published port; `task docker:up` sets it to `localhost`. An entry without a port matches any port. `Validate` refuses an empty entry. `/health` is not checked.
 - At every log level a session handle is logged only as `sess-` and its next 8 characters. Errors returned to the caller keep the full handle, since only the caller sees them.
 
@@ -777,8 +787,10 @@ Authentication (`auth`):
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `MCP_HOST` | Server bind address (the Docker image sets `0.0.0.0`) | `127.0.0.1` |
+| `MCP_HOST` | Server bind address (the Docker image sets `0.0.0.0`); with auth off, a bind beyond loopback needs `MCP_ALLOW_UNAUTHENTICATED` | `127.0.0.1` |
 | `MCP_PORT` | Server port | `3000` |
+| `MCP_ALLOW_UNAUTHENTICATED` | Let auth off bind beyond loopback (`server.allowUnauthenticated`; true/false, 1/0, yes/no, on/off) | `false` |
+| `MCP_ALLOWED_ORIGINS` | Comma-separated browser origin allowlist (`server.allowedOrigins`); each entry checked by `validateOrigin`, an empty one fails validation | empty (no browser origin) |
 | `MCP_ALLOWED_HOSTS` | Comma-separated `Host` allowlist (`server.allowedHosts`); an empty entry fails validation | empty |
 | `MCP_BROWSER_HEADLESS` | Run browsers headless | `true` |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Shut down and exit with status 1 once a browser engine has been unresponsive for 60 seconds (`browser.exitWhenUnresponsive`) | `false` |
@@ -861,7 +873,7 @@ A failed phase is logged and the next one still runs. A panic in the main gorout
 
 ## 10. Development Deployments (`cmd/devdocker`)
 
-`task docker:up`, `docker:down`, and `docker:gc` call `cmd/devdocker` with the checkout root, so each checkout (the main clone or a git worktree) has its own deployment: one container and one image tag, named `playwright-mcp-<dir>-<crc>` from the checkout directory and a CRC-32 of its path. Deployments are found by their labels (`io.github.tgrunnagle.parallel-playwright-mcp.checkout`, `.os`, `.created`), never by name alone, so `docker:up` replaces only its own checkout's container and `docker:gc` removes only deployments whose checkout no longer exists (or, with `--older-than`, older live ones), never another operating system's or an unlabeled container. Every Docker call goes through the `Docker` interface in `docker.go`, which the tests fake. User-facing behavior (ports, health wait, orphans) is in the [README](../../README.md#docker).
+`task docker:up`, `docker:down`, and `docker:gc` call `cmd/devdocker` with the checkout root, so each checkout (the main clone or a git worktree) has its own deployment: one container and one image tag, named `playwright-mcp-<dir>-<crc>` from the checkout directory and a CRC-32 of its path. Deployments are found by their labels (`io.github.tgrunnagle.parallel-playwright-mcp.checkout`, `.os`, `.created`), never by name alone, so `docker:up` replaces only its own checkout's container and `docker:gc` removes only deployments whose checkout no longer exists (or, with `--older-than`, older live ones), never another operating system's or an unlabeled container. Every Docker call goes through the `Docker` interface in `docker.go`, which the tests fake. `docker:up` publishes on `127.0.0.1` only and always passes `MCP_ALLOW_UNAUTHENTICATED=true`, since the image binds `0.0.0.0` (§7). User-facing behavior (ports, health wait, orphans) is in the [README](../../README.md#docker).
 
 ---
 
@@ -873,7 +885,7 @@ A failed phase is logged and the next one still runs. A panic in the main gorout
 | Integration | `//go:build integration` tests beside the code (mostly `pkg/tools`, also `pkg/session`, `pkg/browser`, `pkg/errors`, `cmd/server`); drive real browsers | `task test:integration` (after `task setup`) |
 | End-to-end | `e2e/` (`//go:build e2e`); start `bin/playwright-mcp-server` as a subprocess and speak MCP over HTTP, legacy and 2026-07-28 clients and auth included, and multi-tab workflows within one session | `task test:e2e` (builds the binary first); see [e2e/README.md](../../e2e/README.md) |
 
-Manual checks: connect MCP Inspector (its loopback origin is allowed by default, §7) or an MCP client to `http://127.0.0.1:3000/mcp`.
+Manual checks: connect MCP Inspector (list its origin first: `MCP_ALLOWED_ORIGINS=http://localhost:6274`, §7) or an MCP client to `http://127.0.0.1:3000/mcp`.
 
 ---
 

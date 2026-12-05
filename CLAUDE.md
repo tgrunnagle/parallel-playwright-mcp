@@ -13,7 +13,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 
 | File | Description |
 |------|-------------|
-| [cmd/server/main.go](cmd/server/main.go) | Server entry point - initializes browser pool, session manager, and MCP tools; serves `/health` |
+| [cmd/server/main.go](cmd/server/main.go) | Server entry point - initializes browser pool, session manager, and MCP tools; serves `/health`; listens through `listen` (the `server.maxConnections` cap) and serves with `newHTTPServer` (header, read, and idle timeouts, a 64 KiB header limit, no write timeout), both in [httpserver.go](cmd/server/httpserver.go); logs the startup warnings for a bind beyond loopback ([notices.go](cmd/server/notices.go)) |
 | [cmd/server/unresponsive.go](cmd/server/unresponsive.go) | `browser.exitWhenUnresponsive`: exits with status 1 once an engine has been unresponsive for 60s, so a supervisor restarts the server |
 | [pkg/config/config.go](pkg/config/config.go) | Configuration loading from file/environment |
 | [cmd/devdocker/](cmd/devdocker/) | `task docker:up`, `docker:down`, `docker:gc`: one Docker deployment (container, image tag, 127.0.0.1 port) per checkout, found by its labels; Docker calls go through the `Docker` interface, faked in tests |
@@ -48,7 +48,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | Package | Purpose |
 |---------|---------|
 | [pkg/shutdown/](pkg/shutdown/) | Graceful shutdown coordination, request draining, idle session sweeper (`sweeper.go`) |
-| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist (`cors.go`), bearer-token auth on `/mcp` when `auth.enabled` (`auth.go`) |
+| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist, empty by default so no browser origin is trusted, no CORS headers without an `Origin`, and `Vary: Origin` on every response (`cors.go`), bearer-token auth on `/mcp` when `auth.enabled` (`auth.go`) |
 | [pkg/errors/](pkg/errors/) | Standardized MCP error formatting. A hint that names a tool is a base sentence that reads on its own plus `errors.ToolClause(tool, clause)`, so it names only tools the server serves ([hints.go](pkg/errors/hints.go)); `main.go` sets the enabled set with `SetEnabledTools` |
 
 ## Validation Commands
