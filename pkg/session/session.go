@@ -159,19 +159,23 @@ func (s *BrowserSession) WatchTabs(page playwright.Page) *TabWatch {
 	return w
 }
 
-// EndTabWatch ends w, if it is still running, and returns the page of the
-// last tab opened while it ran, or nil when none was or that tab has closed
-// since. Ending a watch again returns the same tab, so a caller that finds its
-// watch already ended, as when a deadline ended it, still learns which tab the
-// action opened.
-func (s *BrowserSession) EndTabWatch(w *TabWatch) playwright.Page {
+// EndTabWatch ends w, if it is still running, and returns the ID and page of
+// the last tab opened while it ran, or "" and nil when none was or that tab
+// has closed since. Ending a watch again returns the same tab, so a caller
+// that finds its watch already ended, as when a deadline ended it, still
+// learns which tab the action opened.
+func (s *BrowserSession) EndTabWatch(w *TabWatch) (string, playwright.Page) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.tabWatches, w)
 	if w.openedTabID == "" {
-		return nil
+		return "", nil
 	}
-	return s.Pages[w.openedTabID]
+	page, ok := s.Pages[w.openedTabID]
+	if !ok {
+		return "", nil
+	}
+	return w.openedTabID, page
 }
 
 // WatchingTabs reports whether any action's tab watch is running.

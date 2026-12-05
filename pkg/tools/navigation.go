@@ -3,7 +3,6 @@ package tools
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -15,13 +14,26 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
+// navigationStatusDescription names the navigation-only fields of the state
+// summary navigate, go_back, go_forward, and reload return. It follows "a state
+// summary of the page ...".
+const navigationStatusDescription = "including the HTTP status of the document the tab shows as httpStatus and, " +
+	"when the page looks like a bot challenge or block page, a suspectedBlock reason"
+
+// historyErrorsDescription lists the errors go_back, go_forward, and reload
+// return. It ends their third sentence, after a clause that leads into it.
+const historyErrorsDescription = "an unknown sessionId returns [-32001]; " +
+	"a waitUntil other than load, domcontentloaded, or networkidle returns [-32602]; " +
+	"a failed load, a download, or a PDF the browser shows in its viewer returns [-32004], the last two pointing to fetch; " +
+	"and running out of time returns [-32003], saying the page can be read as it is when its new document arrived."
+
 // NavigateTool returns the navigate MCP tool definition.
 // Navigate loads a URL in the browser session with configurable wait conditions.
 func NavigateTool() mcp.Tool {
 	return mcp.NewTool("navigate",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, including the HTTP status of the document the tab shows and, when the page looks like a bot challenge or block page, a suspectedBlock reason; any other scheme, or a private network address the server refuses, returns [-32602]; a URL that starts a download, or a PDF the browser shows in its viewer, returns [-32004] pointing to fetch; and a load that times out after the page's document arrived returns [-32003] saying the page can be read as it is. "+
+		mcp.WithDescription("Load an http, https, or data: URL, or about:blank, in the session's active page and return a state summary of the page after it loads, "+navigationStatusDescription+"; any other scheme, or a private network address the server refuses, returns [-32602]; a URL that starts a download, or a PDF the browser shows in its viewer, returns [-32004] pointing to fetch; and a load that times out after the page's document arrived returns [-32003] saying the page can be read as it is. "+
 			"Use go_back, go_forward, or reload to move through history instead, or navigate_and_extract_text for a one-off read with no session. "+
 			"Set includeSnapshot to get element refs for the next action without another call."+
 			" "+openedTabDescription),
@@ -97,18 +109,8 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		rec := startAction(ctx, sess, page, "navigate", "", args, timeoutConfig, responseConfig)
 
-		// Mark the document the tab shows, so a timeout can tell whether the
-		// navigation brought a new one. A page that does not answer delays the
-		// navigation by at most documentCheckTimeout, and is left unmarked.
-		markCtx, cancelMark := context.WithTimeout(ctx, documentCheckTimeout)
-		marked := markShownDocument(markCtx, page)
-		cancelMark()
-
-		// The navigation gets what is left of the call's timeout after the
-		// mark, even when the caller set one.
-		if remaining := PlaywrightTimeoutFromContext(ctx); remaining != nil && (opts.Timeout == nil || *remaining < *opts.Timeout) {
-			opts.Timeout = remaining
-		}
+		marked := markBeforeNavigation(ctx, page)
+		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute navigation
 		sess.TakeRefusedNavigation(page)
@@ -117,26 +119,8 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			if result, ok := navigationRefusedResult(sess, page, url); ok {
 				return result, nil
 			}
-			operation := fmt.Sprintf("navigation to %s", url)
-			if ctxErr := HandleContextError(ctx, operation); ctxErr != nil {
-				slog.Error("navigation context error", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", ctxErr)
-				var timeoutErr *errors.TimeoutError
-				if stderrors.As(ctxErr, &timeoutErr) {
-					addReadableHint(ctx, page, marked, timeoutErr)
-				}
-				return errorResult(ctxErr), nil
-			}
-			if result, ok := downloadStartedResult(err, url); ok {
-				return result, nil
-			}
-			if isTimeoutError(err) {
-				slog.Error("navigation timeout", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", err)
-				timeoutErr := errors.WrapTimeoutError(operation, 0, err)
-				addReadableHint(ctx, page, marked, timeoutErr)
-				return errorResult(timeoutErr), nil
-			}
-			slog.Error("navigation failed", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url, "error", err)
-			return handleNavigationError(err, url), nil
+			log := slog.With("tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)
+			return navigationErrorResult(ctx, log, page, marked, fmt.Sprintf("navigation to %s", url), url, err), nil
 		}
 		rec.navigated(resp)
 
@@ -157,9 +141,9 @@ func GoBackTool() mcp.Tool {
 	return mcp.NewTool("go_back",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Go back one page in the session's history and return a state summary of the page reached. "+
+		mcp.WithDescription("Go back one page in the session's history and return a state summary of the page reached, "+navigationStatusDescription+". "+
 			"Use navigate to load a specific URL instead, and go_forward to undo. "+
-			"With no previous page it reports 'No previous page in history' and leaves the page as it is."+
+			"With no previous page it reports 'No previous page in history' and leaves the page as it is; "+historyErrorsDescription+
 			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -215,19 +199,14 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "go_back", "", args, timeoutConfig, responseConfig)
 
-		if opts.Timeout == nil {
-			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-		}
+		marked := markBeforeNavigation(ctx, page)
+		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute back navigation
 		resp, err := page.GoBack(opts)
 		if err != nil {
-			if ctxErr := HandleContextError(ctx, "go_back"); ctxErr != nil {
-				slog.Error("go_back context error", "tool", "go_back", "sessionID", session.LogID(sessionID), "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
-			slog.Error("go_back failed", "tool", "go_back", "sessionID", session.LogID(sessionID), "error", err)
-			return handleNavigationError(err, "back"), nil
+			log := slog.With("tool", "go_back", "sessionID", session.LogID(sessionID))
+			return navigationErrorResult(ctx, log, page, marked, "go_back", "back", err), nil
 		}
 		rec.navigated(resp)
 
@@ -235,6 +214,10 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		if resp == nil {
 			slog.Debug("no previous page in history", "tool", "go_back", "sessionID", session.LogID(sessionID))
 			return rec.finish(ctx, "No previous page in history"), nil
+		}
+
+		if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+			return result, nil
 		}
 
 		slog.Debug("navigated back", "tool", "go_back", "sessionID", session.LogID(sessionID), "url", resp.URL())
@@ -248,9 +231,9 @@ func GoForwardTool() mcp.Tool {
 	return mcp.NewTool("go_forward",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Go forward one page in the session's history and return a state summary of the page reached. "+
+		mcp.WithDescription("Go forward one page in the session's history and return a state summary of the page reached, "+navigationStatusDescription+". "+
 			"Use go_back to undo, or navigate to load a specific URL. "+
-			"With no next page it reports 'No forward page in history' and leaves the page as it is."+
+			"With no next page it reports 'No forward page in history' and leaves the page as it is; "+historyErrorsDescription+
 			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -306,19 +289,14 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 
 		rec := startAction(ctx, sess, page, "go_forward", "", args, timeoutConfig, responseConfig)
 
-		if opts.Timeout == nil {
-			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-		}
+		marked := markBeforeNavigation(ctx, page)
+		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute forward navigation
 		resp, err := page.GoForward(opts)
 		if err != nil {
-			if ctxErr := HandleContextError(ctx, "go_forward"); ctxErr != nil {
-				slog.Error("go_forward context error", "tool", "go_forward", "sessionID", session.LogID(sessionID), "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
-			slog.Error("go_forward failed", "tool", "go_forward", "sessionID", session.LogID(sessionID), "error", err)
-			return handleNavigationError(err, "forward"), nil
+			log := slog.With("tool", "go_forward", "sessionID", session.LogID(sessionID))
+			return navigationErrorResult(ctx, log, page, marked, "go_forward", "forward", err), nil
 		}
 		rec.navigated(resp)
 
@@ -326,6 +304,10 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 		if resp == nil {
 			slog.Debug("no forward page in history", "tool", "go_forward", "sessionID", session.LogID(sessionID))
 			return rec.finish(ctx, "No forward page in history"), nil
+		}
+
+		if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+			return result, nil
 		}
 
 		slog.Debug("navigated forward", "tool", "go_forward", "sessionID", session.LogID(sessionID), "url", resp.URL())
@@ -339,9 +321,9 @@ func ReloadTool() mcp.Tool {
 	return mcp.NewTool("reload",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Reload the session's current page and return a state summary after it loads. "+
-			"Use it to pick up content that changed on the server; use navigate to load a different URL. "+
-			"Unsaved form input on the page is lost."+
+		mcp.WithDescription("Reload the session's current page and return a state summary of the page after it loads, "+navigationStatusDescription+". "+
+			"Use it to pick up content that changed on the server, knowing that unsaved form input on the page is lost; use navigate to load a different URL. "+
+			"As for go_back and go_forward, "+historyErrorsDescription+
 			" "+openedTabDescription),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -397,21 +379,26 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "reload", "", args, timeoutConfig, responseConfig)
 
-		if opts.Timeout == nil {
-			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-		}
+		marked := markBeforeNavigation(ctx, page)
+		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute reload
 		resp, err := page.Reload(opts)
 		if err != nil {
-			if ctxErr := HandleContextError(ctx, "reload"); ctxErr != nil {
-				slog.Error("reload context error", "tool", "reload", "sessionID", session.LogID(sessionID), "error", ctxErr)
-				return errorResult(ctxErr), nil
-			}
-			slog.Error("reload failed", "tool", "reload", "sessionID", session.LogID(sessionID), "error", err)
-			return handleNavigationError(err, "reload"), nil
+			log := slog.With("tool", "reload", "sessionID", session.LogID(sessionID))
+			return navigationErrorResult(ctx, log, page, marked, "reload", "reload", err), nil
 		}
 		rec.navigated(resp)
+
+		// A PDF the browser shows in its viewer has no text to read, so it is
+		// pointed to fetch, as navigate does. Reload returns no response for a
+		// page that was not loaded from the network, such as about:blank, which
+		// cannot be a PDF, so that case skips the check.
+		if resp != nil {
+			if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
+				return result, nil
+			}
+		}
 
 		slog.Debug("page reloaded", "tool", "reload", "sessionID", session.LogID(sessionID), "url", page.URL())
 		return rec.finish(ctx, fmt.Sprintf("Reloaded page: %s", page.URL())), nil
@@ -532,15 +519,21 @@ func newNavigationSessionNotFoundError(sessionID string) *mcp.CallToolResult {
 // handleNavigationError classifies navigation errors and returns appropriate error results.
 // Timeout errors get code -32003, other navigation failures get code -32004.
 func handleNavigationError(err error, target string) *mcp.CallToolResult {
+	return logNavigationError(slog.Default(), err, target)
+}
+
+// logNavigationError is handleNavigationError logging to log, so a caller can
+// tie its one log line to a tool and session.
+func logNavigationError(log *slog.Logger, err error, target string) *mcp.CallToolResult {
 	if result, ok := downloadStartedResult(err, target); ok {
 		return result
 	}
 	if isTimeoutError(err) {
-		slog.Error("navigation timeout", "target", target, "error", err)
+		log.Error("navigation timeout", "target", target, "error", err)
 		return mcp.NewToolResultError(errors.FormatErrorForTool(
 			errors.WrapTimeoutError(fmt.Sprintf("navigation to %s", target), 0, err)))
 	}
-	slog.Error("navigation failed", "target", target, "error", err)
+	log.Error("navigation failed", "target", target, "error", err)
 	return mcp.NewToolResultError(errors.FormatErrorForTool(
 		errors.WrapNavigationError(target, "", err)))
 }

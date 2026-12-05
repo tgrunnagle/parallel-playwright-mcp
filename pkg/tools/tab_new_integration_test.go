@@ -77,6 +77,36 @@ func TestTabNewToolIntegration(t *testing.T) {
 		})
 	})
 
+	t.Run("reports http status", func(t *testing.T) {
+		h := newRefHarness(t)
+		result := h.mustCall("tab_new", map[string]any{"url": ts.URL + "/missing"})
+		got := tabNewOf(t, result)
+		if got.HTTPStatus == nil || *got.HTTPStatus != 404 {
+			t.Errorf("httpStatus = %v, want 404", got.HTTPStatus)
+		}
+		if text := extractTextContent(result.Content); !strings.Contains(text, `"httpStatus":404`) {
+			t.Errorf("text = %q, want it to carry \"httpStatus\":404", text)
+		}
+		structured, err := json.Marshal(result.StructuredContent)
+		if err != nil || !strings.Contains(string(structured), `"httpStatus":404`) {
+			t.Errorf("structured content = %s (%v), want it to carry \"httpStatus\":404", structured, err)
+		}
+		if _, ok := h.session().GetPage(got.TabID); !ok {
+			t.Errorf("tab %s is not open: an error page is returned, not refused", got.TabID)
+		}
+	})
+
+	t.Run("reports suspected block", func(t *testing.T) {
+		h := newRefHarness(t)
+		got := tabNewOf(t, h.mustCall("tab_new", map[string]any{"url": ts.URL + "/challenge"}))
+		if got.SuspectedBlock == "" {
+			t.Errorf("tab_new = %+v, want a suspectedBlock reason", got)
+		}
+		if got.HTTPStatus == nil || *got.HTTPStatus != 403 {
+			t.Errorf("httpStatus = %v, want 403", got.HTTPStatus)
+		}
+	})
+
 	t.Run("several tabs, some at once", func(t *testing.T) {
 		h := newRefHarness(t)
 		const n = 5

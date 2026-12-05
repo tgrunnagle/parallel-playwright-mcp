@@ -90,7 +90,7 @@ func TestTabSwitchTool(t *testing.T) {
 	if tool.Name != "tab_switch" {
 		t.Errorf("Name = %q, want tab_switch", tool.Name)
 	}
-	for _, want := range []string{"active tab", "bring it to the front", "tabId", "[-32001]", "[-32602]", "[-32003]", "[-32603]", "leaving the active tab unchanged"} {
+	for _, want := range []string{"active tab", "bring it to the front", "tabId", "[-32001]", "[-32602]", "[-32003]", "[-32603]", "leaving the active tab unchanged", "get_accessibility_tree", "ref"} {
 		if !strings.Contains(tool.Description, want) {
 			t.Errorf("Description = %q, want it to contain %q", tool.Description, want)
 		}

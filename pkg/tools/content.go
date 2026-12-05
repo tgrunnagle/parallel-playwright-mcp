@@ -82,6 +82,22 @@ func intParam(args map[string]any, name string, def, minValue int) (int, error) 
 	return v, nil
 }
 
+// rangeIntParam is intParam with an upper bound and no default: it returns nil
+// when the argument is absent or null, so the caller can leave the option
+// unset, the value when it is a whole number from minValue to maxValue, and an
+// InvalidParamsError naming name and the range for any other value, such as a
+// fraction, a string, or a bool.
+func rangeIntParam(args map[string]any, name string, minValue, maxValue int) (*int, error) {
+	if raw, ok := args[name]; !ok || raw == nil {
+		return nil, nil
+	}
+	v, err := intParam(args, name, minValue, minValue)
+	if err != nil || v > maxValue {
+		return nil, errors.NewInvalidParamsError(name, fmt.Sprintf("%s must be a whole number from %d to %d", name, minValue, maxValue))
+	}
+	return &v, nil
+}
+
 // textPageParams parses maxChars and offset for a text content tool. maxChars
 // defaults to the budget and is clamped to it.
 func textPageParams(args map[string]any, budget int) (maxChars, offset int, err error) {

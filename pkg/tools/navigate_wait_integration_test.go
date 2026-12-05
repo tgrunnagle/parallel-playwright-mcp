@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,9 @@ import (
 //   - /never-loads answers at once with a page whose image never finishes, so
 //     its load event never fires; /never-loads-403 does the same with 403.
 //   - /no-headers never sends its response headers.
+//   - /answers-once answers its first request with a page and never sends
+//     response headers for any later one.
+//   - /second is an ordinary page that loads at once.
 //
 // The requests that never finish end when the browser drops them or the
 // test ends.
@@ -42,6 +46,19 @@ func startNotReadyServer(t *testing.T) *httptest.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hang", block)
 	mux.HandleFunc("/no-headers", block)
+	var answered atomic.Bool
+	mux.HandleFunc("/answers-once", func(w http.ResponseWriter, r *http.Request) {
+		if answered.Swap(true) {
+			block(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Once</title></head><body><p>First answer</p></body></html>`)
+	})
+	mux.HandleFunc("/second", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Second</title></head><body><p>Second page</p></body></html>`)
+	})
 	mux.HandleFunc("/never-loads", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, neverLoads)
@@ -187,6 +204,80 @@ func TestNavigateAndExtractTextWaitIntegration(t *testing.T) {
 		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "waitForSelector") {
 			t.Errorf("result = %q (error %v), want [-32602] naming waitForSelector", text, result.IsError)
 		}
+	})
+}
+
+// TestHistoryToolsLoadTimeoutIntegration checks that go_back, go_forward, and
+// reload, like navigate, say the page can be read when their load times out
+// after its new document arrived, and give the usual hint when none did.
+func TestHistoryToolsLoadTimeoutIntegration(t *testing.T) {
+	pool, mgr := setupPoolAndManager(t)
+	defer pool.Stop(context.Background())
+	ts := startNotReadyServer(t)
+	timeouts := DefaultTimeoutConfig()
+	navigate := NavigateHandler(mgr, timeouts, nil, nil)
+	goBack := GoBackHandler(mgr, timeouts, nil)
+	goForward := GoForwardHandler(mgr, timeouts, nil)
+	reload := ReloadHandler(mgr, timeouts, nil)
+	extract := ExtractTextHandler(mgr, timeouts, DefaultResponseConfig())
+
+	// visit navigates the session to path; waitUntil domcontentloaded lets
+	// it open /never-loads, whose load event never fires.
+	visit := func(t *testing.T, sessionID, path string) {
+		t.Helper()
+		result := callIntegrationTool(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + path, "waitUntil": "domcontentloaded"})
+		if result.IsError {
+			t.Fatalf("navigate to %s failed: %s", path, extractTextContent(result.Content))
+		}
+	}
+	// open returns a new session showing path.
+	open := func(t *testing.T, path string) string {
+		t.Helper()
+		sessionID := openSessionAt(t, mgr, "about:blank")
+		visit(t, sessionID, path)
+		return sessionID
+	}
+	wantReadable := func(t *testing.T, result *mcp.CallToolResult, readable bool) {
+		t.Helper()
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Fatalf("result = %q (error %v), want [-32003]", text, result.IsError)
+		}
+		if got := strings.Contains(text, "loaded far enough to read"); got != readable {
+			t.Errorf("result = %q, readable-page hint present = %v, want %v", text, got, readable)
+		}
+	}
+	timed := func(sessionID string) map[string]any {
+		return map[string]any{"sessionId": sessionID, "timeout": float64(3000)}
+	}
+
+	t.Run("reload", func(t *testing.T) {
+		sessionID := open(t, "/never-loads")
+		wantReadable(t, callIntegrationTool(t, reload, "reload", timed(sessionID)), true)
+		result := callIntegrationTool(t, extract, "extract_text", map[string]any{"sessionId": sessionID})
+		if text := extractTextContent(result.Content); result.IsError || !strings.Contains(text, "Article text") {
+			t.Errorf("extract_text = %q (error %v), want the page text", text, result.IsError)
+		}
+	})
+
+	t.Run("go_back", func(t *testing.T) {
+		sessionID := open(t, "/never-loads")
+		visit(t, sessionID, "/second")
+		wantReadable(t, callIntegrationTool(t, goBack, "go_back", timed(sessionID)), true)
+	})
+
+	t.Run("go_forward", func(t *testing.T) {
+		sessionID := open(t, "/second")
+		visit(t, sessionID, "/never-loads")
+		if result := callIntegrationTool(t, goBack, "go_back", map[string]any{"sessionId": sessionID}); result.IsError {
+			t.Fatalf("go_back failed: %s", extractTextContent(result.Content))
+		}
+		wantReadable(t, callIntegrationTool(t, goForward, "go_forward", timed(sessionID)), true)
+	})
+
+	t.Run("no new document", func(t *testing.T) {
+		sessionID := open(t, "/answers-once")
+		wantReadable(t, callIntegrationTool(t, reload, "reload", timed(sessionID)), false)
 	})
 }
 
