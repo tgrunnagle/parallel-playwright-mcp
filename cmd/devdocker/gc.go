@@ -34,7 +34,8 @@ func runGC(ctx context.Context, args []string, e *env) error {
 
 // gc lists every deployment and the unmanaged containers. With yes it
 // removes orphans and, with olderThan > 0, live deployments created earlier
-// than that. It never removes a foreign deployment or an unmanaged container.
+// than that. It never removes a foreign deployment, an unmanaged container,
+// or a profile volume; it names each removed deployment's volume it keeps.
 func gc(ctx context.Context, e *env, yes bool, olderThan time.Duration) error {
 	deps, err := listDeployments(ctx, e.docker)
 	if err != nil {
@@ -96,6 +97,7 @@ func gc(ctx context.Context, e *env, yes bool, olderThan time.Duration) error {
 			continue
 		}
 		fmt.Fprintf(e.stdout, "removed %s\n", name)
+		reportKeptVolume(ctx, e, name)
 	}
 	return errors.Join(errs...)
 }

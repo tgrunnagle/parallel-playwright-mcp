@@ -6,8 +6,9 @@ name: CI
 # - Ready PR (opened, pushed to, reopened, or marked ready for review):
 #   lint-build, test-unit, test-integration, test-e2e, secret-scan, and the
 #   changes job. image-build (amd64 and arm64) runs only when the PR touches
-#   an image-related file; security-scan only when it touches a dependency
-#   file. Converting a PR back to draft starts no run.
+#   an image-related file, and its amd64 job, which runs the container tests,
+#   also when the PR touches a container-test file; security-scan only when it
+#   touches a dependency file. Converting a PR back to draft starts no run.
 # - Push to main: every job except secret-scan, since security-scan's Trivy
 #   scan already checks for secrets. image-build-arm64 still runs only when
 #   the push touches an image-related file; it writes the image-arm64 cache
@@ -16,7 +17,10 @@ name: CI
 #   image builds (both platforms) and the security scans unconditional.
 #
 # Image-related files: Dockerfile, .dockerignore, go.mod, go.sum, config.yaml,
-# .github/workflows/image-build.yml, .github/workflows/release.yml.
+# docker/seccomp-chromium.json, .github/workflows/image-build.yml,
+# .github/workflows/release.yml.
+# Container-test files: cmd/devdocker/, e2e/container_test.go, e2e/helpers/,
+# Taskfile.yml.
 # Dependency files: go.mod, go.sum, Dockerfile,
 # .github/workflows/security-scan.yml.
 # security-scan.yml also runs on its own daily schedule.
@@ -58,13 +62,14 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.diff.outputs.image }}
+      container: ${{ steps.diff.outputs.container }}
       deps: ${{ steps.diff.outputs.deps }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
 
-      - name: Detect image-related and dependency changes
+      - name: Detect image-related, container-test, and dependency changes
         id: diff
         env:
           # Set on pull_request and push respectively.
@@ -75,19 +80,28 @@ jobs:
               || ! files=$(git diff --name-only "$BASE_SHA...$HEAD_SHA"); then
             echo "No usable base commit; treating everything as changed."
             echo "image=true" >> "$GITHUB_OUTPUT"
+            echo "container=true" >> "$GITHUB_OUTPUT"
             echo "deps=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           image=false
+          container=false
           deps=false
-          if grep -qE '^(Dockerfile|\.dockerignore|go\.mod|go\.sum|config\.yaml|\.github/workflows/(image-build|release)\.yml)$' <<< "$files"; then
+          if grep -qE '^(Dockerfile|\.dockerignore|go\.mod|go\.sum|config\.yaml|docker/seccomp-chromium\.json|\.github/workflows/(image-build|release)\.yml)$' <<< "$files"; then
             image=true
+          fi
+          # The container tests (task test:container) drive cmd/devdocker up
+          # through the Taskfile and import e2e/helpers; they run in
+          # image-build's amd64 job.
+          if grep -qE '^(cmd/devdocker/.*|e2e/container_test\.go|e2e/helpers/.*|Taskfile\.yml)$' <<< "$files"; then
+            container=true
           fi
           if grep -qE '^(go\.mod|go\.sum|Dockerfile|\.github/workflows/security-scan\.yml)$' <<< "$files"; then
             deps=true
           fi
-          echo "Image-related change: $image. Dependency change: $deps."
+          echo "Image-related change: $image. Container-test change: $container. Dependency change: $deps."
           echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "container=$container" >> "$GITHUB_OUTPUT"
           echo "deps=$deps" >> "$GITHUB_OUTPUT"
 
   # security-scan's Trivy scan also looks for secrets, but it is gated on a
@@ -113,7 +127,9 @@ jobs:
   image-build:
     needs: changes
     # !cancelled() lets this run when changes is skipped (workflow_dispatch).
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.image == 'true') }}
+    # A container-test change alone runs only the amd64 job, which runs the
+    # container tests; arm64 still needs an image-related change.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.image == 'true' || needs.changes.outputs.container == 'true') }}
     uses: ./.github/workflows/image-build.yml
     with:
       # True on workflow_dispatch (changes skipped), on any image-related

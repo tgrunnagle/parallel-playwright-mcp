@@ -8,7 +8,7 @@ Key capabilities:
 - **Full browser control** — navigate, click, type, screenshot, extract text, evaluate JavaScript, and more
 - **Streamable HTTP transport** — communicates over HTTP using the MCP Streamable HTTP protocol, no stdio piping required; see [Protocol versions](#protocol-versions)
 - **Configurable** — YAML config with environment variable overrides for host, port, timeouts, headless mode, enabled tools, and log level
-- **Docker-ready** — multi-stage Dockerfile bundles the server binary and all Playwright browser dependencies; release images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/tgrunnagle/parallel-playwright-mcp` for each `vX.Y.Z` tag on `main`
+- **Docker-ready** — multi-stage Dockerfile bundles the server binary and Chromium with its dependencies (Firefox and WebKit by build argument), owned by root and meant to run read-only with the [hardened run flags](#hardened-run-flags); release images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/tgrunnagle/parallel-playwright-mcp` for each `vX.Y.Z` tag on `main`
 
 ## Prerequisites
 
@@ -43,6 +43,10 @@ task docker:up:min-tools
 # Run with a custom config file, mounted as MCP_CONFIG_PATH (start from a copy of config.yaml)
 task docker:up MCP_CONFIG_PATH=./custom.yaml
 
+# Run with other limits, or with a volume for saved profiles
+task docker:up MCP_MEMORY=8g MCP_CPUS=4 MCP_PIDS_LIMIT=8192
+task docker:up MCP_PROFILES=true
+
 # Remove this checkout's deployment (container and image tag)
 task docker:down
 
@@ -54,6 +58,8 @@ task docker:gc -- --yes
 - **Deployment name.** The container is named `playwright-mcp-<dir>-<crc>` and its image is tagged `playwright-mcp:<name>`. `<dir>` is the checkout directory's name, lowercased, with each run of other characters than `a-z0-9` replaced by one `-`, and cut to 20 characters, with leading and trailing `-` trimmed (a name with nothing left gives `playwright-mcp-<crc>`); `<crc>` is 8 hex digits of the CRC-32 of the checkout's absolute path (lowercased on Windows). `C:\work\repo\worktrees\My Feature!` gives `playwright-mcp-my-feature-<crc>`.
 - **Port.** The deployment publishes on `127.0.0.1` only. The first `docker:up` lets Docker assign a free port, and later runs in the checkout keep it; if that port has since been taken, `docker:up` says so and lets Docker assign a new one. Pin one with `task docker:up MCP_PORT=3000`; when another running container already publishes it, `docker:up` names that container and starts nothing.
 - **Replacing.** `docker:up` rebuilds the image and replaces only this checkout's container, recognised by its labels (`io.github.tgrunnagle.parallel-playwright-mcp.checkout`, `.os`, `.created`), never any other container. It waits up to 90 seconds for `/health`; if the server does not answer, it prints the last 50 log lines and keeps the container for inspection. The container runs with `--restart unless-stopped`, so it comes back with Docker.
+- **Hardening.** `docker:up` always passes the [hardened run flags](#hardened-run-flags), with the seccomp profile from this checkout's [docker/seccomp-chromium.json](docker/seccomp-chromium.json); it fails before the build, naming the path, when that file is missing. The limits default to 4 GiB of memory (also the memory-plus-swap limit, so the container never swaps; `MCP_MEMORY`), 2 CPUs (`MCP_CPUS`), and 4,096 pids (`MCP_PIDS_LIMIT`). On a Docker host with fewer CPUs than the default, `docker:up` lowers it to the host's count and says so; a value Docker would refuse, including an `MCP_CPUS` above the host's count, or a pid limit that is not a positive integer, fails before the build and leaves the running deployment alone. See [Limits](#limits) for what each does and how to size them.
+- **Profiles.** `task docker:up MCP_PROFILES=true` mounts the named volume `<deployment name>-profiles` at `/var/lib/playwright-mcp/profiles` and sets `MCP_PROFILE_DIR` to it, so saved [profiles](#profiles) survive a rebuild. Without it profiles are off. `docker:down` and `docker:gc` never remove the volume; they print its name, and `docker volume rm <name>` removes it.
 - **Auth off.** The image binds `0.0.0.0`, which the server refuses with auth off unless told its callers are trusted (see [Deployment](#deployment)). `docker:up` publishes on `127.0.0.1` only, so it sets `MCP_ALLOW_UNAUTHENTICATED=true`.
 - **Host check.** `docker:up` sets `MCP_ALLOWED_HOSTS=localhost` (override with `MCP_ALLOWED_HOSTS=...`), so `/mcp` refuses a request whose `Host` is not `localhost` or a loopback IP; see [Host header check](#host-header-check).
 - **Orphan.** A deployment whose checkout path no longer exists, such as one left by `git worktree remove`. `task docker:gc` lists every deployment with its URL, age, and checkout, marked `live`, `ORPHAN`, or `foreign`; `task docker:gc -- --yes` removes the orphans, and `task docker:gc -- --yes --older-than <hours>` also removes live deployments created longer ago than that. Without `--yes`, `docker:gc` only reports.
@@ -75,18 +81,162 @@ The image's `HEALTHCHECK` requests `/health`, so `docker ps` shows the container
 
 ```bash
 task docker:build
-docker run -d --restart on-failure -p 127.0.0.1:3000:3000 -e MCP_ALLOW_UNAUTHENTICATED=true -e MCP_ALLOWED_HOSTS=localhost -e MCP_EXIT_WHEN_UNRESPONSIVE=true playwright-mcp
+docker run -d --restart on-failure \
+  --init --cap-drop ALL --security-opt no-new-privileges \
+  --security-opt seccomp=docker/seccomp-chromium.json \
+  --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=1g \
+  --tmpfs /home/mcpuser:rw,nosuid,nodev,noexec,size=64m,uid=10001,gid=10001,mode=0700 \
+  --memory 4g --memory-swap 4g --cpus 2 --pids-limit 4096 \
+  -p 127.0.0.1:3000:3000 -e MCP_ALLOW_UNAUTHENTICATED=true -e MCP_ALLOWED_HOSTS=localhost \
+  -e MCP_EXIT_WHEN_UNRESPONSIVE=true playwright-mcp
 ```
+
+The lines from `--init` to `--pids-limit` are the [hardened run flags](#hardened-run-flags); run every container of the image with them. The path after `seccomp=` is read by the Docker CLI on your machine, relative to the current directory (the repository root here); a Windows path works.
 
 The image binds `0.0.0.0` inside the container, and a connection through Docker's port mapping is not a loopback connection, so the [Host header check](#host-header-check) does not apply to it unless `MCP_ALLOWED_HOSTS` is set, as above. With auth off the server refuses to start on `0.0.0.0` until `MCP_ALLOW_UNAUTHENTICATED=true` says its callers are trusted, which holds only because the port is published on `127.0.0.1`. To publish on other interfaces, turn [auth](#authentication) on instead; see [Deployment](#deployment).
 
-A deployment from `task docker:up` already runs with `--restart unless-stopped`; set `browser.exitWhenUnresponsive: true` in the file you pass as `MCP_CONFIG_PATH`. That file replaces the image's `config.yaml` entirely, and any key it leaves out takes the built-in default, which lacks the Chromium `channel`, the `--disable-dev-shm-usage` argument, and the `chromiumSandbox: false` containers need (see [Browser engines and sandbox](#browser-engines-and-sandbox)), so start from a copy of [config.yaml](config.yaml). The server then shuts down and exits with status 1 once an engine has failed five probes in a row over at least 60 seconds (it checks every 5 seconds); a single failed probe never causes an exit, and a probe that answers starts the count over. The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
+A deployment from `task docker:up` already runs with `--restart unless-stopped`; set `browser.exitWhenUnresponsive: true` in the file you pass as `MCP_CONFIG_PATH`. That file replaces the image's `config.yaml` entirely, and any key it leaves out takes the built-in default, which lacks the Chromium `channel` and the `--disable-dev-shm-usage` argument containers need, so start from a copy of [config.yaml](config.yaml). The server then shuts down and exits with status 1 once an engine has failed five probes in a row over at least 60 seconds (it checks every 5 seconds); a single failed probe never causes an exit, and a probe that answers starts the count over. The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
 
 #### Deployment
 
 - **Auth off beyond loopback is refused.** With auth off, any caller that can reach the server can use every tool, and with `session.profileDir` set, load or overwrite every saved profile. So when `server.host` (`MCP_HOST`) binds beyond loopback, meaning anything but `localhost`, an address in `127.0.0.0/8`, or `::1` (the empty host, `0.0.0.0`, and `::` included), the server exits with status 1 and an `invalid server host` error naming `MCP_ALLOW_UNAUTHENTICATED`. Bind a loopback address, turn auth on, or set `server.allowUnauthenticated: true` (`MCP_ALLOW_UNAUTHENTICATED=true`) when only trusted callers can reach the address, as when a container's port is published on `127.0.0.1`. The server cannot tell `-p 3000:3000` from `-p 127.0.0.1:3000:3000`; whoever publishes the port says which. With the key set on such a bind, the server logs a warning at startup. A container from an earlier image run without the variable now exits at startup, and under `--restart on-failure` restarts in a loop logging the error; add the variable, or turn auth on.
 - **TLS.** The server speaks plain HTTP. With auth on beyond loopback, put a TLS-terminating proxy in front and set an `https` `auth.resource`, so bearer tokens never cross the network unencrypted; with an `http` resource on such a bind the server logs a warning at startup.
 - **Connection limits.** A connection must send its request headers within 10 seconds and its whole request within 30 seconds, or it is closed; a keep-alive connection idle for 120 seconds is closed; request headers over 64 KiB get `431`. None of these limits ends a long tool call or a stream once the request has arrived. The server holds at most `server.maxConnections` connections at once (default `1024`; `0` means no cap; set only in the config file): a connection over the cap waits until one closes, `/health` included, so a full server fails the image's `HEALTHCHECK`. One caller can still fill the cap; per-address limits belong to a proxy or firewall in front.
+
+#### Hardened run flags
+
+The image runs the server and the browsers as `mcpuser` (uid and gid `10001`), and everything it executes or reads at startup is owned by root: the server binary, `config.yaml`, and the seccomp profile in `/app`, and the Playwright driver and browsers in `/opt/playwright` (`PLAYWRIGHT_DRIVER_PATH` and `PLAYWRIGHT_BROWSERS_PATH` point there). So a page that compromises a browser cannot replace the server and survive a restart. The only directory `mcpuser` owns in the image is `/var/lib/playwright-mcp/profiles` (mode `0700`), for a profile volume. The hardened run flags, which `task docker:up` always passes and the example under [Health and restarts](#health-and-restarts) shows, close the rest:
+
+| Flag | What it does |
+|------|--------------|
+| `--init` | Runs a reaper as PID 1, so exited browser processes do not pile up |
+| `--cap-drop ALL` | No Linux capabilities, even for a process that becomes root |
+| `--security-opt no-new-privileges` | No process gains privileges through a setuid binary |
+| `--security-opt seccomp=docker/seccomp-chromium.json` | The seccomp profile Chromium's sandbox needs (below) |
+| `--read-only` | The root file system is read-only |
+| `--tmpfs /tmp:rw,nosuid,nodev,noexec,size=1g` | Browser profiles and Playwright's artifacts, at most 1 GiB, no executables |
+| `--tmpfs /home/mcpuser:rw,nosuid,nodev,noexec,size=64m,uid=10001,gid=10001,mode=0700` | The browsers' caches and settings, at most 64 MiB, no executables |
+| `--memory 4g --memory-swap 4g` | At most 4 GiB of memory, tmpfs contents included, and no swap |
+| `--cpus 2` | At most two CPUs |
+| `--pids-limit 4096` | At most 4,096 processes and threads |
+
+With them the only places the container can write are `/tmp`, `/home/mcpuser`, and `/dev/shm` (Docker's 64 MiB default; `config.yaml`'s `--disable-dev-shm-usage` keeps Chromium off it). Profiles go in a volume mounted at `/var/lib/playwright-mcp/profiles` with `-e MCP_PROFILE_DIR=/var/lib/playwright-mcp/profiles`, as `task docker:up MCP_PROFILES=true` does.
+
+**Seccomp profile.** Chromium's sandbox needs unprivileged user namespaces, which Docker's default seccomp profile denies: Chromium exits with `No usable sandbox!`. [docker/seccomp-chromium.json](docker/seccomp-chromium.json) is Docker's default profile (`seccomp/default.json` of [moby/profiles](https://github.com/moby/profiles) at commit `9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae`) with one rule first that allows `clone`, `unshare`, and `chroot` without conditions. It lets any process in the container create a user namespace, which widens the kernel surface it reaches; it ages with Docker's default, so take a newer copy of that file and put the rule back first when Docker's changes. On a Linux host that restricts user namespaces through AppArmor (Ubuntu 23.10 and later), Chromium in the container still exits with `No usable sandbox!`; there, and only there, run `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` on the host. That lifts the restriction for every unconfined process on the host, not only this container, so any local program can again create user namespaces, the kernel surface the restriction was added to close. The narrower alternative is an AppArmor profile for the container that allows `userns`, loaded on the host and named with `--security-opt apparmor=<profile>`; this repository does not ship one. The image carries a copy; for a release image from `ghcr.io`, read it out rather than cloning the repository:
+
+```bash
+docker run --rm --entrypoint cat ghcr.io/tgrunnagle/parallel-playwright-mcp:<tag> /app/seccomp-chromium.json > seccomp-chromium.json
+```
+
+**Upgrading.** The shipped `config.yaml` no longer turns Chromium's sandbox off, so an existing `docker run` line without `--security-opt seccomp=...` can no longer launch Chromium: every `session_create` fails with `[-32603] ... Failed to create session`, the server stays up, and each launch logs one error line, `failed to launch browser engine`, naming `chromiumSandbox`. Add the hardened run flags, or set `-e MCP_CHROMIUM_SANDBOX=false` to run unsandboxed as before (the server then logs a warning at startup).
+
+**Engines in the image.** The image installs Chromium only, the one engine the server enables by default. To serve Firefox or WebKit, rebuild with the build argument `PLAYWRIGHT_BROWSERS` and enable them: `docker build --build-arg PLAYWRIGHT_BROWSERS="chromium firefox webkit" -t playwright-mcp .`, then run with `-e MCP_ENABLED_BROWSER_TYPES=chromium,firefox,webkit`. An image with WebKit needs the UDP rule under [Network egress](#network-egress).
+
+#### Limits
+
+The limits bound the container, not each caller: every principal's sessions share them. Measured on Docker 28.5 (WSL2 kernel 6.6, amd64):
+
+- **Memory.** Chromium's renderers run at `oom_score_adj` 300, and the server, the Playwright driver, and the browser process at 0, so a page that allocates without bound is what the kernel kills: at `--memory 1g` it is killed in under a second, its call returns `[-32603] ... Target crashed`, other sessions keep answering, `/health` stays `200`, and `docker inspect` shows `OOMKilled=true` on the still-running container. Files in the tmpfs mounts count toward the limit. The server and the driver can also grow (about 2 GiB plus copies of `fetch` bodies, and 64 MB of PNG per `screenshot` call); which process the kernel kills then has not been measured, and when it is the server, the restart policy brings it back with every session gone.
+- **Pids.** At `--pids-limit 200` the ninth Chromium session kills the server: `runtime: failed to create new OS thread`, `fatal error: newosproc`, exit status 2. The restart policy brings it back with every session gone. Go cannot catch this, so keep the limit well above what the sessions need.
+
+**Sizing.** Measured with blank pages (page content adds more): the server and driver take 20 pids and 160 MiB, each Chromium process 95 pids and 100 MiB, and each session 10 pids and 25 MiB. With `P` browser processes and `S` sessions:
+
+- pids = 20 + 95 P + 10 S
+- MiB = 160 + 100 P + 25 S + page content + tmpfs contents (up to 1,024)
+
+The server runs one shared browser process per engine. A layout with one browser process per principal, under a cap on processes, is planned (#218) and not yet available; its rows show what the defaults leave room for.
+
+| Layout at full load | Pids | MiB, tmpfs full |
+|---|---|---|
+| One shared browser process, 50 sessions | 615 | 2,534 |
+| One process per principal (planned), auth on, at most 10 processes, 50 sessions | 1,470 | 3,434 |
+| One process per principal (planned), auth off, 10 processes and sessions | 1,070 | 2,434 |
+| One process per principal (planned), auth off, 50 processes and sessions | 5,270 | 7,434 |
+
+The defaults hold for the per-principal layout at 10 processes: 4 GiB leaves 662 MiB for page content with the tmpfs full, past which renderers are killed, and 4,096 pids leave 2,626 spare. At 25 MiB and 10 pids a page, 4 GiB is spent near 2,200 pids, so memory runs out first. When you raise `--memory`, raise `--pids-limit` with it: keep it above 0.4 times the memory in MiB plus 55 P.
+
+#### Network egress
+
+The [URL policy](#url-policy) is enforced inside the server, through a filtering proxy that carries the browsers' TCP. A channel an engine opens around it needs a rule in the network. Chromium and Firefox are kept from sending UDP around the proxy by their launch flags, but WebKit on Linux (Playwright WebKit 26.5) sends WebRTC STUN over UDP directly while private addresses are refused, and no launch flag stops it (measured in #210). So when the image is built with WebKit, these rules are the only guard for it. They deny UDP, not only TCP, to the policy's private ranges, and are worth applying with Chromium alone as a second layer.
+
+The samples deny the policy's IPv4 ranges, including Azure's WireServer (`168.63.129.16`), and all IPv6, and allow the DNS resolver. They cannot be applied on Docker Desktop, whose containers run in a VM the host's firewall does not see; `task docker:up` does not apply them, since that needs root on the host. With `tools.allowPrivateNetwork` on, loosen them to allow the private hosts the browsers should reach.
+
+A dedicated Docker bridge network on a Linux host (run the container with `--network mcp-egress` added to the hardened run flags). `DOCKER-USER` sees only traffic the host forwards; a packet to an address the host itself owns, such as the bridge's gateway or the host's LAN address, goes through `INPUT` instead, so the sample closes both. `-I` inserts at the top, so each chain's rules apply in the reverse of the order written:
+
+```bash
+docker network create -o com.docker.network.bridge.name=br-mcp mcp-egress
+
+# Deny the private ranges, every protocol (TCP and UDP alike).
+for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 \
+           192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 168.63.129.16/32 224.0.0.0/3; do
+  iptables -I DOCKER-USER -i br-mcp -d "$net" -j REJECT
+done
+# Allow the resolver the host uses (from /etc/resolv.conf; 10.0.0.2 here), before the denies.
+iptables -I DOCKER-USER -i br-mcp -d 10.0.0.2 -p udp --dport 53 -j ACCEPT
+iptables -I DOCKER-USER -i br-mcp -d 10.0.0.2 -p tcp --dport 53 -j ACCEPT
+# Allow replies to connections made to the container, such as its published port, first.
+iptables -I DOCKER-USER -i br-mcp -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# The host itself: deny everything from the network to the host's own addresses...
+iptables -I INPUT -i br-mcp -j REJECT
+# ...except DNS, when the resolver runs on the host...
+iptables -I INPUT -i br-mcp -p udp --dport 53 -j ACCEPT
+iptables -I INPUT -i br-mcp -p tcp --dport 53 -j ACCEPT
+# ...and replies, such as those of the published port, first.
+iptables -I INPUT -i br-mcp -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# Deny all IPv6 from the network, forwarded or to the host (it has none unless created with --ipv6).
+ip6tables -I DOCKER-USER -i br-mcp -j REJECT
+ip6tables -I INPUT -i br-mcp -j REJECT
+```
+
+These rules live only in the running kernel: a reboot or a firewall reload drops them, and the restart policy then brings the container back on `mcp-egress` with no filtering. Have them applied again before Docker starts the container. On a fresh boot the `DOCKER-USER` chains do not exist yet, since dockerd creates them when it starts (and leaves rules already in them alone), so the `DOCKER-USER` inserts above fail with "No chain/target/match by that name" unless the chains are created first:
+
+- A systemd unit (`Type=oneshot`, `RemainAfterExit=yes`, `Before=docker.service`, `WantedBy=multi-user.target`) whose script runs `iptables -N DOCKER-USER` and `ip6tables -N DOCKER-USER`, ignoring "Chain already exists", and then the `iptables` and `ip6tables` commands above. Leave out `docker network create`: the network persists in Docker's state, so it is created once, and the command cannot run before Docker starts (with `docker.socket` it would start Docker, which waits on this unit, so neither ever starts).
+- `netfilter-persistent` (Debian and Ubuntu's `iptables-persistent` package), which restores `/etc/iptables/rules.v4` and `rules.v6` before Docker starts. `iptables-save` and `ip6tables-save` write the whole table, Docker's own chains and its rules for the containers running at the time included, so trim each saved file to the `*filter` line, `:DOCKER-USER - [0:0]`, the rules that name `br-mcp`, and `COMMIT`, and leave Docker's chains to Docker. Restoring a file flushes the table it names, so a `netfilter-persistent reload` while Docker runs removes Docker's rules too; restart Docker after one.
+
+A Kubernetes `NetworkPolicy` (it needs a network plugin that enforces policies; a policy that selects the pod denies every egress it does not allow, IPv6 included):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: playwright-mcp-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: playwright-mcp
+  policyTypes: [Egress]
+  egress:
+    # The cluster's resolver.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # Any other IPv4 address, every protocol, except the private ranges.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 168.63.129.16/32
+              - 224.0.0.0/3
+```
 
 ### Manual Setup
 
@@ -344,6 +494,7 @@ Content tools return at most `tools.maxResponseChars` characters (default 40000)
 | `task test:coverage` | Run unit tests with a coverage report |
 | `task test:integration` | Run integration tests, tagged `integration` (requires Playwright browsers) |
 | `task test:e2e` | Build the server and run E2E tests in `e2e/`, tagged `e2e` (requires Playwright browsers); see [e2e/README.md](e2e/README.md) |
+| `task test:container` | Run the container tests in `e2e/`, tagged `container` (requires Docker): replaces this checkout's deployment with one at `--memory 1g`, checks the image's files, the [hardened run flags](#hardened-run-flags), Chromium's sandbox, and the memory limit, then removes it |
 | `task lint` | Run `go vet` and `go fmt` (`go fmt` rewrites files in place) |
 | `task check` | Run lint + test + build |
 | `task docker:build` | Build the `playwright-mcp` Docker image |
@@ -369,7 +520,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_ALLOWED_HOSTS` | Comma-separated `Host` header values (host or `host:port`) `/mcp` accepts besides the loopback names, checked on every connection (`server.allowedHosts`; an empty entry is refused); see [Host header check](#host-header-check) | empty (checked on loopback connections only) |
 | `MCP_BROWSER_HEADLESS` | Headless mode | `true` |
 | `MCP_ENABLED_BROWSER_TYPES` | Comma-separated browser engines callers may use (`browser.enabledTypes`); see [Browser engines and sandbox](#browser-engines-and-sandbox) | `chromium` |
-| `MCP_CHROMIUM_SANDBOX` | Chromium's sandbox (`browser.chromiumSandbox`; true/false, 1/0, yes/no, on/off); see [Browser engines and sandbox](#browser-engines-and-sandbox) | on, unless `browser.chromium.args` has `--no-sandbox`; the shipped `config.yaml` sets it off |
+| `MCP_CHROMIUM_SANDBOX` | Chromium's sandbox (`browser.chromiumSandbox`; true/false, 1/0, yes/no, on/off); see [Browser engines and sandbox](#browser-engines-and-sandbox) | on, unless `browser.chromium.args` has `--no-sandbox` |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has failed five probes in a row over at least 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error); see [Logs](#logs) | `info` |
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
@@ -401,14 +552,14 @@ Logs still name the hosts and paths tools visit, and with auth on the line `brow
 Every caller's sessions share one browser process per engine, so the engine's own isolation is what keeps a hostile page away from other sessions' cookies, the saved profiles, and the server.
 
 - **Engines.** Only Chromium is enabled unless `browser.enabledTypes` (or `MCP_ENABLED_BROWSER_TYPES=chromium,firefox,webkit`) lists more. Any other `browserType` on `session_create` or `navigate_and_extract_text` returns `[-32602] ... browserType firefox is not enabled on this server; enabled: chromium`. Firefox and WebKit isolate sessions less than Chromium does, and with auth on the server logs a warning at startup for each one enabled. A call without `browserType`, and the temporary session `fetch` reads a PDF in, use `browser.defaultType`, which must be enabled: a config that sets `defaultType: firefox` without listing Firefox no longer starts.
-- **Sandbox.** `browser.chromiumSandbox` (`MCP_CHROMIUM_SANDBOX`) turns Chromium's sandbox on or off. Unset, it is on, unless `browser.chromium.args` has `--no-sandbox`, which keeps an older copied config working as before. On Windows and macOS the sandbox needs nothing. On Linux it needs unprivileged user namespaces, which Docker's default seccomp profile denies and Ubuntu may restrict through AppArmor (`sysctl kernel.apparmor_restrict_unprivileged_userns=0` lifts that), so the shipped [config.yaml](config.yaml), which the image loads, sets it `false`. With the sandbox on where namespaces are denied, each Chromium launch fails with `[-32603] Failed to create session: ...` and the log line names the setting; the server never retries without the sandbox. With it off, the server logs at startup that a page exploiting the renderer could reach every session (an error with auth on). `chromiumSandbox: true` with `--no-sandbox`, or the sandbox on with a `--disable-*-sandbox` argument, fails to start.
+- **Sandbox.** `browser.chromiumSandbox` (`MCP_CHROMIUM_SANDBOX`) turns Chromium's sandbox on or off. Unset, it is on, unless `browser.chromium.args` has `--no-sandbox`, which keeps an older copied config working as before. On Windows and macOS the sandbox needs nothing. On Linux it needs unprivileged user namespaces, which Docker's default seccomp profile denies and Ubuntu may restrict through AppArmor (`sysctl kernel.apparmor_restrict_unprivileged_userns=0` lifts that); the shipped [config.yaml](config.yaml), which the image loads, leaves it on, and the image's [seccomp profile](#hardened-run-flags) allows them. With the sandbox on where namespaces are denied, each Chromium launch fails with `[-32603] Failed to create session: ...` and the log line names the setting; the server never retries without the sandbox. With it off, the server logs at startup that a page exploiting the renderer could reach every session (an error with auth on). `chromiumSandbox: true` with `--no-sandbox`, or the sandbox on with a `--disable-*-sandbox` argument, fails to start.
 - **Launch arguments.** Arguments in any engine's `browser.<engine>.args` that weaken isolation are refused at startup, with one dash or two and with or without a value: `--remote-debugging-*`, `--remote-allow-origins`, `--start-debugger-server`, and `--marionette` (an unauthenticated control channel); `--disable-web-security`, `--disable-site-isolation-trials`, `--single-process`, `--allow-file-access-from-files`, and `--disable-features` naming `IsolateOrigins`, `site-per-process`, or `SitePerProcess` (isolation between sites or from local files); and `--user-data-dir`, `--load-extension`, and `--disable-extensions-except` (state or code shared across sessions). The error names the engine, the argument, and `browser.allowUnsafeArgs`; set that key `true` (config file only) to start anyway, with a warning listing them. It does not lift the proxy arguments refused under [URL policy](#url-policy) or the sandbox rule.
 
 ### URL policy
 
 `navigate`, `get_links` with `url`, `navigate_and_extract_text`, and `tab_new` with `url` load `http` and `https` URLs, `data:` URLs, and `about:blank`; `fetch` downloads `http` and `https` URLs only. Any other scheme (`javascript:`, `file:`, `chrome:`, `view-source:`) returns `[-32602]` before the browser sees it.
 
-Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, multicast, broadcast, Teredo, Azure's WireServer (`168.63.129.16`), and a few other reserved ranges (such as `192.0.0.0/24` and `240.0.0.0/4`); the full list is in the [design doc](docs/design/architecture.md). A tool asked for one returns `[-32602]` naming the setting. `fetch` checks every address at the moment it connects, redirects included. Browser sessions connect only through a filtering proxy inside the server, one listener per session, which resolves each name once and connects only to an address the policy allows, so redirects, page scripts, WebSockets, service workers, and subresources are all refused the same way; a navigation it refuses returns `[-32004]` saying why, and a refused request shows in `get_network_logs` with `blocked: true`, along with a `connection` entry naming the refused `host:port` (at most one per target every 10 seconds), which also covers requests no page reports, such as a service worker's. Since the proxy carries TCP only, browsers are launched so that no UDP leaves them around it: WebRTC works only over TURN/TCP while private addresses are refused (on Chromium; Firefox then makes no WebRTC relay connection at all), and Chromium does not use HTTP/3. WebKit gets no such switch on any platform: on Linux it still sends WebRTC UDP directly, and on macOS it has not been measured, so deny UDP to private ranges at the network if you serve WebKit on either (#217). On Linux, WebKit's WebSockets also fail rather than reach the proxy (#245), so they add no `connection` entry. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`; the proxy then does not run.
+Private network addresses are refused by default: loopback (`127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`), RFC 1918 ranges, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), carrier-grade NAT, unique local addresses, multicast, broadcast, Teredo, Azure's WireServer (`168.63.129.16`), and a few other reserved ranges (such as `192.0.0.0/24` and `240.0.0.0/4`); the full list is in the [design doc](docs/design/architecture.md). A tool asked for one returns `[-32602]` naming the setting. `fetch` checks every address at the moment it connects, redirects included. Browser sessions connect only through a filtering proxy inside the server, one listener per session, which resolves each name once and connects only to an address the policy allows, so redirects, page scripts, WebSockets, service workers, and subresources are all refused the same way; a navigation it refuses returns `[-32004]` saying why, and a refused request shows in `get_network_logs` with `blocked: true`, along with a `connection` entry naming the refused `host:port` (at most one per target every 10 seconds), which also covers requests no page reports, such as a service worker's. Since the proxy carries TCP only, browsers are launched so that no UDP leaves them around it: WebRTC works only over TURN/TCP while private addresses are refused (on Chromium; Firefox then makes no WebRTC relay connection at all), and Chromium does not use HTTP/3. WebKit gets no such switch on any platform: on Linux it still sends WebRTC UDP directly, and on macOS it has not been measured, so deny UDP to private ranges at the network if you serve WebKit on either (see [Network egress](#network-egress)). On Linux, WebKit's WebSockets also fail rather than reach the proxy (#245), so they add no `connection` entry. To browse sites on the host or the local network, set `tools.allowPrivateNetwork: true` or `MCP_ALLOW_PRIVATE_NETWORK=true`; the proxy then does not run.
 
 To use an upstream proxy while private addresses are refused, set `HTTPS_PROXY` or `HTTP_PROXY` (with `NO_PROXY` as usual) and `tools.allowUpstreamProxy: true` (or `MCP_ALLOW_UPSTREAM_PROXY=true`), which states that the proxy denies private destinations itself: `fetch` and browser sessions then judge each host first, refuse one the server itself cannot resolve, and send the rest through the proxy. Without the setting, a connection the environment would send through a proxy is refused, and the server logs a warning at startup. Proxy launch arguments in `browser.<engine>.args` (`--proxy-server`, `--proxy-pac-url`, `--proxy-bypass-list`, `--no-proxy-server`, `--proxy-auto-detect`) and the arguments that would let UDP around it (`--force-webrtc-ip-handling-policy`, `--webrtc-ip-handling-policy`, `--enable-quic`) are refused while private addresses are, since they would send the browser around the filtering proxy, and so is the environment variable `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK`.
 
