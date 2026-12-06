@@ -93,6 +93,12 @@ tasks:
       - go clean -testcache
       - go test -v -tags=e2e ./e2e/...
 
+  test:container:
+    desc: Run the container tests (requires Docker); replaces this checkout's deployment and then removes it
+    cmds:
+      - go clean -testcache
+      - go test -v -timeout 30m -tags=container ./e2e/...
+
   lint:
     desc: Run linting and static analysis
     cmds:

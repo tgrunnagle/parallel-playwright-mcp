@@ -473,6 +473,7 @@ Content tools return at most `tools.maxResponseChars` characters (default 40000)
 | `task test:coverage` | Run unit tests with a coverage report |
 | `task test:integration` | Run integration tests, tagged `integration` (requires Playwright browsers) |
 | `task test:e2e` | Build the server and run E2E tests in `e2e/`, tagged `e2e` (requires Playwright browsers); see [e2e/README.md](e2e/README.md) |
+| `task test:container` | Run the container tests in `e2e/`, tagged `container` (requires Docker): replaces this checkout's deployment with one at `--memory 1g`, checks the image's files, the [hardened run flags](#hardened-run-flags), Chromium's sandbox, and the memory limit, then removes it |
 | `task lint` | Run `go vet` and `go fmt` (`go fmt` rewrites files in place) |
 | `task check` | Run lint + test + build |
 | `task docker:build` | Build the `playwright-mcp` Docker image |

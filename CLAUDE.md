@@ -94,6 +94,7 @@ task run           # Build and run the server
 task test                # Unit tests
 task test:integration    # Integration tests (requires Playwright browsers installed)
 task test:e2e            # E2E tests in e2e/ against the built server binary (builds it first)
+task test:container      # Container tests in e2e/ (requires Docker): replaces this checkout's deployment, then removes it
 ```
 
-Integration tests are tagged with `//go:build integration` and require browser installation via `task setup`. E2E tests are tagged with `//go:build e2e`, start `bin/playwright-mcp-server` as a subprocess, and are described in [e2e/README.md](e2e/README.md); the helper builds the binary only when it is missing, so after changing code rerun `task build` (or use `task test:e2e`) before `go test -tags=e2e`.
+Integration tests are tagged with `//go:build integration` and require browser installation via `task setup`. E2E tests are tagged with `//go:build e2e`, start `bin/playwright-mcp-server` as a subprocess, and are described in [e2e/README.md](e2e/README.md); the helper builds the binary only when it is missing, so after changing code rerun `task build` (or use `task test:e2e`) before `go test -tags=e2e`. Container tests are tagged with `//go:build container` ([e2e/container_test.go](e2e/container_test.go)): they run `cmd/devdocker up` with `--memory 1g` and check the image's file ownership, the hardened run flags, Chromium's sandbox, the memory limit, and that the image without the seccomp profile fails `session_create`; CI runs them in the amd64 job of `image-build.yml`.

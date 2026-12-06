@@ -16,7 +16,8 @@ name: CI
 #   image builds (both platforms) and the security scans unconditional.
 #
 # Image-related files: Dockerfile, .dockerignore, go.mod, go.sum, config.yaml,
-# .github/workflows/image-build.yml, .github/workflows/release.yml.
+# docker/seccomp-chromium.json, .github/workflows/image-build.yml,
+# .github/workflows/release.yml.
 # Dependency files: go.mod, go.sum, Dockerfile,
 # .github/workflows/security-scan.yml.
 # security-scan.yml also runs on its own daily schedule.
@@ -80,7 +81,7 @@ jobs:
           fi
           image=false
           deps=false
-          if grep -qE '^(Dockerfile|\.dockerignore|go\.mod|go\.sum|config\.yaml|\.github/workflows/(image-build|release)\.yml)$' <<< "$files"; then
+          if grep -qE '^(Dockerfile|\.dockerignore|go\.mod|go\.sum|config\.yaml|docker/seccomp-chromium\.json|\.github/workflows/(image-build|release)\.yml)$' <<< "$files"; then
             image=true
           fi
           if grep -qE '^(go\.mod|go\.sum|Dockerfile|\.github/workflows/security-scan\.yml)$' <<< "$files"; then
