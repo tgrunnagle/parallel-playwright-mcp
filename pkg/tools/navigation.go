@@ -236,6 +236,8 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "go_back", "", args, timeoutConfig, responseConfig)
 
+		// As in navigate, wait for a refused navigation to finish before this
+		// one and after it fails (see AwaitRefusedNavigation).
 		sess.AwaitRefusedNavigation(ctx, page)
 		marked := markBeforeNavigation(ctx, page)
 		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
@@ -331,6 +333,8 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 
 		rec := startAction(ctx, sess, page, "go_forward", "", args, timeoutConfig, responseConfig)
 
+		// As in navigate, wait for a refused navigation to finish before this
+		// one and after it fails (see AwaitRefusedNavigation).
 		sess.AwaitRefusedNavigation(ctx, page)
 		marked := markBeforeNavigation(ctx, page)
 		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
@@ -424,6 +428,8 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "reload", "", args, timeoutConfig, responseConfig)
 
+		// As in navigate, wait for a refused navigation to finish before this
+		// one and after it fails (see AwaitRefusedNavigation).
 		sess.AwaitRefusedNavigation(ctx, page)
 		marked := markBeforeNavigation(ctx, page)
 		opts.Timeout = navigationTimeout(ctx, opts.Timeout)

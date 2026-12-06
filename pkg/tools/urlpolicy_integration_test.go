@@ -146,6 +146,8 @@ type policyHandlers struct {
 	networkLogs func(args map[string]any) *mcp.CallToolResult
 	tabNew      func(args map[string]any) *mcp.CallToolResult
 	goBack      func(args map[string]any) *mcp.CallToolResult
+	goForward   func(args map[string]any) *mcp.CallToolResult
+	reload      func(args map[string]any) *mcp.CallToolResult
 }
 
 // newPolicyHandlers builds a manager on pool whose sessions connect through
@@ -168,6 +170,8 @@ func newPolicyHandlersWith(t *testing.T, pool browser.BrowserPool, policy *URLPo
 	logs := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	tabNew := TabNewHandler(mgr, DefaultTimeoutConfig(), policy)
 	goBack := GoBackHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	goForward := GoForwardHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+	reload := ReloadHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	return &policyHandlers{
 		mgr:      mgr,
 		navigate: func(args map[string]any) *mcp.CallToolResult { return callTool(t, navigate, "navigate", args) },
@@ -179,6 +183,8 @@ func newPolicyHandlersWith(t *testing.T, pool browser.BrowserPool, policy *URLPo
 		networkLogs: func(args map[string]any) *mcp.CallToolResult { return callTool(t, logs, "get_network_logs", args) },
 		tabNew:      func(args map[string]any) *mcp.CallToolResult { return callTool(t, tabNew, "tab_new", args) },
 		goBack:      func(args map[string]any) *mcp.CallToolResult { return callTool(t, goBack, "go_back", args) },
+		goForward:   func(args map[string]any) *mcp.CallToolResult { return callTool(t, goForward, "go_forward", args) },
+		reload:      func(args map[string]any) *mcp.CallToolResult { return callTool(t, reload, "reload", args) },
 	}
 }
 
@@ -411,25 +417,62 @@ func TestURLPolicyIntegration(t *testing.T) {
 			// Chromium commits its error page, and Firefox the refused hop's,
 			// after page.Goto fails; a navigation sent at once must not be
 			// interrupted by that commit (#252). Each round sends the refused
-			// navigation and then, at once, one of the tools that navigates.
+			// navigation and then, at once, each of the tools that navigates.
+			//
+			// Each call must also return well before the 2s bound on the wait
+			// for that commit: a call that ran into the bound means the commit
+			// was missed, and would pass on success alone.
+			const commitBound = 2 * time.Second
+			timed := func(round int, tool string, call func(map[string]any) *mcp.CallToolResult, args map[string]any) *mcp.CallToolResult {
+				t.Helper()
+				began := time.Now()
+				r := call(args)
+				if took := time.Since(began); took >= commitBound {
+					t.Errorf("round %d: %s took %v, want under the %v commit bound", round, tool, took, commitBound)
+				}
+				return r
+			}
+			refuse := func(round int, id string) {
+				t.Helper()
+				r := timed(round, "the refused navigate", byPort.navigate, map[string]any{"sessionId": id, "url": public.URL + "/redirect"})
+				wantError(t, r, "[-32004]", refusedNavigationReason)
+			}
+			// notInterrupted fails when a history call that may fail for its
+			// own reasons (the entry it loads is refused again) was
+			// interrupted by the refused navigation.
+			notInterrupted := func(round int, tool string, r *mcp.CallToolResult) {
+				t.Helper()
+				if text := extractTextContent(r.Content); strings.Contains(text, "interrupted by another navigation") {
+					t.Fatalf("round %d: %s right after the refused navigation was interrupted: %s", round, tool, text)
+				}
+			}
+
 			id := byPort.newSession(t, bt)
 			for round := range 5 {
-				wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
-				if r := byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/allowed"}); r.IsError {
+				refuse(round, id)
+				if r := timed(round, "navigate", byPort.navigate, map[string]any{"sessionId": id, "url": public.URL + "/allowed"}); r.IsError {
 					t.Fatalf("round %d: navigate right after the refused navigation failed: %s", round, extractTextContent(r.Content))
 				}
 
-				wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
-				if r := byPort.getLinks(map[string]any{"sessionId": id, "url": public.URL + "/allowed"}); r.IsError {
+				refuse(round, id)
+				if r := timed(round, "get_links", byPort.getLinks, map[string]any{"sessionId": id, "url": public.URL + "/allowed"}); r.IsError {
 					t.Fatalf("round %d: get_links right after the refused navigation failed: %s", round, extractTextContent(r.Content))
 				}
 
 				// go_back leaves the refused navigation's error page, or with
 				// none, as on WebKit, the page before it.
-				wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
-				if r := byPort.goBack(map[string]any{"sessionId": id}); r.IsError {
+				refuse(round, id)
+				if r := timed(round, "go_back", byPort.goBack, map[string]any{"sessionId": id}); r.IsError {
 					t.Fatalf("round %d: go_back right after the refused navigation failed: %s", round, extractTextContent(r.Content))
 				}
+
+				// go_forward returns to the error page's entry, whose URL the
+				// proxy refuses again, or finds no next page on WebKit; reload
+				// loads the refused URL again, or on WebKit the page before.
+				// Either may fail for that refusal, but neither is interrupted.
+				notInterrupted(round, "go_forward", timed(round, "go_forward", byPort.goForward, map[string]any{"sessionId": id}))
+				refuse(round, id)
+				notInterrupted(round, "reload", timed(round, "reload", byPort.reload, map[string]any{"sessionId": id}))
 			}
 		})
 

@@ -2365,13 +2365,12 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		// its status goes in the second block and its links are listed.
 		var resp playwright.Response
 		if url != "" {
-			if opts.Timeout == nil {
-				opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-			}
 			// As in navigate: a refused navigation the browser has not
 			// finished would interrupt this one, and one this call makes is
-			// finished before it returns.
+			// finished before it returns. The wait comes out of the call's
+			// time, so the navigation gets what is left.
 			sess.AwaitRefusedNavigation(ctx, page)
+			opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 			sess.TakeRefusedNavigation(page)
 			if resp, err = page.Goto(url, opts); err != nil {
 				sess.AwaitRefusedNavigation(ctx, page)
