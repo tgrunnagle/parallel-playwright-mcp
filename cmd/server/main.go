@@ -189,6 +189,7 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	addr := cfg.Server.ListenAddr()
 	logStartupNotices(slog.Default(), cfg, addr)
 	logLaunchNotices(slog.Default(), cfg)
+	logProcessNotices(slog.Default(), cfg)
 
 	// While private network addresses are refused, every browser connection
 	// goes through the egress proxy: each launch gets its sink listener,
@@ -303,13 +304,15 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 
 // newPoolOptions builds the browser pool's options from cfg. sink is the
 // egress proxy's sink listener every browser is launched with; "" for none.
-// The pool serves only browser.enabledTypes. Chromium's options are built
+// The pool serves only browser.enabledTypes and runs at most
+// browser.maxProcesses browser processes. Chromium's options are built
 // whenever its sandbox is on, so the launch asks for the sandbox.
 func newPoolOptions(cfg *config.Config, sink string) browser.PoolOptions {
 	poolOpts := browser.PoolOptions{
 		DefaultHeadless: cfg.Browser.Headless,
 		Proxy:           sink,
 		EnabledTypes:    cfg.Browser.ToBrowserTypes().Enabled,
+		MaxProcesses:    cfg.Browser.MaxProcesses,
 	}
 
 	// Pass browser-specific launch options from config

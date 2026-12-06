@@ -195,3 +195,86 @@ func TestLaunchNotices(t *testing.T) {
 		})
 	}
 }
+
+// processNotices returns the records logProcessNotices logs for cfg.
+func processNotices(t *testing.T, cfg *config.Config) []map[string]any {
+	t.Helper()
+	var buf bytes.Buffer
+	logProcessNotices(slog.New(slog.NewJSONHandler(&buf, nil)), cfg)
+	return logRecords(t, &buf)
+}
+
+// TestHeadedNotice checks that headed browsers log one warning that the
+// display's clipboard is shared, and headless ones none.
+func TestHeadedNotice(t *testing.T) {
+	const headed = "every browser process shares the display's clipboard"
+	count := func(records []map[string]any) int {
+		n := 0
+		for _, rec := range records {
+			if strings.Contains(rec["msg"].(string), headed) {
+				n++
+				if rec["level"] != "WARN" || rec["setting"] != "browser.headless" {
+					t.Errorf("record %v, want a warn naming browser.headless", rec)
+				}
+			}
+		}
+		return n
+	}
+	for _, authOn := range []bool{false, true} {
+		cfg := config.LoadWithDefaults()
+		cfg.Auth.Enabled = authOn
+		if got := count(processNotices(t, cfg)); got != 0 {
+			t.Errorf("auth %v, headless: logged %d clipboard warnings, want none", authOn, got)
+		}
+		cfg.Browser.Headless = false
+		if got := count(processNotices(t, cfg)); got != 1 {
+			t.Errorf("auth %v, headed: logged %d clipboard warnings, want one", authOn, got)
+		}
+	}
+}
+
+// TestProcessCapNotice checks that with auth off and browser.maxProcesses
+// below session.maxTotal one warning names both, and that it is not logged
+// with auth on or with the cap at maxTotal or above.
+func TestProcessCapNotice(t *testing.T) {
+	const capped = "browser.maxProcesses caps the sessions at once below session.maxTotal"
+	tests := []struct {
+		name         string
+		auth         bool
+		maxProcesses int
+		maxTotal     int
+		want         bool
+	}{
+		{"defaults, auth off", false, 10, 50, true},
+		{"defaults, auth on", true, 10, 50, false},
+		{"cap equals maxTotal", false, 50, 50, false},
+		{"cap above maxTotal", false, 60, 50, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := config.LoadWithDefaults()
+			cfg.Auth.Enabled = tt.auth
+			cfg.Browser.MaxProcesses = tt.maxProcesses
+			cfg.Session.MaxTotal = tt.maxTotal
+			var found []map[string]any
+			for _, rec := range processNotices(t, cfg) {
+				if strings.Contains(rec["msg"].(string), capped) {
+					found = append(found, rec)
+				}
+			}
+			if !tt.want {
+				if len(found) != 0 {
+					t.Errorf("logged %v, want no cap warning", found)
+				}
+				return
+			}
+			if len(found) != 1 {
+				t.Fatalf("logged %d cap warnings %v, want one", len(found), found)
+			}
+			rec := found[0]
+			if rec["level"] != "WARN" || rec["maxProcesses"] != float64(tt.maxProcesses) || rec["maxTotal"] != float64(tt.maxTotal) {
+				t.Errorf("record %v, want a warn with maxProcesses %d and maxTotal %d", rec, tt.maxProcesses, tt.maxTotal)
+			}
+		})
+	}
+}

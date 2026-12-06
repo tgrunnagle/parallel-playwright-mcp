@@ -408,7 +408,7 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 		return nil, err
 	}
 
-	session, err := m.newSession(ctx, opts)
+	session, err := m.newSession(ctx, opts, owner)
 	if err != nil {
 		var abandoned *abandonedCreation
 		if !errors.As(err, &abandoned) {
@@ -450,9 +450,11 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 	return session, nil
 }
 
-// newSession creates the browser context and initial page for a session. It
-// does not touch the manager's map.
-func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*BrowserSession, error) {
+// newSession creates the browser context and initial page for a session that
+// owner creates. It does not touch the manager's map. The context's engine
+// serves owner when ownership is enforced, and the new session alone
+// otherwise.
+func (m *manager) newSession(ctx context.Context, opts SessionOptions, owner auth.Principal) (*BrowserSession, error) {
 	// Apply default browser type if not specified
 	browserType := opts.BrowserType
 	if browserType == "" {
@@ -474,6 +476,10 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		TimezoneID:       opts.TimezoneID,
 		ExtraHeaders:     opts.ExtraHeaders,
 		StorageStatePath: opts.StorageStatePath,
+		Owner:            browser.SessionOwner(sessionID, LogID(sessionID)),
+	}
+	if m.opts.EnforceOwnership {
+		contextOpts.Owner = browser.PrincipalOwner(owner)
 	}
 
 	// The network log comes first, so the refusal record can add the
@@ -520,6 +526,9 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		case errors.Is(err, browser.ErrEngineUnresponsive):
 			// The pool logs the engine's state when it changes, not per call.
 			slog.Debug("browser engine is not responding; session not created", "browserType", browserType)
+		case errors.Is(err, browser.ErrProcessLimit):
+			// The pool logs refusals, at most one warn per 10 seconds.
+			slog.Debug("browser process limit reached; session not created", "browserType", browserType)
 		case errors.Is(err, browser.ErrBrowserTypeDisabled):
 			slog.Debug("browser type not enabled; session not created", "browserType", browserType)
 		default:

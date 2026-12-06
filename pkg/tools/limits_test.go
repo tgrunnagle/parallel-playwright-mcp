@@ -70,7 +70,7 @@ func TestPerPrincipalLimitResult(t *testing.T) {
 // TestEngineErrorThroughHandlers checks that session_create and a
 // temporary-session tool map a creation the engine refused through
 // engineErrorResult: [-32003] naming the engine when it is not responding,
-// and [-32603] when it was lost.
+// [-32603] when it was lost, and [-32603] at the browser process limit.
 func TestEngineErrorThroughHandlers(t *testing.T) {
 	handlers := map[string]func(*mockSessionManager) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){
 		"session_create": func(m *mockSessionManager) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -89,6 +89,8 @@ func TestEngineErrorThroughHandlers(t *testing.T) {
 			[]string{"[-32003]", "the chromium engine is not responding"}},
 		{"lost", fmt.Errorf("failed to create browser context: %w", browser.ErrEngineLost),
 			[]string{"[-32603]", "the browser engine was lost"}},
+		{"process limit", fmt.Errorf("failed to create browser context: %w", &browser.ProcessLimitError{Max: 2}),
+			[]string{"[-32603]", "Browser limit reached: the server-wide limit of browser.maxProcesses (2) browser processes is in use."}},
 	}
 	for name, handler := range handlers {
 		for _, e := range errs {

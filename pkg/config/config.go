@@ -59,6 +59,11 @@ const (
 // stops responding.
 const DefaultExitWhenUnresponsive = false
 
+// DefaultMaxProcesses caps the browser processes the server runs at once:
+// with auth off, where every session has its own process, it is also the
+// most sessions at once.
+const DefaultMaxProcesses = 10
+
 // Valid values for validation.
 var (
 	ValidBrowserTypes = []string{"chromium", "firefox", "webkit"}
@@ -198,6 +203,12 @@ type BrowserConfig struct {
 	// chromium.args: off with a --no-sandbox argument, on otherwise.
 	// ChromiumSandboxEnabled gives the value in effect.
 	ChromiumSandbox *bool `yaml:"chromiumSandbox"`
+	// MaxProcesses caps the browser processes the server runs at once. Each
+	// principal (auth on) or session (auth off) gets its own process per
+	// browser type, which holds one slot from its launch until it exits; a
+	// session that needs a launch while every slot is held is refused. It
+	// must be at least 1.
+	MaxProcesses int `yaml:"maxProcesses"`
 }
 
 // TypeEnabled reports whether browserType is in EnabledTypes.
@@ -448,6 +459,7 @@ func LoadWithDefaults() *Config {
 			WebKit:       BrowserLaunchConfig{Args: []string{}},
 
 			ExitWhenUnresponsive: DefaultExitWhenUnresponsive,
+			MaxProcesses:         DefaultMaxProcesses,
 		},
 		Session: SessionConfig{
 			MaxTotal:        DefaultMaxTotal,
@@ -684,6 +696,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if maxProcesses := os.Getenv("MCP_MAX_BROWSER_PROCESSES"); maxProcesses != "" {
+		val, err := strconv.Atoi(maxProcesses)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid MCP_MAX_BROWSER_PROCESSES %q: must be a valid integer", maxProcesses))
+		} else {
+			c.Browser.MaxProcesses = val
+		}
+	}
+
 	if profileDir := os.Getenv("MCP_PROFILE_DIR"); profileDir != "" {
 		c.Session.ProfileDir = profileDir
 	}
@@ -823,6 +844,11 @@ func (c *Config) Validate() []error {
 	// Validate slowMo is non-negative
 	if c.Browser.SlowMo < 0 {
 		errs = append(errs, fmt.Errorf("invalid slowMo %d: must be non-negative", c.Browser.SlowMo))
+	}
+
+	// Validate the browser process cap
+	if c.Browser.MaxProcesses < 1 {
+		errs = append(errs, fmt.Errorf("invalid browser.maxProcesses %d: must be at least 1", c.Browser.MaxProcesses))
 	}
 
 	// Validate the session limit

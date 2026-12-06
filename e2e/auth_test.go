@@ -683,3 +683,39 @@ func newBlockingServer(reached, release chan struct{}) *httptest.Server {
 		io.WriteString(w, "<html><body>slow</body></html>")
 	}))
 }
+
+// TestBrowserPerPrincipal verifies that with auth on each principal has its
+// own browser process: text alice copies is pasted in her second session but
+// not in bob's.
+func TestBrowserPerPrincipal(t *testing.T) {
+	skipClipboardOffLinux(t)
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	iss := authtest.NewIssuer(t)
+	server, resource := startAuthServer(ctx, t, iss)
+	alice := modernAuthClient(ctx, t, server, iss.Token(t, "alice", resource))
+	bob := modernAuthClient(ctx, t, server, iss.Token(t, "bob", resource))
+
+	create := func(client *helpers.MCPClient) string {
+		t.Helper()
+		id, err := client.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			t.Fatalf("session_create: %v", err)
+		}
+		t.Cleanup(func() { client.CloseSession(context.Background(), id) })
+		return id
+	}
+	aliceFirst, aliceSecond, bobSession := create(alice), create(alice), create(bob)
+
+	const text = "copied by alice"
+	copyInSession(ctx, t, alice, aliceFirst, text)
+	if got := pasteInSession(ctx, t, alice, aliceSecond); got != text {
+		t.Errorf("alice's second session pasted %q, want %q: a principal's sessions share one browser", got, text)
+	}
+	if got := pasteInSession(ctx, t, bob, bobSession); got != "" {
+		t.Errorf("bob's session pasted %q, want nothing: alice's copy reached another principal", got)
+	}
+}
