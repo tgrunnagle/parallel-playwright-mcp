@@ -2035,6 +2035,33 @@ func TestValidateAuth(t *testing.T) {
 			a.Issuers[0].JWKSURI = "http://localhost:8080/jwks"
 		}},
 		{name: "loopback ipv6 resource", mutate: func(a *AuthConfig) { a.Resource = "http://[::1]:3000/mcp" }},
+		{name: "empty audience", mutate: func(a *AuthConfig) { a.Issuers[0].Audiences = []string{""} },
+			wantErr: `invalid auth issuer "https://idp.example.com/realms/agents": audiences must not contain an empty entry`},
+		{name: "white-space audience", mutate: func(a *AuthConfig) { a.Issuers[0].Audiences = []string{"  "} },
+			wantErr: `invalid auth issuer "https://idp.example.com/realms/agents": audiences must not contain an empty entry`},
+		{name: "empty audience among others", mutate: func(a *AuthConfig) { a.Issuers[0].Audiences = []string{"client-a", "", " "} },
+			wantErr: "audiences must not contain an empty entry"},
+		{name: "client audience", mutate: func(a *AuthConfig) { a.Issuers[0].Audiences = []string{"client-a"} }},
+		{name: "clients and scopes", mutate: func(a *AuthConfig) {
+			a.Issuers[0].AllowedClients = []string{"client-a", "client-b"}
+			a.Issuers[0].RequiredScopes = []string{"mcp:use", "api://x/.default", "!#[]~"}
+		}},
+		{name: "scope with a space", mutate: func(a *AuthConfig) { a.Issuers[0].RequiredScopes = []string{"a b"} },
+			wantErr: `requiredScopes entry "a b" is not a scope token`},
+		{name: "scope with a quote", mutate: func(a *AuthConfig) { a.Issuers[0].RequiredScopes = []string{`a"b`} },
+			wantErr: `requiredScopes entry "a\"b" is not a scope token`},
+		{name: "scope with a backslash", mutate: func(a *AuthConfig) { a.Issuers[0].RequiredScopes = []string{`a\b`} },
+			wantErr: "is not a scope token"},
+		{name: "scope with a non-ASCII letter", mutate: func(a *AuthConfig) { a.Issuers[0].RequiredScopes = []string{"é"} },
+			wantErr: "is not a scope token"},
+		{name: "empty scope", mutate: func(a *AuthConfig) { a.Issuers[0].RequiredScopes = []string{""} },
+			wantErr: `invalid auth issuer "https://idp.example.com/realms/agents": requiredScopes must not contain an empty entry`},
+		{name: "repeated scope", mutate: func(a *AuthConfig) { a.Issuers[0].RequiredScopes = []string{"mcp:use", "mcp:use"} },
+			wantErr: `requiredScopes lists "mcp:use" more than once`},
+		{name: "empty client", mutate: func(a *AuthConfig) { a.Issuers[0].AllowedClients = []string{" "} },
+			wantErr: `invalid auth issuer "https://idp.example.com/realms/agents": allowedClients must not contain an empty entry`},
+		{name: "repeated client", mutate: func(a *AuthConfig) { a.Issuers[0].AllowedClients = []string{"a", "b", "a"} },
+			wantErr: `allowedClients lists "a" more than once`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2067,8 +2094,12 @@ auth:
   issuers:
     - issuer: "https://a.example.com"
       audiences: ["client-a"]
+      allowedClients: ["client-a", "client-b"]
+      requiredScopes: ["mcp:use", "x"]
+      requireAccessTokenType: true
     - issuer: "https://b.example.com"
       jwksURI: "https://b.example.com/keys"
+      requiredScopes: ["x", "y"]
 `
 	if err := os.WriteFile(path, []byte(yamlContent), 0o600); err != nil {
 		t.Fatal(err)
@@ -2088,6 +2119,23 @@ auth:
 	}
 	if cfg.Auth.Issuers[1].JWKSURI != "https://b.example.com/keys" {
 		t.Errorf("JWKSURI = %q", cfg.Auth.Issuers[1].JWKSURI)
+	}
+	if got := cfg.Auth.Issuers[0].AllowedClients; !slices.Equal(got, []string{"client-a", "client-b"}) {
+		t.Errorf("AllowedClients(a) = %v", got)
+	}
+	if !cfg.Auth.Issuers[0].RequireAccessTokenType || cfg.Auth.Issuers[1].RequireAccessTokenType {
+		t.Errorf("RequireAccessTokenType = %v, %v; want true, false",
+			cfg.Auth.Issuers[0].RequireAccessTokenType, cfg.Auth.Issuers[1].RequireAccessTokenType)
+	}
+	if got := cfg.Auth.Issuers[1].AllowedClients; got != nil {
+		t.Errorf("AllowedClients(b) = %v, want none", got)
+	}
+	if got := cfg.Auth.ScopesSupported(); !slices.Equal(got, []string{"mcp:use", "x", "y"}) {
+		t.Errorf("ScopesSupported() = %v, want [mcp:use x y]", got)
+	}
+	cfg.Auth.Issuers[0].RequiredScopes, cfg.Auth.Issuers[1].RequiredScopes = nil, nil
+	if got := cfg.Auth.ScopesSupported(); got != nil {
+		t.Errorf("ScopesSupported() with no required scopes = %v, want nil", got)
 	}
 	if LoadWithDefaults().Auth.Enabled {
 		t.Error("auth is enabled by default")
@@ -2154,6 +2202,22 @@ func TestValidateProfileLimits(t *testing.T) {
 				t.Errorf("Validate() = %v, want one error naming %s", errs, tt.key)
 			}
 		})
+	}
+}
+
+// TestShippedConfigLogLevel checks that the repository's config.yaml, which
+// task run and the Docker image load, logs at info, the code default.
+func TestShippedConfigLogLevel(t *testing.T) {
+	t.Setenv("MCP_LOG_LEVEL", "")
+	cfg, err := Load(filepath.Join("..", "..", "config.yaml"))
+	if err != nil {
+		t.Fatalf("Load(config.yaml): %v", err)
+	}
+	if cfg.Logging.Level != "info" {
+		t.Errorf("Logging.Level = %q, want info", cfg.Logging.Level)
+	}
+	if DefaultLogLevel != "info" {
+		t.Errorf("DefaultLogLevel = %q, want info, the shipped level", DefaultLogLevel)
 	}
 }
 
@@ -2395,7 +2459,7 @@ browser:
 
 // TestChromiumSandboxSetting checks the value of browser.chromiumSandbox in
 // effect: on with no file, off when the file or MCP_CHROMIUM_SANDBOX says so,
-// off for a file with --no-sandbox in chromium.args and no key, and off for
+// off for a file with --no-sandbox in chromium.args and no key, and on for
 // the repository's config.yaml; an unparsable override fails the load.
 func TestChromiumSandboxSetting(t *testing.T) {
 	writeConfig := func(t *testing.T, content string) string {
@@ -2452,11 +2516,11 @@ func TestChromiumSandboxSetting(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load(config.yaml) = %v", err)
 		}
-		if cfg.Browser.ChromiumSandboxEnabled() {
-			t.Error("ChromiumSandboxEnabled() = true for config.yaml, want false")
+		if !cfg.Browser.ChromiumSandboxEnabled() {
+			t.Error("ChromiumSandboxEnabled() = false for config.yaml, want true")
 		}
-		if cfg.Browser.ChromiumSandbox == nil || *cfg.Browser.ChromiumSandbox {
-			t.Errorf("ChromiumSandbox = %v, want config.yaml to set false", cfg.Browser.ChromiumSandbox)
+		if cfg.Browser.ChromiumSandbox != nil && !*cfg.Browser.ChromiumSandbox {
+			t.Errorf("ChromiumSandbox = false, want config.yaml to leave it unset or true")
 		}
 		if slices.ContainsFunc(cfg.Browser.Chromium.Args, isNoSandboxArg) {
 			t.Errorf("chromium.args = %q, want no --no-sandbox", cfg.Browser.Chromium.Args)

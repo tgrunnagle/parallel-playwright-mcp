@@ -580,6 +580,79 @@ func TestSessionCreateHandler(t *testing.T) {
 			}
 		})
 	}
+
+	// callCreate runs session_create with args on a manager that records
+	// whether it was asked to create a session.
+	callCreate := func(t *testing.T, args map[string]any) (text string, isError, created bool) {
+		t.Helper()
+		mgr := &mockSessionManager{
+			createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+				created = true
+				return &session.BrowserSession{ID: "sess-test-123"}, nil
+			},
+		}
+		result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil)(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "session_create", Arguments: args},
+		})
+		if err != nil {
+			t.Fatalf("handler returned error: %v", err)
+		}
+		return extractTextContent(result.Content), result.IsError, created
+	}
+
+	t.Run("refused header creates no session", func(t *testing.T) {
+		for _, name := range []string{"Host", "host", "HOST", "content-length", "Transfer-Encoding", "trailer", "te", "Expect", "CONNECTION", "keep-alive", "Upgrade", "Proxy-Authorization", "proxy-connection"} {
+			text, isError, created := callCreate(t, map[string]any{"extraHeaders": map[string]any{name: "v"}})
+			want := fmt.Sprintf(`[-32602] Invalid parameters (parameter: extraHeaders) (reason: extraHeaders may not set %q: the server refuses headers that route or frame a request).`, name)
+			if !isError || !strings.HasPrefix(text, want) {
+				t.Errorf("%s: result = %q, want %q", name, text, want)
+			}
+			if created {
+				t.Errorf("%s: the manager was asked to create a session", name)
+			}
+		}
+	})
+
+	t.Run("control character", func(t *testing.T) {
+		const secret = "SECRET-VALUE"
+		tests := []struct {
+			name, param, reason string
+			args                map[string]any
+		}{
+			{"header value CR LF", "extraHeaders", `extraHeaders value for "X-Test" contains a control character`,
+				map[string]any{"extraHeaders": map[string]any{"X-Test": secret + "\r\nX-Injected: 1"}}},
+			{"header value LF", "extraHeaders", `extraHeaders value for "X-Test" contains a control character`,
+				map[string]any{"extraHeaders": map[string]any{"X-Test": secret + "\nX-Injected: 1"}}},
+			{"header value NUL", "extraHeaders", `extraHeaders value for "X-Test" contains a control character`,
+				map[string]any{"extraHeaders": map[string]any{"X-Test": secret + "\x00"}}},
+			{"name with a space", "extraHeaders", `extraHeaders name "Bad Name" is not a valid HTTP header name`,
+				map[string]any{"extraHeaders": map[string]any{"Bad Name": secret}}},
+			{"name with a colon", "extraHeaders", `extraHeaders name "X:Y" is not a valid HTTP header name`,
+				map[string]any{"extraHeaders": map[string]any{"X:Y": secret}}},
+			{"empty name", "extraHeaders", `extraHeaders name "" is not a valid HTTP header name`,
+				map[string]any{"extraHeaders": map[string]any{"": secret}}},
+			{"userAgent CR LF", "userAgent", "userAgent contains a control character",
+				map[string]any{"userAgent": "UA " + secret + "\r\nX-Injected: 1"}},
+			{"locale CR LF", "locale", "locale contains a control character",
+				map[string]any{"locale": "en-US" + secret + "\r\nX-Injected: 1"}},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				text, isError, created := callCreate(t, tt.args)
+				want := fmt.Sprintf("[-32602] Invalid parameters (parameter: %s) (reason: %s)", tt.param, tt.reason)
+				if !isError || !strings.HasPrefix(text, want) {
+					t.Errorf("result = %q, want %q", text, want)
+				}
+				if strings.Contains(text, secret) || strings.Contains(text, "X-Injected") {
+					t.Errorf("result %q repeats the value", text)
+				}
+				if created {
+					t.Error("the manager was asked to create a session")
+				}
+			})
+		}
+	})
+
 	firefoxOnly := &BrowserTypes{Enabled: []browser.BrowserType{browser.BrowserFirefox}, Default: browser.BrowserFirefox}
 	chromiumOnly := &BrowserTypes{Enabled: []browser.BrowserType{browser.BrowserChromium}, Default: browser.BrowserChromium}
 

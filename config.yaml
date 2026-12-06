@@ -43,15 +43,18 @@ browser:
   # The engine a call that names no browserType uses: session_create,
   # navigate_and_extract_text, and the temporary session fetch reads a PDF in.
   defaultType: "chromium"
-  # Chromium's sandbox (MCP_CHROMIUM_SANDBOX). Without it, a page that exploits
-  # the renderer runs as the server's user and can reach every session, and the
-  # server logs that at startup. On Linux the sandbox needs unprivileged user
-  # namespaces, which Docker's default seccomp profile denies; the image loads
-  # this file, so it is off here. Set it true where they are allowed, and on
-  # Windows or macOS. Unset, it is off when chromium.args has --no-sandbox and
-  # on otherwise; true with --no-sandbox, or on with a --disable-*-sandbox
+  # Chromium's sandbox (MCP_CHROMIUM_SANDBOX). Left unset here, so it is on.
+  # Without it, a page that exploits the renderer runs as the server's user and
+  # can reach every session, and the server logs that at startup. On Linux the
+  # sandbox needs unprivileged user namespaces: in Docker, run the image with
+  # its seccomp profile (--security-opt seccomp=docker/seccomp-chromium.json,
+  # one of the hardened run flags in README "Docker"); Docker's default
+  # profile denies them, and every Chromium launch then fails with
+  # [-32603] Failed to create session. Set it false only where they cannot be
+  # allowed. Unset, it is off when chromium.args has --no-sandbox and on
+  # otherwise; true with --no-sandbox, or on with a --disable-*-sandbox
   # argument, fails to start.
-  chromiumSandbox: false
+  # chromiumSandbox: true
   # Accept launch arguments that weaken isolation between sessions, such as
   # --remote-debugging-port, --disable-web-security, or --user-data-dir. Off,
   # the server refuses to start with one in any engine's args; on, it starts
@@ -135,7 +138,12 @@ session:
 
 # Logging Configuration
 logging:
-  level: "debug"   # Log level: debug, info, warn, error
+  # Log level: debug, info, warn, error. Debug adds lines per request and per
+  # tool call; it is for troubleshooting, so set it for one run with
+  # MCP_LOG_LEVEL=debug rather than here. At every level a logged URL keeps
+  # its scheme, host, port, and path only, and a value over 8,192 bytes is
+  # cut; logs still name hosts, paths, and principals, so protect them.
+  level: "info"
   format: "json"  # Log format: json (machine-readable) or text (human-readable)
 
 # Retry Configuration for Transient Failures
@@ -161,7 +169,8 @@ tools:
   # proxy inside the server that refuses them, redirects, WebSockets, and
   # service workers included, and Chromium and Firefox send no UDP around it
   # (WebRTC works only over TURN/TCP, on Chromium; WebKit gets no UDP switch,
-  # and on Linux still sends WebRTC UDP, macOS unmeasured, see #217). While it
+  # and on Linux still sends WebRTC UDP, macOS unmeasured, so deny UDP to
+  # private ranges in the network: README "Network egress"). While it
   # is off, proxy launch arguments
   # (--proxy-server, --proxy-pac-url, --proxy-bypass-list, --no-proxy-server,
   # --proxy-auto-detect) and the arguments that would let UDP around it
@@ -190,20 +199,32 @@ tools:
   # maxConcurrentCallsPerPrincipal: 20   # With auth on only: one principal's share; 1..maxConcurrentCalls
 
 # Authentication (off by default). When enabled, every request to /mcp must
-# carry "Authorization: Bearer <jwt>" from one of the issuers, issued for one of
-# its audiences. Clients bring their own token. The RFC 9728 metadata is served
-# at /.well-known/oauth-protected-resource plus the resource's path. With auth
-# on, each browser session and saved profile belongs to the principal (iss, sub)
-# that created it, session_list and session_list_profiles are served, and
-# session.maxPerPrincipal applies.
+# carry "Authorization: Bearer <jwt>", an access token (never an ID token) from
+# one of the issuers, issued for one of its audiences. Clients bring their own
+# token. The RFC 9728 metadata is served at /.well-known/oauth-protected-resource
+# plus the resource's path. With auth on, each browser session and saved
+# profile belongs to the principal (iss, sub) that created it, session_list and
+# session_list_profiles are served, and session.maxPerPrincipal applies.
 # No environment variable overrides; mount a config file with MCP_CONFIG_PATH.
 # auth:
 #   enabled: true
 #   resource: "https://mcp.example.com/mcp"   # Canonical URL of /mcp; https unless loopback
 #   issuers:                                  # At least one
 #     - issuer: "https://idp.example.com/realms/agents"   # Must equal the token's iss exactly
-#       audiences: ["https://mcp.example.com/mcp"]        # Optional; defaults to [resource]
+#       audiences: ["https://mcp.example.com/mcp"]        # Optional; defaults to [resource]; no empty entry
 #       jwksURI: ""                                       # Optional; skips discovery
+#       # Optional; default empty, no check. A token must carry a client claim
+#       # (client_id, azp, cid, appid), and each it carries must be listed.
+#       # A disallowed client gets 403.
+#       allowedClients: ["agent-client"]
+#       # Optional; default empty, no check. Every entry must be among the
+#       # token's scope and scp claims, or it gets 403 with
+#       # error="insufficient_scope". Listed in the metadata's scopes_supported.
+#       requiredScopes: ["mcp:use"]
+#       # Optional; default false. Tokens whose typ header is present must be
+#       # JWT or at+jwt, and tokens with nonce, at_hash or c_hash (ID tokens)
+#       # are always refused; true also refuses JWT and an absent typ.
+#       requireAccessTokenType: false
 
 # Configuration Notes:
 #

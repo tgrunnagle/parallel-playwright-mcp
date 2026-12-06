@@ -2568,3 +2568,66 @@ func TestCreateSessionOwner(t *testing.T) {
 		}
 	})
 }
+
+// TestSessionCreatedLogNamesOwner checks the Info line "browser session
+// created": with ownership enforced it carries ownerIssuer, ownerSubject, and
+// the short session ID; with auth off it carries the short ID and neither
+// owner key.
+func TestSessionCreatedLogNamesOwner(t *testing.T) {
+	var mu sync.Mutex
+	var records []map[string]any
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(writerFunc(func(b []byte) (int, error) {
+		var rec map[string]any
+		if err := json.Unmarshal(b, &rec); err != nil {
+			return 0, err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if rec["msg"] == "browser session created" {
+			records = append(records, rec)
+		}
+		return len(b), nil
+	}), &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	tests := []struct {
+		name      string
+		opts      ManagerOptions
+		ctx       context.Context
+		wantOwner bool
+	}{
+		{"ownership enforced", ManagerOptions{EnforceOwnership: true}, as(alice), true},
+		{"auth off", ManagerOptions{}, context.Background(), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mu.Lock()
+			records = nil
+			mu.Unlock()
+			mgr := NewManagerWithOptions(&mockBrowserPool{}, tt.opts)
+			s, err := mgr.CreateSession(tt.ctx, SessionOptions{})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(records) != 1 {
+				t.Fatalf("got %d \"browser session created\" lines, want 1: %v", len(records), records)
+			}
+			rec := records[0]
+			if rec["level"] != "INFO" || rec["sessionID"] != LogID(s.ID) {
+				t.Errorf("line = %v, want INFO with sessionID %s", rec, LogID(s.ID))
+			}
+			_, hasIssuer := rec["ownerIssuer"]
+			_, hasSubject := rec["ownerSubject"]
+			if tt.wantOwner {
+				if rec["ownerIssuer"] != alice.Issuer || rec["ownerSubject"] != alice.Subject {
+					t.Errorf("line = %v, want ownerIssuer %s and ownerSubject %s", rec, alice.Issuer, alice.Subject)
+				}
+			} else if hasIssuer || hasSubject {
+				t.Errorf("line = %v, want no owner keys with auth off", rec)
+			}
+		})
+	}
+}

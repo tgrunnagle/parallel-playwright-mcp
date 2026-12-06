@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,6 +35,7 @@ type fakeDocker struct {
 	containers []*fakeContainer
 	images     map[string]string // tag -> image ID
 	imageIDs   map[string]bool   // every image ID the daemon holds
+	volumes    map[string]bool   // every named volume the daemon holds
 	calls      [][]string
 	nextID     int
 	nextPort   int
@@ -49,6 +53,10 @@ type fakeDocker struct {
 	// failRun, when set, fails the next docker run with it after the
 	// container is created.
 	failRun error
+	// ncpu is the CPU count docker info reports for the host.
+	ncpu int
+	// info, when set, is what docker info prints in place of ncpu.
+	info *string
 }
 
 func newFakeDocker(t *testing.T) *fakeDocker {
@@ -56,7 +64,9 @@ func newFakeDocker(t *testing.T) *fakeDocker {
 		t:         t,
 		images:    map[string]string{},
 		imageIDs:  map[string]bool{},
+		volumes:   map[string]bool{},
 		nextPort:  49199,
+		ncpu:      8,
 		bindError: "Bind for 127.0.0.1:%s failed: port is already allocated",
 	}
 }
@@ -207,6 +217,23 @@ func (f *fakeDocker) Output(_ context.Context, args ...string) (string, error) {
 		return "127.0.0.1:" + c.HostPort + "\n", nil
 	case "logs":
 		return "server log line\n", nil
+	case "info":
+		if f.info != nil {
+			return *f.info, nil
+		}
+		return strconv.Itoa(f.ncpu) + "\n", nil
+	case "volume":
+		if args[1] == "ls" {
+			// --filter name= matches a part of the name, as Docker's does.
+			part := strings.TrimPrefix(flagValue(args, "--filter"), "name=")
+			var b strings.Builder
+			for v := range f.volumes {
+				if strings.Contains(v, part) {
+					b.WriteString(v + "\n")
+				}
+			}
+			return b.String(), nil
+		}
 	}
 	f.t.Fatalf("fakeDocker: unexpected command %q", strings.Join(args, " "))
 	return "", nil
@@ -303,12 +330,19 @@ func (f *fakeDocker) run(args []string) (string, error) {
 	publish := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "-d":
+		case "-d", "--init", "--read-only":
 		case "--name":
 			i++
 			c.Name = args[i]
-		case "--restart", "-e", "-v":
+		case "--restart", "-e", "--cap-drop", "--security-opt", "--tmpfs", "--memory", "--memory-swap", "--cpus", "--pids-limit":
 			i++
+		case "-v":
+			i++
+			// A source that is a name rather than a path is a named volume,
+			// which docker run creates when it is missing.
+			if src, _, _ := strings.Cut(args[i], ":"); volumeName.MatchString(src) {
+				f.volumes[src] = true
+			}
 		case "--label":
 			i++
 			k, v, _ := strings.Cut(args[i], "=")
@@ -349,6 +383,9 @@ func (f *fakeDocker) run(args []string) (string, error) {
 	c.Running = true
 	return c.ID + "\n", nil
 }
+
+// volumeName is the form of a Docker named volume.
+var volumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]+$`)
 
 // flagValue returns the value after flag in args, or "".
 func flagValue(args []string, flag string) string {
@@ -404,8 +441,37 @@ func testEnv(f *fakeDocker, goos string) (*env, *bytes.Buffer, *bytes.Buffer) {
 		now:    clock.now,
 		sleep:  clock.sleep,
 		probe:  func(context.Context, string) (int, error) { return 200, nil },
-		stat: func(string) (os.FileInfo, error) {
+		stat: func(path string) (os.FileInfo, error) {
+			if strings.HasSuffix(filepath.ToSlash(path), "/"+seccompProfile) {
+				return fakeFile{name: filepath.Base(path)}, nil
+			}
 			return nil, errors.New("stat not expected in this test")
 		},
 	}, &stdout, &stderr
+}
+
+// fakeFile is the FileInfo testEnv's stat returns for a checkout's seccomp
+// profile.
+type fakeFile struct{ name string }
+
+func (f fakeFile) Name() string       { return f.name }
+func (f fakeFile) Size() int64        { return 1 }
+func (f fakeFile) Mode() fs.FileMode  { return 0o644 }
+func (f fakeFile) ModTime() time.Time { return time.Time{} }
+func (f fakeFile) IsDir() bool        { return false }
+func (f fakeFile) Sys() any           { return nil }
+
+// checkoutRoot returns a new checkout directory holding a seccomp profile,
+// for tests that stat with os.Stat.
+func checkoutRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	path := filepath.Join(root, filepath.FromSlash(seccompProfile))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
 }

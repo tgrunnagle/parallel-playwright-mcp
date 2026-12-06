@@ -9,6 +9,7 @@ e2e/
 ├── README.md                   # This file
 ├── e2e_test.go                 # Server, protocol, session, tool, and transport-security tests
 ├── auth_test.go                # Bearer-token auth, protected resource metadata, per-principal ownership and profiles
+├── container_test.go           # Container tests against the image (build tag container; see below)
 ├── error_handling_test.go      # Error codes, error response structure, hints and tool descriptions naming only enabled tools
 ├── multitab_test.go            # Multi-tab workflows: opening, switching, per-tab state, closing
 ├── parallel_sessions_test.go   # Concurrent sessions across browsers, isolation, cleanup
@@ -66,6 +67,16 @@ go test -v -tags=e2e -parallel=4 ./e2e/...
 ```
 
 Tests that don't call `t.Parallel()` still run one at a time. The free port is chosen by briefly listening on port 0, so another process can occasionally take it before the server starts.
+
+### Container Tests
+
+`container_test.go` carries the build tag `container`, not `e2e`, and tests the Docker image rather than the binary. It needs a Docker daemon (no Playwright install):
+
+```bash
+task test:container
+```
+
+`TestContainerHardening` runs `go run ./cmd/devdocker up --memory 1g` from the repository root, which builds this checkout's image and **replaces this checkout's deployment** (the one `task docker:up` manages), and removes the deployment with `devdocker down` when it ends. It also starts and removes one container of its own, `<deployment name>-no-seccomp`, run without the [hardened run flags](../README.md#hardened-run-flags). Its subtests drive the deployment's `/mcp` with `helpers.MCPClient` and inspect it with `docker exec`.
 
 ## Test Server Environment
 

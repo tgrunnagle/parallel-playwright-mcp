@@ -38,6 +38,13 @@ func newAuthHarness(t *testing.T, opts auth.Options, issuers ...*authtest.Issuer
 	for _, iss := range issuers {
 		cfgs = append(cfgs, auth.IssuerConfig{Issuer: iss.URL(), Audiences: []string{testAudience}})
 	}
+	return newAuthHarnessConfigs(t, opts, cfgs...)
+}
+
+// newAuthHarnessConfigs is newAuthHarness with each issuer's configuration
+// given in full.
+func newAuthHarnessConfigs(t *testing.T, opts auth.Options, cfgs ...auth.IssuerConfig) *authHarness {
+	t.Helper()
 	h := &authHarness{}
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p, ok := auth.PrincipalFromContext(r.Context()); ok {
@@ -69,6 +76,8 @@ type tokenCase struct {
 	name   string
 	token  string
 	accept bool
+	// reason, when set, is the reason the rejection must log.
+	reason string
 }
 
 // tokenCases are the AC1.5 cases against iss, with audience testAudience.
@@ -86,6 +95,11 @@ func tokenCases(t *testing.T, iss *authtest.Issuer) []tokenCase {
 	other := iss.Token(t, "mallory", testAudience)
 	vp, op := strings.Split(valid, "."), strings.Split(other, ".")
 	badSignature := vp[0] + "." + op[1] + "." + vp[2]
+
+	// An ID token, by its nonce; and the same under another token's signature.
+	idToken := with(func(c jwt.MapClaims) { c["nonce"] = "n-0S6_WzA2Mj" })
+	ip := strings.Split(idToken, ".")
+	idTokenBadSignature := ip[0] + "." + ip[1] + "." + vp[2]
 
 	none, err := jwt.NewWithClaims(jwt.SigningMethodNone, iss.Claims("alice", testAudience)).
 		SignedString(jwt.UnsafeAllowNoneSignatureType)
@@ -113,6 +127,10 @@ func tokenCases(t *testing.T, iss *authtest.Issuer) []tokenCase {
 		{name: "HS256 keyed with the public key", token: hmacWithPublicKey},
 		{name: "no exp", token: with(func(c jwt.MapClaims) { delete(c, "exp") })},
 		{name: "not a JWT", token: "not-a-jwt"},
+		{name: "ID token", token: idToken, reason: "not an access token"},
+		{name: "ID token with a bad signature", token: idTokenBadSignature, reason: "invalid signature or algorithm"},
+		{name: "logout token type", reason: "not an access token",
+			token: iss.SignWithHeader(t, map[string]any{"typ": "logout+jwt"}, iss.Claims("alice", testAudience))},
 	}
 }
 
@@ -186,6 +204,74 @@ func TestAuthMiddlewareMultipleIssuers(t *testing.T) {
 	forged := a.Sign(t, b.Claims("alice", testAudience))
 	if rec := h.bearer(forged); rec.Code != http.StatusUnauthorized {
 		t.Errorf("A-signed token with B's iss: status = %d, want 401", rec.Code)
+	}
+}
+
+// TestAuthMiddlewareForbidden checks the two 403 answers: a token that lacks a
+// required scope gets a challenge naming the scopes, one from a client that is
+// not allowed gets none, and neither reaches the handler. A bad signature on
+// either token still gets 401.
+func TestAuthMiddlewareForbidden(t *testing.T) {
+	scoped, clients := authtest.NewIssuer(t), authtest.NewIssuer(t)
+	h := newAuthHarnessConfigs(t, auth.Options{},
+		auth.IssuerConfig{Issuer: scoped.URL(), Audiences: []string{testAudience}, RequiredScopes: []string{"mcp:use", "mcp:admin"}},
+		auth.IssuerConfig{Issuer: clients.URL(), Audiences: []string{testAudience}, AllowedClients: []string{"agent"}},
+	)
+	sign := func(iss *authtest.Issuer, kv ...string) string {
+		c := iss.Claims("alice", testAudience)
+		for i := 0; i < len(kv); i += 2 {
+			c[kv[i]] = kv[i+1]
+		}
+		return iss.Sign(t, c)
+	}
+	// resign keeps token's header and payload under another token's
+	// signature, so the signature no longer verifies.
+	resign := func(token, other string) string {
+		tp, op := strings.Split(token, "."), strings.Split(other, ".")
+		return tp[0] + "." + tp[1] + "." + op[2]
+	}
+
+	lacksScope := sign(scoped, "scope", "mcp:use")
+	wrongClient := sign(clients, "azp", "other")
+	tests := []struct {
+		name          string
+		token         string
+		status        int
+		challenge     string
+		body          string
+		reachesHandle bool
+	}{
+		{
+			name: "insufficient scope", token: lacksScope, status: http.StatusForbidden,
+			challenge: plainChallenge + `, error="insufficient_scope", scope="mcp:use mcp:admin"`,
+			body:      "Forbidden: the token lacks a required scope\n",
+		},
+		{
+			name: "client not allowed", token: wrongClient, status: http.StatusForbidden,
+			body: "Forbidden: this client is not allowed\n",
+		},
+		{name: "insufficient scope, bad signature", token: resign(lacksScope, sign(scoped)), status: http.StatusUnauthorized, challenge: invalidToken, body: "Unauthorized\n"},
+		{name: "client not allowed, bad signature", token: resign(wrongClient, sign(clients)), status: http.StatusUnauthorized, challenge: invalidToken, body: "Unauthorized\n"},
+		{name: "every scope", token: sign(scoped, "scope", "mcp:admin mcp:use"), status: http.StatusOK, reachesHandle: true},
+		{name: "allowed client", token: sign(clients, "azp", "agent"), status: http.StatusOK, reachesHandle: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h.principal.Store(nil)
+			rec := h.bearer(tc.token)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d; body %q", rec.Code, tc.status, rec.Body)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != tc.challenge {
+				t.Errorf("WWW-Authenticate = %q, want %q", got, tc.challenge)
+			}
+			if tc.body != "" && rec.Body.String() != tc.body {
+				t.Errorf("body = %q, want %q", rec.Body, tc.body)
+			}
+			if reached := h.principal.Load() != nil; reached != tc.reachesHandle {
+				t.Errorf("handler ran = %v, want %v", reached, tc.reachesHandle)
+			}
+		})
 	}
 }
 
@@ -390,9 +476,13 @@ func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 	)
 	rejected := 0
 	for _, tc := range cases {
+		before := buf.Len()
 		h.bearer(tc.token)
 		if !tc.accept {
 			rejected++
+		}
+		if tc.reason != "" {
+			checkRejectionReason(t, tc.name, buf.String()[before:], tc.reason)
 		}
 	}
 
@@ -437,6 +527,25 @@ func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 	}
 }
 
+// checkRejectionReason checks that logged, the log output of one rejected
+// request, holds exactly one rejection line, and that it gives reason.
+func checkRejectionReason(t *testing.T, name, logged, reason string) {
+	t.Helper()
+	var reasons []string
+	for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
+		var rec struct {
+			Msg    string `json:"msg"`
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && rec.Msg == "auth: rejected bearer token" {
+			reasons = append(reasons, rec.Reason)
+		}
+	}
+	if len(reasons) != 1 || reasons[0] != reason {
+		t.Errorf("%s: logged rejection reasons %q, want exactly [%q]", name, reasons, reason)
+	}
+}
+
 // TestAuthMiddlewareAlgorithms checks that tokens signed with each family of
 // accepted algorithm verify against keys published in the issuer's JWK set.
 func TestAuthMiddlewareAlgorithms(t *testing.T) {
@@ -458,32 +567,69 @@ func TestAuthMiddlewareAlgorithms(t *testing.T) {
 }
 
 // TestAuthCachedKeysSurviveIssuerOutage checks that once an issuer's keys are
-// cached, its tokens keep verifying while the issuer is down, including after
-// background refreshes have failed.
+// cached, its tokens keep verifying while the issuer is down, or serves a key
+// set over the size cap, including after background refreshes have failed.
 func TestAuthCachedKeysSurviveIssuerOutage(t *testing.T) {
-	iss := authtest.NewIssuer(t)
-	h := newAuthHarness(t, auth.Options{RefreshInterval: 50 * time.Millisecond}, iss)
+	for _, tc := range []struct {
+		name   string
+		change func(*authtest.Issuer)
+		// warning is text every failed refresh's warning carries.
+		warning string
+	}{
+		{name: "issuer down", change: func(i *authtest.Issuer) { i.SetDown(true) }, warning: "503"},
+		{name: "oversized refresh", change: func(i *authtest.Issuer) { i.SetJWKSPadding(2 << 20) }, warning: "exceeds the 1048576-byte limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf syncBuffer
+			logger := slog.New(slog.NewJSONHandler(&buf, nil))
+			iss := authtest.NewIssuer(t)
+			h := newAuthHarness(t, auth.Options{RefreshInterval: 50 * time.Millisecond, Logger: logger}, iss)
 
-	token := iss.Token(t, "alice", testAudience)
-	if rec := h.bearer(token); rec.Code != http.StatusOK {
-		t.Fatalf("before the outage: status = %d, want 200", rec.Code)
-	}
+			token := iss.Token(t, "alice", testAudience)
+			if rec := h.bearer(token); rec.Code != http.StatusOK {
+				t.Fatalf("before the change: status = %d, want 200", rec.Code)
+			}
 
-	iss.SetDown(true)
-	if rec := h.bearer(token); rec.Code != http.StatusOK {
-		t.Errorf("issuer down: status = %d, want 200", rec.Code)
-	}
+			tc.change(iss)
+			if rec := h.bearer(token); rec.Code != http.StatusOK {
+				t.Errorf("right after the change: status = %d, want 200", rec.Code)
+			}
 
-	// Wait for two refreshes to fail against the downed issuer.
-	hits := iss.JWKSHits()
-	deadline := time.Now().Add(2 * time.Second)
-	for iss.JWKSHits() < hits+2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("no failed refreshes within 2s (key set requests: %d)", iss.JWKSHits())
-		}
-		time.Sleep(20 * time.Millisecond)
+			// Wait for two refreshes to fail.
+			deadline := time.Now().Add(2 * time.Second)
+			for strings.Count(buf.String(), "auth: could not refresh issuer signing keys") < 2 {
+				if time.Now().After(deadline) {
+					t.Fatalf("no two failed refreshes within 2s (key set requests: %d); log:\n%s", iss.JWKSHits(), buf.String())
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if rec := h.bearer(token); rec.Code != http.StatusOK {
+				t.Errorf("after failed refreshes: status = %d, want 200", rec.Code)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+				if strings.Contains(line, "could not refresh") && !strings.Contains(line, tc.warning) {
+					t.Errorf("refresh warning does not say %q: %s", tc.warning, line)
+				}
+			}
+		})
 	}
-	if rec := h.bearer(token); rec.Code != http.StatusOK {
-		t.Errorf("after failed refreshes: status = %d, want 200", rec.Code)
-	}
+}
+
+// syncBuffer is a bytes.Buffer safe for the refresh goroutine to write while
+// the test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

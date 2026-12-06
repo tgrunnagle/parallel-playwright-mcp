@@ -136,6 +136,8 @@ type ClientInfo struct {
 type InitializeResult struct {
 	ServerInfo   ServerInfo     `json:"serverInfo"`
 	Capabilities map[string]any `json:"capabilities"`
+	// Instructions is the server's MCP instructions, or empty when it sets none.
+	Instructions string `json:"instructions"`
 }
 
 // ServerInfo contains server identification information.

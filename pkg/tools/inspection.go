@@ -25,7 +25,7 @@ import (
 // GetConsoleLogsTool returns the get_console_logs MCP tool definition.
 func GetConsoleLogsTool() mcp.Tool {
 	return mcp.NewTool("get_console_logs",
-		readOnlyLocalHints.option(),
+		readOnlyPageHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("Return console messages logged by the session's pages as a JSON array of level, text, and timestamp, optionally filtered by level. "+
 			"Use it to debug script errors and log output"+
@@ -705,15 +705,17 @@ func evaluateWithContext(ctx context.Context, page playwright.Page, expression s
 
 // callWithContext runs call, a Playwright call that takes no timeout, in a
 // goroutine and returns its result or, when ctx ends first, ctx's error. An
-// abandoned call runs on until Playwright returns or the page closes.
+// abandoned call runs on until Playwright returns or the page closes. A panic
+// in call is recovered through safeCall and returned as errCallPanicked.
 func callWithContext(ctx context.Context, call func() (any, error)) (any, error) {
 	type evalResult struct {
 		value any
 		err   error
 	}
 	ch := make(chan evalResult, 1)
+	tool := toolFromContext(ctx)
 	go func() {
-		v, err := call()
+		v, err := safeCall(tool, call)
 		ch <- evalResult{v, err}
 	}()
 	select {
@@ -744,34 +746,18 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int
 		statusArg = *status
 	}
 
-	// page.Evaluate takes no timeout, so it runs in a goroutine bounded by ctx,
-	// as in EvaluateHandler. On cancellation the goroutine runs on until
-	// Playwright returns.
-	type evalResult struct {
-		value any
-		err   error
-	}
-	ch := make(chan evalResult, 1)
-	go func() {
-		v, err := page.Evaluate(detectSuspectedBlockJS, map[string]any{
+	// page.Evaluate takes no timeout, so it runs through callWithContext,
+	// bounded by ctx. On cancellation the call runs on until Playwright returns.
+	result, err := callWithContext(ctx, func() (any, error) {
+		return page.Evaluate(detectSuspectedBlockJS, map[string]any{
 			"markers":            markers,
 			"maxBodyChars":       suspectedBlockMaxBodyChars,
 			"maxStatusBodyChars": suspectedBlockStatusMaxBodyChars,
 			"status":             statusArg,
 		})
-		ch <- evalResult{v, err}
-	}()
-
-	var result any
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			slog.Debug("suspected-block check failed", "error", r.err)
-			return ""
-		}
-		result = r.value
-	case <-ctx.Done():
-		slog.Debug("suspected-block check abandoned", "error", ctx.Err())
+	})
+	if err != nil {
+		slog.Debug("suspected-block check failed or was abandoned", "error", err)
 		return ""
 	}
 	obj, ok := result.(map[string]any)
@@ -1758,8 +1744,9 @@ func EvaluateTool() mcp.Tool {
 		timeoutParam(TimeoutScript),
 		mcp.WithDescription("Run a JavaScript expression in the page and return its result as JSON written by the page's JSON.stringify (undefined, NaN, and Infinity as null, a Date as its ISO string, a DOM node as {}); a value JSON cannot hold, such as a BigInt or a cyclic object, returns [-32602]. "+
 			"Use it as a last resort, when no other tool can do what you need"+evaluateReadersClause()+". "+
-			"The expression can change the page, and a result over the response budget is cut, not paged. "+
-			"A syntax or reference error in the expression returns [-32602], any other error it throws returns [-32603], and running past the timeout returns [-32003]."),
+			"The expression can change the page, and a result over the response budget is cut, not paged; "+
+			"a syntax or reference error in the expression returns [-32602], any other error it throws returns [-32603], and running past the timeout returns [-32003]. "+
+			"A page can alter the result."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1819,66 +1806,52 @@ func EvaluateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return noActivePageResult(), nil
 		}
 
-		// Execute JavaScript expression with context deadline enforcement.
-		// page.Evaluate() doesn't accept a timeout option in playwright-go, so
-		// we run it in a goroutine and select on context cancellation.
-		//
-		// Known limitation: when context is cancelled, the goroutine running
-		// page.Evaluate() continues until the Playwright operation completes or
-		// the browser context is closed. Under normal conditions Playwright's
-		// own default timeout (30s) bounds the goroutine lifetime.
-		type evalResult struct {
-			value interface{}
-			err   error
-		}
-		ch := make(chan evalResult, 1)
-		// The page writes the result as JSON itself and returns at most twice
-		// maxChars UTF-16 code units of it, which always hold maxChars
-		// characters, through the bounded return.
-		go func() {
-			v, evalErr := page.Evaluate(evaluateJS, map[string]any{
+		// page.Evaluate takes no timeout in playwright-go, so it runs through
+		// callWithContext, bounded by ctx. On cancellation the evaluation runs
+		// on until Playwright returns or the page closes. The page writes the
+		// result as JSON itself and returns at most twice maxChars UTF-16 code
+		// units of it, which always hold maxChars characters, through the
+		// bounded return.
+		value, evalErr := callWithContext(ctx, func() (any, error) {
+			return page.Evaluate(evaluateJS, map[string]any{
 				"expression": normalizeExpression(expression),
 				"cap":        2 * maxChars,
 			})
-			ch <- evalResult{v, evalErr}
-		}()
-
-		select {
-		case r := <-ch:
-			if r.err != nil {
-				return evaluateErrorResult(r.err, sessionID), nil
-			}
-			if s, ok := r.value.(string); ok {
-				if rest, rejected := strings.CutPrefix(s, evaluateRejectedPrefix); rejected {
-					err := decodeThrown(rest)
-					if stderrors.Is(err, errPageAltered) {
-						return errorResult(err), nil
-					}
-					slog.Debug("result cannot be written as JSON", "tool", "evaluate", "sessionID", session.LogID(sessionID), "error", err)
-					return paramErrorResult("expression", "the result cannot be written as JSON: "+err.Error()), nil
-				}
-			}
-
-			resultJSON, cut, err := readBounded(r.value, "evaluate", sessionID)
-			if err != nil {
+		})
+		if stderrors.Is(evalErr, context.DeadlineExceeded) || stderrors.Is(evalErr, context.Canceled) {
+			slog.Warn("evaluate returning due to context cancellation; Playwright call still running",
+				"tool", "evaluate", "sessionID", session.LogID(sessionID), "error", evalErr)
+			return errorResult(errors.WrapTimeoutError("evaluate", 0, evalErr)), nil
+		}
+		if evalErr != nil {
+			return evaluateErrorResult(evalErr, sessionID), nil
+		}
+		if s, ok := value.(string); ok {
+			if rest, rejected := strings.CutPrefix(s, evaluateRejectedPrefix); rejected {
+				err := decodeThrown(rest)
 				if stderrors.Is(err, errPageAltered) {
 					return errorResult(err), nil
 				}
-				var thrown *pageThrownError
-				if stderrors.As(err, &thrown) {
-					return evaluateErrorResult(thrown, sessionID), nil
-				}
-				return internalErrorResult("Failed to read the result: %v", err), nil
+				slog.Debug("result cannot be written as JSON", "tool", "evaluate", "sessionID", session.LogID(sessionID), "error", err)
+				return paramErrorResult("expression", "the result cannot be written as JSON: "+err.Error()), nil
 			}
-			if cut || utf8.RuneCountInString(resultJSON) > maxChars {
-				return pagedResult(runeSlice(resultJSON, 0, maxChars), evaluateTruncatedNotice), nil
-			}
-			return mcp.NewToolResultText(resultJSON), nil
-		case <-ctx.Done():
-			slog.Warn("evaluate returning due to context cancellation; Playwright goroutine still running",
-				"tool", "evaluate", "sessionID", session.LogID(sessionID), "error", ctx.Err())
-			return errorResult(errors.WrapTimeoutError("evaluate", 0, ctx.Err())), nil
 		}
+
+		resultJSON, cut, err := readBounded(value, "evaluate", sessionID)
+		if err != nil {
+			if stderrors.Is(err, errPageAltered) {
+				return errorResult(err), nil
+			}
+			var thrown *pageThrownError
+			if stderrors.As(err, &thrown) {
+				return evaluateErrorResult(thrown, sessionID), nil
+			}
+			return internalErrorResult("Failed to read the result: %v", err), nil
+		}
+		if cut || utf8.RuneCountInString(resultJSON) > maxChars {
+			return pagedResult(runeSlice(resultJSON, 0, maxChars), evaluateTruncatedNotice), nil
+		}
+		return mcp.NewToolResultText(resultJSON), nil
 	}
 }
 
@@ -2144,9 +2117,13 @@ func extractElementInfo(element playwright.ElementHandle) (*ElementInfo, error) 
 		return nil, fmt.Errorf("unexpected result type")
 	}
 
-	info := &ElementInfo{
-		Tag: data["tag"].(string),
+	// The page's world runs this script, so a page can make any field
+	// anything; each is read with a two-value assertion.
+	tag, ok := data["tag"].(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected element tag of type %T", data["tag"])
 	}
+	info := &ElementInfo{Tag: tag}
 
 	if attrs, ok := data["attributes"].(map[string]interface{}); ok && len(attrs) > 0 {
 		info.Attributes = make(map[string]string)

@@ -18,8 +18,8 @@ func runDown(ctx context.Context, args []string, e *env) error {
 	return down(ctx, e, *root)
 }
 
-// down removes this checkout's container and image tag. With no deployment
-// it says so and succeeds.
+// down removes this checkout's container and image tag, and keeps its
+// profile volume, naming it. With no deployment it says so and succeeds.
 func down(ctx context.Context, e *env, root string) error {
 	name := DeploymentName(root, e.goos)
 	deps, err := listDeployments(ctx, e.docker)
@@ -38,5 +38,6 @@ func down(ctx context.Context, e *env, root string) error {
 		return err
 	}
 	fmt.Fprintf(e.stdout, "removed %s\n", name)
+	reportKeptVolume(ctx, e, name)
 	return nil
 }

@@ -5,14 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 )
-
-// maxDiscoveryBytes bounds the discovery document read from an issuer.
-const maxDiscoveryBytes = 1 << 20
 
 // discoveryDocument holds the fields of an OIDC discovery or RFC 8414
 // authorization server metadata document that the verifier uses.
@@ -36,7 +32,8 @@ func discoveryURLs(issuer string) []string {
 // document that can be read and names exactly this issuer (OIDC Discovery
 // § 4.3, RFC 8414 § 3.3). A jwks_uri that SecureTransport rejects is not
 // used, so keys are never fetched in cleartext from a remote host. Each
-// document is fetched under the client's own timeout.
+// document is fetched under the client's own timeout and body cap
+// (maxResponseBytes).
 func discoverJWKSURI(ctx context.Context, client *http.Client, issuer string) (string, error) {
 	var errs []error
 	for _, u := range discoveryURLs(issuer) {
@@ -74,7 +71,7 @@ func fetchDiscoveryDocument(ctx context.Context, client *http.Client, u string) 
 		return nil, fmt.Errorf("%s: status %d", u, resp.StatusCode)
 	}
 	var doc discoveryDocument
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDiscoveryBytes)).Decode(&doc); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
 		return nil, fmt.Errorf("%s: decoding: %w", u, err)
 	}
 	return &doc, nil

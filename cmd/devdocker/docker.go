@@ -164,3 +164,21 @@ func removeDeployment(ctx context.Context, d Docker, warn io.Writer, name string
 	}
 	return nil
 }
+
+// reportKeptVolume prints the name of the deployment name's profile volume
+// when it exists. down and gc never remove it, since it holds saved
+// sign-ins; a failure to list volumes is only a warning.
+func reportKeptVolume(ctx context.Context, e *env, name string) {
+	vol := profilesVolume(name)
+	out, err := e.docker.Output(ctx, "volume", "ls", "-q", "--filter", "name="+vol)
+	if err != nil {
+		fmt.Fprintf(e.stderr, "warning: could not check for the profile volume %s: %v\n", vol, err)
+		return
+	}
+	for _, v := range strings.Fields(out) {
+		if v == vol {
+			fmt.Fprintf(e.stdout, "kept the profile volume %s; remove it with: docker volume rm %s\n", vol, vol)
+			return
+		}
+	}
+}

@@ -23,29 +23,51 @@ RUN export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH && \
 # Runtime stage - minimal image with Playwright browsers
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
-# Install ca-certificates, Playwright browsers, and their system dependencies.
-# The playwright-cli binary (built from the project's pinned playwright-go version)
-# ensures browser versions match the library expectations.
+# The browser engines the image installs, space- or comma-separated: chromium,
+# firefox, webkit. Only Chromium by default, the server's default
+# browser.enabledTypes; serving Firefox or WebKit needs a rebuild with
+# --build-arg PLAYWRIGHT_BROWSERS="chromium firefox webkit".
+ARG PLAYWRIGHT_BROWSERS=chromium
+
+# The Playwright driver and browsers live under /opt, owned by root, so the
+# uid the browsers run as cannot replace them. playwright-go reads
+# PLAYWRIGHT_DRIVER_PATH as the driver directory itself, and the driver reads
+# PLAYWRIGHT_BROWSERS_PATH; both stay set for the server.
+ENV PLAYWRIGHT_DRIVER_PATH=/opt/playwright/driver \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/playwright/browsers
+
+# Install ca-certificates, the Playwright driver and browsers, and the
+# browsers' system dependencies. The playwright-cli binary (built from the
+# project's pinned playwright-go version) ensures browser versions match the
+# library expectations. The driver installs node executable by its owner
+# only, so everything under /opt/playwright is made readable, and executable
+# where it already is, by every user.
 COPY --from=builder /build/playwright-cli /usr/local/bin/playwright
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
-    playwright install --with-deps && \
+    playwright install --with-deps $(echo "$PLAYWRIGHT_BROWSERS" | tr ',' ' ') && \
+    chmod -R a+rX /opt/playwright && \
     rm /usr/local/bin/playwright && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# Create non-root user and copy Playwright driver + browsers to its home
-RUN useradd -r -m -s /usr/sbin/nologin mcpuser && \
-    mkdir -p /home/mcpuser/.cache && \
-    cp -r /root/.cache/ms-playwright /root/.cache/ms-playwright-go /home/mcpuser/.cache/ && \
-    chown -R mcpuser:mcpuser /home/mcpuser/.cache
+# The non-root user the server and browsers run as, with a fixed uid and gid
+# so a tmpfs can name them (--tmpfs /home/mcpuser:...,uid=10001,gid=10001).
+# It owns only the profile directory, which a volume can be mounted over
+# (MCP_PROFILE_DIR stays unset, so profiles are off until one is).
+RUN groupadd --system --gid 10001 mcpuser && \
+    useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/mcpuser \
+        --shell /usr/sbin/nologin mcpuser && \
+    install -d -o mcpuser -g mcpuser -m 0700 /var/lib/playwright-mcp/profiles
 
 WORKDIR /app
 
-# Copy server binary and default config
+# Copy the server binary, the default config, and the seccomp profile Chromium's
+# sandbox needs (read it out with: docker run --rm --entrypoint cat <image>
+# /app/seccomp-chromium.json). All stay owned by root.
 COPY --from=builder /build/playwright-mcp-server .
 COPY config.yaml .
-RUN chown -R mcpuser:mcpuser /app
+COPY docker/seccomp-chromium.json .
 
 USER mcpuser
 

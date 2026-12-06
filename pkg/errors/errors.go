@@ -105,6 +105,18 @@ type ElementNotFoundError struct {
 	Suggestion string
 	// Err is the optional underlying error for error wrapping.
 	Err error
+	// Matches describes the first elements a selector matched, for a
+	// selector that matched several. Their text is page content, so it never
+	// goes into Error's sentence: a tool result carries Matches as a second
+	// content block, a JSON array.
+	Matches []Match
+}
+
+// Match describes one element a selector matched: its tag name in lower case
+// and its text.
+type Match struct {
+	Tag  string `json:"tag"`
+	Text string `json:"text"`
 }
 
 // Error implements the error interface.
@@ -186,16 +198,19 @@ func NewStaleRefError(ref string) *ElementNotFoundError {
 }
 
 // NewMultipleMatchError creates the ElementNotFoundError returned when a selector
-// matches more than one element. described lists the first matches, already formatted.
-func NewMultipleMatchError(selector string, count int, described []string, err error) *ElementNotFoundError {
+// matches more than one element. matches describes the first matches; they go
+// in Matches, and the error text, which ends at the count and the suggestion,
+// says only that they follow as JSON in the next content block.
+func NewMultipleMatchError(selector string, count int, matches []Match, err error) *ElementNotFoundError {
 	e := &ElementNotFoundError{
 		Selector:   selector,
 		Message:    fmt.Sprintf("Selector matched %d elements", count),
 		Suggestion: MultipleMatchSuggestion(),
 		Err:        err,
+		Matches:    matches,
 	}
-	if len(described) > 0 {
-		e.Reason = "first matches: " + strings.Join(described, "; ")
+	if len(matches) > 0 {
+		e.Reason = fmt.Sprintf("the first %d are described as JSON in the next content block", len(matches))
 	}
 	return e
 }

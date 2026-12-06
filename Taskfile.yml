@@ -10,6 +10,14 @@ vars:
   MCP_CONFIG_PATH: ''
   MCP_ENABLED_TOOLS: ''
   MCP_ALLOWED_HOSTS: 'localhost'
+  # The deployment's limits (docker run --memory, also --memory-swap, --cpus,
+  # and --pids-limit); empty takes devdocker up's default (4g, 2 or the Docker
+  # host's CPU count if lower, and 4096). MCP_PROFILES says whether it mounts a
+  # volume for saved profiles.
+  MCP_MEMORY: ''
+  MCP_CPUS: ''
+  MCP_PIDS_LIMIT: ''
+  MCP_PROFILES: 'false'
   MIN_TOOLS: 'session_create,session_close,navigate,wait_for,scroll,extract_text,get_links,navigate_and_extract_text,fetch'
 
 tasks:
@@ -87,6 +95,12 @@ tasks:
       - go clean -testcache
       - go test -v -tags=e2e ./e2e/...
 
+  test:container:
+    desc: Run the container tests (requires Docker); replaces this checkout's deployment and then removes it
+    cmds:
+      - go clean -testcache
+      - go test -v -timeout 30m -tags=container ./e2e/...
+
   lint:
     desc: Run linting and static analysis
     cmds:
@@ -115,6 +129,10 @@ tasks:
         --config {{shellQuote .MCP_CONFIG_PATH}}
         --enabled-tools {{shellQuote .MCP_ENABLED_TOOLS}}
         --allowed-hosts {{shellQuote .MCP_ALLOWED_HOSTS}}
+        {{if .MCP_MEMORY}}--memory {{shellQuote .MCP_MEMORY}}{{end}}
+        {{if .MCP_CPUS}}--cpus {{shellQuote .MCP_CPUS}}{{end}}
+        {{if .MCP_PIDS_LIMIT}}--pids-limit {{shellQuote .MCP_PIDS_LIMIT}}{{end}}
+        --profiles={{shellQuote .MCP_PROFILES}}
 
   docker:up:min-tools:
     desc: Run this checkout's deployment with a minimal tool set (override with `task docker:up:min-tools MIN_TOOLS=...`)
