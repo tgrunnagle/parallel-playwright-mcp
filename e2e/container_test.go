@@ -125,10 +125,14 @@ func TestContainerHardening(t *testing.T) {
 			t.Fatalf("no Chromium renderer among the deployment's processes:\n%s", formatProcesses(procs))
 		}
 		t.Logf("%d processes, %d renderers", len(procs), len(renderers))
+		// Every process in the container is under Docker's seccomp filter, so
+		// filter mode alone proves nothing. Chromium's sandbox installs its own
+		// filter on top, so a sandboxed renderer carries more filters than
+		// PID 1, which has Docker's alone.
+		base := seccompFilters(t, dep.name, 1)
 		for _, r := range renderers {
-			status := dockerOK(t, "exec", dep.name, "cat", "/proc/"+strconv.Itoa(r.pid)+"/status")
-			if !regexp.MustCompile(`(?m)^Seccomp:\s+2$`).MatchString(status) {
-				t.Errorf("renderer %d is not in seccomp filter mode:\n%s", r.pid, status)
+			if n := seccompFilters(t, dep.name, r.pid); n <= base {
+				t.Errorf("renderer %d carries %d seccomp filters, want more than PID 1's %d (Chromium's sandbox filter on top of Docker's)", r.pid, n, base)
 			}
 		}
 	})
@@ -139,12 +143,14 @@ func TestContainerHardening(t *testing.T) {
 
 		// 4 GiB of touched memory in a container limited to 1 GiB.
 		const allocate = `(() => { const a = []; for (let i = 0; i < 64; i++) { a.push(new Uint8Array(64 * 1024 * 1024).fill(1)); } return a.length; })()`
-		result, err := client.CallTool(context.Background(), "evaluate", map[string]any{"sessionId": hog, "expression": allocate, "timeout": 120000})
-		if err == nil && !result.IsError {
-			t.Fatalf("allocating 4 GiB in a 1 GiB container returned %+v, want an error", result.Content)
+		result := callContainerTool(t, client, "evaluate", map[string]any{"sessionId": hog, "expression": allocate, "timeout": 120000})
+		// The kernel kills the renderer, and the page's crash is the error.
+		if !result.IsError || len(result.Content) == 0 || !strings.HasPrefix(result.Content[0].Text, "[-32603] ") || !strings.Contains(strings.ToLower(result.Content[0].Text), "crash") {
+			t.Fatalf("allocating 4 GiB in a 1 GiB container returned %+v, want [-32603] naming the crash", result.Content)
 		}
-		if result != nil && len(result.Content) > 0 {
-			t.Logf("allocation result: %s", result.Content[0].Text)
+		t.Logf("allocation result: %s", result.Content[0].Text)
+		if got := strings.TrimSpace(dockerOK(t, "inspect", "-f", "{{.State.OOMKilled}}", dep.name)); got != "true" {
+			t.Errorf("docker inspect OOMKilled = %s, want true: the memory limit did not kill the page", got)
 		}
 
 		result = callContainerTool(t, client, "evaluate", map[string]any{"sessionId": other, "expression": "1 + 1"})
@@ -157,13 +163,15 @@ func TestContainerHardening(t *testing.T) {
 	})
 
 	t.Run("no profile fails closed", func(t *testing.T) {
-		// The image as an earlier docker run line starts it: Docker's default
-		// seccomp profile and none of the hardened run flags.
+		// The image run with Docker's default seccomp profile and none of the
+		// hardened run flags, as a docker run line written before the profile
+		// existed would run it.
 		plain := dep.name + "-no-seccomp"
 		_, _ = docker("rm", "-f", plain)
+		// Registered first: docker run can create the container and then fail.
+		t.Cleanup(func() { _, _ = docker("rm", "-f", plain) })
 		dockerOK(t, "run", "-d", "--name", plain, "-p", "127.0.0.1::3000",
 			"-e", "MCP_ALLOW_UNAUTHENTICATED=true", "-e", "MCP_ALLOWED_HOSTS=localhost", dep.image)
-		t.Cleanup(func() { _, _ = docker("rm", "-f", plain) })
 		baseURL := "http://" + strings.TrimSpace(strings.Split(dockerOK(t, "port", plain, "3000/tcp"), "\n")[0])
 		waitHealthy(t, baseURL)
 
@@ -315,6 +323,26 @@ done < /proc/self/mounts`
 	}
 	slices.Sort(mounts)
 	return slices.Compact(mounts)
+}
+
+// seccompFiltersLine is the count of seccomp filters in /proc/<pid>/status
+// (Linux 5.9 and later).
+var seccompFiltersLine = regexp.MustCompile(`(?m)^Seccomp_filters:\s+(\d+)$`)
+
+// seccompFilters returns how many seccomp filters the process pid in the
+// container carries.
+func seccompFilters(t *testing.T, container string, pid int) int {
+	t.Helper()
+	status := dockerOK(t, "exec", container, "cat", "/proc/"+strconv.Itoa(pid)+"/status")
+	m := seccompFiltersLine.FindStringSubmatch(status)
+	if m == nil {
+		t.Fatalf("/proc/%d/status has no Seccomp_filters line (it needs Linux 5.9 or later):\n%s", pid, status)
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 // process is a process in a container.
