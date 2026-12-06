@@ -252,8 +252,10 @@ func nextWordURL(s string, from, floor int) (w, past int, data bool) {
 			}
 			continue
 		}
+		// clipsAt needs white space, a quote, '<', '>', or '\' before w, so
+		// "metadata:" and a "data:" at the value's start never clip.
 		w := n - len("data")
-		if w >= floor && hasPrefixFold(s[w:], "data") && (w == 0 || !isSchemeByte(s[w-1])) &&
+		if w >= floor && hasPrefixFold(s[w:], "data") &&
 			n+1 < len(s) && !startsWithSpace(s[n+1:]) && clipsAt(s, w) {
 			return w, n + 1, true
 		}

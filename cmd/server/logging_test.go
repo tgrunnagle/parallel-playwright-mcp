@@ -146,6 +146,11 @@ func TestRedactLogValue(t *testing.T) {
 		{"data URL inside text", "navigating to \"data:text/html,<p class='a'>SECRET</p>\", waiting\nnext line", "navigating to \"data:[redacted]\nnext line"},
 		{"data followed by a space", "invalid data: unexpected EOF", "invalid data: unexpected EOF"},
 		{"metadata is not a data URL", "metadata:x", "metadata:x"},
+		// nextWordURL's data-URL guards, reached inside a query's stretch:
+		// none of these words starts a data URL, so the query runs on.
+		{"data followed by a space inside a query", "see http://h/?q=see data: now&token=SECRET", "see http://h/?[redacted]"},
+		{"metadata inside a query", "see http://h/?k=1 metadata:x&token=SECRET", "see http://h/?[redacted]"},
+		{"data at the end of a query", "see http://h/?k=1 data:", "see http://h/?[redacted]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
