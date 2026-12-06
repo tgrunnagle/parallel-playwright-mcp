@@ -733,14 +733,13 @@ func (s *BrowserSession) TakeRefusedNavigation(page playwright.Page) (egress.Rea
 
 // AwaitRefusedNavigation waits until the browser has finished a main-frame
 // navigation of page that failed because the egress proxy refused its target
-// or could not connect to it. Chromium commits its error page, and Firefox an
-// error page at the failed URL, a few tens of milliseconds after page.Goto
-// returns the failure, and a navigation sent before that commit is
+// or could not connect to it: the browser commits an error page shortly after
+// page.Goto returns the failure, and a navigation sent before that commit is
 // interrupted by it. It returns at once when no such navigation awaits its
-// commit, as always on WebKit, which commits none, and for a session without
-// an egress listener; otherwise when the commit comes, ctx ends, or a bound
-// of 2 seconds passes. A tool calls it before a navigation, and after one
-// fails, so it returns once the browser has finished it.
+// commit, and for a session without an egress listener; otherwise when the
+// commit comes, ctx ends, or refusedCommitWait passes. A tool that navigates
+// calls it before its navigation, and again after the navigation fails, so it
+// returns once the browser has finished it.
 func (s *BrowserSession) AwaitRefusedNavigation(ctx context.Context, page playwright.Page) {
 	if s.refusals == nil {
 		return

@@ -72,15 +72,36 @@ type refusalRecord struct {
 	targets     map[string]targetRefusal
 	navigations map[playwright.Page]targetRefusal
 	// uncommitted holds, for each page whose main-frame navigation failed
-	// for a refused or unreachable target, a channel closed when the page's
-	// main frame next commits a navigation, which ends the failed one. Only
-	// kept when commitsErrorPage is set.
-	uncommitted map[playwright.Page]chan struct{}
+	// for a refused or unreachable target, the mark that waits for the
+	// commit ending it. Only kept when commitsErrorPage is set.
+	uncommitted map[playwright.Page]*uncommittedNavigation
 	// reported holds when each target's refusal, or failed connection, was
 	// last logged, keyed by reportKey.
 	reported map[string]time.Time
 	// closed is set when the session closes; refusals after it are dropped.
 	closed bool
+}
+
+// chromiumErrorPageURL is the URL of the error page Chromium commits after a
+// failed navigation.
+const chromiumErrorPageURL = "chrome-error://chromewebdata/"
+
+// uncommittedNavigation is a page's mark of a failed main-frame navigation
+// awaiting the commit that ends it.
+type uncommittedNavigation struct {
+	// failedURL is the URL of the request that failed. Firefox commits its
+	// error page at it.
+	failedURL string
+	// done is closed when the mark is released.
+	done chan struct{}
+}
+
+// endedBy reports whether the main frame committing url ends the failed
+// navigation: Chromium's error page, or Firefox's at the failed URL. Any
+// other commit, such as a same-document navigation of the page still shown,
+// does not.
+func (n *uncommittedNavigation) endedBy(url string) bool {
+	return url == chromiumErrorPageURL || url == n.failedURL
 }
 
 // newRefusalRecord returns the empty record of session sessionID, which adds
@@ -95,7 +116,7 @@ func newRefusalRecord(sessionID string, network *NetworkLogBuffer, commitsErrorP
 		commitWait:       refusedCommitWait,
 		targets:          make(map[string]targetRefusal),
 		navigations:      make(map[playwright.Page]targetRefusal),
-		uncommitted:      make(map[playwright.Page]chan struct{}),
+		uncommitted:      make(map[playwright.Page]*uncommittedNavigation),
 		reported:         make(map[string]time.Time),
 	}
 }
@@ -184,9 +205,8 @@ func (r *refusalRecord) close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
-	for page, ch := range r.uncommitted {
-		close(ch)
-		delete(r.uncommitted, page)
+	for page := range r.uncommitted {
+		r.releaseLocked(page)
 	}
 }
 
@@ -224,8 +244,15 @@ func (r *refusalRecord) requestFailed(request playwright.Request) bool {
 			page := frame.Page()
 			r.mu.Lock()
 			r.navigations[page] = entry
-			if r.commitsErrorPage && !r.closed && r.uncommitted[page] == nil {
-				r.uncommitted[page] = make(chan struct{})
+			if r.commitsErrorPage && !r.closed {
+				// A later failure before the commit keeps the mark and its
+				// waits, and waits for its own error page, the one shown last.
+				mark := r.uncommitted[page]
+				if mark == nil {
+					mark = &uncommittedNavigation{done: make(chan struct{})}
+					r.uncommitted[page] = mark
+				}
+				mark.failedURL = request.URL()
 			}
 			r.mu.Unlock()
 		}
@@ -233,21 +260,23 @@ func (r *refusalRecord) requestFailed(request playwright.Request) bool {
 	return entry.reason != egress.ReasonConnect
 }
 
-// navigationCommitted records that page's main frame committed a navigation,
-// which ends a failed navigation awaiting its commit, and releases the waits
-// on it. It runs on the driver's event loop, after the requestfailed event of
-// the navigation it ends.
-func (r *refusalRecord) navigationCommitted(page playwright.Page) {
+// navigationCommitted records that page's main frame committed a navigation
+// to url, and, when that commit is the error page ending a failed navigation
+// awaiting its commit, releases the waits on it. It runs on the driver's
+// event loop, after the requestfailed event of the navigation it ends.
+func (r *refusalRecord) navigationCommitted(page playwright.Page, url string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.releaseLocked(page)
+	if mark := r.uncommitted[page]; mark != nil && mark.endedBy(url) {
+		r.releaseLocked(page)
+	}
 }
 
 // releaseLocked drops page's mark of a failed navigation awaiting its
 // commit, releasing the waits on it. The caller holds the lock.
 func (r *refusalRecord) releaseLocked(page playwright.Page) {
-	if ch, ok := r.uncommitted[page]; ok {
-		close(ch)
+	if mark, ok := r.uncommitted[page]; ok {
+		close(mark.done)
 		delete(r.uncommitted, page)
 	}
 }
@@ -260,19 +289,19 @@ func (r *refusalRecord) releaseLocked(page playwright.Page) {
 // commit that never comes delays one wait only.
 func (r *refusalRecord) awaitRefusedNavigation(ctx context.Context, page playwright.Page) {
 	r.mu.Lock()
-	ch := r.uncommitted[page]
+	mark := r.uncommitted[page]
 	r.mu.Unlock()
-	if ch == nil {
+	if mark == nil {
 		return
 	}
 	timer := time.NewTimer(r.commitWait)
 	defer timer.Stop()
 	select {
-	case <-ch:
+	case <-mark.done:
 	case <-ctx.Done():
 	case <-timer.C:
 		r.mu.Lock()
-		if r.uncommitted[page] == ch {
+		if r.uncommitted[page] == mark {
 			r.releaseLocked(page)
 		}
 		r.mu.Unlock()

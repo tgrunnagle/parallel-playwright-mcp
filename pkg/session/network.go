@@ -359,12 +359,13 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		})
 	}
 
-	// A main-frame commit ends a failed navigation awaiting it in the
-	// refusal record. Like the requestfailed handler's record read, it runs
-	// on the event loop, so it follows the failure it ends.
+	// A main-frame commit of its error page ends a failed navigation
+	// awaiting it in the refusal record. Like the requestfailed handler's
+	// record read, it runs on the event loop, so it follows the failure it
+	// ends; frame.URL reads the event's URL without a driver round-trip.
 	frameNavigatedHandler := func(frame playwright.Frame) {
 		if frame.ParentFrame() == nil {
-			buffer.refusals.navigationCommitted(page)
+			buffer.refusals.navigationCommitted(page, frame.URL())
 		}
 	}
 
