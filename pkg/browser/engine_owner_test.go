@@ -524,6 +524,46 @@ func TestEngineExit(t *testing.T) {
 		}
 	})
 
+	t.Run("closes once a creation waiting at the wait's end leaves", func(t *testing.T) {
+		// The 60 seconds end while a creation waits on the engine; the
+		// creation then fails. The engine closes as soon as it leaves,
+		// without a new wait.
+		p, l, clock := newOwnerPool(t)
+		c1 := mustContext(t, p, BrowserChromium, alice)
+		b := browserOf(t, c1)
+		_ = p.CloseContext(ctx, c1)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		b.create = func() error {
+			close(started)
+			<-release
+			return errors.New("creation failed")
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := p.NewContext(ctx, BrowserChromium, ContextOptions{Owner: alice})
+			done <- err
+		}()
+		<-started
+		clock.advance(principalIdleWait)
+		if b.isClosed() {
+			t.Fatal("the engine closed while a creation waited on it")
+		}
+		close(release)
+		if err := <-done; err == nil {
+			t.Fatal("NewContext succeeded, want the creation's error")
+		}
+		p.background.Wait()
+		if !b.isClosed() {
+			t.Error("the engine was not closed once the waiting creation left")
+		}
+		b.create = nil
+		if c := mustContext(t, p, BrowserChromium, alice); browserOf(t, c) == b || l.count() != 2 {
+			t.Errorf("alice's next NewContext did not launch a new engine (launches %d)", l.count())
+		}
+	})
+
 	t.Run("unresponsive principal engine closes too", func(t *testing.T) {
 		p, _, clock := newOwnerPool(t)
 		p.reprobeInterval = time.Hour
@@ -565,7 +605,10 @@ func TestEngineExit(t *testing.T) {
 		// A NewContext for the owner runs at the same time as the close of
 		// its engine's last context (a session's engine) or the end of its
 		// idle wait (a principal's). Whichever wins, the context it returns
-		// is on a browser that stays open.
+		// is on a browser that stays open. A NewContext that comes after
+		// the close but before the closed browser has disconnected is
+		// refused as pending instead.
+		got := 0
 		for i := range 100 {
 			for _, owner := range []EngineOwner{sessionOwner("race"), alice} {
 				p, _, clock := newOwnerPool(t)
@@ -574,12 +617,12 @@ func TestEngineExit(t *testing.T) {
 					_ = p.CloseContext(ctx, first)
 				}
 				var wg sync.WaitGroup
-				var got playwright.BrowserContext
+				var c playwright.BrowserContext
 				var err error
 				wg.Add(2)
 				go func() {
 					defer wg.Done()
-					got, err = p.NewContext(ctx, BrowserChromium, ContextOptions{Owner: owner})
+					c, err = p.NewContext(ctx, BrowserChromium, ContextOptions{Owner: owner})
 				}()
 				go func() {
 					defer wg.Done()
@@ -591,14 +634,23 @@ func TestEngineExit(t *testing.T) {
 				}()
 				wg.Wait()
 				p.background.Wait()
-				if err != nil {
-					t.Fatalf("round %d: NewContext = %v, want a context", i, err)
+				var pending *EngineUnresponsiveError
+				if errors.As(err, &pending) && pending.Pending {
+					_ = p.Stop(ctx)
+					continue
 				}
-				if browserOf(t, got).isClosed() {
+				if err != nil {
+					t.Fatalf("round %d: NewContext = %v, want a context or a pending refusal", i, err)
+				}
+				if browserOf(t, c).isClosed() {
 					t.Fatalf("round %d (%v): NewContext returned a context on a closed browser", i, owner)
 				}
+				got++
 				_ = p.Stop(ctx)
 			}
+		}
+		if got == 0 {
+			t.Error("every racing NewContext was refused as pending; none returned a context")
 		}
 	})
 }
@@ -721,6 +773,39 @@ func TestProcessLimit(t *testing.T) {
 		mustContext(t, p, BrowserChromium, sessionOwner("three"))
 	})
 
+	t.Run("an owner's closed engine that never disconnects blocks only its relaunch", func(t *testing.T) {
+		// Alice's closed engine never exits. Her next NewContext is refused
+		// as pending, with no launch, so she holds one slot, not one per
+		// close; bob still launches. Once the browser exits, she launches.
+		p, l, clock := newOwnerPool(t)
+		p.maxProcesses = 3
+		l.configure = func(n int, b *ownerBrowser) { b.keepConnected = n == 1 }
+		a := mustContext(t, p, BrowserChromium, alice)
+		_ = p.CloseContext(ctx, a)
+		clock.advance(principalIdleWait)
+		p.background.Wait()
+		if !l.browser(1).isClosed() {
+			t.Fatal("alice's idle engine was not closed")
+		}
+		for range 3 {
+			c, err := p.NewContext(ctx, BrowserChromium, ContextOptions{Owner: alice})
+			var ue *EngineUnresponsiveError
+			if !errors.As(err, &ue) || !ue.Pending || !ue.Owned || c != nil {
+				t.Fatalf("alice's NewContext = %v, %v; want a pending EngineUnresponsiveError", c, err)
+			}
+		}
+		if got := l.count(); got != 1 {
+			t.Errorf("launches = %d, want 1: the refusals launch nothing", got)
+		}
+		mustContext(t, p, BrowserChromium, bob)
+
+		l.browser(1).disconnect()
+		p.background.Wait()
+		if c := mustContext(t, p, BrowserChromium, alice); browserOf(t, c) != l.browser(3) {
+			t.Error("alice's context did not come from a new launch once her old browser exited")
+		}
+	})
+
 	t.Run("a failed creation closes the session's engine", func(t *testing.T) {
 		// A session's first context fails on its new engine, at creation or
 		// while loading its profile: the engine no caller waits on is
@@ -832,4 +917,38 @@ func ownerProbeFails(b *ownerBrowser) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.probe = func() error { return errors.New("probe refused") }
+}
+
+// TestEngineOwnerLogAttrs checks that the pool's launch and lost-engine log
+// lines name the engine's owner: a principal by issuer and subject, a session
+// by its log form only, never its full ID.
+func TestEngineOwnerLogAttrs(t *testing.T) {
+	logs := captureLogs(t)
+	p, _, _ := newOwnerPool(t)
+	// An ID longer than 8 characters, so its log form differs from it.
+	session := SessionOwner("sess-0123456789abcdef", "sess-0123")
+	a := mustContext(t, p, BrowserChromium, alice)
+	s := mustContext(t, p, BrowserChromium, session)
+	browserOf(t, a).disconnect()
+	browserOf(t, s).disconnect()
+	p.background.Wait()
+
+	for _, msg := range []string{"lazy-launching browser engine", "browser engine lost:"} {
+		recs := logs.records(t, msg)
+		var sawAlice, sawSession bool
+		for _, rec := range recs {
+			if rec["ownerIssuer"] == alice.Principal.Issuer && rec["ownerSubject"] == alice.Principal.Subject {
+				sawAlice = true
+			}
+			switch rec["sessionID"] {
+			case "sess-0123":
+				sawSession = true
+			case session.Session:
+				t.Errorf("%q logged the full session ID: %v", msg, rec)
+			}
+		}
+		if !sawAlice || !sawSession {
+			t.Errorf("%q records = %v, want one naming alice by issuer and subject and one naming the session by its log form", msg, recs)
+		}
+	}
 }

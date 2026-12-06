@@ -90,7 +90,9 @@ const createSessionOperation = "creating a browser session"
 // not responding, which the pool reports at once rather than at the call's
 // deadline, so the text advises a later retry rather than a longer timeout,
 // and, for an owner's engine, closing the owner's sessions on it, after which
-// the pool replaces it; [-32603] when the engine was lost during the
+// the pool replaces it, unless the owner's browser is still pending (its
+// launch has not returned, or its previous browser has not exited), where
+// closing sessions replaces nothing; [-32603] when the engine was lost during the
 // creation, after which the next creation launches a new engine; and
 // [-32603] when the creation needed a new browser process and
 // browser.maxProcesses are in use.
@@ -98,7 +100,10 @@ func engineErrorResult(err error) (*mcp.CallToolResult, bool) {
 	var unresponsive *browser.EngineUnresponsiveError
 	if stderrors.As(err, &unresponsive) {
 		advice := "retry later; /health answers 503 until the engine answers again."
-		if unresponsive.Owned {
+		switch {
+		case unresponsive.Pending:
+			advice = "retry later."
+		case unresponsive.Owned:
 			advice = "retry later, or close your sessions on it: the server replaces your browser once it has none."
 		}
 		return mcp.NewToolResultError(fmt.Sprintf("[%d] Failed to create session: %s. A longer timeout will not help: %s",

@@ -569,7 +569,7 @@ func TestNewContextRacingStop(t *testing.T) {
 		t.Errorf("ActiveContexts = %d, want 0", got)
 	}
 	if len(p.contextKeys) != 0 {
-		t.Errorf("contextTypes has %d entries, want 0", len(p.contextKeys))
+		t.Errorf("contextKeys has %d entries, want 0", len(p.contextKeys))
 	}
 }
 
@@ -646,7 +646,7 @@ func TestBuildUserAgent(t *testing.T) {
 type otherPool struct{ BrowserPool }
 
 // TestUserAgentFunc checks the order UserAgentFunc reads user agents in, and
-// that it does not wait on a launch holding the pool's lock.
+// that it does not wait on the pool's lock.
 func TestUserAgentFunc(t *testing.T) {
 	const launchedUA = "Mozilla/5.0 Chrome/140.0.0.0"
 	launched := NewBrowserPool().(*browserPool)
@@ -743,7 +743,7 @@ func TestNewContextStorageStateFailure(t *testing.T) {
 			t.Error("context was left open after the profile failed to load")
 		}
 		if len(p.contextKeys) != 0 {
-			t.Errorf("contextTypes has %d entries, want 0", len(p.contextKeys))
+			t.Errorf("contextKeys has %d entries, want 0", len(p.contextKeys))
 		}
 	})
 
@@ -1008,7 +1008,7 @@ func TestNewContextAbandoned(t *testing.T) {
 		tracked := len(p.contextKeys)
 		p.mu.RUnlock()
 		if tracked != 0 {
-			t.Errorf("contextTypes has %d entries, want 0", tracked)
+			t.Errorf("contextKeys has %d entries, want 0", tracked)
 		}
 		stats := p.Stats().Browsers[BrowserChromium]
 		if stats.ActiveContexts != 0 || stats.TotalCreated != 0 {
@@ -1026,8 +1026,8 @@ func TestNewContextAbandoned(t *testing.T) {
 	t.Run("lock held", func(t *testing.T) {
 		bc := &fakeBrowserContext{}
 		p := newPool(&readyBrowser{ctx: bc})
-		// Hold the pool lock as prepareContext does across a launch of
-		// another engine that does not answer.
+		// Hold the pool lock, as Stop does while it closes a browser that
+		// does not answer.
 		p.mu.Lock()
 		callWithDeadline(t, p)
 		p.mu.Unlock()
@@ -1207,7 +1207,7 @@ func TestLateDisconnectIgnored(t *testing.T) {
 			t.Error("a late disconnect removed the current Chromium browser")
 		}
 		if len(p.contextKeys) != 3 {
-			t.Errorf("contextTypes has %d entries, want 3", len(p.contextKeys))
+			t.Errorf("contextKeys has %d entries, want 3", len(p.contextKeys))
 		}
 		if rec.count() != 0 {
 			t.Errorf("lost handler called %d times, want none", rec.count())
@@ -1725,8 +1725,8 @@ func TestUnresponsiveEngine(t *testing.T) {
 	})
 
 	t.Run("answer does not wait on the pool lock", func(t *testing.T) {
-		// prepareContext holds the pool lock across a launch of another
-		// engine; a probe of this engine that answers meanwhile still passes.
+		// Stop holds the pool lock while it closes browsers; a probe of
+		// this engine that answers meanwhile still passes.
 		b := &controlBrowser{answer: func(bool) (playwright.BrowserContext, error) {
 			return &fakeBrowserContext{}, nil
 		}}
@@ -1857,8 +1857,8 @@ func TestUnresponsiveEngine(t *testing.T) {
 			t.Errorf("alice's NewContext took %v, want it refused at once", elapsed)
 		}
 		var ue *EngineUnresponsiveError
-		if !errors.As(err, &ue) || !ue.Owned || c != nil {
-			t.Fatalf("alice's NewContext = %v, %v; want an owned EngineUnresponsiveError", c, err)
+		if !errors.As(err, &ue) || !ue.Owned || ue.Pending || c != nil {
+			t.Fatalf("alice's NewContext = %v, %v; want an owned EngineUnresponsiveError, not pending", c, err)
 		}
 
 		// While alice's engine is unresponsive, the pool probes bob's too,
@@ -1919,8 +1919,11 @@ func TestUnresponsiveEngine(t *testing.T) {
 			if got := p.ProbeFailures()[BrowserChromium]; got != want {
 				t.Errorf("ProbeFailures()[chromium] = %+v, want %+v: the smallest streak and the latest first failure", got, want)
 			}
-			if _, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{Owner: bob}); !errors.Is(err, ErrEngineUnresponsive) {
-				t.Errorf("bob's next NewContext = %v, want %v at once", err, ErrEngineUnresponsive)
+			// Bob has no browser yet, so closing his sessions replaces
+			// nothing: the refusal is pending.
+			var ue *EngineUnresponsiveError
+			if _, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{Owner: bob}); !errors.As(err, &ue) || !ue.Pending {
+				t.Errorf("bob's next NewContext = %v, want a pending %v at once", err, ErrEngineUnresponsive)
 			}
 		})
 
@@ -1940,16 +1943,16 @@ func TestUnresponsiveEngine(t *testing.T) {
 	})
 }
 
-// TestStatusDuringLaunch checks that CheckContext and Engines answer while a
-// launch holds the pool lock, so neither the session manager's lock nor
-// /health waits on a browser launch.
+// TestStatusDuringLaunch checks that CheckContext and Engines answer while the
+// pool lock is held, as Stop holds it while it closes browsers, so neither the
+// session manager's lock nor /health waits on the pool.
 func TestStatusDuringLaunch(t *testing.T) {
 	p := NewBrowserPool().(*browserPool)
 	p.running = true
 	p.browsers[zeroKey(BrowserChromium)] = &readyBrowser{}
 	p.publishEnginesLocked()
 
-	// Hold the pool lock as prepareContext does across a launch.
+	// Hold the pool lock as Stop does while it closes browsers.
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -2074,7 +2077,7 @@ func TestNewContextEngineLost(t *testing.T) {
 			t.Fatalf("NewContext = %v, %v; want nil, %v", c, err, ErrEngineLost)
 		}
 		if len(p.contextKeys) != 0 {
-			t.Errorf("contextTypes has %d entries, want 0", len(p.contextKeys))
+			t.Errorf("contextKeys has %d entries, want 0", len(p.contextKeys))
 		}
 		if got := p.Stats().Browsers[BrowserChromium]; got.TotalCreated != 0 || got.ActiveContexts != 0 {
 			t.Errorf("stats = %+v, want no context counted", got)
@@ -2151,7 +2154,7 @@ func TestCloseContextFailure(t *testing.T) {
 		t.Fatal("CloseContext error = nil, want the close failure")
 	}
 	if len(p.contextKeys) != 0 {
-		t.Errorf("contextTypes has %d entries, want 0", len(p.contextKeys))
+		t.Errorf("contextKeys has %d entries, want 0", len(p.contextKeys))
 	}
 	if got := p.Stats().Browsers[BrowserChromium]; got.ActiveContexts != 0 || got.TotalClosed != 1 {
 		t.Errorf("stats = %+v, want ActiveContexts 0 and TotalClosed 1", got)

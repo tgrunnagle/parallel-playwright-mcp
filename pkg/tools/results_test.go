@@ -59,6 +59,8 @@ func TestEngineErrorResult(t *testing.T) {
 			"[-32003] Failed to create session: the firefox engine is not responding. A longer timeout will not help: retry later; /health answers 503 until the engine answers again."},
 		{"owner's engine unresponsive", fmt.Errorf("failed to create browser context: %w", &browser.EngineUnresponsiveError{BrowserType: browser.BrowserChromium, Owned: true}), true,
 			"[-32003] Failed to create session: the chromium engine is not responding. A longer timeout will not help: retry later, or close your sessions on it: the server replaces your browser once it has none."},
+		{"owner's browser pending", fmt.Errorf("failed to create browser context: %w", &browser.EngineUnresponsiveError{BrowserType: browser.BrowserChromium, Owned: true, Pending: true}), true,
+			"[-32003] Failed to create session: the chromium engine is not responding. A longer timeout will not help: retry later."},
 		{"lost", fmt.Errorf("failed to create browser context: %w", browser.ErrEngineLost), true,
 			"[-32603] Failed to create session: the browser engine was lost. Retry: the next session starts a new browser engine."},
 		{"process limit", fmt.Errorf("failed to create browser context: %w", &browser.ProcessLimitError{Max: 10}), true,

@@ -433,7 +433,8 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 	// have found it. The pool records a lost context before it calls
 	// dropLostContexts, which waits for this lock, and keeps it until checked
 	// when no session was dropped for it, so checking here closes that gap.
-	// CheckContext never waits on the pool lock, which a launch holds.
+	// CheckContext never waits on the pool lock, which Stop holds while it
+	// closes browsers.
 	if err := m.pool.CheckContext(session.Context); err != nil {
 		m.releaseLocked(owner)
 		session.closeEgress()

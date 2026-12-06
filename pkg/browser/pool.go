@@ -53,6 +53,10 @@ type EngineUnresponsiveError struct {
 	// Owned is set when the engine serves an owner rather than the zero
 	// owner: closing the owner's sessions on it lets the pool replace it.
 	Owned bool
+	// Pending is set when the owner has no browser that closing its sessions
+	// would replace: the engine's launch has not returned, or the owner's
+	// previous browser of this type has not exited since the pool closed it.
+	Pending bool
 }
 
 // Error implements error.
@@ -448,9 +452,9 @@ type BrowserPool interface {
 type launch struct {
 	// done is closed once the launch has returned and its result is set.
 	done chan struct{}
-	// browser and err are the launch's result, set before done closes.
-	browser playwright.Browser
-	err     error
+	// err is the launch's error, set before done closes. A launch that
+	// succeeded leaves its browser in the pool's browsers.
+	err error
 	// health marks the launch unresponsive once a creation waiting on it
 	// went unanswered for probeTimeout; it counts as an unresponsive engine
 	// until it returns. The pool lock guards it.
@@ -460,6 +464,10 @@ type launch struct {
 // idleTimer is a pending close of an idle principal's engine.
 type idleTimer struct {
 	stop func() bool
+	// expired is set when the wait ended while a creation waited on the
+	// engine: the engine is closed once that creation leaves it idle,
+	// without a new wait. The pool lock guards it.
+	expired bool
 }
 
 // launchFunc launches a browser of browserType with opts.
@@ -1030,7 +1038,9 @@ var errCreationAbandoned = errors.New("browser context creation abandoned by its
 // except while it launches the engine or waits on another caller's launch of
 // it. A creation a, when given, whose caller has given up launches nothing:
 // an engine closed as idle once its launch returned, as one no caller waits
-// on is, must not be launched again for nobody. Every context refuses
+// on is, must not be launched again for nobody. Nor does an owner whose
+// previous engine of the type has not exited since its close: it gets a
+// pending *EngineUnresponsiveError. Every context refuses
 // downloads: otherwise the driver writes each one, a page's blob downloads
 // included, to a temporary directory on the server's disk.
 func (p *browserPool) prepareContext(key engineKey, opts ContextOptions, a *creation) (playwright.Browser, playwright.BrowserNewContextOptions, error) {
@@ -1059,14 +1069,24 @@ func (p *browserPool) prepareContext(key engineKey, opts ContextOptions, a *crea
 			if a != nil && a.left {
 				return nil, contextOpts, errCreationAbandoned
 			}
+			if p.closingLocked(key) {
+				// The owner's previous browser of this type has not exited
+				// since its close and still holds a process slot. Refuse
+				// rather than launch, so a browser that never exits costs
+				// its owner one slot per browser type, not one per close.
+				slog.Debug("context refused: the owner's previous browser engine has not exited", key.logAttrs()...)
+				return nil, contextOpts, &EngineUnresponsiveError{BrowserType: browserType, Owned: true, Pending: true}
+			}
 			var err error
 			if l, err = p.startLaunchLocked(key); err != nil {
 				return nil, contextOpts, err
 			}
 		} else if l.health.unresponsive() {
 			// A launch that has gone unanswered counts as an unresponsive
-			// engine: refuse at once rather than queue on it.
-			return nil, contextOpts, &EngineUnresponsiveError{BrowserType: browserType, Owned: !key.owner.IsZero()}
+			// engine: refuse at once rather than queue on it. An owner has
+			// no sessions on it yet, so closing them replaces nothing.
+			owned := !key.owner.IsZero()
+			return nil, contextOpts, &EngineUnresponsiveError{BrowserType: browserType, Owned: owned, Pending: owned}
 		}
 		// Wait for the launch, this caller's or another's, without the
 		// lock, so other engines' callers are not held up.
@@ -1188,7 +1208,6 @@ func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playw
 		l.err = fmt.Errorf("failed to launch %s: %w", browserType, err)
 		return
 	}
-	l.browser = browser
 	p.browsers[key] = browser
 	p.watchDisconnect(key, browser)
 
@@ -1357,7 +1376,8 @@ func (p *browserPool) removeEngineLocked(key engineKey, browser playwright.Brows
 
 // closeIfIdleLocked closes key's engine if it has no tracked context and no
 // waiting creation: at once for a session's engine, principalIdleWait later
-// for a principal's, and never for the zero owner's. It returns a channel
+// for a principal's (at once if that wait already ended while a creation
+// waited), and never for the zero owner's. It returns a channel
 // closed once the browser's close has returned when it closed the engine at
 // once, and nil otherwise. The caller holds p.mu.
 func (p *browserPool) closeIfIdleLocked(key engineKey) <-chan struct{} {
@@ -1368,8 +1388,13 @@ func (p *browserPool) closeIfIdleLocked(key engineKey) <-chan struct{} {
 	if key.owner.Session != "" {
 		return p.closeEngineLocked(key, browser)
 	}
-	if p.idle[key] != nil {
-		return nil
+	if t := p.idle[key]; t != nil {
+		if !t.expired {
+			return nil
+		}
+		// The wait ended while a creation waited; that creation has left.
+		delete(p.idle, key)
+		return p.closeEngineLocked(key, browser)
 	}
 	t := &idleTimer{}
 	t.stop = p.afterFunc(principalIdleWait, func() { p.idleExpired(key, browser, t) })
@@ -1387,16 +1412,21 @@ func (p *browserPool) cancelIdleLocked(key engineKey) {
 
 // idleExpired runs principalIdleWait after a principal's engine went idle,
 // and closes it if it is still the pool's and still idle. An engine that
-// gained a context meanwhile had t cancelled; one with a creation waiting
-// is closed once that creation leaves it idle again.
+// gained a context meanwhile had t cancelled. One with a creation waiting
+// keeps t, marked expired, and is closed as soon as that creation leaves it
+// idle, without a new wait; a context the creation tracks cancels t.
 func (p *browserPool) idleExpired(key engineKey, browser playwright.Browser, t *idleTimer) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.idle[key] != t {
 		return
 	}
+	if p.runningWith(key, browser) && p.waiting[key] > 0 && !p.hasContextsLocked(key) {
+		t.expired = true
+		return
+	}
 	delete(p.idle, key)
-	if !p.runningWith(key, browser) || p.waiting[key] > 0 || p.hasContextsLocked(key) {
+	if !p.runningWith(key, browser) || p.hasContextsLocked(key) {
 		return
 	}
 	p.closeEngineLocked(key, browser)
@@ -1438,6 +1468,17 @@ func (p *browserPool) closeEngineLocked(key engineKey, browser playwright.Browse
 		}
 	})
 	return exited
+}
+
+// closingLocked reports whether an engine of key that the pool closed has not
+// yet disconnected. The caller holds p.mu.
+func (p *browserPool) closingLocked(key engineKey) bool {
+	for _, k := range p.closing {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 // exitedLocked gives back the process slot of browser, an engine the pool
