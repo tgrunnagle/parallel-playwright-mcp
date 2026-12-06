@@ -8,7 +8,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
 	github.com/mark3labs/mcp-go v1.7.0
-	github.com/mxschmitt/playwright-go v0.6201.1 // ref format: see refPattern in pkg/tools/snapshot.go
+	github.com/mxschmitt/playwright-go v0.6401.0 // ref format: see refPattern in pkg/tools/snapshot.go
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/net v0.62.0
 	golang.org/x/text v0.44.0

@@ -112,6 +112,7 @@ func TestParseTextboxLine(t *testing.T) {
 		{`  - 'textbox "It''s: secret" [ref=e7]': v`, textboxValue, "e7", "v"},
 		{`- textbox "No ref": v`, textboxValue, "", "v"},
 		{`- textbox /pw/ [ref=e3]: secret`, textboxValue, "e3", "secret"},
+		{`- textbox "/pw/" [ref=f2e9]: secret`, textboxValue, "f2e9", "secret"},
 		{`- textbox /a/b [x]/ [ref=e4]:`, textboxValue, "e4", ""},
 		{`- 'textbox /pw: x/ [ref=e5]': v`, textboxValue, "e5", "v"},
 		{`  - textbox "No ref block":`, textboxValue, "", ""},
