@@ -224,4 +224,4 @@ func TestBrowserEgressIntegration(t *testing.T) {
 // nopRecorder is an egress.Recorder that keeps nothing.
 type nopRecorder struct{}
 
-func (nopRecorder) Refused(string, int, egress.Reason, error) {}
+func (nopRecorder) Refused(string, string, int, egress.Reason, error) {}

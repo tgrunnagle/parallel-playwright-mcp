@@ -81,7 +81,8 @@ type stateSummary struct {
 	NewConsoleErrors []string `json:"newConsoleErrors"`
 	// FailedRequests lists requests since the action started that got status 400
 	// or above or no response, without their query strings. Requests the
-	// session's blockResources aborted are left out.
+	// session's blockResources aborted or the URL policy refused, and the
+	// websocket and connection entries, are left out.
 	FailedRequests []string `json:"failedRequests"`
 	// More counts list entries left out by the cap, keyed by list name.
 	More map[string]int `json:"more,omitempty"`
@@ -308,8 +309,10 @@ func buildStateSummary(r *actionRecorder) stateSummary {
 	var failed []string
 	if r.sess.NetworkLogs != nil {
 		for _, entry := range r.sess.NetworkLogs.Since(r.networkMark) {
-			if entry.Blocked {
-				// The session asked for this request to be aborted.
+			if entry.Blocked || entry.ResourceType == session.ResourceTypeWebSocket || entry.ResourceType == session.ResourceTypeConnection {
+				// The session asked for this request to be aborted, the URL
+				// policy refused its target, or the entry records a channel
+				// opened or refused rather than a request's answer.
 				continue
 			}
 			if entry.Status == 0 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -847,8 +848,10 @@ func TestStopResetsUserAgents(t *testing.T) {
 
 // TestBuildLaunchOptions checks the options a launch gets: the egress
 // proxy's sink listener as its proxy, with no bypass, when the pool has one,
-// and no proxy when it has none, as with a nil URL policy or one allowing
-// private network addresses; and the configured options either way.
+// with the WebRTC and QUIC flags after the configured args for Chromium and
+// the WebRTC proxy-only pref for Firefox; no proxy, flags, or pref when it
+// has none, as with a nil URL policy or one allowing private network
+// addresses; and the configured options either way, never appended to.
 func TestBuildLaunchOptions(t *testing.T) {
 	slowMo := 25.0
 	configured := &BrowserLaunchOptions{
@@ -858,46 +861,79 @@ func TestBuildLaunchOptions(t *testing.T) {
 		ExecutablePath: "/opt/chromium",
 		Channel:        "chromium",
 	}
-	for _, tc := range []struct {
-		name  string
-		opts  *BrowserLaunchOptions
-		proxy string
-	}{
-		{name: "sink, configured options", opts: configured, proxy: "http://127.0.0.1:41000"},
-		{name: "sink, no options", proxy: "http://127.0.0.1:41000"},
-		{name: "no proxy", opts: configured},
-		{name: "no proxy, no options"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := buildLaunchOptions(BrowserChromium, true, tc.opts, tc.proxy)
-			switch {
-			case tc.proxy == "" && got.Proxy != nil:
-				t.Errorf("Proxy = %+v, want none", got.Proxy)
-			case tc.proxy != "" && (got.Proxy == nil || got.Proxy.Server != tc.proxy):
-				t.Errorf("Proxy = %+v, want server %s", got.Proxy, tc.proxy)
-			case tc.proxy != "" && (got.Proxy.Bypass != nil || got.Proxy.Username != nil || got.Proxy.Password != nil):
-				t.Errorf("Proxy = %+v, want no bypass and no credentials", got.Proxy)
-			}
-			if tc.opts == nil {
-				if got.Headless == nil || !*got.Headless {
-					t.Errorf("Headless = %v, want the pool default true", got.Headless)
+	for _, bt := range []BrowserType{BrowserChromium, BrowserFirefox, BrowserWebKit} {
+		for _, tc := range []struct {
+			name  string
+			opts  *BrowserLaunchOptions
+			proxy string
+		}{
+			{name: "sink, configured options", opts: configured, proxy: "http://127.0.0.1:41000"},
+			{name: "sink, no options", proxy: "http://127.0.0.1:41000"},
+			{name: "no proxy", opts: configured},
+			{name: "no proxy, no options"},
+		} {
+			t.Run(string(bt)+"/"+tc.name, func(t *testing.T) {
+				got := buildLaunchOptions(bt, true, tc.opts, tc.proxy)
+				switch {
+				case tc.proxy == "" && got.Proxy != nil:
+					t.Errorf("Proxy = %+v, want none", got.Proxy)
+				case tc.proxy != "" && (got.Proxy == nil || got.Proxy.Server != tc.proxy):
+					t.Errorf("Proxy = %+v, want server %s", got.Proxy, tc.proxy)
+				case tc.proxy != "" && (got.Proxy.Bypass != nil || got.Proxy.Username != nil || got.Proxy.Password != nil):
+					t.Errorf("Proxy = %+v, want no bypass and no credentials", got.Proxy)
 				}
-				if len(got.Args) != 0 || got.SlowMo != nil || got.ExecutablePath != nil || got.Channel != nil {
-					t.Errorf("options = %+v, want only the defaults", got)
+
+				// With the proxy, a Chromium launch gets the UDP flags after
+				// the configured args and a Firefox launch the pref; with
+				// none, neither.
+				var wantArgs []string
+				if tc.opts != nil {
+					wantArgs = append(wantArgs, tc.opts.Args...)
 				}
-				return
-			}
-			if got.Headless == nil || *got.Headless {
-				t.Errorf("Headless = %v, want the configured false", got.Headless)
-			}
-			if len(got.Args) != 1 || got.Args[0] != "--disable-gpu" {
-				t.Errorf("Args = %q, want the configured args", got.Args)
-			}
-			if got.SlowMo == nil || *got.SlowMo != slowMo || got.ExecutablePath == nil || *got.ExecutablePath != "/opt/chromium" || got.Channel == nil || *got.Channel != "chromium" {
-				t.Errorf("options = %+v, want the configured slowMo, executable path, and channel", got)
-			}
-		})
+				if tc.proxy != "" && bt == BrowserChromium {
+					wantArgs = append(wantArgs, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic")
+				}
+				if !slices.Equal(got.Args, wantArgs) {
+					t.Errorf("Args = %q, want %q", got.Args, wantArgs)
+				}
+				if tc.proxy != "" && bt == BrowserFirefox {
+					if len(got.FirefoxUserPrefs) != 1 || got.FirefoxUserPrefs["media.peerconnection.ice.proxy_only"] != true {
+						t.Errorf("FirefoxUserPrefs = %v, want media.peerconnection.ice.proxy_only: true", got.FirefoxUserPrefs)
+					}
+				} else if got.FirefoxUserPrefs != nil {
+					t.Errorf("FirefoxUserPrefs = %v, want none", got.FirefoxUserPrefs)
+				}
+				if len(configured.Args) != 1 || configured.Args[0] != "--disable-gpu" {
+					t.Fatalf("configured Args = %q, want them unchanged", configured.Args)
+				}
+
+				if tc.opts == nil {
+					if got.Headless == nil || !*got.Headless {
+						t.Errorf("Headless = %v, want the pool default true", got.Headless)
+					}
+					if got.SlowMo != nil || got.ExecutablePath != nil || got.Channel != nil {
+						t.Errorf("options = %+v, want only the defaults", got)
+					}
+					return
+				}
+				if got.Headless == nil || *got.Headless {
+					t.Errorf("Headless = %v, want the configured false", got.Headless)
+				}
+				if got.SlowMo == nil || *got.SlowMo != slowMo || got.ExecutablePath == nil || *got.ExecutablePath != "/opt/chromium" || got.Channel == nil || *got.Channel != "chromium" {
+					t.Errorf("options = %+v, want the configured slowMo, executable path, and channel", got)
+				}
+			})
+		}
 	}
+
+	t.Run("configured args with spare capacity are not appended to", func(t *testing.T) {
+		args := make([]string, 1, 8)
+		args[0] = "--disable-gpu"
+		buildLaunchOptions(BrowserChromium, true, &BrowserLaunchOptions{Args: args}, "http://127.0.0.1:41000")
+		if spare := args[:2]; spare[1] != "" {
+			t.Errorf("the configured args' backing array was written: %q", spare)
+		}
+	})
 }
 
 // TestContextOptionsProxy checks that a context's proxy reaches its

@@ -984,13 +984,15 @@ type refusedLaunchArg struct {
 	reason string
 	// unsafe marks a row that weakens isolation between sessions, refused
 	// unless browser.allowUnsafeArgs is set. The other rows send connections
-	// around the egress proxy, refused while tools.allowPrivateNetwork is off.
+	// around the egress proxy, refused while tools.allowPrivateNetwork is off
+	// whatever browser.allowUnsafeArgs says.
 	unsafe bool
 }
 
 // Reasons for refusing a launch argument.
 const (
 	reasonAroundProxy    = "would send the browser's connections around the egress proxy that applies the URL policy"
+	reasonUDPAroundProxy = "would undo the switches that keep the browser's UDP from leaving around the egress proxy that applies the URL policy"
 	reasonControlChannel = "opens a control channel with no authentication"
 	reasonIsolation      = "removes isolation between sites or from local files"
 	reasonSharedState    = "shares state or code across every session"
@@ -998,8 +1000,9 @@ const (
 
 // refusedLaunchArgs are the browser launch arguments Validate refuses in any
 // engine's browser.<engine>.args, with one dash or two (or, as Chromium also
-// reads on Windows, "/"), with or without a value. Proxy rows apply while
-// tools.allowPrivateNetwork is off; unsafe rows unless
+// reads on Windows, "/"), with or without a value. Proxy rows, including the
+// WebRTC and QUIC switches that would undo the UDP flags buildLaunchOptions
+// adds, apply while tools.allowPrivateNetwork is off; unsafe rows unless
 // browser.allowUnsafeArgs is set.
 var refusedLaunchArgs = []refusedLaunchArg{
 	{name: "proxy-server", reason: reasonAroundProxy},
@@ -1007,6 +1010,9 @@ var refusedLaunchArgs = []refusedLaunchArg{
 	{name: "proxy-bypass-list", reason: reasonAroundProxy},
 	{name: "no-proxy-server", reason: reasonAroundProxy},
 	{name: "proxy-auto-detect", reason: reasonAroundProxy},
+	{name: "force-webrtc-ip-handling-policy", reason: reasonUDPAroundProxy},
+	{name: "webrtc-ip-handling-policy", reason: reasonUDPAroundProxy},
+	{name: "enable-quic", reason: reasonUDPAroundProxy},
 
 	{name: "remote-debugging-", prefix: true, reason: reasonControlChannel, unsafe: true},
 	{name: "remote-allow-origins", prefix: true, reason: reasonControlChannel, unsafe: true},
@@ -1112,9 +1118,12 @@ func (c *Config) refusalFor(engine, arg string) error {
 		if c.Tools.AllowPrivateNetwork {
 			continue
 		}
+		hint := ""
+		if row.reason == reasonAroundProxy {
+			hint = ". To use an upstream proxy, set HTTP_PROXY or HTTPS_PROXY and tools.allowUpstreamProxy"
+		}
 		return fmt.Errorf("invalid browser.%s.args entry %q: it %s; "+
-			"remove it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy. "+
-			"To use an upstream proxy, set HTTP_PROXY or HTTPS_PROXY and tools.allowUpstreamProxy", engine, arg, row.reason)
+			"remove it, or set tools.allowPrivateNetwork (MCP_ALLOW_PRIVATE_NETWORK=true) to run without the proxy%s", engine, arg, row.reason, hint)
 	}
 	return nil
 }

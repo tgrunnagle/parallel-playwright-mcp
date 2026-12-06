@@ -12,13 +12,26 @@ import (
 // DefaultNetworkLogBufferSize is the default maximum number of network log entries.
 const DefaultNetworkLogBufferSize = 100
 
+// Resource types of the network log entries that record a channel rather
+// than a request and its answer.
+const (
+	// ResourceTypeWebSocket marks the entry a page's WebSocket adds when it
+	// is created: method GET, the ws: or wss: URL, status 0.
+	ResourceTypeWebSocket = "websocket"
+	// ResourceTypeConnection marks the entry the egress proxy adds for a
+	// connection it refused: the target as host:port, method CONNECT or the
+	// plain request's, status 0, blocked.
+	ResourceTypeConnection = "connection"
+)
+
 // NetworkLogEntry represents a single captured HTTP request/response.
 type NetworkLogEntry struct {
 	// Timestamp is when the request was initiated.
 	Timestamp time.Time `json:"timestamp"`
 	// Method is the HTTP method (GET, POST, etc.).
 	Method string `json:"method"`
-	// URL is the full request URL.
+	// URL is the full request URL, the WebSocket's URL for a websocket
+	// entry, and the target as host:port for a connection entry.
 	URL string `json:"url"`
 	// Status is the HTTP response status code (0 if request failed).
 	Status int `json:"status"`
@@ -28,7 +41,8 @@ type NetworkLogEntry struct {
 	RequestSize int64 `json:"requestSize"`
 	// ResponseSize is the size of the response body in bytes.
 	ResponseSize int64 `json:"responseSize"`
-	// ResourceType is the type of resource (document, script, image, etc.).
+	// ResourceType is the type of resource (document, script, image, etc.),
+	// or ResourceTypeWebSocket or ResourceTypeConnection.
 	ResourceType string `json:"resourceType,omitempty"`
 	// Blocked is true when the session's route (routeRequests) aborted the
 	// request for a blocked resource type, or the egress proxy refused its
@@ -172,7 +186,8 @@ type pendingRequest struct {
 }
 
 // SetupNetworkLogging attaches request/response event listeners to a page
-// and routes captured network activity to the provided buffer.
+// and routes captured network activity to the provided buffer, with one
+// ResourceTypeWebSocket entry per WebSocket the page creates.
 // Returns a cleanup function that removes the event listeners.
 //
 // IMPORTANT: The response and requestfailed handler bodies are dispatched in
@@ -322,17 +337,44 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		}()
 	}
 
+	// Handler for WebSocket events. Like the request handler it runs
+	// synchronously, since the URL comes from the WebSocket's initializer
+	// with no driver round-trip. The driver may still be running it when
+	// RemoveListener returns, so it appends under closeMu and only until the
+	// cleanup marks the page's logging closed: nothing is appended once the
+	// cleanup returns.
+	var closeMu sync.Mutex
+	closed := false
+	webSocketHandler := func(ws playwright.WebSocket) {
+		closeMu.Lock()
+		defer closeMu.Unlock()
+		if closed {
+			return
+		}
+		buffer.Add(NetworkLogEntry{
+			Timestamp:    time.Now(),
+			Method:       "GET",
+			URL:          ws.URL(),
+			ResourceType: ResourceTypeWebSocket,
+		})
+	}
+
 	// Attach event listeners
 	buffer.watchPage(page)
 	page.On("request", requestHandler)
 	page.On("response", responseHandler)
 	page.On("requestfailed", requestFailedHandler)
+	page.On("websocket", webSocketHandler)
 
 	// Return cleanup function
 	return func() {
 		page.RemoveListener("request", requestHandler)
 		page.RemoveListener("response", responseHandler)
 		page.RemoveListener("requestfailed", requestFailedHandler)
+		page.RemoveListener("websocket", webSocketHandler)
+		closeMu.Lock()
+		closed = true
+		closeMu.Unlock()
 		buffer.unwatchPage(page)
 	}
 }
