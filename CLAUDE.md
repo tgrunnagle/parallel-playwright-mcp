@@ -102,3 +102,15 @@ task test:container      # Container tests in e2e/ (requires Docker): replaces t
 ```
 
 Integration tests are tagged with `//go:build integration` and require browser installation via `task setup`. E2E tests are tagged with `//go:build e2e`, start `bin/playwright-mcp-server` as a subprocess, and are described in [e2e/README.md](e2e/README.md); the helper builds the binary only when it is missing, so after changing code rerun `task build` (or use `task test:e2e`) before `go test -tags=e2e`. Container tests are tagged with `//go:build container` ([e2e/container_test.go](e2e/container_test.go)): they run `cmd/devdocker up` with `--memory 1g` and check the image's file ownership, the hardened run flags, Chromium's sandbox, the memory limit, and that the image without the seccomp profile fails `session_create`; CI runs them in the amd64 job of `image-build.yml`.
+
+## Papercuts
+
+If a papercuts MCP server is connected (tools named `papercuts_*`), use it:
+
+- Before non-trivial work, call `papercuts_search` with this repository's context
+  (`repo_name: tgrunnagle/parallel-playwright-mcp`) to learn known gotchas and workarounds.
+- When something costs you time (a flaky tool, a misleading error, a setup snag),
+  search first, then call `papercuts_record_occurrence` on a match or `papercuts_report`
+  for a new one, and carry on with your task. Never include secrets.
+
+If no such tools are available, ignore this section.
