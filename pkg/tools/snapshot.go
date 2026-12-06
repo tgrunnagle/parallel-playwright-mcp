@@ -37,8 +37,8 @@ const describeMatchesJS = `(els, n) => els.slice(0, n).map(e => ({
 // maxDescribedMatches is how many matches a multi-match error describes.
 const maxDescribedMatches = 3
 
-// maxMatchTextChars is how many characters of each match's text a multi-match
-// error includes.
+// maxMatchTextChars is how many characters of each match's tag and text a
+// multi-match error includes.
 const maxMatchTextChars = 80
 
 // takeSnapshot returns the AI-mode ARIA snapshot of the page, or of the element
@@ -570,11 +570,14 @@ func regexNameEnd(rest string) (int, bool) {
 }
 
 // multipleMatchError builds the -32002 error for a selector that matched count
-// elements, describing the first maxDescribedMatches by tag and text. The
-// Playwright cause is kept only when the matches cannot be described, since it
-// repeats them at length.
+// elements, describing the first maxDescribedMatches by tag and text, each
+// cut to maxMatchTextChars, in its Matches; errorResult puts them in a second
+// content block. The script runs in the page's world, where the page decides
+// how many items it returns and how long they are, so Go applies both limits
+// again. The Playwright cause is kept only when the matches cannot be
+// described, since it repeats them at length.
 func multipleMatchError(loc playwright.Locator, selector string, count int, cause error) error {
-	var described []string
+	var described []errors.Match
 	var result any
 	if loc != nil {
 		var err error
@@ -584,13 +587,16 @@ func multipleMatchError(loc playwright.Locator, selector string, count int, caus
 	}
 	if items, ok := result.([]any); ok {
 		for _, item := range items {
+			if len(described) == maxDescribedMatches {
+				break
+			}
 			m, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
 			tag, _ := m["tag"].(string)
 			text, _ := m["text"].(string)
-			described = append(described, fmt.Sprintf("<%s> %q", tag, cutRunes(text, maxMatchTextChars)))
+			described = append(described, errors.Match{Tag: cutRunes(tag, maxMatchTextChars), Text: cutRunes(text, maxMatchTextChars)})
 		}
 	}
 	if len(described) > 0 {

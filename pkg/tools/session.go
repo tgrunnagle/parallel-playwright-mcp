@@ -254,7 +254,7 @@ func unlistedSessionsDescription() string {
 // to scope the list to.
 func SessionListTool() mcp.Tool {
 	return mcp.NewTool("session_list",
-		readOnlyLocalHints.option(),
+		readOnlyPageHints.option(),
 		timeoutParam(TimeoutDefault),
 		mcp.WithDescription("List the browser sessions your credentials own, oldest first, as JSON: each session's sessionId, browserType, the active tab's url and title, createdAt, and lastAccess. "+
 			"Use it to recover a session ID or to find a session to close"+errors.ToolClause("session_close", " with session_close")+". "+

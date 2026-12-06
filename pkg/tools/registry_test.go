@@ -122,10 +122,10 @@ func TestToolAnnotations(t *testing.T) {
 		pageAction    = hints{destructive: true, openWorld: true}
 	)
 	want := map[string]hints{
-		"get_console_logs":          readOnlyLocal,
-		"get_network_logs":          readOnlyLocal,
-		"session_list":              readOnlyLocal,
-		"tab_list":                  readOnlyLocal,
+		"get_console_logs":          readOnlyPage,
+		"get_network_logs":          readOnlyPage,
+		"session_list":              readOnlyPage,
+		"tab_list":                  readOnlyPage,
 		"screenshot":                readOnlyPage,
 		"extract_text":              readOnlyPage,
 		"get_html":                  readOnlyPage,
@@ -143,7 +143,7 @@ func TestToolAnnotations(t *testing.T) {
 		"hover":                     pageChange,
 		"scroll":                    pageChange,
 		"tab_new":                   pageChange,
-		"tab_switch":                {idempotent: true},
+		"tab_switch":                {idempotent: true, openWorld: true},
 		"tab_close":                 {destructive: true, idempotent: true},
 		"click":                     pageAction,
 		"type":                      pageAction,
@@ -189,6 +189,35 @@ func TestToolAnnotations(t *testing.T) {
 	}
 }
 
+// TestPageContentNotice checks that every tool whose openWorld hint is true
+// ends its description with pageContentNotice, and no other tool has it.
+func TestPageContentNotice(t *testing.T) {
+	openWorld := 0
+	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil, nil) {
+		hint := st.Tool.Annotations.OpenWorldHint
+		desc := st.Tool.Description
+		switch {
+		case hint == nil:
+			t.Errorf("%s has no openWorldHint", st.Tool.Name)
+		case *hint:
+			openWorld++
+			if !strings.HasSuffix(desc, ". "+pageContentNotice) {
+				t.Errorf("%s is open-world but its description does not end with the notice: %q", st.Tool.Name, desc)
+			}
+			if strings.Count(desc, pageContentNotice) != 1 {
+				t.Errorf("%s has the notice %d times", st.Tool.Name, strings.Count(desc, pageContentNotice))
+			}
+		default:
+			if strings.Contains(desc, pageContentNotice) {
+				t.Errorf("%s is not open-world but its description has the notice: %q", st.Tool.Name, desc)
+			}
+		}
+	}
+	if openWorld == 0 {
+		t.Error("no tool is open-world")
+	}
+}
+
 // sentenceBreak matches the end of one sentence and the start of the next,
 // whatever the next one starts with: a capital, a tool name, or a backtick.
 var sentenceBreak = regexp.MustCompile(`[.!?]\s+\S`)
@@ -225,7 +254,9 @@ func TestCountSentences(t *testing.T) {
 func TestToolDescriptions(t *testing.T) {
 	for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil, nil) {
 		t.Run(st.Tool.Name, func(t *testing.T) {
-			desc := st.Tool.Description
+			// pageContentNotice is a fixed suffix, not part of the tool's
+			// own description.
+			desc := strings.TrimSuffix(st.Tool.Description, " "+pageContentNotice)
 			sentences := countSentences(desc)
 			if sentences < 2 || sentences > 4 || strings.TrimRight(desc, ".!?") == desc {
 				t.Errorf("description is %d sentences, want two to four: %q", sentences, desc)
@@ -454,7 +485,7 @@ func TestDescriptionsNameOnlyEnabledTools(t *testing.T) {
 				}
 			}
 			for _, st := range served {
-				desc := st.Tool.Description
+				desc := strings.TrimSuffix(st.Tool.Description, " "+pageContentNotice)
 				if n := countSentences(desc); n < 2 || n > 4 || strings.TrimRight(desc, ".!?") == desc {
 					t.Errorf("%s description is %d sentences, want two to four: %q", st.Tool.Name, n, desc)
 				}
@@ -839,4 +870,107 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
+}
+
+// TestRegistryRecoversPanic checks that a panic in a handler, or in a wrapper
+// inside the recovery, returns the fixed [-32603] result without the panic
+// value, logs it once with the tool, the value, and the stack, and frees the
+// call slot it held.
+func TestRegistryRecoversPanic(t *testing.T) {
+	const secret = "page says: Balance $5,000,000"
+	var logs syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError})))
+	defer slog.SetDefault(prev)
+
+	panicking := func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) { panic(secret) }
+	fine := func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	}
+	panickingWrapper := func(server.ToolHandlerFunc) server.ToolHandlerFunc { return panicking }
+
+	calls := newCallLimiter(&CallLimits{Total: 1})
+	for _, tc := range []struct {
+		name    string
+		handler server.ToolHandlerFunc
+	}{
+		{"handler", wrapHandler("extract_text", panicking, withTimeoutCheck, calls.wrap)},
+		{"wrapper inside the recovery", wrapHandler("extract_text", fine, panickingWrapper, withTimeoutCheck, calls.wrap)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			result, err := tc.handler(context.Background(), mcp.CallToolRequest{})
+			if err != nil {
+				t.Fatalf("handler error = %v, want a tool result", err)
+			}
+			text := extractTextContent(result.Content)
+			if !result.IsError || text != panicResultText {
+				t.Errorf("result = %q (isError %v), want %q", text, result.IsError, panicResultText)
+			}
+			if strings.Contains(text, secret) {
+				t.Errorf("result quotes the panic value: %q", text)
+			}
+			var entries []map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					t.Fatalf("log line %q: %v", line, err)
+				}
+				entries = append(entries, entry)
+			}
+			if len(entries) != 1 {
+				t.Fatalf("logged %d entries, want one: %s", len(entries), logs.String())
+			}
+			if e := entries[0]; e["tool"] != "extract_text" || e["panic"] != secret || !strings.Contains(fmt.Sprint(e["stack"]), "TestRegistryRecoversPanic") {
+				t.Errorf("log entry = %v, want tool, panic, and stack", e)
+			}
+		})
+	}
+
+	// The handler's panic unwound through the call limit, so its slot is free.
+	result, err := wrapHandler("extract_text", fine, withTimeoutCheck, calls.wrap)(context.Background(), mcp.CallToolRequest{})
+	if err != nil || result.IsError {
+		t.Errorf("call after the panics = %v, %v, want success: the panic kept its call slot", extractTextContent(result.Content), err)
+	}
+
+	t.Run("Registry wraps session_close", func(t *testing.T) {
+		// Registry wraps every handler in one loop, so one tool shows the
+		// wiring. A nil manager makes session_close panic on its first use of
+		// it; the recovery turns that into the fixed result.
+		for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil, nil) {
+			if st.Tool.Name != "session_close" {
+				continue
+			}
+			req := mcp.CallToolRequest{}
+			req.Params.Arguments = map[string]any{"sessionId": "sess-x"}
+			result, err := st.Handler(context.Background(), req)
+			if err != nil || !result.IsError || extractTextContent(result.Content) != panicResultText {
+				t.Errorf("session_close with a nil manager = %v, %v, want %q", result, err, panicResultText)
+			}
+		}
+	})
+}
+
+// syncBuffer is a bytes.Buffer safe for the concurrent writes of a logger.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
 }

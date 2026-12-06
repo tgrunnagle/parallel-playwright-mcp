@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -354,14 +355,24 @@ func TestAmbiguousSelectorIntegration(t *testing.T) {
 	result := h.call("click", map[string]any{"selector": "button", "timeout": float64(5000)})
 	elapsed := time.Since(start)
 
-	text := extractTextContent(result.Content)
-	if !result.IsError || !strings.HasPrefix(text, "[-32002] Selector matched 3 elements") {
-		t.Fatalf("Expected the multi-match error, got: %s", text)
+	blocks := integrationTextBlocks(t, result)
+	if !result.IsError || len(blocks) != 2 || !strings.HasPrefix(blocks[0], "[-32002] Selector matched 3 elements") {
+		t.Fatalf("Expected the multi-match error and its matches, got: %q", blocks)
 	}
-	for _, want := range []string{`<button> "Alpha"`, `<button> "Beta"`, `<button> "Gamma"`} {
-		if !strings.Contains(text, want) {
-			t.Errorf("Expected the error to describe %s, got: %s", want, text)
+	// The first block is the server's sentence: no element text.
+	for _, name := range []string{"Alpha", "Beta", "Gamma"} {
+		if strings.Contains(blocks[0], name) {
+			t.Errorf("Expected the error line to hold no element text, got: %s", blocks[0])
 		}
+	}
+	// The second block is the matches, as data.
+	var matches []map[string]string
+	if err := json.Unmarshal([]byte(blocks[1]), &matches); err != nil {
+		t.Fatalf("Expected a JSON array of matches, got %q: %v", blocks[1], err)
+	}
+	want := []map[string]string{{"tag": "button", "text": "Alpha"}, {"tag": "button", "text": "Beta"}, {"tag": "button", "text": "Gamma"}}
+	if fmt.Sprint(matches) != fmt.Sprint(want) {
+		t.Errorf("Expected matches %v, got %v", want, matches)
 	}
 	if elapsed > 3*time.Second {
 		t.Errorf("Expected the strict mode violation to fail fast, took %v", elapsed)

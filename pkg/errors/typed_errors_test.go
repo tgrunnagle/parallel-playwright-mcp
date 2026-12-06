@@ -28,25 +28,26 @@ func TestStaleRefError(t *testing.T) {
 
 func TestMultipleMatchError(t *testing.T) {
 	cause := errors.New("strict mode violation")
-	err := NewMultipleMatchError("button", 3, []string{`<button> "A"`, `<button> "B"`, `<button> "C"`}, cause)
+	matches := []Match{{"button", "A"}, {"button", "B"}, {"button", "C"}}
+	err := NewMultipleMatchError("button", 3, matches, nil)
 
+	// The line ends at the count and the hint and points at the matches; their
+	// text, which is page content, is not in it.
 	got := FormatErrorForTool(err)
-	for _, part := range []string{
-		"[-32002] Selector matched 3 elements",
-		"(selector: button)",
-		`(reason: first matches: <button> "A"; <button> "B"; <button> "C")`,
-		MultipleMatchSuggestion(),
-	} {
-		if !strings.Contains(got, part) {
-			t.Errorf("FormatErrorForTool() = %q, want it to contain %q", got, part)
-		}
+	if want := "[-32002] Selector matched 3 elements (selector: button) (reason: the first 3 are described as JSON in the next content block). " + MultipleMatchSuggestion(); got != want {
+		t.Errorf("FormatErrorForTool() = %q, want %q", got, want)
 	}
-	if !errors.Is(err, cause) {
+	if len(err.Matches) != 3 || err.Matches[1] != (Match{"button", "B"}) {
+		t.Errorf("Matches = %v, want the three matches", err.Matches)
+	}
+
+	// Without described matches there is no next block to point at.
+	withCause := NewMultipleMatchError("li", 2, nil, cause)
+	if !errors.Is(withCause, cause) {
 		t.Error("expected the multi-match error to wrap its cause")
 	}
-
-	if noDesc := NewMultipleMatchError("li", 2, nil, nil); noDesc.Reason != "" {
-		t.Errorf("Reason = %q, want empty without descriptions", noDesc.Reason)
+	if withCause.Reason != "" {
+		t.Errorf("Reason = %q, want empty without matches", withCause.Reason)
 	}
 }
 

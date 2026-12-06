@@ -435,6 +435,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 		serverName,
 		serverVersion,
 		server.WithToolCapabilities(true),
+		server.WithInstructions(tools.ServerInstructions),
 	)
 
 	// Error hints and tool descriptions name only the tools served, so the

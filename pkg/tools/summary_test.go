@@ -494,7 +494,8 @@ func TestOpenedTabDescription(t *testing.T) {
 			continue
 		}
 		delete(wantEnding, st.Tool.Name)
-		desc := st.Tool.Description
+		// pageContentNotice follows the tool's own description.
+		desc := strings.TrimSuffix(st.Tool.Description, " "+pageContentNotice)
 		if !strings.HasSuffix(desc, " "+openedTabDescription()) {
 			t.Errorf("%s description does not end with openedTabDescription: %q", st.Tool.Name, desc)
 		}
