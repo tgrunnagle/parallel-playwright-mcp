@@ -39,3 +39,19 @@ func TestCallWithContextRecovers(t *testing.T) {
 		}
 	})
 }
+
+// TestExtractElementInfoRejectsPageValues checks that a page that makes the
+// element script return a tag that is not a string, such as a page that
+// replaced String.prototype.toLowerCase, gets an error instead of a panic.
+func TestExtractElementInfoRejectsPageValues(t *testing.T) {
+	for _, tag := range []any{42, nil, map[string]any{}} {
+		info, err := extractElementInfo(&mockElementHandle{info: map[string]any{"tag": tag}})
+		if err == nil || info != nil {
+			t.Errorf("tag %v: extractElementInfo = %v, %v; want an error", tag, info, err)
+		}
+	}
+	info, err := extractElementInfo(&mockElementHandle{info: map[string]any{"tag": "h1", "text": "hi"}})
+	if err != nil || info.Tag != "h1" || info.Text != "hi" {
+		t.Errorf("extractElementInfo = %+v, %v; want tag h1", info, err)
+	}
+}

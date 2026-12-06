@@ -697,13 +697,13 @@ func TestPageReadersSourceBlockIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		items := page.Locator(".item")
-		if n, err := items.Count(); err != nil || n != 2 {
-			t.Fatalf("got %d .item elements, %v", n, err)
+		elements, err := page.Locator(".item").ElementHandles()
+		if err != nil || len(elements) != 2 {
+			t.Fatalf("got %d .item elements, %v", len(elements), err)
 		}
 		var infos []ElementInfo
-		for i := range 2 {
-			info, err := extractElementInfo(context.Background(), items.Nth(i))
+		for _, e := range elements {
+			info, err := extractElementInfo(e)
 			if err != nil {
 				t.Fatal(err)
 			}

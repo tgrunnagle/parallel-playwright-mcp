@@ -55,16 +55,15 @@ func valuesFrame(values ...any) *mockFrame { return &mockFrame{reads: []frameRea
 // failingFrame is a frame whose password reads fail with err.
 func failingFrame(err error) *mockFrame { return &mockFrame{reads: []frameRead{{err: err}}} }
 
-// Locator answers the read engine's password script with the frame's reads.
-func (f *mockFrame) Locator(selector string, _ ...playwright.FrameLocatorOptions) playwright.Locator {
-	return readFor(selector, func(expression string, _ ...any) (any, error) {
+func (f *mockFrame) Locator(string, ...playwright.FrameLocatorOptions) playwright.Locator {
+	return &mockLocator{evaluateAllFunc: func(expression string, _ ...any) (any, error) {
 		if expression != passwordValuesJS {
 			return nil, errors.New("unexpected expression")
 		}
 		read := f.reads[min(f.calls, len(f.reads)-1)]
 		f.calls++
 		return read.values, read.err
-	})
+	}}
 }
 
 func (f *mockFrame) IsDetached() bool { return f.detached }
@@ -77,9 +76,6 @@ func (m *mockSnapshotPage) AriaSnapshot(opts ...playwright.PageAriaSnapshotOptio
 }
 
 func (m *mockSnapshotPage) Locator(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
-	if r := readFor(selector, m.Evaluate); r != nil {
-		return r
-	}
 	m.located = append(m.located, selector)
 	if loc, ok := m.locators[selector]; ok {
 		return loc
@@ -445,11 +441,8 @@ func TestTakeSnapshotScopedSelector(t *testing.T) {
 		page := &mockSnapshotPage{locators: map[string]*mockLocator{
 			"li": {
 				countFunc: func() (int, error) { return 4, nil },
-				readFunc: func(expression string, _ ...any) (any, error) {
-					if expression != describeMatchJS {
-						return nil, errors.New("unexpected expression")
-					}
-					return map[string]any{"tag": "li", "text": "One"}, nil
+				evaluateAllFunc: func(string, ...any) (any, error) {
+					return []any{map[string]any{"tag": "li", "text": "One"}}, nil
 				},
 			},
 		}}
@@ -458,8 +451,8 @@ func TestTakeSnapshotScopedSelector(t *testing.T) {
 		if !strings.HasPrefix(text, "[-32002] Selector matched 4 elements") || strings.Contains(text, "One") {
 			t.Errorf("takeSnapshot() error = %q, want the multi-match error without element text", text)
 		}
-		if blocks := textBlocks(t, errorResult(err)); len(blocks) != 2 || blocks[1] != `[{"tag":"li","text":"One"},{"tag":"li","text":"One"},{"tag":"li","text":"One"}]` {
-			t.Errorf("error blocks = %q, want the line and the three matches", blocks)
+		if blocks := textBlocks(t, errorResult(err)); len(blocks) != 2 || blocks[1] != `[{"tag":"li","text":"One"}]` {
+			t.Errorf("error blocks = %q, want the line and the described match", blocks)
 		}
 	})
 

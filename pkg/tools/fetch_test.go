@@ -2022,11 +2022,3 @@ func TestPDFPagesParam(t *testing.T) {
 		}
 	}
 }
-
-// Locator answers the read engine's selectors through Evaluate.
-func (p *fetchMockPage) Locator(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
-	if r := readFor(selector, p.Evaluate); r != nil {
-		return r
-	}
-	panic("fetchMockPage: unexpected Locator " + selector)
-}

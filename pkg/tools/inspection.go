@@ -244,9 +244,6 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 		if opts.FullPage != nil && opts.Clip == nil {
 			width, height, err := fullPageSize(ctx, page)
 			if err != nil {
-				if stderrors.As(err, new(*errors.TimeoutError)) {
-					return errorResult(err), nil
-				}
 				if ctxErr := HandleContextError(ctx, "reading the page size"); ctxErr != nil {
 					return errorResult(ctxErr), nil
 				}
@@ -289,9 +286,9 @@ const fullPageCutWidth = maxViewportSize
 // fullPageSizeJS reads the size a full-page capture covers, as Playwright
 // measures it: the largest of the body's and the document element's scroll,
 // offset, and client sizes. Each value is forced to a number and anything
-// that is not a positive number below a billion counts as 0. It is a read
-// script (readScripts), so the sizes are the document's own whatever the page
-// redefines; an error it throws is returned through thrownReturnJS.
+// that is not a positive number below a billion counts as 0, so a page that
+// redefines the properties cannot return anything else; an error it throws
+// is returned through thrownReturnJS.
 const fullPageSizeJS = `() => {
 	try {
 		const d = document.documentElement, b = document.body;
@@ -317,10 +314,10 @@ const fullPageSizeJS = `() => {
 }`
 
 // fullPageSize returns the width and height, in whole pixels, a full-page
-// capture of page covers, read from the isolated world under ctx.
+// capture of page covers, read under ctx.
 func fullPageSize(ctx context.Context, page playwright.Page) (width, height int, err error) {
-	var v any
-	if err := readIsolated(onPage(page), scriptPageSize, nil, PlaywrightTimeoutFromContext(ctx), "measuring the page", &v); err != nil {
+	v, err := evaluateWithContext(ctx, page, fullPageSizeJS)
+	if err != nil {
 		return 0, 0, err
 	}
 	if s, ok := v.(string); ok {
@@ -335,8 +332,11 @@ func fullPageSize(ctx context.Context, page playwright.Page) (width, height int,
 		return 0, 0, fmt.Errorf("unexpected result type %T", v)
 	}
 	dim := func(name string) int {
-		if n, ok := size[name].(float64); ok && n > 0 && n < 1e9 {
+		switch n := size[name].(type) {
+		case float64:
 			return int(math.Ceil(n))
+		case int:
+			return n
 		}
 		return 0
 	}
@@ -536,24 +536,28 @@ type extraction struct {
 }
 
 // extractMarkdown renders the first element matching the call's selector, or
-// body when it gives none, as markdown, within ctx, reading it from the
-// isolated world. The script returns at most transitCap UTF-16 code units of
-// it. A selector matching nothing fails at once with [-32002], running out of
-// time with [-32003], and any other failure with [-32603]; any failure comes
-// back as an error result. tool and sessionID name the call in the log line
-// for a cut result.
+// body when it gives none, as markdown, within ctx. The page returns at most
+// transitCap UTF-16 code units of it. A selector matching nothing fails at
+// once with [-32002], running out of time with [-32003], and a page that
+// altered the built-ins the script reads its result with with [-32603]; any
+// failure comes back as an error result. tool and sessionID name the call in
+// the log line for a cut or altered result.
 func extractMarkdown(ctx context.Context, page playwright.Page, req mcp.CallToolRequest, transitCap int, tool, sessionID string) (extraction, *mcp.CallToolResult) {
 	_, given := req.GetArguments()["selector"].(string)
 	ext := extraction{selectorGiven: given}
-	first, matched, err := firstMatchLocator(page, req.GetString("selector", "body"))
+	element, matched, err := firstMatchCounted(page, req.GetString("selector", "body"), PlaywrightTimeoutFromContext(ctx))
 	if err != nil {
 		return ext, errorResult(err)
 	}
+	defer element.Dispose()
 	ext.matched = matched
 
-	var result string
-	if err := readIsolated(onLocator(first), scriptMarkdown, transitCap, PlaywrightTimeoutFromContext(ctx), "reading the page", &result); err != nil {
-		return ext, readErrorResult(err, "Failed to extract text")
+	result, err := callWithContext(ctx, func() (any, error) { return element.Evaluate(extractTextAsMarkdownJS, transitCap) })
+	if err != nil {
+		if ctxErr := HandleContextError(ctx, "reading the page"); ctxErr != nil {
+			return ext, errorResult(ctxErr)
+		}
+		return ext, internalErrorResult("Failed to extract text: %v", err)
 	}
 	text, cut, err := readBounded(result, tool, sessionID)
 	if err != nil {
@@ -643,12 +647,12 @@ var suspectedBlockMarkers = []struct {
 
 // detectSuspectedBlockJS checks the page against the markers it receives and
 // returns {reason}, where reason names the first marker that matched, or is
-// empty when none did. It is a read script (readScripts). status is the shown document's HTTP status, or null.
+// empty when none did. status is the shown document's HTTP status, or null.
 // The body text is counted in code points, once, and only when a marker needs it.
 // An error the page makes it throw, such as from a redefined document.title,
 // is caught and returns the empty reason, so the thrown value never leaves
 // the page.
-const detectSuspectedBlockJS = `(root, {markers, maxBodyChars, maxStatusBodyChars, status}) => {
+const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, status}) => {
 	try {
 		const title = document.title || '';
 		const path = location.pathname || '';
@@ -737,26 +741,33 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int
 	for _, m := range suspectedBlockMarkers {
 		markers = append(markers, map[string]any{"kind": string(m.kind), "value": m.value})
 	}
-	// The arguments go as JSON, so the status goes as an int or null.
+	// Evaluate serializes plain values only, so the status goes as an int or null.
 	var statusArg any
 	if status != nil {
 		statusArg = *status
 	}
 
-	var result struct {
-		Reason string `json:"reason"`
-	}
-	err := readIsolated(onPage(page), scriptSuspectedBlock, map[string]any{
-		"markers":            markers,
-		"maxBodyChars":       suspectedBlockMaxBodyChars,
-		"maxStatusBodyChars": suspectedBlockStatusMaxBodyChars,
-		"status":             statusArg,
-	}, PlaywrightTimeoutFromContext(ctx), "checking for a block page", &result)
+	// page.Evaluate takes no timeout, so it runs through callWithContext,
+	// bounded by ctx. On cancellation the call runs on until Playwright returns.
+	result, err := callWithContext(ctx, func() (any, error) {
+		return page.Evaluate(detectSuspectedBlockJS, map[string]any{
+			"markers":            markers,
+			"maxBodyChars":       suspectedBlockMaxBodyChars,
+			"maxStatusBodyChars": suspectedBlockStatusMaxBodyChars,
+			"status":             statusArg,
+		})
+	})
 	if err != nil {
-		slog.Debug("suspected-block check failed", "error", err)
+		slog.Debug("suspected-block check failed or was abandoned", "error", err)
 		return ""
 	}
-	return result.Reason
+	obj, ok := result.(map[string]any)
+	if !ok {
+		slog.Debug("suspected-block check returned an unexpected result", "type", fmt.Sprintf("%T", result))
+		return ""
+	}
+	reason, _ := obj["reason"].(string)
+	return reason
 }
 
 // textToolResult builds the paged result of a text tool from its full extraction.
@@ -1672,23 +1683,28 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 			}
 		}
 
-		// The script returns at most the transit cap of the HTML, read from
-		// the isolated world.
+		// The page returns at most the transit cap of the HTML.
 		transitCap := textTransitCap(responseConfig.budget())
-		at, script, scriptArgs := onPage(page), scriptPageHTML, any(transitCap)
+		read := func() (any, error) { return page.Evaluate(pageHTMLJS, transitCap) }
 		matched := 0
 		if selector != "" {
-			first, count, err := firstMatchLocator(page, selector)
+			element, count, err := firstMatchCounted(page, selector, PlaywrightTimeoutFromContext(ctx))
 			if err != nil {
 				return errorResult(err), nil
 			}
+			defer element.Dispose()
 			matched = count
-			at, script, scriptArgs = onLocator(first), scriptElementHTML, map[string]any{"cap": transitCap, "outer": outer}
+			read = func() (any, error) {
+				return element.Evaluate(elementHTMLJS, map[string]any{"cap": transitCap, "outer": outer})
+			}
 		}
 
-		var result string
-		if err := readIsolated(at, script, scriptArgs, PlaywrightTimeoutFromContext(ctx), "reading the page", &result); err != nil {
-			return readErrorResult(err, "Failed to get HTML"), nil
+		result, err := callWithContext(ctx, read)
+		if err != nil {
+			if ctxErr := HandleContextError(ctx, "reading the page"); ctxErr != nil {
+				return errorResult(ctxErr), nil
+			}
+			return internalErrorResult("Failed to get HTML: %v", err), nil
 		}
 		html, cut, err := readBounded(result, "get_html", sessionID)
 		if err != nil {
@@ -1711,7 +1727,7 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 // pageHTMLJS returns the page's HTML as Playwright's page.Content builds it,
 // the doctype followed by the document element's outerHTML, through the
 // bounded return, cut to the transit cap it receives as its argument.
-var pageHTMLJS = boundedScript("(root, cap)", `(() => {
+var pageHTMLJS = boundedScript("(cap)", `(() => {
 		let html = '';
 		if (document.doctype) html = new XMLSerializer().serializeToString(document.doctype);
 		if (document.documentElement) html += document.documentElement.outerHTML;
@@ -2013,24 +2029,24 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		}
 
 		if all {
-			// Query all matching elements, reading each from the isolated
-			// world within the call's timeout.
-			loc := page.Locator(selector)
-			count, err := loc.Count()
+			// Query all matching elements
+			elements, err := page.Locator(selector).ElementHandles()
 			if err != nil {
 				if paramErr := selectorSyntaxError(err, selector); paramErr != nil {
 					return errorResult(paramErr), nil
 				}
 				return internalErrorResult("Failed to query elements: %v", err), nil
 			}
+			defer func() {
+				for _, elem := range elements {
+					_ = elem.Dispose()
+				}
+			}()
 
-			infos := make([]ElementInfo, 0, count)
-			for i := range count {
-				info, err := extractElementInfo(ctx, loc.Nth(i))
+			infos := make([]ElementInfo, 0, len(elements))
+			for i, elem := range elements {
+				info, err := extractElementInfo(elem)
 				if err != nil {
-					if ctxErr := HandleContextError(ctx, "reading the matched elements"); ctxErr != nil {
-						return errorResult(ctxErr), nil
-					}
 					slog.Warn("Skipping element in QuerySelectorAll due to extraction error",
 						"selector", selector,
 						"elementIndex", i,
@@ -2052,14 +2068,15 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		}
 
 		// Query single element
-		first, _, err := firstMatchLocator(page, selector)
+		element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
 		if err != nil {
 			return errorResult(err), nil
 		}
+		defer element.Dispose()
 
-		info, err := extractElementInfo(ctx, first)
+		info, err := extractElementInfo(element)
 		if err != nil {
-			return readErrorResult(err, "Failed to extract element info"), nil
+			return internalErrorResult("Failed to extract element info: %v", err), nil
 		}
 
 		jsonBytes, err := json.Marshal(info)
@@ -2084,42 +2101,46 @@ func readPageRef(ctx context.Context, sess *session.BrowserSession, page playwri
 	return newPageRef(page, status, detectSuspectedBlock(ctx, page, status))
 }
 
-// elementInfoJS reads an element's tag name in lower case, its attributes, and
-// its text content, trimmed and cut to 500 UTF-16 code units, as {tag,
-// attributes, text}. It is a read script (readScripts).
-const elementInfoJS = `(el) => {
-	const attributes = {};
-	for (const a of el.attributes || []) attributes[a.name] = a.value;
-	return {
-		tag: String(el.tagName || '').toLowerCase(),
-		attributes,
-		text: String(el.textContent || '').trim().substring(0, 500),
-	};
-}`
-
-// elementInfo is what elementInfoJS returns.
-type elementInfo struct {
-	Tag        string            `json:"tag"`
-	Attributes map[string]string `json:"attributes"`
-	Text       string            `json:"text"`
-}
-
-// extractElementInfo reads the element loc targets from the isolated world,
-// and its bounding box, within ctx. Running out of time is [-32003], and any
-// other failure to read it [-32603].
-func extractElementInfo(ctx context.Context, loc playwright.Locator) (*ElementInfo, error) {
-	var data elementInfo
-	if err := readIsolated(onLocator(loc), scriptElementInfo, nil, PlaywrightTimeoutFromContext(ctx), "reading the element", &data); err != nil {
+// extractElementInfo extracts information from a DOM element.
+func extractElementInfo(element playwright.ElementHandle) (*ElementInfo, error) {
+	// Get element tag name and attributes via JavaScript
+	result, err := element.Evaluate(`el => ({
+		tag: el.tagName.toLowerCase(),
+		attributes: Object.fromEntries([...el.attributes].map(a => [a.name, a.value])),
+		text: el.textContent.trim().substring(0, 500)
+	})`, nil)
+	if err != nil {
 		return nil, err
 	}
 
-	info := &ElementInfo{Tag: data.Tag, Text: data.Text}
-	if len(data.Attributes) > 0 {
-		info.Attributes = data.Attributes
+	data, ok := result.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("unexpected result type")
+	}
+
+	// The page's world runs this script, so a page can make any field
+	// anything; each is read with a two-value assertion.
+	tag, ok := data["tag"].(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected element tag of type %T", data["tag"])
+	}
+	info := &ElementInfo{Tag: tag}
+
+	if attrs, ok := data["attributes"].(map[string]interface{}); ok && len(attrs) > 0 {
+		info.Attributes = make(map[string]string)
+		for k, v := range attrs {
+			if s, ok := v.(string); ok {
+				info.Attributes[k] = s
+			}
+		}
+	}
+
+	if text, ok := data["text"].(string); ok && text != "" {
+		info.Text = text
 	}
 
 	// Get bounding box
-	box, err := loc.BoundingBox(playwright.LocatorBoundingBoxOptions{Timeout: PlaywrightTimeoutFromContext(ctx)})
+	box, err := element.BoundingBox()
 	if err == nil && box != nil {
 		info.BoundingBox = &BoundingBox{
 			X:      box.X,
@@ -2382,27 +2403,30 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 // collectLinks lists the links of page, or of the first element selector
 // matches when it is not empty, keeping those whose href or label contains
-// filter, ignoring case. The script, read from the isolated world, returns
-// them as JSON text of at most transitCap UTF-16 code units, which Go decodes
-// into typed items, and truncated reports that the listing left out links to
-// stay within it. A selector that matches nothing fails at once with
+// filter, ignoring case. The page returns them as JSON text of at most
+// transitCap UTF-16 code units, and truncated reports that the listing left
+// out links to stay within it. A selector that matches nothing fails at once with
 // [-32002]. The listing runs under ctx's deadline, and running out fails with
-// [-32003]; any other failure is an internal error.
-func collectLinks(ctx context.Context, page playwright.Page, selector, filter string, transitCap int, sessionID string) (links []linkItem, truncated bool, err error) {
-	at := onPage(page)
+// [-32003]; a page that altered the built-ins the script reads its result
+// with fails with errPageAltered, and any other failure is an internal error.
+func collectLinks(ctx context.Context, page playwright.Page, selector, filter string, transitCap int, sessionID string) (links []any, truncated bool, err error) {
+	arg := map[string]any{"filter": filter, "cap": transitCap}
+	evaluate := func() (any, error) { return page.Evaluate(getLinksJS, arg) }
 	if selector != "" {
-		first, _, err := firstMatchLocator(page, selector)
+		element, err := firstMatch(page, selector, PlaywrightTimeoutFromContext(ctx))
 		if err != nil {
 			return nil, false, err
 		}
-		at = onLocator(first)
+		evaluate = func() (any, error) {
+			defer func() { _ = element.Dispose() }()
+			return element.Evaluate(collectLinksJS, arg)
+		}
 	}
 
-	var result string
-	arg := map[string]any{"filter": filter, "cap": transitCap}
-	if err := readIsolated(at, scriptLinks, arg, PlaywrightTimeoutFromContext(ctx), "listing links", &result); err != nil {
-		if stderrors.As(err, new(*errors.TimeoutError)) {
-			return nil, false, err
+	result, err := callWithContext(ctx, evaluate)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, errors.WrapTimeoutError("listing links", 0, ctxErr)
 		}
 		return nil, false, fmt.Errorf("Failed to extract links: %w", err)
 	}
@@ -2416,30 +2440,18 @@ func collectLinks(ctx context.Context, page playwright.Page, selector, filter st
 	if err := json.Unmarshal([]byte(text), &links); err != nil {
 		return nil, false, fmt.Errorf("Failed to extract links: %w", err)
 	}
-	if links == nil {
-		links = []linkItem{}
-	}
 	return links, truncated, nil
 }
 
-// linkItem is one link get_links lists, as collectLinksJS writes it. The
-// fields are in the order get_links has always written them.
-type linkItem struct {
-	// Href is the link's absolute URL.
-	Href string `json:"href"`
-	// ID is the link's id attribute, or null when it has none.
-	ID *string `json:"id"`
-	// Label is the link's label.
-	Label string `json:"label"`
-}
+// getLinksJS lists the links of the whole document; see collectLinksJS.
+var getLinksJS = `(arg) => (` + collectLinksJS + `)(document, arg)`
 
 // collectLinksJS lists the links inside root, and root itself when it is a
 // link, keeping those whose href or label contains filter, ignoring case; an
 // empty filter keeps every link. It returns them as a JSON array through the
 // bounded return, and leaves out each link that would take the text past cap,
 // the transit cap, flagging the result as cut; a script error is returned
-// through thrownReturnJS. Its argument is {filter, cap}. It is a read script
-// (readScripts); root is the document for a whole-page listing.
+// through thrownReturnJS. Its argument is {filter, cap}.
 //
 // Only links a reader can see are listed, once each. A link is left out when
 // it or an ancestor has computed display: none, when its own computed

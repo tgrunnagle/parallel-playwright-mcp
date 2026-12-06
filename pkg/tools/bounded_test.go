@@ -119,6 +119,7 @@ func TestBoundedScripts(t *testing.T) {
 		"pageHTMLJS":              pageHTMLJS,
 		"elementHTMLJS":           elementHTMLJS,
 		"collectLinksJS":          collectLinksJS,
+		"getLinksJS":              getLinksJS,
 		"documentInfoJS":          documentInfoJS,
 		"sessionUserAgentJS":      sessionUserAgentJS,
 		"evaluateJS":              evaluateJS,

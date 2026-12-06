@@ -747,7 +747,6 @@ func setupPoolAndManager(t *testing.T) (browser.BrowserPool, session.BrowserSess
 	t.Helper()
 	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{
 		DefaultHeadless: true,
-		ReadEngine:      ReadEngine(),
 	})
 	ctx := context.Background()
 	if err := pool.Start(ctx); err != nil {

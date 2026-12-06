@@ -89,14 +89,14 @@ const pdfContentType = "application/pdf"
 // content type, and returns them through the bounded return, cut to the
 // transit cap it receives as its argument: '1' or '0' for the body, then the
 // content type. A document the browser does not render as HTML, such as XML
-// in Firefox, has no body. It is a read script (readScripts).
-var documentInfoJS = boundedScript("(root, cap)", "(document.body ? '1' : '0') + (document.contentType || '')")
+// in Firefox, has no body.
+var documentInfoJS = boundedScript("(cap)", "(document.body ? '1' : '0') + (document.contentType || '')")
 
-// readDocumentInfo runs documentInfoJS on page from the isolated world within
-// ctx and returns the document's content type and whether it has a body.
+// readDocumentInfo runs documentInfoJS on page within ctx and returns the
+// document's content type and whether it has a body.
 func readDocumentInfo(ctx context.Context, page playwright.Page) (contentType string, hasBody bool, err error) {
-	var v string
-	if err := readIsolated(onPage(page), scriptDocumentInfo, minTransitCap, PlaywrightTimeoutFromContext(ctx), "reading the document type", &v); err != nil {
+	v, err := evaluateWithContext(ctx, page, documentInfoJS, minTransitCap)
+	if err != nil {
 		return "", false, err
 	}
 	info, _, err := decodeBounded(v)

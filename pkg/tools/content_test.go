@@ -596,9 +596,6 @@ func (m *mockContentPage) Evaluate(expression string, arg ...any) (any, error) {
 // Locator matches one element, whose Evaluate is the page's, so the text tools,
 // which evaluate on the element they extract from, see the canned values too.
 func (m *mockContentPage) Locator(selector string, options ...playwright.PageLocatorOptions) playwright.Locator {
-	if r := readFor(selector, m.Evaluate); r != nil {
-		return r
-	}
 	return &mockLocator{
 		countFunc: one,
 		elementHandleFunc: func() (playwright.ElementHandle, error) {
@@ -1573,9 +1570,6 @@ func (m *mockQueryPage) Evaluate(e string, a ...any) (any, error) {
 }
 
 func (m *mockQueryPage) Locator(selector string, options ...playwright.PageLocatorOptions) playwright.Locator {
-	if r := readFor(selector, m.Evaluate); r != nil {
-		return r
-	}
 	return &mockLocator{
 		countFunc: func() (int, error) { return len(m.elements), nil },
 		elementHandleFunc: func() (playwright.ElementHandle, error) {
@@ -1918,12 +1912,4 @@ func TestNormalizeExpression(t *testing.T) {
 			t.Errorf("jsSpaceClass and isJSSpace disagree on %U", r)
 		}
 	}
-}
-
-// Locator answers the read engine's selectors through Evaluate.
-func (m *mockHTMLPage) Locator(selector string, _ ...playwright.PageLocatorOptions) playwright.Locator {
-	if r := readFor(selector, m.Evaluate); r != nil {
-		return r
-	}
-	panic("mockHTMLPage: unexpected Locator " + selector)
 }

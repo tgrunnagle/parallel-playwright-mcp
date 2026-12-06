@@ -3,7 +3,6 @@ package tools
 
 import (
 	"encoding/json"
-	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -23,39 +22,17 @@ const redactedValue = "•••"
 // check and the value scrub share it, so they always agree on what a password is.
 const passwordPredicateJS = `String(e.type || '').toLowerCase() === 'password'`
 
-// isPasswordJS reports whether an element is a password input. It is a read
-// script (readScripts), so the type it reads is the element's own, whatever
-// the page did to HTMLInputElement.prototype.
+// isPasswordJS reports whether an element is a password input.
 const isPasswordJS = `e => ` + passwordPredicateJS
 
-// passwordValuesJS returns the non-empty values of the password inputs in the
-// document it runs on, open shadow roots included. It is a read script
-// (readScripts).
-const passwordValuesJS = `(root) => {
-	const values = [];
-	const walk = (node) => {
-		for (const e of node.querySelectorAll('input')) {
-			if (` + passwordPredicateJS + ` && e.value) values.push(e.value);
-		}
-		for (const el of node.querySelectorAll('*')) {
-			if (el.shadowRoot) walk(el.shadowRoot);
-		}
-	};
-	walk(root);
-	return values;
-}`
+// passwordValuesJS returns the non-empty values of the password inputs among els.
+const passwordValuesJS = `els => els.filter(e => ` + passwordPredicateJS + ` && e.value).map(e => e.value)`
 
-// describeMatchJS describes one element as its tag and its text, with runs of
-// whitespace collapsed and cut to maxMatchReadChars UTF-16 code units (written
-// in the script as 1000). It is a read script (readScripts).
-const describeMatchJS = `(e) => ({
-	tag: String(e.tagName || '').toLowerCase(),
-	text: String(e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim().substring(0, 1000),
-})`
-
-// maxMatchReadChars is how many UTF-16 code units of a match's text
-// describeMatchJS returns, more than maxMatchTextChars keeps.
-const maxMatchReadChars = 1000
+// describeMatchesJS describes the first matches of a locator as tag and text.
+const describeMatchesJS = `(els, n) => els.slice(0, n).map(e => ({
+	tag: e.tagName.toLowerCase(),
+	text: String(e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim(),
+}))`
 
 // maxDescribedMatches is how many matches a multi-match error describes.
 const maxDescribedMatches = 3
@@ -194,8 +171,7 @@ func redactPasswords(page playwright.Page, snapshot string, passwords []string) 
 const passwordReadAttempts = 3
 
 // passwordValues returns the non-empty values of the password inputs in every
-// frame of the page, open shadow roots included, read from the isolated world.
-// A value made only of whitespace
+// frame of the page, open shadow roots included. A value made only of whitespace
 // is left out: scrubbing it would blank the snapshot's indentation, and a textbox
 // holding it is still redacted through its ref. A frame that detached while it
 // was read is skipped, and a frame that navigated while it was read is read
@@ -205,18 +181,13 @@ const passwordReadAttempts = 3
 func passwordValues(page playwright.Page, deadline time.Time) ([]string, error) {
 	var values []string
 	for _, frame := range page.Frames() {
-		var result []string
+		var result any
 		var err error
 		for attempt := 1; ; attempt++ {
 			if !deadline.IsZero() && time.Now().After(deadline) {
 				return nil, errors.NewTimeoutError("reading password fields for the accessibility snapshot", 0)
 			}
-			var timeout *float64
-			if !deadline.IsZero() {
-				timeout = playwright.Float(max(float64(time.Until(deadline).Milliseconds()), 1))
-			}
-			result = nil
-			err = readIsolated(onFrame(frame), scriptPasswordValues, nil, timeout, "reading password fields for the accessibility snapshot", &result)
+			result, err = frame.Locator("input").EvaluateAll(passwordValuesJS)
 			if err == nil || frame.IsDetached() || attempt == passwordReadAttempts || !isNavigationRace(err) {
 				break
 			}
@@ -226,13 +197,11 @@ func passwordValues(page playwright.Page, deadline time.Time) ([]string, error) 
 			if frame.IsDetached() {
 				continue
 			}
-			if stderrors.As(err, new(*errors.TimeoutError)) {
-				return nil, err
-			}
 			return nil, fmt.Errorf("failed to read password fields for the accessibility snapshot: %w", err)
 		}
-		for _, v := range result {
-			if strings.TrimSpace(v) != "" {
+		items, _ := result.([]any)
+		for _, item := range items {
+			if v, ok := item.(string); ok && strings.TrimSpace(v) != "" {
 				values = append(values, v)
 			}
 		}
@@ -419,12 +388,13 @@ func isPasswordRef(page playwright.Page, ref string) bool {
 		slog.Debug("textbox ref did not resolve; redacting its value", "ref", ref, "error", err)
 		return true
 	}
-	var isPassword bool
-	if err := readIsolated(onLocator(loc), scriptIsPassword, nil, playwright.Float(passwordCheckTimeout), "reading a textbox type", &isPassword); err != nil {
+	result, err := loc.Evaluate(isPasswordJS, nil, playwright.LocatorEvaluateOptions{Timeout: playwright.Float(passwordCheckTimeout)})
+	if err != nil {
 		slog.Debug("could not read textbox type; redacting its value", "ref", ref, "error", err)
 		return true
 	}
-	return isPassword
+	isPassword, ok := result.(bool)
+	return !ok || isPassword
 }
 
 // textboxStatus classifies a snapshot line for redactPasswords.
@@ -606,19 +576,22 @@ func regexNameEnd(rest string) (int, bool) {
 // cannot be described, since it repeats them at length.
 func multipleMatchError(loc playwright.Locator, selector string, count int, cause error) error {
 	var described []errors.Match
+	var result any
 	if loc != nil {
-		n := maxDescribedMatches
-		if count > 0 {
-			n = min(count, n)
+		var err error
+		if result, err = loc.EvaluateAll(describeMatchesJS, maxDescribedMatches); err != nil {
+			slog.Debug("could not describe selector matches", "selector", selector, "error", err)
 		}
-		for i := range n {
-			var m errors.Match
-			if err := readIsolated(onLocator(loc.Nth(i)), scriptDescribe, nil, playwright.Float(passwordCheckTimeout), "describing a selector match", &m); err != nil {
-				slog.Debug("could not describe selector matches", "selector", selector, "error", err)
-				break
+	}
+	if items, ok := result.([]any); ok {
+		for _, item := range items {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
 			}
-			m.Text = cutRunes(m.Text, maxMatchTextChars)
-			described = append(described, m)
+			tag, _ := m["tag"].(string)
+			text, _ := m["text"].(string)
+			described = append(described, errors.Match{Tag: tag, Text: cutRunes(text, maxMatchTextChars)})
 		}
 	}
 	if len(described) > 0 {

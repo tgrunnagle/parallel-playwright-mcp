@@ -191,7 +191,6 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	// Create and start browser pool with configured launch options
 	poolOpts := browser.PoolOptions{
 		DefaultHeadless: cfg.Browser.Headless,
-		ReadEngine:      tools.ReadEngine(),
 	}
 
 	// Pass browser-specific launch options from config

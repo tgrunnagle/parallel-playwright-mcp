@@ -390,8 +390,8 @@ const sessionUserAgentTimeout = 2 * time.Second
 
 // sessionUserAgentJS reads the user agent the page's context sends and returns
 // it through the bounded return, cut to the transit cap it receives as its
-// argument. It is a read script (readScripts).
-var sessionUserAgentJS = boundedScript("(root, cap)", "navigator.userAgent")
+// argument.
+var sessionUserAgentJS = boundedScript("(cap)", "navigator.userAgent")
 
 // sessionUserAgent returns the user agent sess's browser sends, read from its
 // active page, so a fetch looks like the session's own requests. The read is
@@ -406,8 +406,7 @@ func sessionUserAgent(ctx context.Context, sess *session.BrowserSession) (string
 	}
 	uaCtx, cancel := context.WithTimeout(ctx, sessionUserAgentTimeout)
 	defer cancel()
-	var v string
-	err := readIsolated(onPage(page), scriptUserAgent, minTransitCap, PlaywrightTimeoutFromContext(uaCtx), "reading the session's user agent", &v)
+	v, err := evaluateWithContext(uaCtx, page, sessionUserAgentJS, minTransitCap)
 	if err == nil {
 		var ua string
 		if ua, _, err = readBounded(v, "fetch", sess.ID); err == nil {

@@ -20,7 +20,7 @@ import (
 // of navigate_and_extract_text counts toward maxTotal: it works while a slot is
 // free, and is refused at maxTotal.
 func TestNavigateAndExtractTextLimitsIntegration(t *testing.T) {
-	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true, ReadEngine: ReadEngine()})
+	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true})
 	ctx := context.Background()
 	if err := pool.Start(ctx); err != nil {
 		skipIfPlaywrightNotInstalled(t, err)
@@ -82,7 +82,7 @@ func TestNavigateAndExtractTextLimitsIntegration(t *testing.T) {
 // navigate_and_extract_text call that times out still closes its temporary
 // session's browser context through the pool.
 func TestNavigateAndExtractTextTimeoutClosesSession(t *testing.T) {
-	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true, ReadEngine: ReadEngine()})
+	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true})
 	ctx := context.Background()
 	if err := pool.Start(ctx); err != nil {
 		skipIfPlaywrightNotInstalled(t, err)

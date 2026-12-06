@@ -37,46 +37,6 @@ type mockLocator struct {
 	scrollIntoViewFunc    func(opts playwright.LocatorScrollIntoViewIfNeededOptions) error
 	firstFunc             func() playwright.Locator
 	isVisibleFunc         func() (bool, error)
-	// readFunc answers the read engine's scripts, given their source and
-	// argument; when it is nil a read goes to the element the locator
-	// matches (its nth one from elementHandlesFunc, or elementHandleFunc),
-	// or to evaluateFunc.
-	readFunc evalFunc
-	// nth is the index Nth chose.
-	nth int
-}
-
-// readEval returns how the locator answers a read engine script.
-func (m *mockLocator) readEval() evalFunc {
-	if m.readFunc != nil {
-		return m.readFunc
-	}
-	return func(expression string, arg ...any) (any, error) {
-		if m.elementHandlesFunc != nil {
-			els, err := m.elementHandlesFunc()
-			if err != nil {
-				return nil, err
-			}
-			if m.nth < len(els) {
-				return els[m.nth].Evaluate(expression, arg...)
-			}
-		}
-		if m.elementHandleFunc != nil {
-			el, err := m.elementHandleFunc()
-			if err != nil {
-				return nil, err
-			}
-			return el.Evaluate(expression, arg...)
-		}
-		if m.evaluateFunc != nil {
-			var a any
-			if len(arg) > 0 {
-				a = arg[0]
-			}
-			return m.evaluateFunc(expression, a)
-		}
-		return nil, fmt.Errorf("mockLocator: unexpected read script")
-	}
 }
 
 func (m *mockLocator) Click(opts ...playwright.LocatorClickOptions) error {
@@ -161,20 +121,7 @@ func (m *mockLocator) AriaSnapshot(options ...playwright.LocatorAriaSnapshotOpti
 	return "", nil
 }
 func (m *mockLocator) Blur(options ...playwright.LocatorBlurOptions) error { return nil }
-
-// BoundingBox is the box of the element the locator matches, as readEval
-// finds it, or nil.
 func (m *mockLocator) BoundingBox(options ...playwright.LocatorBoundingBoxOptions) (*playwright.Rect, error) {
-	if m.elementHandlesFunc != nil {
-		if els, err := m.elementHandlesFunc(); err == nil && m.nth < len(els) {
-			return els[m.nth].BoundingBox()
-		}
-	}
-	if m.elementHandleFunc != nil {
-		if el, err := m.elementHandleFunc(); err == nil && el != nil {
-			return el.BoundingBox()
-		}
-	}
 	return nil, nil
 }
 func (m *mockLocator) Check(options ...playwright.LocatorCheckOptions) error { return nil }
@@ -295,19 +242,10 @@ func (m *mockLocator) IsVisible(options ...playwright.LocatorIsVisibleOptions) (
 }
 func (m *mockLocator) Last() playwright.Locator { return m }
 func (m *mockLocator) Locator(selectorOrLocator interface{}, options ...playwright.LocatorLocatorOptions) playwright.Locator {
-	if s, ok := selectorOrLocator.(string); ok {
-		if r := readFor(s, m.readEval()); r != nil {
-			return r
-		}
-	}
 	return m
 }
-func (m *mockLocator) Normalize() playwright.Locator { return m }
-func (m *mockLocator) Nth(index int) playwright.Locator {
-	c := *m
-	c.nth = index
-	return &c
-}
+func (m *mockLocator) Normalize() playwright.Locator                    { return m }
+func (m *mockLocator) Nth(index int) playwright.Locator                 { return m }
 func (m *mockLocator) Or(locator playwright.Locator) playwright.Locator { return m }
 func (m *mockLocator) Page() (playwright.Page, error)                   { return nil, nil }
 func (m *mockLocator) Screenshot(options ...playwright.LocatorScreenshotOptions) ([]byte, error) {
@@ -418,9 +356,6 @@ func (m *mockInteractionPage) WaitForLoadState(opts ...playwright.PageWaitForLoa
 }
 
 func (m *mockInteractionPage) Locator(selector string, opts ...playwright.PageLocatorOptions) playwright.Locator {
-	if r := readFor(selector, m.Evaluate); r != nil {
-		return r
-	}
 	if m.locatorFunc != nil {
 		return m.locatorFunc(selector, opts...)
 	}
@@ -2579,16 +2514,16 @@ func TestNeverActionable(t *testing.T) {
 // the multi-match error describing the first matches.
 func TestHandleInteractionErrorMultipleMatch(t *testing.T) {
 	strictErr := errors.New("playwright: Error: strict mode violation: locator('button') resolved to 4 elements:\n    1) <button>A</button>")
-	var described []playwright.ElementHandle
-	for _, m := range []map[string]any{
-		{"tag": "button", "text": "Alpha"},
-		{"tag": "button", "text": strings.Repeat("b", 100)},
-		{"tag": "a", "text": ""},
-		{"tag": "button", "text": "never read"},
-	} {
-		described = append(described, &mockElementHandle{info: m})
-	}
-	loc := &mockLocator{elementHandlesFunc: func() ([]playwright.ElementHandle, error) { return described, nil }}
+	loc := &mockLocator{evaluateAllFunc: func(_ string, arg ...any) (any, error) {
+		if len(arg) != 1 || arg[0] != maxDescribedMatches {
+			t.Errorf("EvaluateAll arg = %v, want %d", arg, maxDescribedMatches)
+		}
+		return []any{
+			map[string]any{"tag": "button", "text": "Alpha"},
+			map[string]any{"tag": "button", "text": strings.Repeat("b", 100)},
+			map[string]any{"tag": "a", "text": ""},
+		}, nil
+	}}
 
 	result := handleInteractionError(strictErr, "click", "button", loc)
 	blocks := textBlocks(t, result)
