@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -470,5 +471,117 @@ func TestSessionListSkippedFromDescriptions(t *testing.T) {
 	defer mu.Unlock()
 	if warns != 1 {
 		t.Errorf("startup logged %d warnings naming session_list, want 1", warns)
+	}
+}
+
+// legacyRequest is a legacy (2025-11-25) request to /mcp: method with body,
+// carrying token and the MCP session ID sid when they are set.
+func legacyRequest(method, body, token, sid string) *http.Request {
+	req := httptest.NewRequest(method, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+		req.Header.Set("MCP-Protocol-Version", "2025-11-25")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return req
+}
+
+// legacyInitialize runs a legacy initialize on handler with token and
+// returns the MCP session ID and the response.
+func legacyInitialize(t *testing.T, handler http.Handler, token string) (string, *httptest.ResponseRecorder) {
+	t.Helper()
+	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",` +
+		`"capabilities":{},"clientInfo":{"name":"handler-test","version":"1.0.0"}}}`
+	rec := serve(handler, legacyRequest(http.MethodPost, body, token, ""))
+	sid := rec.Header().Get("Mcp-Session-Id")
+	if rec.Code != http.StatusOK || sid == "" {
+		t.Fatalf("initialize: status = %d, Mcp-Session-Id = %q; body: %s", rec.Code, sid, rec.Body)
+	}
+	return sid, rec
+}
+
+// TestLegacyStreamDisabled checks that a legacy GET /mcp, the standalone
+// stream, answers 405 for a well-formed Mcp-Session-Id: with auth off, and
+// with auth on for the ID's creator and for another principal. It also checks
+// that another principal's DELETE of the ID leaves its creator's tools/list
+// working.
+func TestLegacyStreamDisabled(t *testing.T) {
+	// get sends a legacy GET. A stream that opens is ended after a second, so
+	// the test fails rather than waits.
+	get := func(handler http.Handler, token, sid string) *httptest.ResponseRecorder {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		req := legacyRequest(http.MethodGet, "", token, sid).WithContext(ctx)
+		req.Header.Set("Accept", "text/event-stream")
+		return serve(handler, req)
+	}
+
+	t.Run("auth off", func(t *testing.T) {
+		cfg := config.LoadWithDefaults()
+		handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+		sid, _ := legacyInitialize(t, handler, "")
+		if rec := get(handler, "", sid); rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET /mcp: status = %d, want 405; body: %s", rec.Code, rec.Body)
+		}
+	})
+
+	iss := authtest.NewIssuer(t)
+	cfg := authConfig(handlerTestResource, iss)
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+	alice := iss.Token(t, "alice", handlerTestResource)
+	bob := iss.Token(t, "bob", handlerTestResource)
+	sid, _ := legacyInitialize(t, handler, alice)
+
+	t.Run("auth on, creator", func(t *testing.T) {
+		if rec := get(handler, alice, sid); rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET /mcp: status = %d, want 405; body: %s", rec.Code, rec.Body)
+		}
+	})
+
+	t.Run("auth on, another principal", func(t *testing.T) {
+		if rec := get(handler, bob, sid); rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET /mcp: status = %d, want 405; body: %s", rec.Code, rec.Body)
+		}
+	})
+
+	t.Run("foreign DELETE is inert", func(t *testing.T) {
+		if rec := serve(handler, legacyRequest(http.MethodDelete, "", bob, sid)); rec.Code != http.StatusOK {
+			t.Errorf("bob's DELETE: status = %d, want 200; body: %s", rec.Code, rec.Body)
+		}
+		list := `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`
+		rec := serve(handler, legacyRequest(http.MethodPost, list, alice, sid))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"session_create"`) {
+			t.Errorf("alice's tools/list after bob's DELETE: status = %d, body: %s", rec.Code, rec.Body)
+		}
+	})
+}
+
+// TestServerDeclaresOnlyTools checks that a legacy initialize result declares
+// the tools capability and no other. A capability that sends on streams, such
+// as logging or resources with subscriptions, would need the standalone stream
+// TestLegacyStreamDisabled turns off, and an Mcp-Session-Id bound to its
+// principal.
+func TestServerDeclaresOnlyTools(t *testing.T) {
+	cfg := config.LoadWithDefaults()
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+	_, rec := legacyInitialize(t, handler, "")
+	var resp struct {
+		Result struct {
+			Capabilities map[string]json.RawMessage `json:"capabilities"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decoding initialize: %v; body: %s", err, rec.Body)
+	}
+	var names []string
+	for name := range resp.Result.Capabilities {
+		names = append(names, name)
+	}
+	if len(names) != 1 || names[0] != "tools" {
+		t.Errorf("capabilities = %v, want only tools; body: %s", names, rec.Body)
 	}
 }

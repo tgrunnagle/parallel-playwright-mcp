@@ -166,6 +166,43 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 		}
 	})
 
+	// Firefox and WebKit put a Host header from extraHeaders on the wire, so
+	// session_create refuses it; other headers still reach the server.
+	for _, engine := range []string{"firefox", "webkit"} {
+		t.Run("refused header/"+engine, func(t *testing.T) {
+			before := openContexts(pool)
+			result := callTool(t, create, "session_create", map[string]any{
+				"browserType":  engine,
+				"extraHeaders": map[string]any{"Host": "internal.example"},
+			})
+			text := extractTextContent(result.Content)
+			want := `[-32602] Invalid parameters (parameter: extraHeaders) (reason: extraHeaders may not set "Host": the server refuses headers that route or frame a request)`
+			if !result.IsError || !strings.HasPrefix(text, want) {
+				t.Fatalf("result = %q (error %v), want %q", text, result.IsError, want)
+			}
+			if after := openContexts(pool); after != before {
+				t.Errorf("open contexts = %d after the refused create, want %d", after, before)
+			}
+
+			id := createSessionWith(t, create, map[string]any{
+				"browserType":  engine,
+				"extraHeaders": map[string]any{"X-Test": engine},
+			})
+			defer mgr.CloseSession(context.Background(), id)
+			path := "/refused-header-" + engine
+			if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + path}); r.IsError {
+				t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
+			}
+			h := rec.get(path)
+			if h == nil {
+				t.Fatalf("fixture saw no request for %s", path)
+			}
+			if got := h.Get("X-Test"); got != engine {
+				t.Errorf("X-Test = %q, want %q", got, engine)
+			}
+		})
+	}
+
 	t.Run("viewport bounds", func(t *testing.T) {
 		for _, size := range [][2]int{{390, 844}, {4096, 4096}} {
 			id := createSessionWith(t, create, map[string]any{

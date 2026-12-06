@@ -57,7 +57,7 @@ Tools act on the session's active tab. A tab the page opens (`target="_blank"`, 
 |-------------|-------------|
 | **FR-4.1** | Serve MCP 2026-07-28 clients, which probe with `server/discover` and carry the protocol version, client info, and capabilities in each request's `_meta`, and legacy clients (2025-11-25 and earlier), which use the `initialize` handshake |
 | **FR-4.2** | Expose browser tools via `tools/list` and `tools/call` |
-| **FR-4.3** | Support the streamable-http transport for both eras on one endpoint: sessionless 2026-07-28 requests (no `Mcp-Session-Id`; GET and DELETE answer 405) and legacy requests with `Mcp-Session-Id` |
+| **FR-4.3** | Support the streamable-http transport for both eras on one endpoint: sessionless 2026-07-28 requests (no `Mcp-Session-Id`; GET and DELETE answer 405) and legacy requests with `Mcp-Session-Id`. A legacy GET, the standalone stream, also answers 405 (§ 4.1); a legacy DELETE answers 200 |
 | **FR-4.4** | Handle JSON-RPC 2.0 requests, responses, and notifications |
 | **FR-4.5** | Support request cancellation via `notifications/cancellation` |
 | **FR-4.6** | Emit progress notifications for long-running operations. *Not built.* |
@@ -69,7 +69,7 @@ Tools act on the session's active tab. A tab the page opens (`target="_blank"`, 
 | **FR-5.1** | Capture and expose browser console logs |
 | **FR-5.2** | Report network request/response metadata |
 | **FR-5.3** | Provide error details with actionable context |
-| **FR-5.4** | Support structured logging for server operations |
+| **FR-5.4** | Support structured logging for server operations, through one redaction rule (§ 7) so no line carries a URL's query or an unbounded value |
 
 ---
 
@@ -94,7 +94,7 @@ MCP 2026-07-28 has no protocol-level session ([changelog](https://modelcontextpr
 | Identifier | Form | Scope | Lifecycle |
 |-------|-----|-------|-----------|
 | **Session handle** | `sessionId` tool param: `sess-` and a random UUID | One isolated browser context | Created by `session_create`; ends on `session_close`, at `idleTimeout`, or at shutdown |
-| **MCP session** (legacy clients only) | `Mcp-Session-Id` header | The legacy transport connection | Managed by mcp-go; owns no browser sessions and its end (`DELETE /mcp`) closes none |
+| **MCP session** (legacy clients only) | `Mcp-Session-Id` header | The legacy transport connection | Managed by mcp-go; owns no browser sessions and its end (`DELETE /mcp`) closes none. It is tied to no principal, so it opens no standalone stream: a legacy `GET /mcp` answers 405 (§ 4.1) |
 
 **Principal.** The verified caller of an authenticated request: the pair (`iss`, `sub`) from its bearer token. The same `sub` from two issuers is two principals. The auth middleware puts it in the request context (`auth.PrincipalFromContext`), which mcp-go passes to every tool handler.
 
@@ -196,7 +196,9 @@ Legacy client (Mcp-Session-Id: "conn-abc123")
 Uses the `mcp-go` library for protocol handling, transport, and tool registration. `cmd/server/main.go` wires it in two functions:
 
 - **`newMCPServer`** creates `server.NewMCPServer("playwright-mcp", "0.1.0", server.WithToolCapabilities(true))`, passes the names in `tools.AllToolNames` that `cfg.ToolEnabled` accepts to `errors.SetEnabledTools`, then walks `tools.Registry(...)` and calls `AddTool` for each of those tools. `ToolEnabled` applies `enabled_tools` (`MCP_ENABLED_TOOLS`) and leaves out auth-only tools (`session_list`, `session_list_profiles`) when auth is off. Setting the enabled set first means the descriptions `Registry` builds, like error hints, name only tools the server serves.
-- **`newHTTPHandler`** mounts `server.NewStreamableHTTPServer(mcpServer, server.WithAllowedHosts(...))` at `/mcp` on an `http.ServeMux`, with `/health` beside it, and with auth on wraps `/mcp` in `middleware.Auth` and mounts the protected resource metadata handler. The mux is wrapped as CORS → panic recovery → request tracking (§3.2). `main` serves the handler with its own `http.Server`.
+- **`newHTTPHandler`** mounts `server.NewStreamableHTTPServer(mcpServer, server.WithAllowedHosts(...), server.WithDisableStreaming(true))` at `/mcp` on an `http.ServeMux`, with `/health` beside it, and with auth on wraps `/mcp` in `middleware.Auth` and mounts the protected resource metadata handler. The mux is wrapped as CORS → panic recovery → request tracking (§3.2). `main` serves the handler with its own `http.Server`.
+
+**No standalone stream.** mcp-go's default session ID manager checks only an `Mcp-Session-Id`'s format, and its GET handler hands the stream registered under an ID to anyone who presents it, as its DELETE handler unregisters it; a manager set with `WithSessionIdManagerResolver` is not consulted on GET, so it cannot bind a stream to a principal. `WithDisableStreaming(true)` turns the stream off: a legacy `GET /mcp` answers 405, which the 2025 transport allows, for any caller and any ID, and mcp-go logs one Info line (`Rejected GET request: streaming is disabled`) with the `session` header as sent, cut by the log redaction rule (§ 7). A legacy `DELETE /mcp` still answers 200 for any caller with a well-formed ID, and mcp-go drops its per-MCP-session bookkeeping for that ID (registration, tool and log-level overrides, last-active time), which the server does not use; no browser session or stream is affected, and the holder's POSTs with the ID keep working. Per-MCP-session state or session hooks would need a session ID manager bound to the principal first, since another principal's DELETE would drop them. The server loses nothing it used: it declares only the `tools` capability, so it never sent on the stream. A capability that sends on streams would need the stream back, and an `Mcp-Session-Id` bound to its principal first; `TestServerDeclaresOnlyTools` fails when one is added.
 
 ### 4.2 Tool Registration Pattern
 
@@ -463,8 +465,15 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 `session_create` context options:
 
 - `userAgent` sets the `User-Agent` header and `navigator.userAgent`. Without it, the session uses `browser.<type>.userAgent` from config, then the server's default for the browser. For Chromium and Firefox that default is built from the major version `browser.Version()` reports at launch (`Chrome/<major>.0.0.0`, `rv:<major>.0 ... Firefox/<major>.0`), so it agrees with the browser's own client hints; WebKit, and a version that cannot be parsed (logged as a warning once per launch), use a fixed string.
-- `extraHeaders` (header name to string value) is sent with every request, to every origin the page loads from, third-party hosts included, so it must not carry credentials. A non-string value returns `[-32602]` naming the header.
+- `extraHeaders` (header name to string value) is sent with every request, to every origin the page loads from, third-party hosts included, and all three engines resend it on a redirect to another host, so it must not carry credentials. `parseExtraHeaders` (`pkg/tools/headers.go`) refuses, before the manager is called, a **refused header**: one that routes or frames a request, matched without regard to case: `Host`, `Content-Length`, `Transfer-Encoding`, `Trailer`, `TE`, `Expect`, `Connection`, `Keep-Alive`, `Upgrade`, and any name starting `Proxy-`. Chromium fails every navigation with most of them, but Firefox and WebKit put them on the wire, and WebKit sends a value's CR LF as a header line of its own. So it also refuses a name `httpguts.ValidHeaderFieldName` rejects and a value `httpguts.ValidHeaderFieldValue` rejects (CR, LF, NUL, and other controls; tab and non-ASCII text are accepted). Each is `[-32602]` on `extraHeaders`, for the entry whose name sorts first, with the name quoted and cut to 64 characters and the value never repeated:
+  - `extraHeaders may not set "<name>": the server refuses headers that route or frame a request`
+  - `extraHeaders name "<name>" is not a valid HTTP header name`
+  - `extraHeaders value for "<name>" must be a string`
+  - `extraHeaders value for "<name>" contains a control character`
+
+  Each refusal logs one `debug` line with `tool` and the cut name. No setting lifts it. `Authorization`, `Cookie`, `Origin`, `Referer`, and `X-Forwarded-For` are accepted. `fetch` with a session sends the session's headers too; Go's client resends them on a redirect to another host but drops `Authorization` and `Cookie`, so it is no looser than the browser.
 - `locale` (for example `en-US`) sets `navigator.language` and `Accept-Language`.
+- `userAgent` and `locale` become request headers, so each passes the same value check as an `extraHeaders` value: one holding a control character returns `[-32602]` on that parameter with the reason `<parameter> contains a control character`, without repeating the value.
 - `timezoneId` (for example `America/New_York`) sets the page's time zone. A zone Playwright rejects returns `[-32602]`.
 - `viewport` is `{width, height}` in pixels, each a whole number from 100 to 4096 inclusive. Omitted (or null), the session uses 1280x720. A value outside the range, a non-number, a viewport with only one dimension, or a viewport that is not an object returns `[-32602]` naming `viewport` and the range, before any browser call. The size goes to the browser as is, and an oversized one can stall the engine every session shares.
 - `headless` is set by the server's `browser.headless` setting, since the browser is launched once for every session. Omit it; a value that differs from the setting returns `[-32602]` saying so, and one that matches it is accepted.
@@ -812,7 +821,7 @@ session:
     script: 30000
 
 logging:
-  level: "info"           # The shipped config.yaml sets "debug"
+  level: "info"           # The shipped config.yaml sets "info" too; debug is per request, for troubleshooting
   format: "json"          # json or text
 
 retry:                    # Loaded and validated, but unused: no tool call is retried
@@ -888,7 +897,7 @@ Binding and connections (`server`):
 - A **loopback bind** is a `host` of `localhost`, an IP address in `127.0.0.0/8`, or `::1`. Every other value binds beyond loopback: the empty host, `0.0.0.0`, `::`, and any other name or address. `run` joins host and port with `net.JoinHostPort`, so an IPv6 host binds.
 - `allowUnauthenticated` (default `false`; `MCP_ALLOW_UNAUTHENTICATED`). With auth off, any caller that can reach the server can use every tool, since a session ID is the only handle (§3.1), and with `session.profileDir` set, every saved profile. So with auth off on a non-loopback bind and this key false, `Validate` fails with `invalid server host "<host>" with auth off: ...` naming `auth.enabled`, `server.allowUnauthenticated`, and `MCP_ALLOW_UNAUTHENTICATED`, and the server exits with status 1 before it listens. The server cannot tell a container port published on every interface from one published on `127.0.0.1`, so whoever publishes it sets the key. It has no effect with auth on or on a loopback bind. The Docker image binds `0.0.0.0` and never sets it; `task docker:up` always does (§10).
 - On a non-loopback bind only, `run` logs one `warn` at startup: with auth off and the key set, that every caller that can reach the address can use every tool (with `profiles`, whether `session.profileDir` is set); with auth on and an `http` `auth.resource`, that bearer tokens cross the network unencrypted. The server speaks plain HTTP and expects a TLS-terminating proxy in front when auth is on beyond loopback.
-- Each connection is bounded in time: request headers within 10 s (`ReadHeaderTimeout`), the whole request within 30 s (`ReadTimeout`), and 120 s idle between keep-alive requests (`IdleTimeout`); headers over 64 KiB (`MaxHeaderBytes`) get `431`. There is no `WriteTimeout`: `net/http` clears the read deadline once the request body is read, so a tool call of up to `MaxTimeoutMs` and a legacy `GET /mcp` stream are not cut. The values are constants in `cmd/server/httpserver.go` (`newHTTPServer`).
+- Each connection is bounded in time: request headers within 10 s (`ReadHeaderTimeout`), the whole request within 30 s (`ReadTimeout`), and 120 s idle between keep-alive requests (`IdleTimeout`); headers over 64 KiB (`MaxHeaderBytes`) get `431`. There is no `WriteTimeout`: `net/http` clears the read deadline once the request body is read, so a tool call of up to `MaxTimeoutMs` is not cut. A legacy `GET /mcp` stream, which would have no end, is disabled (§ 4.1). The values are constants in `cmd/server/httpserver.go` (`newHTTPServer`).
 - `maxConnections` (default `1024`; `0` means no cap; negative fails `Validate`; no environment override) caps the connections held at once with `netutil.LimitListener`. A connection over the cap waits in the kernel's accept queue until one closes, `/health` included, so the image's `HEALTHCHECK` fails while the server is full. Nothing is logged per connection. It does not limit one client address; a proxy or firewall does that.
 
 Origins and logs:
@@ -896,6 +905,13 @@ Origins and logs:
 - `server.allowedOrigins` (`MCP_ALLOWED_ORIGINS`, comma-separated) lists the exact browser origins (`scheme://host[:port]`) that may call the server; each is checked by `validateOrigin`. Empty, the default, allows no browser origin, loopback ones included, so a page served from the host cannot drive sessions; MCP Inspector needs `http://localhost:6274` listed. A request whose `Origin` is outside the list gets no `Access-Control-*` headers, and a request to `/mcp` with that `Origin` gets 403 `Forbidden: origin not allowed; list it in server.allowedOrigins`. A request with no `Origin`, a non-browser client, passes through with no `Access-Control-*` header, and an `OPTIONS` without one reaches the mux. Every response carries `Vary: Origin`. Preflights from a listed origin get 204 and allow `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and, for legacy clients, `Mcp-Session-Id`.
 - `server.allowedHosts` lists `Host` header values (host or `host:port`) `/mcp` accepts besides `localhost` and loopback IPs; it is passed to mcp-go's `WithAllowedHosts`. Empty, the default, the `Host` header is checked only on loopback connections, so a request arriving through a container's published port is not checked. Non-empty, `/mcp` answers 403 to any other `Host` whatever address the request arrived on, which keeps the DNS-rebinding check behind a published port; `task docker:up` sets it to `localhost`. An entry without a port matches any port. `Validate` refuses an empty entry. `/health` is not checked.
 - At every log level a session handle is logged only as `sess-` and its next 8 characters. Errors returned to the caller keep the full handle, since only the caller sees them.
+- **Log redaction rule.** `newLogHandler` (`cmd/server/logging.go`) builds the JSON or text handler `run` installs, with a `ReplaceAttr` that every record passes through, mcp-go's lines included, at every level, so debug shows no more than info. It rewrites the message and every string, `error`, and `fmt.Stringer` attribute value:
+  - A value over 8,192 bytes is cut at a rune boundary before the rewrite, cut again if the rewrite left it longer, and ends `…[cut]`.
+  - Each `scheme://` run keeps its scheme, host, port, and path; userinfo and fragment are dropped, and a query becomes `?[redacted]`. A run that does not parse, or that the cut ended inside its authority, becomes `scheme://[redacted]`. URL paths are kept, since operators need them; secrets in paths are not redacted.
+  - A value that starts with `data:` becomes `data:[redacted]`, and so does each `data:` run inside a value, up to the end of its line, since a data URL may hold spaces, quotes, and markup.
+  - A URL as a caller gave it may hold white space, quotes, `<`, `>`, `\`, and line breaks, and `navigate`'s lines and Playwright's error text carry it raw, so where a run ends errs toward over-redacting: text after a query, up to the next URL or the URL's closing quote, may be redacted with it. A value that starts with a URL, as a `url` attribute does, is one run, with tabs and line breaks dropped as the browser drops them. The run-end rules are in `redactLogValue`'s comment.
+  - Debug lines are per request and per tool call, so the shipped `config.yaml` logs at `info`, the code default; `MCP_LOG_LEVEL=debug` turns them on for a run.
+- **Identity in logs.** A principal is logged only as `ownerIssuer` and `ownerSubject`: on the Info line `browser session created`, on an abandoned creation's warning, and on a limit's warning. Other lines carry only the short session ID, so `browser session created` is how an operator ties a session to a caller. A rejected token logs its claimed `iss`, cut like any value.
 
 Authentication (`auth`):
 
@@ -921,7 +937,7 @@ Authentication (`auth`):
 | `MCP_ENABLED_BROWSER_TYPES` | Comma-separated engines callers may use (`browser.enabledTypes`); replaces the file's list; at least one, and `browser.defaultType` among them | `chromium` |
 | `MCP_CHROMIUM_SANDBOX` | Chromium's sandbox (`browser.chromiumSandbox`; true/false, 1/0, yes/no, on/off); an unparsable value fails the load | unset: off with `--no-sandbox` in `browser.chromium.args`, else on (the shipped `config.yaml` sets `false`) |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Shut down and exit with status 1 once a browser engine has failed 5 probes in a row over at least 60 seconds (`browser.exitWhenUnresponsive`) | `false` |
-| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
+| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info`, built in and in the shipped `config.yaml` |
 | `MCP_CONFIG_PATH` | Config file to load; without it, `config.yaml` in the working directory. A missing file logs a warning and uses the code defaults; a file that is present replaces the defaults only for the keys it sets | `config.yaml` |
 | `MCP_ENABLED_TOOLS` | Comma-separated tools to serve (`enabled_tools`); `session_list` and `session_list_profiles` are skipped with a warning when auth is off | all tools |
 | `MCP_PROFILE_DIR` | Directory for saved sign-ins (`session.profileDir`); empty disables profiles | empty |
@@ -942,7 +958,8 @@ Non-test Go files; each package also has `_test.go` unit tests, and the integrat
 ```
 cmd/
 ├── server/
-│   ├── main.go            # Config, logging, pool, session manager, newMCPServer, newHTTPHandler, /health, signals
+│   ├── main.go            # Config, pool, session manager, newMCPServer, newHTTPHandler, /health, signals
+│   ├── logging.go         # newLogHandler: level, format, and the log redaction rule (§7)
 │   └── unresponsive.go    # browser.exitWhenUnresponsive watcher
 └── devdocker/             # task docker:up / docker:down / docker:gc (§10)
     ├── main.go  up.go  down.go  gc.go
@@ -977,7 +994,7 @@ pkg/
     ├── descriptions.go    # Helpers that name only enabled tools in descriptions (§6.1)
     ├── limiter.go  calllimit.go  # principalLimiter (fetch and call slots); the call limit wrapper
     ├── annotations.go  timeout.go  results.go
-    ├── session.go  profiles.go
+    ├── session.go  profiles.go  headers.go  # headers.go: extraHeaders, userAgent, and locale checks (§5.1)
     ├── browsertypes.go    # BrowserTypes: enabled engines and the default (§5.1)
     ├── navigation.go  document.go  tabs.go
     ├── interaction.go  target.go  snapshot.go  summary.go

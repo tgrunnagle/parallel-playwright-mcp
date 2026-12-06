@@ -97,7 +97,7 @@ go build -o bin/playwright-mcp-server ./cmd/server   # add .exe to the name on W
 ./bin/playwright-mcp-server
 ```
 
-Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium `channel` or launch arguments, and log level `info`).
+Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium `channel` or launch arguments).
 
 ### Updating browsers
 
@@ -127,7 +127,7 @@ No scanner here reports CVEs in the browser builds: the security scans read Go m
 | `session_list` | List the sessions your token's subject owns; served only with [auth](#authentication) on |
 | `session_list_profiles` | List the profiles your token's subject has saved, with sizes and save times; served only with [auth](#authentication) on; a server with no `session.profileDir`, or a list that fails, returns `[-32603]` |
 
-`session_create` also takes `userAgent`, `extraHeaders`, `locale`, and `timezoneId`. Some research sites need them: SEC EDGAR, for one, refuses requests whose User-Agent does not name the requester with contact details (`"userAgent": "ResearchBot admin@example.com"`). `extraHeaders` go to every origin a page loads from, third-party hosts included, so never put credentials in them. `blockResources` (any of `image`, `media`, `font`, `stylesheet`) aborts those requests to load ad-heavy pages faster; blocked requests show in `get_network_logs` with `blocked: true` and are not reported as failed.
+`session_create` also takes `userAgent`, `extraHeaders`, `locale`, and `timezoneId`. Some research sites need them: SEC EDGAR, for one, refuses requests whose User-Agent does not name the requester with contact details (`"userAgent": "ResearchBot admin@example.com"`). `extraHeaders` go to every origin a page loads from, third-party hosts included, and follow redirects to other hosts, so never put credentials in them. Headers that route or frame a request are refused with `[-32602]`: `Host`, `Content-Length`, `Transfer-Encoding`, `Trailer`, `TE`, `Expect`, `Connection`, `Keep-Alive`, `Upgrade`, and any name starting `Proxy-`, in any letter case. So is a name that is not a valid HTTP header name, and a value with a control character such as a line break, in `extraHeaders`, `userAgent`, or `locale`; the error names the header or parameter and never repeats the value. `blockResources` (any of `image`, `media`, `font`, `stylesheet`) aborts those requests to load ad-heavy pages faster; blocked requests show in `get_network_logs` with `blocked: true` and are not reported as failed.
 
 `viewport` sets the page size as `{"width": 390, "height": 844}`: each dimension is a whole number of pixels from 100 to 4096 inclusive, and without it a session is 1280x720. A size outside that range, a non-number, or only one dimension returns a `[-32602]` error naming `viewport` and the range. Headless mode is the server's `browser.headless` setting (`MCP_BROWSER_HEADLESS`) for every session, so leave `headless` out: a value that differs from the setting returns `[-32602]`.
 
@@ -371,7 +371,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_ENABLED_BROWSER_TYPES` | Comma-separated browser engines callers may use (`browser.enabledTypes`); see [Browser engines and sandbox](#browser-engines-and-sandbox) | `chromium` |
 | `MCP_CHROMIUM_SANDBOX` | Chromium's sandbox (`browser.chromiumSandbox`; true/false, 1/0, yes/no, on/off); see [Browser engines and sandbox](#browser-engines-and-sandbox) | on, unless `browser.chromium.args` has `--no-sandbox`; the shipped `config.yaml` sets it off |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has failed five probes in a row over at least 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
-| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
+| `MCP_LOG_LEVEL` | Log level (debug/info/warn/error); see [Logs](#logs) | `info` |
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |
 | `MCP_TIMEOUT_ELEMENT` | Element wait timeout (ms) | `5000` |
@@ -387,6 +387,14 @@ Each timeout setting (`session.timeout.default`, `.navigation`, `.element`, `.sc
 Some settings have no environment variable and are set only in the config file: `logging.format` (`json` or `text`, default `json`), `browser.slowMo`, `browser.defaultType`, `browser.allowUnsafeArgs`, and each engine's `browser.<engine>.channel`, `args`, and `userAgent`. A few keys are accepted and validated but have no effect yet: `session.defaultTimeout` (the per-category `session.timeout.*` settings apply instead), and the `retry` section (tools do not retry).
 
 See [config.yaml](config.yaml) for the full configuration reference. A config file you supply replaces it rather than merging with it, so start from a copy.
+
+### Logs
+
+The server logs to stderr, at `info` unless `logging.level` or `MCP_LOG_LEVEL` says otherwise; the shipped `config.yaml` sets `info` too. `debug` adds lines for each request and tool call, so set it for a troubleshooting run (`MCP_LOG_LEVEL=debug`) rather than in a deployment's config file.
+
+Every line passes through one redaction rule, at every level, so `debug` shows no more of a URL or a value than `info` does. In the message and in every string and error value, a `scheme://` URL keeps only its scheme, host, port, and path: userinfo and the fragment are dropped, a query becomes `?[redacted]`, and a URL that does not parse becomes `scheme://[redacted]`. A `data:` URL becomes `data:[redacted]`. A value over 8,192 bytes is cut and ends `…[cut]`. A browser session ID is logged only as `sess-` and its next 8 characters.
+
+Logs still name the hosts and paths tools visit, and with auth on the line `browser session created` names the session's owner as `ownerIssuer` and `ownerSubject`, so an operator can tie a short session ID to a caller. Treat logs as sensitive: keep them where only operators can read them.
 
 ### Browser engines and sandbox
 
@@ -433,7 +441,7 @@ auth:
 The server speaks MCP protocol versions 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05 on the one `/mcp` endpoint, deciding each request's version as it arrives:
 
 - **2026-07-28** clients send no `initialize` and no `Mcp-Session-Id`. They may probe with `server/discover`, which lists the supported versions, and carry the protocol version, client info, and capabilities in each request's `_meta`, with the `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers. `GET` and `DELETE` on `/mcp` answer 405.
-- **Earlier versions** use the `initialize` handshake and `Mcp-Session-Id`.
+- **Earlier versions** use the `initialize` handshake and `Mcp-Session-Id`. A `GET` on `/mcp`, the standalone stream, answers 405: an `Mcp-Session-Id` is tied to no caller, so anyone holding one could open its stream, and the server sends nothing on it, since it serves only tools. The 2025 transport lets a server answer 405 there, and a client carries on without the stream; `DELETE` still answers 200.
 
 Browser sessions work the same for both, since a session's ID is its only handle (see [Session lifecycle](#session-lifecycle)).
 

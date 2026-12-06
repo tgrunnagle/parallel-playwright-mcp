@@ -2148,6 +2148,22 @@ func TestValidateProfileLimits(t *testing.T) {
 	}
 }
 
+// TestShippedConfigLogLevel checks that the repository's config.yaml, which
+// task run and the Docker image load, logs at info, the code default.
+func TestShippedConfigLogLevel(t *testing.T) {
+	t.Setenv("MCP_LOG_LEVEL", "")
+	cfg, err := Load(filepath.Join("..", "..", "config.yaml"))
+	if err != nil {
+		t.Fatalf("Load(config.yaml): %v", err)
+	}
+	if cfg.Logging.Level != "info" {
+		t.Errorf("Logging.Level = %q, want info", cfg.Logging.Level)
+	}
+	if DefaultLogLevel != "info" {
+		t.Errorf("DefaultLogLevel = %q, want info, the shipped level", DefaultLogLevel)
+	}
+}
+
 // refusedRowFor returns the first row of refusedLaunchArgs that matches arg.
 func refusedRowFor(arg string) refusedLaunchArg {
 	for _, row := range refusedLaunchArgs {
