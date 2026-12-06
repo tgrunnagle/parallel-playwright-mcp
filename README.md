@@ -160,7 +160,7 @@ The [URL policy](#url-policy) is enforced inside the server, through a filtering
 
 The samples deny the policy's IPv4 ranges, including Azure's WireServer (`168.63.129.16`), and all IPv6, and allow the DNS resolver. They cannot be applied on Docker Desktop, whose containers run in a VM the host's firewall does not see; `task docker:up` does not apply them, since that needs root on the host. With `tools.allowPrivateNetwork` on, loosen them to allow the private hosts the browsers should reach.
 
-A dedicated Docker bridge network on a Linux host, with `DOCKER-USER` rules (run the container with `--network mcp-egress` added to the hardened run flags; `-I` inserts at the top, so the rules apply in the reverse of the order written):
+A dedicated Docker bridge network on a Linux host (run the container with `--network mcp-egress` added to the hardened run flags). `DOCKER-USER` sees only traffic the host forwards; a packet to an address the host itself owns, such as the bridge's gateway or the host's LAN address, goes through `INPUT` instead, so the sample closes both. `-I` inserts at the top, so each chain's rules apply in the reverse of the order written:
 
 ```bash
 docker network create -o com.docker.network.bridge.name=br-mcp mcp-egress
@@ -175,8 +175,18 @@ iptables -I DOCKER-USER -i br-mcp -d 10.0.0.2 -p udp --dport 53 -j ACCEPT
 iptables -I DOCKER-USER -i br-mcp -d 10.0.0.2 -p tcp --dport 53 -j ACCEPT
 # Allow replies to connections made to the container, such as its published port, first.
 iptables -I DOCKER-USER -i br-mcp -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-# Deny all IPv6 from the network (it has none unless created with --ipv6).
+
+# The host itself: deny everything from the network to the host's own addresses...
+iptables -I INPUT -i br-mcp -j REJECT
+# ...except DNS, when the resolver runs on the host...
+iptables -I INPUT -i br-mcp -p udp --dport 53 -j ACCEPT
+iptables -I INPUT -i br-mcp -p tcp --dport 53 -j ACCEPT
+# ...and replies, such as those of the published port, first.
+iptables -I INPUT -i br-mcp -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# Deny all IPv6 from the network, forwarded or to the host (it has none unless created with --ipv6).
 ip6tables -I DOCKER-USER -i br-mcp -j REJECT
+ip6tables -I INPUT -i br-mcp -j REJECT
 ```
 
 A Kubernetes `NetworkPolicy` (it needs a network plugin that enforces policies; a policy that selects the pod denies every egress it does not allow, IPv6 included):
