@@ -514,7 +514,18 @@ func TestEngineExit(t *testing.T) {
 			t.Fatal("the waiting creation did not get a context on the engine")
 		}
 		_ = p.CloseContext(ctx, c2)
-		clock.advance(60 * time.Second)
+		// The creation's context cancelled the expired wait: the engine
+		// stays open for a new 60 seconds after its last context closes.
+		p.background.Wait()
+		if b.isClosed() {
+			t.Fatal("the engine closed at once when its context closed after the wait had ended")
+		}
+		clock.advance(59 * time.Second)
+		p.background.Wait()
+		if b.isClosed() {
+			t.Fatal("the engine closed less than 60 seconds after its last context")
+		}
+		clock.advance(time.Second)
 		p.background.Wait()
 		if !b.isClosed() {
 			t.Error("the engine was not closed 60 seconds after its last context")
