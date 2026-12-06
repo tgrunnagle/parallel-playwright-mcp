@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,6 +40,7 @@ type Issuer struct {
 	discoveryIssuer *string // overrides the document's issuer when set
 
 	down          atomic.Bool
+	jwksPadding   atomic.Int64
 	discoveryHits atomic.Int64
 	jwksHits      atomic.Int64
 }
@@ -78,6 +80,11 @@ func (i *Issuer) JWKSHits() int64 { return i.jwksHits.Load() }
 
 // SetDown makes every endpoint answer 503 while down is true.
 func (i *Issuer) SetDown(down bool) { i.down.Store(down) }
+
+// SetJWKSPadding makes the key set carry an extra member, "padding", whose
+// string value is n bytes long, so the document grows without changing its
+// keys. Zero removes it.
+func (i *Issuer) SetJWKSPadding(n int) { i.jwksPadding.Store(int64(n)) }
 
 // SetDiscoveryIssuer makes the discovery document claim issuer instead of the
 // issuer's own URL.
@@ -228,8 +235,12 @@ func (i *Issuer) serveJWKS(w http.ResponseWriter, r *http.Request) {
 		keys = append(keys, publicJWK(kid, i.keys[kid]))
 	}
 	i.mu.Unlock()
+	doc := map[string]any{"keys": keys}
+	if n := i.jwksPadding.Load(); n > 0 {
+		doc["padding"] = strings.Repeat("x", int(n))
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+	_ = json.NewEncoder(w).Encode(doc)
 }
 
 // publicJWK is the public half of k as a JWK (RFC 7517, RFC 7518 § 6,

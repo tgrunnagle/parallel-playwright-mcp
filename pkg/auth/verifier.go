@@ -181,6 +181,7 @@ func NewVerifier(ctx context.Context, issuers []IssuerConfig, opts Options) *Ver
 		ctx:  ctx,
 		opts: opts,
 		client: &http.Client{
+			Transport:     &cappedTransport{base: http.DefaultTransport, limit: maxResponseBytes},
 			Timeout:       DefaultHTTPTimeout,
 			CheckRedirect: checkRedirect,
 		},

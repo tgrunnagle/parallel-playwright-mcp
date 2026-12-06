@@ -458,32 +458,69 @@ func TestAuthMiddlewareAlgorithms(t *testing.T) {
 }
 
 // TestAuthCachedKeysSurviveIssuerOutage checks that once an issuer's keys are
-// cached, its tokens keep verifying while the issuer is down, including after
-// background refreshes have failed.
+// cached, its tokens keep verifying while the issuer is down, or serves a key
+// set over the size cap, including after background refreshes have failed.
 func TestAuthCachedKeysSurviveIssuerOutage(t *testing.T) {
-	iss := authtest.NewIssuer(t)
-	h := newAuthHarness(t, auth.Options{RefreshInterval: 50 * time.Millisecond}, iss)
+	for _, tc := range []struct {
+		name   string
+		change func(*authtest.Issuer)
+		// warning is text every failed refresh's warning carries.
+		warning string
+	}{
+		{name: "issuer down", change: func(i *authtest.Issuer) { i.SetDown(true) }, warning: "503"},
+		{name: "oversized refresh", change: func(i *authtest.Issuer) { i.SetJWKSPadding(2 << 20) }, warning: "exceeds the 1048576-byte limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf syncBuffer
+			logger := slog.New(slog.NewJSONHandler(&buf, nil))
+			iss := authtest.NewIssuer(t)
+			h := newAuthHarness(t, auth.Options{RefreshInterval: 50 * time.Millisecond, Logger: logger}, iss)
 
-	token := iss.Token(t, "alice", testAudience)
-	if rec := h.bearer(token); rec.Code != http.StatusOK {
-		t.Fatalf("before the outage: status = %d, want 200", rec.Code)
-	}
+			token := iss.Token(t, "alice", testAudience)
+			if rec := h.bearer(token); rec.Code != http.StatusOK {
+				t.Fatalf("before the change: status = %d, want 200", rec.Code)
+			}
 
-	iss.SetDown(true)
-	if rec := h.bearer(token); rec.Code != http.StatusOK {
-		t.Errorf("issuer down: status = %d, want 200", rec.Code)
-	}
+			tc.change(iss)
+			if rec := h.bearer(token); rec.Code != http.StatusOK {
+				t.Errorf("right after the change: status = %d, want 200", rec.Code)
+			}
 
-	// Wait for two refreshes to fail against the downed issuer.
-	hits := iss.JWKSHits()
-	deadline := time.Now().Add(2 * time.Second)
-	for iss.JWKSHits() < hits+2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("no failed refreshes within 2s (key set requests: %d)", iss.JWKSHits())
-		}
-		time.Sleep(20 * time.Millisecond)
+			// Wait for two refreshes to fail.
+			deadline := time.Now().Add(2 * time.Second)
+			for strings.Count(buf.String(), "auth: could not refresh issuer signing keys") < 2 {
+				if time.Now().After(deadline) {
+					t.Fatalf("no two failed refreshes within 2s (key set requests: %d); log:\n%s", iss.JWKSHits(), buf.String())
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if rec := h.bearer(token); rec.Code != http.StatusOK {
+				t.Errorf("after failed refreshes: status = %d, want 200", rec.Code)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+				if strings.Contains(line, "could not refresh") && !strings.Contains(line, tc.warning) {
+					t.Errorf("refresh warning does not say %q: %s", tc.warning, line)
+				}
+			}
+		})
 	}
-	if rec := h.bearer(token); rec.Code != http.StatusOK {
-		t.Errorf("after failed refreshes: status = %d, want 200", rec.Code)
-	}
+}
+
+// syncBuffer is a bytes.Buffer safe for the refresh goroutine to write while
+// the test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
