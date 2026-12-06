@@ -11,27 +11,52 @@ import (
 // tokenClaims are the claims Verify reads from a token whose signature and
 // registered claims have verified. The claims beyond RegisteredClaims are kept
 // raw: a claim is present when its raw value is non-empty, whatever its type,
-// and each check decides which types it accepts.
+// and each check decides which types it accepts. UnmarshalJSON reads them by
+// exact name, since claim names are case-sensitive (RFC 7519 § 4).
 type tokenClaims struct {
 	jwt.RegisteredClaims
 
 	// ID-token markers (OpenID Connect Core § 2, § 3.3.2.11): claims an ID
 	// token can carry and an access token has no use for.
-	Nonce  json.RawMessage `json:"nonce"`
-	ATHash json.RawMessage `json:"at_hash"`
-	CHash  json.RawMessage `json:"c_hash"`
+	Nonce  json.RawMessage
+	ATHash json.RawMessage
+	CHash  json.RawMessage
 
 	// Client claims: client_id (RFC 9068), azp (OIDC, Entra v2.0, Auth0),
 	// cid (Okta), appid (Entra v1.0).
-	ClientID json.RawMessage `json:"client_id"`
-	AZP      json.RawMessage `json:"azp"`
-	CID      json.RawMessage `json:"cid"`
-	AppID    json.RawMessage `json:"appid"`
+	ClientID json.RawMessage
+	AZP      json.RawMessage
+	CID      json.RawMessage
+	AppID    json.RawMessage
 
 	// Granted scopes: scope is a space-separated string (RFC 9068, Auth0);
 	// scp is a space-separated string (Entra) or an array of strings (Okta).
-	Scope json.RawMessage `json:"scope"`
-	SCP   json.RawMessage `json:"scp"`
+	Scope json.RawMessage
+	SCP   json.RawMessage
+}
+
+// UnmarshalJSON fills RegisteredClaims as encoding/json does, and each other
+// field from the claim of exactly its name. encoding/json matches object keys
+// to struct fields without case, which would read an unrelated claim such as
+// "Scope" or "CID" as a granted scope or a client.
+func (c *tokenClaims) UnmarshalJSON(data []byte) error {
+	var claims map[string]json.RawMessage
+	if err := json.Unmarshal(data, &claims); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, &c.RegisteredClaims); err != nil {
+		return err
+	}
+	c.Nonce = claims["nonce"]
+	c.ATHash = claims["at_hash"]
+	c.CHash = claims["c_hash"]
+	c.ClientID = claims["client_id"]
+	c.AZP = claims["azp"]
+	c.CID = claims["cid"]
+	c.AppID = claims["appid"]
+	c.Scope = claims["scope"]
+	c.SCP = claims["scp"]
+	return nil
 }
 
 // accessTokenTypePrefix is the media type prefix a typ header may carry

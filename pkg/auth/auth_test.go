@@ -323,6 +323,8 @@ func TestVerifierAllowedClients(t *testing.T) {
 		{name: "array azp", mutate: set("azp", []string{"a"})},
 		{name: "null azp", mutate: set("azp", nil)},
 		{name: "no client claim", mutate: set()},
+		{name: "CID a is not cid", mutate: set("CID", "a")},
+		{name: "azp a with CID b", mutate: set("azp", "a", "CID", "b"), accept: true},
 	})
 
 	t.Run("no allowedClients", func(t *testing.T) {
@@ -350,6 +352,8 @@ func TestVerifierRequiredScopes(t *testing.T) {
 		{name: "scp array with a non-string", mutate: set("scp", []any{"x", "mcp:use", 7})},
 		{name: "no scope claim", mutate: set()},
 		{name: "roles only", mutate: set("roles", []string{"mcp:use", "x"})},
+		{name: "Scope is not scope", mutate: set("Scope", "mcp:use x")},
+		{name: "SCP is not scp", mutate: set("SCP", []string{"mcp:use", "x"})},
 	})
 
 	t.Run("error carries the required scopes", func(t *testing.T) {
@@ -452,6 +456,8 @@ func TestVerifierTokenType(t *testing.T) {
 		{name: "ID-token markers/at_hash with at+jwt", typ: "at+jwt", marker: "at_hash"},
 		{name: "ID-token markers/c_hash with at+jwt", typ: "at+jwt", marker: "c_hash"},
 		{name: "ID-token markers/nonce with no typ", typ: nil, marker: "nonce"},
+		{name: "Nonce is not a marker", typ: "JWT", marker: "Nonce", accept: true},
+		{name: "AT_HASH is not a marker", typ: "JWT", marker: "AT_HASH", accept: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
