@@ -191,7 +191,10 @@ ip6tables -I DOCKER-USER -i br-mcp -j REJECT
 ip6tables -I INPUT -i br-mcp -j REJECT
 ```
 
-These rules live only in the running kernel: a reboot or a firewall reload drops them, and the restart policy then brings the container back on `mcp-egress` with no filtering. Save them and have them restored before Docker starts the container, for example with `iptables-save > /etc/iptables/rules.v4` and `ip6tables-save > /etc/iptables/rules.v6` for `netfilter-persistent` (Debian and Ubuntu's `iptables-persistent` package), or with a systemd unit that applies them, ordered `Before=docker.service`.
+These rules live only in the running kernel: a reboot or a firewall reload drops them, and the restart policy then brings the container back on `mcp-egress` with no filtering. Have them applied again before Docker starts the container. On a fresh boot the `DOCKER-USER` chains do not exist yet, since dockerd creates them when it starts (and leaves rules already in them alone), so the `DOCKER-USER` inserts above fail with "No chain/target/match by that name" unless the chains are created first:
+
+- A systemd unit ordered `Before=docker.service` whose script runs `iptables -N DOCKER-USER` and `ip6tables -N DOCKER-USER`, ignoring "Chain already exists", and then the commands above.
+- `netfilter-persistent` (Debian and Ubuntu's `iptables-persistent` package), which restores `/etc/iptables/rules.v4` and `rules.v6` before Docker starts. `iptables-save` and `ip6tables-save` write the whole table, Docker's own chains and its rules for the containers running at the time included, so trim each saved file to the `*filter` line, `:DOCKER-USER - [0:0]`, the rules that name `br-mcp`, and `COMMIT`, and leave Docker's chains to Docker. Restoring a file flushes the table it names, so a `netfilter-persistent reload` while Docker runs removes Docker's rules too; restart Docker after one.
 
 A Kubernetes `NetworkPolicy` (it needs a network plugin that enforces policies; a policy that selects the pod denies every egress it does not allow, IPv6 included):
 

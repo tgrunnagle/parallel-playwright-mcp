@@ -19,7 +19,8 @@ name: CI
 # Image-related files: Dockerfile, .dockerignore, go.mod, go.sum, config.yaml,
 # docker/seccomp-chromium.json, .github/workflows/image-build.yml,
 # .github/workflows/release.yml.
-# Container-test files: cmd/devdocker/, e2e/container_test.go, Taskfile.yml.
+# Container-test files: cmd/devdocker/, e2e/container_test.go, e2e/helpers/,
+# Taskfile.yml.
 # Dependency files: go.mod, go.sum, Dockerfile,
 # .github/workflows/security-scan.yml.
 # security-scan.yml also runs on its own daily schedule.
@@ -90,8 +91,9 @@ jobs:
             image=true
           fi
           # The container tests (task test:container) drive cmd/devdocker up
-          # through the Taskfile; they run in image-build's amd64 job.
-          if grep -qE '^(cmd/devdocker/.*|e2e/container_test\.go|Taskfile\.yml)$' <<< "$files"; then
+          # through the Taskfile and import e2e/helpers; they run in
+          # image-build's amd64 job.
+          if grep -qE '^(cmd/devdocker/.*|e2e/container_test\.go|e2e/helpers/.*|Taskfile\.yml)$' <<< "$files"; then
             container=true
           fi
           if grep -qE '^(go\.mod|go\.sum|Dockerfile|\.github/workflows/security-scan\.yml)$' <<< "$files"; then
