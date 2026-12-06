@@ -386,6 +386,18 @@ func TestProxyTargets(t *testing.T) {
 		}
 	})
 
+	t.Run("absolute ws: URI without a port judged on port 80", func(t *testing.T) {
+		_, l, rec := startProxy(t, strict)
+		conn, br := dialProxy(t, l)
+		fmt.Fprint(conn, "GET ws://localhost/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		if resp, err := http.ReadResponse(br, nil); err == nil {
+			t.Errorf("handshake to a private target answered %s, want the connection closed", resp.Status)
+		}
+		if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonPrivate || got[0].host != "localhost" || got[0].port != 80 {
+			t.Errorf("recorded %+v, want one private refusal of localhost:80", got)
+		}
+	})
+
 	t.Run("forwarded request", func(t *testing.T) {
 		conn, br := dialProxy(t, publicL)
 		fmt.Fprintf(conn, "GET http://public.test:%d/path?q=1 HTTP/1.1\r\nHost: public.test:%d\r\nProxy-Connection: keep-alive\r\nX-Page: kept\r\n\r\n", port, port)
@@ -743,6 +755,7 @@ type upstream struct {
 	requests      []string
 	uris          []string
 	auths         []string
+	upgrades      []string
 }
 
 func newUpstream(t *testing.T, useTLS bool) *upstream {
@@ -753,6 +766,7 @@ func newUpstream(t *testing.T, useTLS bool) *upstream {
 		u.requests = append(u.requests, r.Method+" "+r.Host)
 		u.uris = append(u.uris, r.RequestURI)
 		u.auths = append(u.auths, r.Header.Get("Proxy-Authorization"))
+		u.upgrades = append(u.upgrades, r.Header.Get("Upgrade"))
 		u.mu.Unlock()
 		if r.Method == http.MethodConnect && u.refuseConnect.Load() {
 			http.Error(w, "refused", http.StatusForbidden)
@@ -904,7 +918,7 @@ func TestProxyUpstream(t *testing.T) {
 		}
 	})
 
-	t.Run("credentials and an origin-form upgrade through the upstream", func(t *testing.T) {
+	t.Run("credentials and upgrades through the upstream", func(t *testing.T) {
 		up := newUpstream(t, false)
 		_, l, _ := startProxy(t, newPolicy(up, true, url.UserPassword("user", "pass")))
 		const wantAuth = "Basic dXNlcjpwYXNz"
@@ -921,10 +935,21 @@ func TestProxyUpstream(t *testing.T) {
 		if resp, err := http.ReadResponse(br, nil); err != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("upgrade through the upstream: %v, %v; want the upstream's answer", resp, err)
 		}
+		conn, br = dialProxy(t, l)
+		fmt.Fprint(conn, "GET ws://public.test/ws?x=2 HTTP/1.1\r\nHost: public.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		if resp, err := http.ReadResponse(br, nil); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("absolute ws: upgrade through the upstream: %v, %v; want the upstream's answer", resp, err)
+		}
 		uris, auths := up.record()
-		wantURIs := []string{"http://public.test/page", "public.test:443", "http://public.test/ws?x=1"}
+		wantURIs := []string{"http://public.test/page", "public.test:443", "http://public.test/ws?x=1", "http://public.test/ws?x=2"}
 		if fmt.Sprint(uris) != fmt.Sprint(wantURIs) {
 			t.Errorf("upstream got request URIs %q, want %q", uris, wantURIs)
+		}
+		up.mu.Lock()
+		request, upgrade := up.requests[3], up.upgrades[3]
+		up.mu.Unlock()
+		if request != "GET public.test" || upgrade != "websocket" {
+			t.Errorf("upstream got %q with Upgrade %q for the absolute ws: upgrade, want GET public.test with Upgrade websocket", request, upgrade)
 		}
 		for i, a := range auths {
 			if a != wantAuth {

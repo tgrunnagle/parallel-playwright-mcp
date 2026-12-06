@@ -250,7 +250,8 @@ func (l *Listener) untrack(conns ...net.Conn) {
 // target is where a request asks to connect.
 type target struct {
 	// scheme chooses the upstream proxy: https for a CONNECT tunnel, the
-	// URI's scheme for an absolute URI, and http otherwise.
+	// URI's scheme for an absolute URI, with ws: read as http, and http
+	// otherwise.
 	scheme string
 	host   string
 	port   int
