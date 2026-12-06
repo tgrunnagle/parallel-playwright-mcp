@@ -44,20 +44,29 @@ func TestSessionCreateTimeoutResult(t *testing.T) {
 }
 
 // TestEngineErrorResult checks the results for a creation its engine refused:
-// [-32003] naming the engine when it is not responding, [-32603] when it was
-// lost, and nothing for any other error.
+// [-32003] naming the engine when it is not responding, ending with the
+// advice for a shared engine or for an owner's; [-32603] when it was lost;
+// [-32603] with the browser.maxProcesses text at the process limit; and
+// nothing for any other error.
 func TestEngineErrorResult(t *testing.T) {
 	tests := []struct {
-		name   string
-		err    error
-		ok     bool
-		prefix string
-		cause  string
+		name string
+		err  error
+		ok   bool
+		want string
 	}{
-		{"unresponsive", fmt.Errorf("failed to create browser context: %w", &browser.EngineUnresponsiveError{BrowserType: browser.BrowserFirefox}), true, "[-32003]", "the firefox engine is not responding"},
-		{"lost", fmt.Errorf("failed to create browser context: %w", browser.ErrEngineLost), true, "[-32603]", "the browser engine was lost"},
-		{"other error", errors.New("pool not running"), false, "", ""},
-		{"deadline", context.DeadlineExceeded, false, "", ""},
+		{"unresponsive", fmt.Errorf("failed to create browser context: %w", &browser.EngineUnresponsiveError{BrowserType: browser.BrowserFirefox}), true,
+			"[-32003] Failed to create session: the firefox engine is not responding. A longer timeout will not help: retry later; /health answers 503 until the engine answers again."},
+		{"owner's engine unresponsive", fmt.Errorf("failed to create browser context: %w", &browser.EngineUnresponsiveError{BrowserType: browser.BrowserChromium, Owned: true}), true,
+			"[-32003] Failed to create session: the chromium engine is not responding. A longer timeout will not help: retry later, or close your sessions on it: the server replaces your browser once it has none."},
+		{"owner's browser pending", fmt.Errorf("failed to create browser context: %w", &browser.EngineUnresponsiveError{BrowserType: browser.BrowserChromium, Owned: true, Pending: true}), true,
+			"[-32003] Failed to create session: the chromium engine is not responding. A longer timeout will not help: retry later."},
+		{"lost", fmt.Errorf("failed to create browser context: %w", browser.ErrEngineLost), true,
+			"[-32603] Failed to create session: the browser engine was lost. Retry: the next session starts a new browser engine."},
+		{"process limit", fmt.Errorf("failed to create browser context: %w", &browser.ProcessLimitError{Max: 10}), true,
+			"[-32603] Browser limit reached: the server-wide limit of browser.maxProcesses (10) browser processes is in use. Close a session or retry shortly."},
+		{"other error", errors.New("pool not running"), false, ""},
+		{"deadline", context.DeadlineExceeded, false, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -68,15 +77,8 @@ func TestEngineErrorResult(t *testing.T) {
 			if !ok {
 				return
 			}
-			text := extractTextContent(result.Content)
-			if !result.IsError || !strings.HasPrefix(text, tt.prefix) || !strings.Contains(text, tt.cause) {
-				t.Errorf("result %q (IsError %v), want a %s error with cause %q", text, result.IsError, tt.prefix, tt.cause)
-			}
-			if strings.Contains(strings.ToLower(text), "increase the timeout") {
-				t.Errorf("result %q advises a longer timeout, which cannot help", text)
-			}
-			if want := "retry later; /health answers 503 until the engine answers again."; tt.prefix == "[-32003]" && !strings.HasSuffix(text, want) {
-				t.Errorf("result %q does not end with %q", text, want)
+			if text := extractTextContent(result.Content); !result.IsError || text != tt.want {
+				t.Errorf("result %q (IsError %v), want the error %q", text, result.IsError, tt.want)
 			}
 		})
 	}

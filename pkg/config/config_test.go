@@ -71,6 +71,9 @@ func TestLoadWithDefaults(t *testing.T) {
 	if cfg.Browser.ExitWhenUnresponsive {
 		t.Error("Browser.ExitWhenUnresponsive = true, want false by default")
 	}
+	if cfg.Browser.MaxProcesses != 10 {
+		t.Errorf("Browser.MaxProcesses = %d, want 10", cfg.Browser.MaxProcesses)
+	}
 
 	// Session defaults
 	if cfg.Session.MaxTotal != DefaultMaxTotal {
@@ -401,6 +404,12 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			envVars:  map[string]string{"MCP_EXIT_WHEN_UNRESPONSIVE": "true"},
 			checkFn:  func(c *Config) bool { return c.Browser.ExitWhenUnresponsive },
 			wantDesc: "Browser.ExitWhenUnresponsive = true",
+		},
+		{
+			name:     "MCP_MAX_BROWSER_PROCESSES override",
+			envVars:  map[string]string{"MCP_MAX_BROWSER_PROCESSES": "25"},
+			checkFn:  func(c *Config) bool { return c.Browser.MaxProcesses == 25 },
+			wantDesc: "Browser.MaxProcesses = 25",
 		},
 		{
 			name:     "MCP_LOG_LEVEL override",
@@ -2633,6 +2642,77 @@ func TestValidateEnabledTypes(t *testing.T) {
 		t.Setenv("MCP_ENABLED_BROWSER_TYPES", "chromium,firefox")
 		if _, err := Load(path); err != nil {
 			t.Errorf("Load() with MCP_ENABLED_BROWSER_TYPES=chromium,firefox = %v, want nil", err)
+		}
+	})
+}
+
+// TestValidateMaxProcesses checks browser.maxProcesses: a config file without
+// the key loads with 10, the file and MCP_MAX_BROWSER_PROCESSES set it, and
+// Validate refuses a value below 1, as Load does an unparsable variable.
+func TestValidateMaxProcesses(t *testing.T) {
+	write := func(t *testing.T, content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("file without the key", func(t *testing.T) {
+		cfg, err := Load(write(t, "browser:\n  headless: true\n"))
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Browser.MaxProcesses != 10 {
+			t.Errorf("Browser.MaxProcesses = %d, want 10", cfg.Browser.MaxProcesses)
+		}
+	})
+
+	t.Run("file sets it", func(t *testing.T) {
+		cfg, err := Load(write(t, "browser:\n  maxProcesses: 3\n"))
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Browser.MaxProcesses != 3 {
+			t.Errorf("Browser.MaxProcesses = %d, want 3", cfg.Browser.MaxProcesses)
+		}
+	})
+
+	t.Run("variable overrides the file", func(t *testing.T) {
+		t.Setenv("MCP_MAX_BROWSER_PROCESSES", "4")
+		cfg, err := Load(write(t, "browser:\n  maxProcesses: 3\n"))
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Browser.MaxProcesses != 4 {
+			t.Errorf("Browser.MaxProcesses = %d, want 4", cfg.Browser.MaxProcesses)
+		}
+	})
+
+	for _, value := range []int{0, -1} {
+		t.Run(fmt.Sprintf("%d fails Validate", value), func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Browser.MaxProcesses = value
+			errs := cfg.Validate()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "browser.maxProcesses") {
+				t.Errorf("Validate() = %v, want one error naming browser.maxProcesses", errs)
+			}
+		})
+	}
+
+	t.Run("1 passes Validate", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Browser.MaxProcesses = 1
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("Validate() = %v, want no errors", errs)
+		}
+	})
+
+	t.Run("unparsable variable", func(t *testing.T) {
+		t.Setenv("MCP_MAX_BROWSER_PROCESSES", "many")
+		if _, err := Load("/nonexistent/path/config.yaml"); err == nil || !strings.Contains(err.Error(), "MCP_MAX_BROWSER_PROCESSES") {
+			t.Errorf("Load() error = %v, want one naming MCP_MAX_BROWSER_PROCESSES", err)
 		}
 	})
 }

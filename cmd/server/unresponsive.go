@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	// unresponsiveLimit is the least age of an engine's failed-probe streak
-	// at which the server exits, with browser.exitWhenUnresponsive on.
+	// unresponsiveLimit is the least age of a browser type's failed-probe
+	// streak at which the server exits, with browser.exitWhenUnresponsive on.
 	unresponsiveLimit = 60 * time.Second
 	// unresponsiveStreak is the least failed-probe streak that exits: one
 	// failed probe is not enough.
@@ -25,8 +25,8 @@ const (
 // does.
 type enginesFunc func() map[browser.BrowserType]browser.EngineStatus
 
-// probeFailuresFunc reports each unresponsive engine's failed-probe streak,
-// as BrowserPool.ProbeFailures does.
+// probeFailuresFunc reports the failed-probe streak of each browser type
+// reported unresponsive, as BrowserPool.ProbeFailures does.
 type probeFailuresFunc func() map[browser.BrowserType]browser.ProbeFailure
 
 // exitStatusError ends run and tells main which status to exit with.
@@ -40,11 +40,12 @@ func (e *exitStatusError) Error() string {
 	return fmt.Sprintf("exiting with status %d: %s", e.code, e.reason)
 }
 
-// unresponsiveExit calls exit, once, when an engine's failed-probe streak is
-// at least streak probes long and began at least limit ago. Disabled, it
-// never does. It keeps no clock of its own: the pool reports when each
-// streak began, and a probe that answers ends the streak, so the engine
-// starts over.
+// unresponsiveExit calls exit, once, when a browser type reported
+// unresponsive has a failed-probe streak at least streak probes long that
+// began at least limit ago. Disabled, it never does. It keeps no clock of its
+// own: the pool reports when each type's streak began, and a probe that
+// answers ends the streak, so the count starts over. One owner's engine
+// never makes a type unresponsive (see BrowserPool.Engines).
 type unresponsiveExit struct {
 	enabled  bool
 	failures probeFailuresFunc
@@ -69,8 +70,8 @@ func newUnresponsiveExit(enabled bool, failures probeFailuresFunc, exit func(cod
 	}
 }
 
-// check reads the engines' failed-probe streaks and calls exit with status 1
-// if one is long enough and old enough. It is not safe for concurrent use.
+// check reads each unresponsive browser type's failed-probe streak and calls
+// exit with status 1 if one is long enough and old enough. It is not safe for concurrent use.
 func (w *unresponsiveExit) check() {
 	if !w.enabled || w.exited {
 		return
@@ -82,7 +83,7 @@ func (w *unresponsiveExit) check() {
 			continue
 		}
 		w.exited = true
-		slog.Error("browser engine unresponsive past the limit: shutting down so the server's supervisor restarts it",
+		slog.Error("browser type unresponsive past the limit: shutting down so the server's supervisor restarts it",
 			"browserType", browserType, "failedProbes", failure.Streak, "unresponsiveFor", unresponsiveFor, "limit", w.limit)
 		w.exit(1)
 		return
