@@ -364,8 +364,9 @@ func TestVerifierRequiredScopes(t *testing.T) {
 	})
 }
 
-// TestVerifierCheckOrder checks that the client is judged before the scope,
-// and both before sub, so each refusal names the first check a token fails.
+// TestVerifierCheckOrder checks that the token type is judged first, then the
+// client, the scope, and sub, so each refusal names the first check a token
+// fails.
 func TestVerifierCheckOrder(t *testing.T) {
 	iss := authtest.NewIssuer(t)
 	v := NewVerifier(t.Context(), []IssuerConfig{{
@@ -377,6 +378,7 @@ func TestVerifierCheckOrder(t *testing.T) {
 		mutate func(jwt.MapClaims)
 		want   string
 	}{
+		{"ID token, bad client, no scope, no sub", func(c jwt.MapClaims) { c["nonce"] = "n"; c["azp"] = "b"; delete(c, "sub") }, "not an access token"},
 		{"bad client, no scope, no sub", func(c jwt.MapClaims) { c["azp"] = "b"; delete(c, "sub") }, "client not allowed"},
 		{"no scope, no sub", func(c jwt.MapClaims) { c["azp"] = "a"; delete(c, "sub") }, "insufficient scope"},
 		{"no sub", func(c jwt.MapClaims) { c["azp"] = "a"; c["scope"] = "mcp:use"; delete(c, "sub") }, "missing sub claim"},
@@ -414,5 +416,98 @@ func TestVerifierPrincipalIgnoresClient(t *testing.T) {
 	}
 	if principals[0] != principals[1] || principals[0] != (Principal{Issuer: iss.URL(), Subject: "alice"}) {
 		t.Errorf("principals = %+v, want both {%s alice}", principals, iss.URL())
+	}
+}
+
+// TestVerifierTokenType checks the token-type rule: a typ header that is
+// present must name a JWT or an RFC 9068 access token, and a token carrying
+// an ID-token marker is refused whatever its typ.
+func TestVerifierTokenType(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	v := NewVerifier(t.Context(), []IssuerConfig{{Issuer: iss.URL(), Audiences: []string{"aud"}}}, Options{})
+
+	tests := []struct {
+		name   string
+		typ    any // nil removes typ
+		marker string
+		accept bool
+	}{
+		{name: "JWT", typ: "JWT", accept: true},
+		{name: "at+jwt", typ: "at+jwt", accept: true},
+		{name: "at+JWT", typ: "at+JWT", accept: true},
+		{name: "application/at+jwt", typ: "application/at+jwt", accept: true},
+		{name: "Application/JWT", typ: "Application/JWT", accept: true},
+		{name: "no typ", typ: nil, accept: true},
+		{name: "logout+jwt", typ: "logout+jwt"},
+		{name: "dpop+jwt", typ: "dpop+jwt"},
+		{name: "secevent+jwt", typ: "secevent+jwt"},
+		{name: "application/logout+jwt", typ: "application/logout+jwt"},
+		{name: "empty typ", typ: ""},
+		{name: "numeric typ", typ: 1},
+		{name: "array typ", typ: []string{"at+jwt"}},
+		{name: "ID-token markers/nonce", typ: "JWT", marker: "nonce"},
+		{name: "ID-token markers/at_hash", typ: "JWT", marker: "at_hash"},
+		{name: "ID-token markers/c_hash", typ: "JWT", marker: "c_hash"},
+		{name: "ID-token markers/nonce with at+jwt", typ: "at+jwt", marker: "nonce"},
+		{name: "ID-token markers/at_hash with at+jwt", typ: "at+jwt", marker: "at_hash"},
+		{name: "ID-token markers/c_hash with at+jwt", typ: "at+jwt", marker: "c_hash"},
+		{name: "ID-token markers/nonce with no typ", typ: nil, marker: "nonce"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			claims := iss.Claims("alice", "aud")
+			if tt.marker != "" {
+				claims[tt.marker] = "n-0S6_WzA2Mj"
+			}
+			_, err := v.Verify(t.Context(), iss.SignWithHeader(t, map[string]any{"typ": tt.typ}, claims))
+			if tt.accept {
+				if err != nil {
+					t.Fatalf("Verify() error = %v, want it accepted", err)
+				}
+				return
+			}
+			var tokenErr *TokenError
+			if !errors.As(err, &tokenErr) || tokenErr.Issuer != iss.URL() {
+				t.Fatalf("Verify() error = %v, want a *TokenError naming the issuer", err)
+			}
+			if got := Reason(err); got != "not an access token" {
+				t.Errorf("Reason() = %q, want %q", got, "not an access token")
+			}
+		})
+	}
+}
+
+// TestVerifierRequireAccessTokenType checks that requireAccessTokenType
+// admits only typ at+jwt, for its own issuer alone.
+func TestVerifierRequireAccessTokenType(t *testing.T) {
+	strict, lenient := authtest.NewIssuer(t), authtest.NewIssuer(t)
+	v := NewVerifier(t.Context(), []IssuerConfig{
+		{Issuer: strict.URL(), Audiences: []string{"aud"}, RequireAccessTokenType: true},
+		{Issuer: lenient.URL(), Audiences: []string{"aud"}},
+	}, Options{})
+
+	tests := []struct {
+		name   string
+		iss    *authtest.Issuer
+		typ    any
+		accept bool
+	}{
+		{"strict, at+jwt", strict, "at+jwt", true},
+		{"strict, application/AT+JWT", strict, "application/AT+JWT", true},
+		{"strict, JWT", strict, "JWT", false},
+		{"strict, no typ", strict, nil, false},
+		{"lenient, JWT", lenient, "JWT", true},
+		{"lenient, no typ", lenient, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := v.Verify(t.Context(), tt.iss.SignWithHeader(t, map[string]any{"typ": tt.typ}, tt.iss.Claims("alice", "aud")))
+			if tt.accept != (err == nil) {
+				t.Fatalf("Verify() error = %v, want accepted = %v", err, tt.accept)
+			}
+			if !tt.accept && Reason(err) != "not an access token" {
+				t.Errorf("Reason() = %q, want %q", Reason(err), "not an access token")
+			}
+		})
 	}
 }

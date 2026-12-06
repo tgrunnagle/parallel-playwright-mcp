@@ -93,6 +93,7 @@ type Config struct {
 //	      jwksURI: ""                                 # optional, skips discovery
 //	      allowedClients: ["agent-client"]            # optional, default no check
 //	      requiredScopes: ["mcp:use"]                 # optional, default no check
+//	      requireAccessTokenType: false               # optional, true requires typ at+jwt
 type AuthConfig struct {
 	Enabled bool `yaml:"enabled"`
 	// Resource is the canonical URL of this server's MCP endpoint (RFC 8707,
@@ -119,6 +120,9 @@ type AuthIssuerConfig struct {
 	// (auth.IssuerConfig.RequiredScopes) and are listed in the metadata's
 	// scopes_supported. Empty means no check.
 	RequiredScopes []string `yaml:"requiredScopes"`
+	// RequireAccessTokenType refuses tokens whose typ header is not at+jwt
+	// (auth.IssuerConfig.RequireAccessTokenType). Default false.
+	RequireAccessTokenType bool `yaml:"requireAccessTokenType"`
 }
 
 // ScopesSupported returns the union of every issuer's RequiredScopes, in

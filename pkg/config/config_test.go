@@ -2087,6 +2087,7 @@ auth:
       audiences: ["client-a"]
       allowedClients: ["client-a", "client-b"]
       requiredScopes: ["mcp:use", "x"]
+      requireAccessTokenType: true
     - issuer: "https://b.example.com"
       jwksURI: "https://b.example.com/keys"
       requiredScopes: ["x", "y"]
@@ -2112,6 +2113,10 @@ auth:
 	}
 	if got := cfg.Auth.Issuers[0].AllowedClients; !slices.Equal(got, []string{"client-a", "client-b"}) {
 		t.Errorf("AllowedClients(a) = %v", got)
+	}
+	if !cfg.Auth.Issuers[0].RequireAccessTokenType || cfg.Auth.Issuers[1].RequireAccessTokenType {
+		t.Errorf("RequireAccessTokenType = %v, %v; want true, false",
+			cfg.Auth.Issuers[0].RequireAccessTokenType, cfg.Auth.Issuers[1].RequireAccessTokenType)
 	}
 	if got := cfg.Auth.Issuers[1].AllowedClients; got != nil {
 		t.Errorf("AllowedClients(b) = %v, want none", got)

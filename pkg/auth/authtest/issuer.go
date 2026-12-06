@@ -192,6 +192,27 @@ func (i *Issuer) Sign(tb testing.TB, claims jwt.MapClaims) string {
 // writing headerKID in the header.
 func (i *Issuer) SignWithKID(tb testing.TB, keyKID, headerKID string, claims jwt.MapClaims) string {
 	tb.Helper()
+	return i.sign(tb, keyKID, map[string]any{"kid": headerKID}, claims)
+}
+
+// SignWithHeader signs claims with the signing key, setting kid and then each
+// field of header in the token's header. A field whose value is nil is
+// removed, so map[string]any{"typ": nil} signs a token with no typ. Without
+// it, typ is "JWT".
+func (i *Issuer) SignWithHeader(tb testing.TB, header map[string]any, claims jwt.MapClaims) string {
+	tb.Helper()
+	fields := map[string]any{"kid": i.SigningKID()}
+	for k, v := range header {
+		fields[k] = v
+	}
+	return i.sign(tb, i.SigningKID(), fields, claims)
+}
+
+// sign signs claims with the key keyKID, in that key's algorithm, setting
+// each of header's fields in the token's header and removing those whose
+// value is nil.
+func (i *Issuer) sign(tb testing.TB, keyKID string, header map[string]any, claims jwt.MapClaims) string {
+	tb.Helper()
 	i.mu.Lock()
 	key, ok := i.keys[keyKID]
 	i.mu.Unlock()
@@ -199,7 +220,13 @@ func (i *Issuer) SignWithKID(tb testing.TB, keyKID, headerKID string, claims jwt
 		tb.Fatalf("no key %q", keyKID)
 	}
 	tok := jwt.NewWithClaims(key.alg, claims)
-	tok.Header["kid"] = headerKID
+	for k, v := range header {
+		if v == nil {
+			delete(tok.Header, k)
+			continue
+		}
+		tok.Header[k] = v
+	}
 	s, err := tok.SignedString(key.key)
 	if err != nil {
 		tb.Fatalf("signing token: %v", err)

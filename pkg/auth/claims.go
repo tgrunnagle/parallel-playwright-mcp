@@ -15,6 +15,12 @@ import (
 type tokenClaims struct {
 	jwt.RegisteredClaims
 
+	// ID-token markers (OpenID Connect Core § 2, § 3.3.2.11): claims an ID
+	// token can carry and an access token has no use for.
+	Nonce  json.RawMessage `json:"nonce"`
+	ATHash json.RawMessage `json:"at_hash"`
+	CHash  json.RawMessage `json:"c_hash"`
+
 	// Client claims: client_id (RFC 9068), azp (OIDC, Entra v2.0, Auth0),
 	// cid (Okta), appid (Entra v1.0).
 	ClientID json.RawMessage `json:"client_id"`
@@ -26,6 +32,41 @@ type tokenClaims struct {
 	// scp is a space-separated string (Entra) or an array of strings (Okta).
 	Scope json.RawMessage `json:"scope"`
 	SCP   json.RawMessage `json:"scp"`
+}
+
+// accessTokenTypePrefix is the media type prefix a typ header may carry
+// (RFC 7515 § 4.1.9).
+const accessTokenTypePrefix = "application/"
+
+// isAccessToken reports whether a token with header and these claims may be an
+// access token. It may not when it carries an ID-token marker, or when its typ
+// header is present and, with a leading "application/" removed and compared
+// without case, is neither "jwt" nor "at+jwt". With requireATJWT, typ must be
+// "at+jwt" (RFC 9068 § 2.1).
+func (c *tokenClaims) isAccessToken(header map[string]any, requireATJWT bool) bool {
+	for _, marker := range []json.RawMessage{c.Nonce, c.ATHash, c.CHash} {
+		if len(marker) > 0 {
+			return false
+		}
+	}
+	value, present := header["typ"]
+	if !present {
+		return !requireATJWT
+	}
+	typ, ok := value.(string)
+	if !ok {
+		return false
+	}
+	if len(typ) >= len(accessTokenTypePrefix) && strings.EqualFold(typ[:len(accessTokenTypePrefix)], accessTokenTypePrefix) {
+		typ = typ[len(accessTokenTypePrefix):]
+	}
+	switch {
+	case strings.EqualFold(typ, "at+jwt"):
+		return true
+	case strings.EqualFold(typ, "jwt"):
+		return !requireATJWT
+	}
+	return false
 }
 
 // clientAllowed reports whether the token names an allowed client: it carries

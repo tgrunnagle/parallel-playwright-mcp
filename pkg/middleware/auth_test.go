@@ -76,6 +76,8 @@ type tokenCase struct {
 	name   string
 	token  string
 	accept bool
+	// reason, when set, is the reason the rejection must log.
+	reason string
 }
 
 // tokenCases are the AC1.5 cases against iss, with audience testAudience.
@@ -93,6 +95,11 @@ func tokenCases(t *testing.T, iss *authtest.Issuer) []tokenCase {
 	other := iss.Token(t, "mallory", testAudience)
 	vp, op := strings.Split(valid, "."), strings.Split(other, ".")
 	badSignature := vp[0] + "." + op[1] + "." + vp[2]
+
+	// An ID token, by its nonce; and the same under another token's signature.
+	idToken := with(func(c jwt.MapClaims) { c["nonce"] = "n-0S6_WzA2Mj" })
+	ip := strings.Split(idToken, ".")
+	idTokenBadSignature := ip[0] + "." + ip[1] + "." + vp[2]
 
 	none, err := jwt.NewWithClaims(jwt.SigningMethodNone, iss.Claims("alice", testAudience)).
 		SignedString(jwt.UnsafeAllowNoneSignatureType)
@@ -120,6 +127,10 @@ func tokenCases(t *testing.T, iss *authtest.Issuer) []tokenCase {
 		{name: "HS256 keyed with the public key", token: hmacWithPublicKey},
 		{name: "no exp", token: with(func(c jwt.MapClaims) { delete(c, "exp") })},
 		{name: "not a JWT", token: "not-a-jwt"},
+		{name: "ID token", token: idToken, reason: "not an access token"},
+		{name: "ID token with a bad signature", token: idTokenBadSignature, reason: "invalid signature or algorithm"},
+		{name: "logout token type", reason: "not an access token",
+			token: iss.SignWithHeader(t, map[string]any{"typ": "logout+jwt"}, iss.Claims("alice", testAudience))},
 	}
 }
 
@@ -465,9 +476,13 @@ func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 	)
 	rejected := 0
 	for _, tc := range cases {
+		before := buf.Len()
 		h.bearer(tc.token)
 		if !tc.accept {
 			rejected++
+		}
+		if tc.reason != "" {
+			checkRejectionReason(t, tc.name, buf.String()[before:], tc.reason)
 		}
 	}
 
@@ -509,6 +524,25 @@ func TestAuthMiddlewareNeverLogsToken(t *testing.T) {
 	}
 	if warnings != 1 {
 		t.Errorf("key fetch warnings = %d, want 1 for the issuer that is down", warnings)
+	}
+}
+
+// checkRejectionReason checks that logged, the log output of one rejected
+// request, holds exactly one rejection line, and that it gives reason.
+func checkRejectionReason(t *testing.T, name, logged, reason string) {
+	t.Helper()
+	var reasons []string
+	for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
+		var rec struct {
+			Msg    string `json:"msg"`
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && rec.Msg == "auth: rejected bearer token" {
+			reasons = append(reasons, rec.Reason)
+		}
+	}
+	if len(reasons) != 1 || reasons[0] != reason {
+		t.Errorf("%s: logged rejection reasons %q, want exactly [%q]", name, reasons, reason)
 	}
 }
 

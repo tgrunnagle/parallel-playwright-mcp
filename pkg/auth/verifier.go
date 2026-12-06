@@ -54,6 +54,7 @@ var ErrInsufficientScope = errors.New("token lacks a required scope")
 var (
 	errUnknownIssuer  = errors.New("token issuer is not configured")
 	errMissingSubject = errors.New("token has no sub claim")
+	errNotAccessToken = errors.New("token is not an access token")
 	errNoAudiences    = errors.New("issuer has no accepted audiences")
 )
 
@@ -73,6 +74,9 @@ type IssuerConfig struct {
 	// RequiredScopes, when set, must all be among a token's granted scopes,
 	// the union of its scope and scp claims.
 	RequiredScopes []string
+	// RequireAccessTokenType refuses a token whose typ header is not at+jwt
+	// (RFC 9068), absent included. Without it, typ may also be JWT or absent.
+	RequireAccessTokenType bool
 }
 
 // Options tune a Verifier. Zero values select the defaults.
@@ -120,6 +124,8 @@ func Reason(err error) string {
 		return "issuer not configured"
 	case errors.Is(err, errNoAudiences):
 		return "issuer has no accepted audiences"
+	case errors.Is(err, errNotAccessToken):
+		return "not an access token"
 	case errors.Is(err, ErrClientNotAllowed):
 		return "client not allowed"
 	case errors.Is(err, ErrInsufficientScope):
@@ -253,10 +259,14 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Principal, error) {
 	}
 
 	// Every check below reads only the verified token and the issuer's
-	// fixed configuration, in this order: client, scope, sub.
+	// fixed configuration, in this order: token type, client, scope, sub.
 	var claims tokenClaims
-	if _, err := st.parser.ParseWithClaims(raw, &claims, keyFunc); err != nil {
+	token, err := st.parser.ParseWithClaims(raw, &claims, keyFunc)
+	if err != nil {
 		return Principal{}, &TokenError{Issuer: unverified.Issuer, Err: err}
+	}
+	if !claims.isAccessToken(token.Header, st.cfg.RequireAccessTokenType) {
+		return Principal{}, &TokenError{Issuer: unverified.Issuer, Err: errNotAccessToken}
 	}
 	if len(st.cfg.AllowedClients) > 0 && !claims.clientAllowed(st.cfg.AllowedClients) {
 		return Principal{}, &TokenError{Issuer: unverified.Issuer, Err: ErrClientNotAllowed}

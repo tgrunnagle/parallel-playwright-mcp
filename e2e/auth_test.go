@@ -255,6 +255,38 @@ func TestProtectedResourceMetadata(t *testing.T) {
 	}
 }
 
+// TestIDTokenRefused verifies that with a client ID listed in audiences, an
+// ID token for that client, marked by its nonce, gets 401, while the same
+// token without the nonce is admitted.
+func TestIDTokenRefused(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	const clientID = "e2e-agent-client"
+	iss := authtest.NewIssuer(t)
+	server, _ := startAuthServerWithIssuers(ctx, t, nil, "",
+		authIssuer{Issuer: iss, keys: map[string]string{"audiences": `["` + clientID + `"]`}})
+
+	idToken := iss.Claims("alice", clientID)
+	idToken["nonce"] = "n-0S6_WzA2Mj"
+	resp := rawPost(ctx, t, server.MCPURL(), map[string]string{"Authorization": "Bearer " + iss.Sign(t, idToken)})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("token with nonce: status = %d, want 401", resp.StatusCode)
+	}
+	want := fmt.Sprintf(`Bearer resource_metadata="http://127.0.0.1:%d/.well-known/oauth-protected-resource/mcp", error="invalid_token"`, server.Port())
+	if got := resp.Header.Get("WWW-Authenticate"); got != want {
+		t.Errorf("token with nonce: WWW-Authenticate = %q, want %q", got, want)
+	}
+
+	delete(idToken, "nonce")
+	resp = rawPost(ctx, t, server.MCPURL(), map[string]string{"Authorization": "Bearer " + iss.Sign(t, idToken)})
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("same token without nonce: status = %d, want 200", resp.StatusCode)
+	}
+}
+
 // TestRequiredScopes verifies an issuer's requiredScopes end to end: a token
 // without the scope gets 403 with a challenge naming it, a token with it
 // creates a session, and the metadata lists it.
