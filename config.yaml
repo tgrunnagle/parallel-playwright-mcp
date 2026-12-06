@@ -177,20 +177,32 @@ tools:
   # maxConcurrentCallsPerPrincipal: 20   # With auth on only: one principal's share; 1..maxConcurrentCalls
 
 # Authentication (off by default). When enabled, every request to /mcp must
-# carry "Authorization: Bearer <jwt>" from one of the issuers, issued for one of
-# its audiences. Clients bring their own token. The RFC 9728 metadata is served
-# at /.well-known/oauth-protected-resource plus the resource's path. With auth
-# on, each browser session and saved profile belongs to the principal (iss, sub)
-# that created it, session_list and session_list_profiles are served, and
-# session.maxPerPrincipal applies.
+# carry "Authorization: Bearer <jwt>", an access token (never an ID token) from
+# one of the issuers, issued for one of its audiences. Clients bring their own
+# token. The RFC 9728 metadata is served at /.well-known/oauth-protected-resource
+# plus the resource's path. With auth on, each browser session and saved
+# profile belongs to the principal (iss, sub) that created it, session_list and
+# session_list_profiles are served, and session.maxPerPrincipal applies.
 # No environment variable overrides; mount a config file with MCP_CONFIG_PATH.
 # auth:
 #   enabled: true
 #   resource: "https://mcp.example.com/mcp"   # Canonical URL of /mcp; https unless loopback
 #   issuers:                                  # At least one
 #     - issuer: "https://idp.example.com/realms/agents"   # Must equal the token's iss exactly
-#       audiences: ["https://mcp.example.com/mcp"]        # Optional; defaults to [resource]
+#       audiences: ["https://mcp.example.com/mcp"]        # Optional; defaults to [resource]; no empty entry
 #       jwksURI: ""                                       # Optional; skips discovery
+#       # Optional; default empty, no check. A token must carry a client claim
+#       # (client_id, azp, cid, appid), and each it carries must be listed.
+#       # A disallowed client gets 403.
+#       allowedClients: ["agent-client"]
+#       # Optional; default empty, no check. Every entry must be among the
+#       # token's scope and scp claims, or it gets 403 with
+#       # error="insufficient_scope". Listed in the metadata's scopes_supported.
+#       requiredScopes: ["mcp:use"]
+#       # Optional; default false. Tokens whose typ header is present must be
+#       # JWT or at+jwt, and tokens with nonce, at_hash or c_hash (ID tokens)
+#       # are always refused; true also refuses JWT and an absent typ.
+#       requireAccessTokenType: false
 
 # Configuration Notes:
 #

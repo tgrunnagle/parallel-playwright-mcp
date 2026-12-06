@@ -28,7 +28,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | [pkg/session/](pkg/session/) | Session lifecycle management (`manager.go`, `session.go`) |
 | [pkg/tools/](pkg/tools/) | MCP tool implementations |
 | [pkg/egress/](pkg/egress/) | The filtering proxy browser sessions connect through while private network addresses are refused: `Proxy`, session and sink listeners, and the `Policy` and `Recorder` interfaces (`proxy.go`, `egress.go`) |
-| [pkg/auth/](pkg/auth/) | Bearer JWT verification with lazy issuer discovery (`verifier.go`, `discovery.go`), the request `Principal` (`principal.go`), and `authtest`, an in-process OIDC issuer for tests |
+| [pkg/auth/](pkg/auth/) | Bearer JWT verification with lazy issuer discovery (`verifier.go`, `discovery.go`); after the signature, `Verify` checks, in order, the token type (refuses an ID-token marker `nonce`/`at_hash`/`c_hash`, a `typ` other than `JWT` or `at+jwt`, and with `requireAccessTokenType` anything but `at+jwt`), the issuer's `allowedClients` (`ErrClientNotAllowed`) and `requiredScopes` (`ErrInsufficientScope`), then `sub` (`claims.go`); every issuer response body is cut at 1 MiB (`transport.go`); the request `Principal`, which is (`iss`, `sub`) whichever client sent the token (`principal.go`); and `authtest`, an in-process OIDC issuer for tests |
 
 ### MCP Tools (in `pkg/tools/`)
 
@@ -49,7 +49,7 @@ A Playwright MCP (Model Context Protocol) server implemented in Go that supports
 | Package | Purpose |
 |---------|---------|
 | [pkg/shutdown/](pkg/shutdown/) | Graceful shutdown coordination, request draining, idle session sweeper (`sweeper.go`) |
-| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist, empty by default so no browser origin is trusted, no CORS headers without an `Origin`, and `Vary: Origin` on every response (`cors.go`), bearer-token auth on `/mcp` when `auth.enabled` (`auth.go`) |
+| [pkg/middleware/](pkg/middleware/) | HTTP middleware: panic recovery, CORS with the `server.allowedOrigins` allowlist, empty by default so no browser origin is trusted, no CORS headers without an `Origin`, and `Vary: Origin` on every response (`cors.go`), bearer-token auth on `/mcp` when `auth.enabled` (`auth.go`: `401` for a missing or rejected token, `403` with an `error="insufficient_scope"` challenge naming the scopes for a missing required scope, `403` with no challenge for a client not allowed, `503` when the issuer's keys cannot be obtained) |
 | [pkg/errors/](pkg/errors/) | Standardized MCP error formatting. A hint that names a tool is a base sentence that reads on its own plus `errors.ToolClause(tool, clause)`, so it names only tools the server serves ([hints.go](pkg/errors/hints.go)). Tool and parameter descriptions follow the same rule, with list helpers in [descriptions.go](pkg/tools/descriptions.go); a shared description that names a tool is a function, not a constant. `main.go` sets the enabled set with `SetEnabledTools` before it calls `Registry` |
 
 ## Validation Commands

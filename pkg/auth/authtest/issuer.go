@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,6 +40,7 @@ type Issuer struct {
 	discoveryIssuer *string // overrides the document's issuer when set
 
 	down          atomic.Bool
+	jwksPadding   atomic.Int64
 	discoveryHits atomic.Int64
 	jwksHits      atomic.Int64
 }
@@ -78,6 +80,11 @@ func (i *Issuer) JWKSHits() int64 { return i.jwksHits.Load() }
 
 // SetDown makes every endpoint answer 503 while down is true.
 func (i *Issuer) SetDown(down bool) { i.down.Store(down) }
+
+// SetJWKSPadding makes the key set carry an extra member, "padding", whose
+// string value is n bytes long, so the document grows without changing its
+// keys. Zero removes it.
+func (i *Issuer) SetJWKSPadding(n int) { i.jwksPadding.Store(int64(n)) }
 
 // SetDiscoveryIssuer makes the discovery document claim issuer instead of the
 // issuer's own URL.
@@ -185,6 +192,27 @@ func (i *Issuer) Sign(tb testing.TB, claims jwt.MapClaims) string {
 // writing headerKID in the header.
 func (i *Issuer) SignWithKID(tb testing.TB, keyKID, headerKID string, claims jwt.MapClaims) string {
 	tb.Helper()
+	return i.sign(tb, keyKID, map[string]any{"kid": headerKID}, claims)
+}
+
+// SignWithHeader signs claims with the signing key, setting kid and then each
+// field of header in the token's header. A field whose value is nil is
+// removed, so map[string]any{"typ": nil} signs a token with no typ. Without
+// it, typ is "JWT".
+func (i *Issuer) SignWithHeader(tb testing.TB, header map[string]any, claims jwt.MapClaims) string {
+	tb.Helper()
+	fields := map[string]any{"kid": i.SigningKID()}
+	for k, v := range header {
+		fields[k] = v
+	}
+	return i.sign(tb, i.SigningKID(), fields, claims)
+}
+
+// sign signs claims with the key keyKID, in that key's algorithm, setting
+// each of header's fields in the token's header and removing those whose
+// value is nil.
+func (i *Issuer) sign(tb testing.TB, keyKID string, header map[string]any, claims jwt.MapClaims) string {
+	tb.Helper()
 	i.mu.Lock()
 	key, ok := i.keys[keyKID]
 	i.mu.Unlock()
@@ -192,7 +220,13 @@ func (i *Issuer) SignWithKID(tb testing.TB, keyKID, headerKID string, claims jwt
 		tb.Fatalf("no key %q", keyKID)
 	}
 	tok := jwt.NewWithClaims(key.alg, claims)
-	tok.Header["kid"] = headerKID
+	for k, v := range header {
+		if v == nil {
+			delete(tok.Header, k)
+			continue
+		}
+		tok.Header[k] = v
+	}
 	s, err := tok.SignedString(key.key)
 	if err != nil {
 		tb.Fatalf("signing token: %v", err)
@@ -228,8 +262,12 @@ func (i *Issuer) serveJWKS(w http.ResponseWriter, r *http.Request) {
 		keys = append(keys, publicJWK(kid, i.keys[kid]))
 	}
 	i.mu.Unlock()
+	doc := map[string]any{"keys": keys}
+	if n := i.jwksPadding.Load(); n > 0 {
+		doc["padding"] = strings.Repeat("x", int(n))
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+	_ = json.NewEncoder(w).Encode(doc)
 }
 
 // publicJWK is the public half of k as a JWK (RFC 7517, RFC 7518 § 6,
