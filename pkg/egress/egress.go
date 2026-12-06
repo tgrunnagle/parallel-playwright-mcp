@@ -113,9 +113,11 @@ func (e *ConnectError) Unwrap() error {
 
 // Recorder is told of every connection a session listener refused or could
 // not make, before the proxy closes the browser's connection, so the session
-// can tell the browser's failure apart from others.
+// can tell the browser's failure apart from others and log the refusal.
 type Recorder interface {
 	// Refused records that a connection to host on port was refused, or
-	// failed, for reason; err is the policy's or the dial's error.
-	Refused(host string, port int, reason Reason, err error)
+	// failed, for reason; method is CONNECT for a tunnel and the request's
+	// method for a plain request, and err is the policy's or the dial's
+	// error.
+	Refused(method, host string, port int, reason Reason, err error)
 }

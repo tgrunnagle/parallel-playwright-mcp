@@ -836,6 +836,7 @@ type mockNetworkPage struct {
 	requestHandlers       []func(playwright.Request)
 	responseHandlers      []func(playwright.Response)
 	requestFailedHandlers []func(playwright.Request)
+	webSocketHandlers     []func(playwright.WebSocket)
 }
 
 func (m *mockNetworkPage) On(event string, handler interface{}) {
@@ -852,6 +853,10 @@ func (m *mockNetworkPage) On(event string, handler interface{}) {
 		if h, ok := handler.(func(playwright.Request)); ok {
 			m.requestFailedHandlers = append(m.requestFailedHandlers, h)
 		}
+	case "websocket":
+		if h, ok := handler.(func(playwright.WebSocket)); ok {
+			m.webSocketHandlers = append(m.webSocketHandlers, h)
+		}
 	}
 }
 
@@ -865,6 +870,8 @@ func (m *mockNetworkPage) RemoveListener(event string, handler interface{}) {
 		m.responseHandlers = nil
 	case "requestfailed":
 		m.requestFailedHandlers = nil
+	case "websocket":
+		m.webSocketHandlers = nil
 	}
 }
 
@@ -884,6 +891,22 @@ func (m *mockNetworkPage) simulateRequestFailed(req playwright.Request) {
 	for _, h := range m.requestFailedHandlers {
 		h(req)
 	}
+}
+
+func (m *mockNetworkPage) simulateWebSocket(ws playwright.WebSocket) {
+	for _, h := range m.webSocketHandlers {
+		h(ws)
+	}
+}
+
+// mockWebSocket is a mock implementation of playwright.WebSocket.
+type mockWebSocket struct {
+	playwright.WebSocket
+	url string
+}
+
+func (m *mockWebSocket) URL() string {
+	return m.url
 }
 
 // mockFrame is a mock implementation of playwright.Frame.
@@ -1537,4 +1560,31 @@ type noFrameRequest struct {
 
 func (r *noFrameRequest) Frame() playwright.Frame {
 	return nil
+}
+
+// TestSetupNetworkLogging_WebSocket checks that a WebSocket the page creates
+// adds one websocket entry, with method GET, its URL, and status 0, logged
+// synchronously, and that the cleanup stops it.
+func TestSetupNetworkLogging_WebSocket(t *testing.T) {
+	page := &mockNetworkPage{}
+	buffer := NewNetworkLogBuffer(10)
+	cleanup := SetupNetworkLogging(page, buffer)
+
+	before := time.Now()
+	page.simulateWebSocket(&mockWebSocket{url: "wss://example.com/socket?x=1"})
+	if n := buffer.Len(); n != 1 {
+		t.Fatalf("buffer holds %d entries right after the event, want 1", n)
+	}
+	got := buffer.Entries(0)[0]
+	if got.Method != "GET" || got.URL != "wss://example.com/socket?x=1" || got.Status != 0 || got.ResourceType != ResourceTypeWebSocket || got.Blocked {
+		t.Errorf("entry = %+v, want GET wss://example.com/socket?x=1, status 0, resourceType websocket, not blocked", got)
+	}
+	if got.Timestamp.Before(before) {
+		t.Errorf("Timestamp = %v, want the time the WebSocket was created", got.Timestamp)
+	}
+
+	cleanup()
+	if len(page.webSocketHandlers) != 0 {
+		t.Error("the websocket handler is still registered after the cleanup")
+	}
 }

@@ -476,12 +476,16 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		StorageStatePath: opts.StorageStatePath,
 	}
 
+	// The network log comes first, so the refusal record can add the
+	// listener's refusals to it from the start.
+	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
+
 	// Open the session's egress listener first, so its context sends every
 	// connection through it from the start. Any failure below closes it.
 	var refusals *refusalRecord
 	var listener *egress.Listener
 	if m.opts.Egress != nil {
-		refusals = newRefusalRecord(sessionID)
+		refusals = newRefusalRecord(sessionID, networkLogs)
 		var err error
 		listener, err = m.opts.Egress.Listen(refusals)
 		if err != nil {
@@ -524,8 +528,8 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
 	}
 
-	// Initialize network log buffer before any route can mark a request in it
-	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
+	// Give the network log the record before any route can mark a request
+	// in it or any request fails.
 	networkLogs.refusals = refusals
 
 	page, err := m.openInitialPage(ctx, browserType, browserContext, opts.BlockResources, networkLogs)

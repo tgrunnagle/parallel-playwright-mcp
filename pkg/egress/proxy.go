@@ -482,7 +482,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reason := ReasonOf(err)
 	if l.rec != nil {
-		l.rec.Refused(t.host, t.port, reason, err)
+		l.rec.Refused(r.Method, t.host, t.port, reason, err)
 	}
 	status := http.StatusForbidden
 	if reason == ReasonConnect {
@@ -539,7 +539,7 @@ func (l *Listener) tunnel(w http.ResponseWriter, t target, rt route, conn net.Co
 			conn.Close()
 			err = &ConnectError{Target: t.hostPort(), Upstream: true, Err: err}
 			if l.rec != nil {
-				l.rec.Refused(t.host, t.port, ReasonConnect, err)
+				l.rec.Refused(http.MethodConnect, t.host, t.port, ReasonConnect, err)
 			}
 			refuse(w, true, http.StatusBadGateway)
 			return

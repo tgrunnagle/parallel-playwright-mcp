@@ -23,6 +23,37 @@ func summarySession(page playwright.Page) *session.BrowserSession {
 	}
 }
 
+// TestSummaryFailedRequests checks which network log entries a state
+// summary lists as failed: a refused WebSocket's websocket entry and the
+// proxy's connection entry, both status 0, are left out, as a blocked
+// request is, and an ordinary failure next to them is listed.
+func TestSummaryFailedRequests(t *testing.T) {
+	t.Run("a refused WebSocket during a navigate", func(t *testing.T) {
+		page := &mockInteractionPage{}
+		sess := summarySession(page)
+		rec := startAction(context.Background(), sess, page, "navigate", "http://h/", nil, nil, nil)
+		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "ws://127.0.0.1:4100/socket", Status: 0, ResourceType: session.ResourceTypeWebSocket})
+		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "CONNECT", URL: "127.0.0.1:4100", Status: 0, ResourceType: session.ResourceTypeConnection, Blocked: true})
+		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "http://h/down", Status: 0, ResourceType: "fetch"})
+
+		got := buildStateSummary(rec)
+		if strings.Join(got.FailedRequests, "|") != "GET http://h/down (no response)" {
+			t.Errorf("FailedRequests = %v, want only the ordinary failure", got.FailedRequests)
+		}
+	})
+
+	t.Run("a connection entry is left out even unblocked", func(t *testing.T) {
+		page := &mockInteractionPage{}
+		sess := summarySession(page)
+		rec := startAction(context.Background(), sess, page, "navigate", "http://h/", nil, nil, nil)
+		sess.NetworkLogs.Add(session.NetworkLogEntry{Method: "GET", URL: "10.0.0.1:80", Status: 0, ResourceType: session.ResourceTypeConnection})
+
+		if got := buildStateSummary(rec); len(got.FailedRequests) != 0 {
+			t.Errorf("FailedRequests = %v, want none", got.FailedRequests)
+		}
+	})
+}
+
 func TestBuildStateSummary(t *testing.T) {
 	t.Run("reports only entries after the action started", func(t *testing.T) {
 		page := &mockInteractionPage{}

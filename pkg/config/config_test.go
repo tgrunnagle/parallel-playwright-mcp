@@ -2164,6 +2164,16 @@ func TestShippedConfigLogLevel(t *testing.T) {
 	}
 }
 
+// refusedRowFor returns the first row of refusedLaunchArgs that matches arg.
+func refusedRowFor(arg string) refusedLaunchArg {
+	for _, row := range refusedLaunchArgs {
+		if row.matches(arg) {
+			return row
+		}
+	}
+	return refusedLaunchArg{}
+}
+
 // TestValidateBrowserProxyArgs checks that, while tools.allowPrivateNetwork
 // is off, every launch argument that would send a browser around the egress
 // proxy fails Validate naming it, in every engine's args, and that startup
@@ -2192,7 +2202,37 @@ func TestValidateBrowserProxyArgs(t *testing.T) {
 				errs := cfg.Validate()
 				if len(errs) != 1 || !strings.Contains(errs[0].Error(), arg) || !strings.Contains(errs[0].Error(), "browser."+engine+".args") {
 					t.Errorf("Validate() = %v, want one error naming %q in browser.%s.args", errs, arg, engine)
+				} else if wantHint := refusedRowFor(arg).reason == reasonAroundProxy; strings.Contains(errs[0].Error(), "upstream proxy") != wantHint {
+					t.Errorf("Validate() = %v, want the upstream proxy hint %v", errs, wantHint)
 				}
+				cfg.Tools.AllowPrivateNetwork = true
+				if errs := cfg.Validate(); len(errs) != 0 {
+					t.Errorf("Validate() with allowPrivateNetwork = %v, want none", errs)
+				}
+			})
+		}
+	}
+
+	// The WebRTC and QUIC switches, named here as well as in the list, so
+	// dropping one from refusedLaunchArgs fails the test.
+	for _, arg := range []string{
+		"--force-webrtc-ip-handling-policy=default",
+		"--webrtc-ip-handling-policy=default_public_and_private_interfaces",
+		"--enable-quic",
+	} {
+		for engine, field := range engines {
+			t.Run("udp/"+engine+"/"+arg, func(t *testing.T) {
+				cfg := LoadWithDefaults()
+				*field(cfg) = []string{arg}
+				errs := cfg.Validate()
+				if len(errs) != 1 || !strings.Contains(errs[0].Error(), arg) || strings.Contains(errs[0].Error(), "upstream proxy") {
+					t.Errorf("Validate() = %v, want one error naming %q and no upstream proxy hint", errs, arg)
+				}
+				cfg.Browser.AllowUnsafeArgs = true
+				if errs := cfg.Validate(); len(errs) != 1 || !strings.Contains(errs[0].Error(), arg) {
+					t.Errorf("Validate() with allowUnsafeArgs = %v, want one error naming %q", errs, arg)
+				}
+				cfg.Browser.AllowUnsafeArgs = false
 				cfg.Tools.AllowPrivateNetwork = true
 				if errs := cfg.Validate(); len(errs) != 0 {
 					t.Errorf("Validate() with allowPrivateNetwork = %v, want none", errs)
@@ -2203,7 +2243,7 @@ func TestValidateBrowserProxyArgs(t *testing.T) {
 
 	t.Run("other arguments pass", func(t *testing.T) {
 		cfg := LoadWithDefaults()
-		cfg.Browser.Chromium.Args = []string{"--no-sandbox", "--disable-dev-shm-usage", "--proxy", "proxy-server", "--host-rules=MAP x 1.2.3.4"}
+		cfg.Browser.Chromium.Args = []string{"--no-sandbox", "--disable-dev-shm-usage", "--proxy", "proxy-server", "--host-rules=MAP x 1.2.3.4", "--disable-quic", "--enforce-webrtc-ip-permission-check"}
 		if errs := cfg.Validate(); len(errs) != 0 {
 			t.Errorf("Validate() = %v, want none", errs)
 		}
