@@ -2,14 +2,11 @@ package auth
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
-
-	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth/authtest"
 )
 
 func TestCappedBody(t *testing.T) {
@@ -47,43 +44,6 @@ func TestCappedBody(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestVerifierJWKSBodyCap checks that a key set larger than maxResponseBytes
-// is a failed load, read no further than the cap, and that a large key set
-// under the cap still loads.
-func TestVerifierJWKSBodyCap(t *testing.T) {
-	t.Run("over the cap", func(t *testing.T) {
-		iss := authtest.NewIssuer(t)
-		iss.SetJWKSPadding(2 << 20)
-		v := NewVerifier(t.Context(), []IssuerConfig{{Issuer: iss.URL(), Audiences: []string{"aud"}}}, Options{})
-		read := countBodies(t, v)
-
-		_, err := v.Verify(t.Context(), iss.Token(t, "alice", "aud"))
-		if !errors.Is(err, ErrKeysUnavailable) {
-			t.Fatalf("Verify() error = %v, want ErrKeysUnavailable", err)
-		}
-		if want := "exceeds the 1048576-byte limit"; !strings.Contains(err.Error(), want) {
-			t.Errorf("Verify() error = %v, want it to say %q", err, want)
-		}
-		if iss.JWKSHits() != 1 {
-			t.Errorf("key set requests = %d, want 1", iss.JWKSHits())
-		}
-		// The discovery document is small; the key set is read to the cap and
-		// one byte past it, and no further.
-		if n := read.Load(); n > maxResponseBytes+4096 {
-			t.Errorf("read %d bytes of response bodies, want no more than the %d-byte cap plus the discovery document", n, maxResponseBytes)
-		}
-	})
-
-	t.Run("under the cap", func(t *testing.T) {
-		iss := authtest.NewIssuer(t)
-		iss.SetJWKSPadding(maxResponseBytes / 2)
-		v := NewVerifier(t.Context(), []IssuerConfig{{Issuer: iss.URL(), Audiences: []string{"aud"}}}, Options{})
-		if _, err := v.Verify(t.Context(), iss.Token(t, "alice", "aud")); err != nil {
-			t.Fatalf("Verify() error = %v", err)
-		}
-	})
 }
 
 // countBodies makes v's transport count the bytes it reads from each response

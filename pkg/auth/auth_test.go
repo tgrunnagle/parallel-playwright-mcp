@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth/authtest"
 )
 
@@ -224,5 +226,193 @@ func TestSecureTransport(t *testing.T) {
 		if got := SecureTransport(u); got != want {
 			t.Errorf("SecureTransport(%s) = %v, want %v", raw, got, want)
 		}
+	}
+}
+
+// TestVerifierJWKSBodyCap checks that a key set larger than maxResponseBytes
+// is a failed load, read no further than the cap, and that a large key set
+// under the cap still loads.
+func TestVerifierJWKSBodyCap(t *testing.T) {
+	t.Run("over the cap", func(t *testing.T) {
+		iss := authtest.NewIssuer(t)
+		iss.SetJWKSPadding(2 << 20)
+		v := NewVerifier(t.Context(), []IssuerConfig{{Issuer: iss.URL(), Audiences: []string{"aud"}}}, Options{})
+		read := countBodies(t, v)
+
+		_, err := v.Verify(t.Context(), iss.Token(t, "alice", "aud"))
+		if !errors.Is(err, ErrKeysUnavailable) {
+			t.Fatalf("Verify() error = %v, want ErrKeysUnavailable", err)
+		}
+		if want := "exceeds the 1048576-byte limit"; !strings.Contains(err.Error(), want) {
+			t.Errorf("Verify() error = %v, want it to say %q", err, want)
+		}
+		if iss.JWKSHits() != 1 {
+			t.Errorf("key set requests = %d, want 1", iss.JWKSHits())
+		}
+		// The discovery document is small; the key set is read to the cap and
+		// one byte past it, and no further.
+		if n := read.Load(); n > maxResponseBytes+4096 {
+			t.Errorf("read %d bytes of response bodies, want no more than the %d-byte cap plus the discovery document", n, maxResponseBytes)
+		}
+	})
+
+	t.Run("under the cap", func(t *testing.T) {
+		iss := authtest.NewIssuer(t)
+		iss.SetJWKSPadding(maxResponseBytes / 2)
+		v := NewVerifier(t.Context(), []IssuerConfig{{Issuer: iss.URL(), Audiences: []string{"aud"}}}, Options{})
+		if _, err := v.Verify(t.Context(), iss.Token(t, "alice", "aud")); err != nil {
+			t.Fatalf("Verify() error = %v", err)
+		}
+	})
+}
+
+// claimCase is a token built from an issuer's valid claims for alice and
+// "aud", changed by mutate, and whether Verify should accept it.
+type claimCase struct {
+	name   string
+	mutate func(jwt.MapClaims)
+	accept bool
+}
+
+// runClaimCases verifies each case against v and checks that every refusal
+// is a *TokenError wrapping want.
+func runClaimCases(t *testing.T, v *Verifier, iss *authtest.Issuer, want error, cases []claimCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := iss.Claims("alice", "aud")
+			tc.mutate(claims)
+			p, err := v.Verify(t.Context(), iss.Sign(t, claims))
+			if tc.accept {
+				if err != nil {
+					t.Fatalf("Verify() error = %v, want it accepted", err)
+				}
+				if p != (Principal{Issuer: iss.URL(), Subject: "alice"}) {
+					t.Errorf("principal = %+v", p)
+				}
+				return
+			}
+			var tokenErr *TokenError
+			if !errors.Is(err, want) || !errors.As(err, &tokenErr) || tokenErr.Issuer != iss.URL() {
+				t.Fatalf("Verify() error = %v, want a *TokenError naming the issuer and wrapping %v", err, want)
+			}
+		})
+	}
+}
+
+func set(kv ...any) func(jwt.MapClaims) {
+	return func(c jwt.MapClaims) {
+		for i := 0; i < len(kv); i += 2 {
+			c[kv[i].(string)] = kv[i+1]
+		}
+	}
+}
+
+func TestVerifierAllowedClients(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	v := NewVerifier(t.Context(), []IssuerConfig{{Issuer: iss.URL(), Audiences: []string{"aud"}, AllowedClients: []string{"a"}}}, Options{})
+	runClaimCases(t, v, iss, ErrClientNotAllowed, []claimCase{
+		{name: "azp a", mutate: set("azp", "a"), accept: true},
+		{name: "client_id a", mutate: set("client_id", "a"), accept: true},
+		{name: "cid a", mutate: set("cid", "a"), accept: true},
+		{name: "appid a", mutate: set("appid", "a"), accept: true},
+		{name: "client_id a and azp a", mutate: set("client_id", "a", "azp", "a"), accept: true},
+		{name: "azp b", mutate: set("azp", "b")},
+		{name: "client_id a with azp b", mutate: set("client_id", "a", "azp", "b")},
+		{name: "non-string azp", mutate: set("azp", 7)},
+		{name: "array azp", mutate: set("azp", []string{"a"})},
+		{name: "null azp", mutate: set("azp", nil)},
+		{name: "no client claim", mutate: set()},
+	})
+
+	t.Run("no allowedClients", func(t *testing.T) {
+		open := NewVerifier(t.Context(), []IssuerConfig{{Issuer: iss.URL(), Audiences: []string{"aud"}}}, Options{})
+		runClaimCases(t, open, iss, nil, []claimCase{
+			{name: "no client claim", mutate: set(), accept: true},
+			{name: "azp b", mutate: set("azp", "b"), accept: true},
+		})
+	})
+}
+
+func TestVerifierRequiredScopes(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	required := []string{"mcp:use", "x"}
+	v := NewVerifier(t.Context(), []IssuerConfig{{Issuer: iss.URL(), Audiences: []string{"aud"}, RequiredScopes: required}}, Options{})
+	runClaimCases(t, v, iss, ErrInsufficientScope, []claimCase{
+		{name: "scope string", mutate: set("scope", "x mcp:use y"), accept: true},
+		{name: "scp string", mutate: set("scp", "mcp:use x"), accept: true},
+		{name: "scp array", mutate: set("scp", []string{"x", "mcp:use"}), accept: true},
+		{name: "split across scope and scp", mutate: set("scope", "mcp:use", "scp", []string{"x"}), accept: true},
+		{name: "one of two", mutate: set("scope", "mcp:use")},
+		{name: "prefix is not the scope", mutate: set("scope", "mcp:useful x")},
+		{name: "numeric scope", mutate: set("scope", 7)},
+		{name: "scope array", mutate: set("scope", []string{"x", "mcp:use"})},
+		{name: "scp array with a non-string", mutate: set("scp", []any{"x", "mcp:use", 7})},
+		{name: "no scope claim", mutate: set()},
+		{name: "roles only", mutate: set("roles", []string{"mcp:use", "x"})},
+	})
+
+	t.Run("error carries the required scopes", func(t *testing.T) {
+		_, err := v.Verify(t.Context(), iss.Token(t, "alice", "aud"))
+		var tokenErr *TokenError
+		if !errors.As(err, &tokenErr) || !slices.Equal(tokenErr.RequiredScopes, required) {
+			t.Fatalf("Verify() error = %#v, want a *TokenError with RequiredScopes %v", err, required)
+		}
+		if got := Reason(err); got != "insufficient scope" {
+			t.Errorf("Reason() = %q, want %q", got, "insufficient scope")
+		}
+	})
+}
+
+// TestVerifierCheckOrder checks that the client is judged before the scope,
+// and both before sub, so each refusal names the first check a token fails.
+func TestVerifierCheckOrder(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	v := NewVerifier(t.Context(), []IssuerConfig{{
+		Issuer: iss.URL(), Audiences: []string{"aud"},
+		AllowedClients: []string{"a"}, RequiredScopes: []string{"mcp:use"},
+	}}, Options{})
+	tests := []struct {
+		name   string
+		mutate func(jwt.MapClaims)
+		want   string
+	}{
+		{"bad client, no scope, no sub", func(c jwt.MapClaims) { c["azp"] = "b"; delete(c, "sub") }, "client not allowed"},
+		{"no scope, no sub", func(c jwt.MapClaims) { c["azp"] = "a"; delete(c, "sub") }, "insufficient scope"},
+		{"no sub", func(c jwt.MapClaims) { c["azp"] = "a"; c["scope"] = "mcp:use"; delete(c, "sub") }, "missing sub claim"},
+	}
+	for _, tt := range tests {
+		claims := iss.Claims("alice", "aud")
+		tt.mutate(claims)
+		_, err := v.Verify(t.Context(), iss.Sign(t, claims))
+		if got := Reason(err); got != tt.want {
+			t.Errorf("%s: Reason() = %q, want %q (error %v)", tt.name, got, tt.want, err)
+		}
+	}
+}
+
+// TestVerifierPrincipalIgnoresClient checks that the principal is (iss, sub)
+// whichever allowed client the token came from and whatever it was granted.
+func TestVerifierPrincipalIgnoresClient(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	v := NewVerifier(t.Context(), []IssuerConfig{{
+		Issuer: iss.URL(), Audiences: []string{"aud"}, AllowedClients: []string{"a", "b"},
+	}}, Options{})
+
+	var principals []Principal
+	for _, mutate := range []func(jwt.MapClaims){
+		set("azp", "a", "scope", "mcp:use"),
+		set("client_id", "b", "scope", "other"),
+	} {
+		claims := iss.Claims("alice", "aud")
+		mutate(claims)
+		p, err := v.Verify(t.Context(), iss.Sign(t, claims))
+		if err != nil {
+			t.Fatalf("Verify() error = %v", err)
+		}
+		principals = append(principals, p)
+	}
+	if principals[0] != principals[1] || principals[0] != (Principal{Issuer: iss.URL(), Subject: "alice"}) {
+		t.Errorf("principals = %+v, want both {%s alice}", principals, iss.URL())
 	}
 }

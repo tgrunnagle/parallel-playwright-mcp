@@ -38,6 +38,13 @@ func newAuthHarness(t *testing.T, opts auth.Options, issuers ...*authtest.Issuer
 	for _, iss := range issuers {
 		cfgs = append(cfgs, auth.IssuerConfig{Issuer: iss.URL(), Audiences: []string{testAudience}})
 	}
+	return newAuthHarnessConfigs(t, opts, cfgs...)
+}
+
+// newAuthHarnessConfigs is newAuthHarness with each issuer's configuration
+// given in full.
+func newAuthHarnessConfigs(t *testing.T, opts auth.Options, cfgs ...auth.IssuerConfig) *authHarness {
+	t.Helper()
 	h := &authHarness{}
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p, ok := auth.PrincipalFromContext(r.Context()); ok {
@@ -186,6 +193,74 @@ func TestAuthMiddlewareMultipleIssuers(t *testing.T) {
 	forged := a.Sign(t, b.Claims("alice", testAudience))
 	if rec := h.bearer(forged); rec.Code != http.StatusUnauthorized {
 		t.Errorf("A-signed token with B's iss: status = %d, want 401", rec.Code)
+	}
+}
+
+// TestAuthMiddlewareForbidden checks the two 403 answers: a token that lacks a
+// required scope gets a challenge naming the scopes, one from a client that is
+// not allowed gets none, and neither reaches the handler. A bad signature on
+// either token still gets 401.
+func TestAuthMiddlewareForbidden(t *testing.T) {
+	scoped, clients := authtest.NewIssuer(t), authtest.NewIssuer(t)
+	h := newAuthHarnessConfigs(t, auth.Options{},
+		auth.IssuerConfig{Issuer: scoped.URL(), Audiences: []string{testAudience}, RequiredScopes: []string{"mcp:use", "mcp:admin"}},
+		auth.IssuerConfig{Issuer: clients.URL(), Audiences: []string{testAudience}, AllowedClients: []string{"agent"}},
+	)
+	sign := func(iss *authtest.Issuer, kv ...string) string {
+		c := iss.Claims("alice", testAudience)
+		for i := 0; i < len(kv); i += 2 {
+			c[kv[i]] = kv[i+1]
+		}
+		return iss.Sign(t, c)
+	}
+	// resign keeps token's header and payload under another token's
+	// signature, so the signature no longer verifies.
+	resign := func(token, other string) string {
+		tp, op := strings.Split(token, "."), strings.Split(other, ".")
+		return tp[0] + "." + tp[1] + "." + op[2]
+	}
+
+	lacksScope := sign(scoped, "scope", "mcp:use")
+	wrongClient := sign(clients, "azp", "other")
+	tests := []struct {
+		name          string
+		token         string
+		status        int
+		challenge     string
+		body          string
+		reachesHandle bool
+	}{
+		{
+			name: "insufficient scope", token: lacksScope, status: http.StatusForbidden,
+			challenge: plainChallenge + `, error="insufficient_scope", scope="mcp:use mcp:admin"`,
+			body:      "Forbidden: the token lacks a required scope\n",
+		},
+		{
+			name: "client not allowed", token: wrongClient, status: http.StatusForbidden,
+			body: "Forbidden: this client is not allowed\n",
+		},
+		{name: "insufficient scope, bad signature", token: resign(lacksScope, sign(scoped)), status: http.StatusUnauthorized, challenge: invalidToken, body: "Unauthorized\n"},
+		{name: "client not allowed, bad signature", token: resign(wrongClient, sign(clients)), status: http.StatusUnauthorized, challenge: invalidToken, body: "Unauthorized\n"},
+		{name: "every scope", token: sign(scoped, "scope", "mcp:admin mcp:use"), status: http.StatusOK, reachesHandle: true},
+		{name: "allowed client", token: sign(clients, "azp", "agent"), status: http.StatusOK, reachesHandle: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h.principal.Store(nil)
+			rec := h.bearer(tc.token)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d; body %q", rec.Code, tc.status, rec.Body)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != tc.challenge {
+				t.Errorf("WWW-Authenticate = %q, want %q", got, tc.challenge)
+			}
+			if tc.body != "" && rec.Body.String() != tc.body {
+				t.Errorf("body = %q, want %q", rec.Body, tc.body)
+			}
+			if reached := h.principal.Load() != nil; reached != tc.reachesHandle {
+				t.Errorf("handler ran = %v, want %v", reached, tc.reachesHandle)
+			}
+		})
 	}
 }
 

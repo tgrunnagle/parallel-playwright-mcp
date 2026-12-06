@@ -482,9 +482,11 @@ func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.M
 		servers := make([]string, 0, len(cfg.Auth.Issuers))
 		for _, iss := range cfg.Auth.Issuers {
 			issuers = append(issuers, auth.IssuerConfig{
-				Issuer:    iss.Issuer,
-				Audiences: cfg.Auth.EffectiveAudiences(iss),
-				JWKSURI:   iss.JWKSURI,
+				Issuer:         iss.Issuer,
+				Audiences:      cfg.Auth.EffectiveAudiences(iss),
+				JWKSURI:        iss.JWKSURI,
+				AllowedClients: iss.AllowedClients,
+				RequiredScopes: iss.RequiredScopes,
 			})
 			servers = append(servers, iss.Issuer)
 		}
@@ -494,6 +496,7 @@ func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.M
 		mux.Handle(metadataPath, server.NewProtectedResourceMetadataHandler(server.ProtectedResourceMetadataConfig{
 			Resource:               cfg.Auth.Resource,
 			AuthorizationServers:   servers,
+			ScopesSupported:        cfg.Auth.ScopesSupported(),
 			BearerMethodsSupported: []string{"header"},
 		}))
 	}

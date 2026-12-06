@@ -244,6 +244,56 @@ func TestProtectedResourceMetadataMount(t *testing.T) {
 	}
 }
 
+// TestProtectedResourceMetadataScopes checks that scopes_supported is the
+// union of the issuers' required scopes in config order, and is left out when
+// no issuer requires one.
+func TestProtectedResourceMetadataScopes(t *testing.T) {
+	a, b := authtest.NewIssuer(t), authtest.NewIssuer(t)
+	tests := []struct {
+		name   string
+		scopes [2][]string
+		want   []string
+	}{
+		{"none", [2][]string{nil, nil}, nil},
+		{"union in config order", [2][]string{{"mcp:use", "x"}, {"y", "x"}}, []string{"mcp:use", "x", "y"}},
+		{"second issuer only", [2][]string{nil, {"mcp:use"}}, []string{"mcp:use"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := authConfig(handlerTestResource, a, b)
+			cfg.Auth.Issuers[0].RequiredScopes = tt.scopes[0]
+			cfg.Auth.Issuers[1].RequiredScopes = tt.scopes[1]
+			handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+
+			rec := serve(handler, httptest.NewRequest(http.MethodGet, "/.well-known/oauth-protected-resource/mcp", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+				t.Fatalf("decoding metadata: %v", err)
+			}
+			got, present := doc["scopes_supported"]
+			if tt.want == nil {
+				if present {
+					t.Errorf("scopes_supported = %v, want it left out", got)
+				}
+				return
+			}
+			list, _ := got.([]any)
+			if len(list) != len(tt.want) {
+				t.Fatalf("scopes_supported = %v, want %v", got, tt.want)
+			}
+			for i, s := range tt.want {
+				if list[i] != s {
+					t.Errorf("scopes_supported = %v, want %v", got, tt.want)
+					break
+				}
+			}
+		})
+	}
+}
+
 // TestAuthChallengeIgnoresHost checks that the challenge names the metadata
 // under auth.resource's host, whatever Host the request carries.
 func TestAuthChallengeIgnoresHost(t *testing.T) {

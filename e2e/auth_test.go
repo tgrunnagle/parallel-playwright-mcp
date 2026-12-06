@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,6 +40,25 @@ func startAuthServerWithEnv(ctx context.Context, t *testing.T, env []string, iss
 // to the config file it writes, for sections other than auth, such as tools.
 func startAuthServerWithConfig(ctx context.Context, t *testing.T, env []string, extraYAML string, issuers ...*authtest.Issuer) (*helpers.TestServer, string) {
 	t.Helper()
+	entries := make([]authIssuer, 0, len(issuers))
+	for _, iss := range issuers {
+		entries = append(entries, authIssuer{Issuer: iss})
+	}
+	return startAuthServerWithIssuers(ctx, t, env, extraYAML, entries...)
+}
+
+// authIssuer is a trusted issuer and its per-issuer keys, such as
+// requiredScopes, written under its entry in the auth config.
+type authIssuer struct {
+	*authtest.Issuer
+	// keys maps each key to its YAML flow value, such as `["mcp:use"]`.
+	keys map[string]string
+}
+
+// startAuthServerWithIssuers is startAuthServerWithConfig with per-issuer
+// keys.
+func startAuthServerWithIssuers(ctx context.Context, t *testing.T, env []string, extraYAML string, issuers ...authIssuer) (*helpers.TestServer, string) {
+	t.Helper()
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	server := helpers.NewTestServer(t, helpers.WithEnv(append([]string{"MCP_CONFIG_PATH=" + cfgPath}, env...)...))
 	resource := server.MCPURL()
@@ -47,6 +67,9 @@ func startAuthServerWithConfig(ctx context.Context, t *testing.T, env []string, 
 	fmt.Fprintf(&b, "auth:\n  enabled: true\n  resource: %q\n  issuers:\n", resource)
 	for _, iss := range issuers {
 		fmt.Fprintf(&b, "    - issuer: %q\n", iss.URL())
+		for _, key := range slices.Sorted(maps.Keys(iss.keys)) {
+			fmt.Fprintf(&b, "      %s: %s\n", key, iss.keys[key])
+		}
 	}
 	b.WriteString(extraYAML)
 	if err := os.WriteFile(cfgPath, []byte(b.String()), 0o600); err != nil {
@@ -230,6 +253,62 @@ func TestProtectedResourceMetadata(t *testing.T) {
 	if len(doc.AuthorizationServers) != 2 || doc.AuthorizationServers[0] != a.URL() || doc.AuthorizationServers[1] != b.URL() {
 		t.Errorf("authorization_servers = %v, want [%s %s]", doc.AuthorizationServers, a.URL(), b.URL())
 	}
+}
+
+// TestRequiredScopes verifies an issuer's requiredScopes end to end: a token
+// without the scope gets 403 with a challenge naming it, a token with it
+// creates a session, and the metadata lists it.
+func TestRequiredScopes(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	iss := authtest.NewIssuer(t)
+	server, resource := startAuthServerWithIssuers(ctx, t, nil, "",
+		authIssuer{Issuer: iss, keys: map[string]string{"requiredScopes": `["mcp:use"]`}})
+	metadataURL := fmt.Sprintf("http://127.0.0.1:%d/.well-known/oauth-protected-resource/mcp", server.Port())
+
+	t.Run("without the scope", func(t *testing.T) {
+		claims := iss.Claims("alice", resource)
+		claims["scope"] = "openid profile"
+		resp := rawPost(ctx, t, server.MCPURL(), map[string]string{"Authorization": "Bearer " + iss.Sign(t, claims)})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("status = %d, want 403", resp.StatusCode)
+		}
+		want := `Bearer resource_metadata="` + metadataURL + `", error="insufficient_scope", scope="mcp:use"`
+		if got := resp.Header.Get("WWW-Authenticate"); got != want {
+			t.Errorf("WWW-Authenticate = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("with the scope", func(t *testing.T) {
+		claims := iss.Claims("alice", resource)
+		claims["scope"] = "openid mcp:use"
+		client := modernAuthClient(ctx, t, server, iss.Sign(t, claims))
+		sessionID, err := client.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			t.Fatalf("session_create: %v", err)
+		}
+		if err := client.CloseSession(ctx, sessionID); err != nil {
+			t.Errorf("session_close: %v", err)
+		}
+	})
+
+	t.Run("metadata", func(t *testing.T) {
+		resp, err := http.Get(metadataURL)
+		if err != nil {
+			t.Fatalf("GET %s: %v", metadataURL, err)
+		}
+		defer resp.Body.Close()
+		var doc map[string]json.RawMessage
+		if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+			t.Fatalf("decoding metadata: %v", err)
+		}
+		if got := string(doc["scopes_supported"]); got != `["mcp:use"]` {
+			t.Errorf("scopes_supported = %s, want [\"mcp:use\"]", got)
+		}
+	})
 }
 
 // modernAuthClient returns a 2026-07-28 client presenting token, after

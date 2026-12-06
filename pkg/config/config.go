@@ -91,6 +91,8 @@ type Config struct {
 //	    - issuer: "https://idp.example.com/realms/agents"
 //	      audiences: ["https://mcp.example.com/mcp"]  # optional, defaults to [resource]
 //	      jwksURI: ""                                 # optional, skips discovery
+//	      allowedClients: ["agent-client"]            # optional, default no check
+//	      requiredScopes: ["mcp:use"]                 # optional, default no check
 type AuthConfig struct {
 	Enabled bool `yaml:"enabled"`
 	// Resource is the canonical URL of this server's MCP endpoint (RFC 8707,
@@ -110,6 +112,28 @@ type AuthIssuerConfig struct {
 	Audiences []string `yaml:"audiences"`
 	// JWKSURI, when set, is used for the issuer's keys instead of discovery.
 	JWKSURI string `yaml:"jwksURI"`
+	// AllowedClients, when set, are the only clients whose tokens are
+	// accepted (auth.IssuerConfig.AllowedClients). Empty means no check.
+	AllowedClients []string `yaml:"allowedClients"`
+	// RequiredScopes, when set, must all be granted to a token
+	// (auth.IssuerConfig.RequiredScopes) and are listed in the metadata's
+	// scopes_supported. Empty means no check.
+	RequiredScopes []string `yaml:"requiredScopes"`
+}
+
+// ScopesSupported returns the union of every issuer's RequiredScopes, in
+// config order, for the protected resource metadata. It is nil when no issuer
+// requires a scope.
+func (ac *AuthConfig) ScopesSupported() []string {
+	var scopes []string
+	for _, iss := range ac.Issuers {
+		for _, s := range iss.RequiredScopes {
+			if !slices.Contains(scopes, s) {
+				scopes = append(scopes, s)
+			}
+		}
+	}
+	return scopes
 }
 
 // EffectiveAudiences returns the audiences accepted from issuer: its own
@@ -1228,6 +1252,8 @@ func (ac *AuthConfig) validate() []error {
 		if slices.ContainsFunc(iss.Audiences, func(a string) bool { return strings.TrimSpace(a) == "" }) {
 			errs = append(errs, fmt.Errorf("invalid auth issuer %q: audiences must not contain an empty entry", iss.Issuer))
 		}
+		errs = append(errs, validateAuthList(iss.Issuer, "allowedClients", iss.AllowedClients, nil)...)
+		errs = append(errs, validateAuthList(iss.Issuer, "requiredScopes", iss.RequiredScopes, validateScopeToken)...)
 		if iss.JWKSURI != "" {
 			if err := validateAuthURL("auth jwksURI", iss.JWKSURI); err != nil {
 				errs = append(errs, err)
@@ -1235,6 +1261,45 @@ func (ac *AuthConfig) validate() []error {
 		}
 	}
 	return errs
+}
+
+// validateAuthList checks one of an issuer's string lists: no entry may be
+// empty or only white space, none may repeat, and each must pass check when
+// it is set.
+func validateAuthList(issuer, field string, list []string, check func(string) error) []error {
+	var errs []error
+	seen := make(map[string]bool, len(list))
+	for _, entry := range list {
+		switch {
+		case strings.TrimSpace(entry) == "":
+			errs = append(errs, fmt.Errorf("invalid auth issuer %q: %s must not contain an empty entry", issuer, field))
+			continue
+		case seen[entry]:
+			errs = append(errs, fmt.Errorf("invalid auth issuer %q: %s lists %q more than once", issuer, field, entry))
+			continue
+		}
+		seen[entry] = true
+		if check != nil {
+			if err := check(entry); err != nil {
+				errs = append(errs, fmt.Errorf("invalid auth issuer %q: %s entry %q %w", issuer, field, entry, err))
+			}
+		}
+	}
+	return errs
+}
+
+// validateScopeToken checks that scope is a scope token as RFC 6749 § 3.3
+// defines it: one or more of %x21 / %x23-5B / %x5D-7E. The middleware writes
+// required scopes into a quoted string in WWW-Authenticate, so the rule also
+// keeps out the space, quote, and backslash that would break it.
+func validateScopeToken(scope string) error {
+	for i := 0; i < len(scope); i++ {
+		c := scope[i]
+		if c < 0x21 || c > 0x7e || c == '"' || c == '\\' {
+			return errors.New(`is not a scope token (RFC 6749 § 3.3: printable ASCII, no space, " or \)`)
+		}
+	}
+	return nil
 }
 
 // validateAuthURL checks that raw is an absolute URL with no query or
