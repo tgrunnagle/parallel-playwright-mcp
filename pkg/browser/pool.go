@@ -897,7 +897,7 @@ func (p *browserPool) leave(a *creation) {
 // has not been abandoned, and closes it otherwise.
 func (p *browserPool) createContext(key engineKey, opts ContextOptions, a *creation) (playwright.BrowserContext, error) {
 	browserType := key.browserType
-	browser, contextOpts, err := p.prepareContext(key, opts)
+	browser, contextOpts, err := p.prepareContext(key, opts, a)
 	if err != nil {
 		p.leave(a)
 		return nil, err
@@ -969,7 +969,7 @@ func (p *browserPool) createContext(key engineKey, opts ContextOptions, a *creat
 		p.closeIfIdleLocked(key)
 		p.mu.Unlock()
 		// NewContext has stopped reading the result, so this error goes unread.
-		return nil, errors.New("browser context creation abandoned by its caller")
+		return nil, errCreationAbandoned
 	}
 	defer p.mu.Unlock()
 
@@ -1021,13 +1021,19 @@ func (p *browserPool) lostSince(key engineKey, browser playwright.Browser) error
 	return nil
 }
 
+// errCreationAbandoned is returned, unread, by a creation whose caller gave up
+// before it needed a launch.
+var errCreationAbandoned = errors.New("browser context creation abandoned by its caller")
+
 // prepareContext checks the pool is running, launches key's engine if
 // needed, and builds the context options. It holds the pool lock throughout
 // except while it launches the engine or waits on another caller's launch of
-// it. Every context refuses downloads: otherwise the driver writes each one,
-// a page's blob downloads included, to a temporary directory on the server's
-// disk.
-func (p *browserPool) prepareContext(key engineKey, opts ContextOptions) (playwright.Browser, playwright.BrowserNewContextOptions, error) {
+// it. A creation a, when given, whose caller has given up launches nothing:
+// an engine closed as idle once its launch returned, as one no caller waits
+// on is, must not be launched again for nobody. Every context refuses
+// downloads: otherwise the driver writes each one, a page's blob downloads
+// included, to a temporary directory on the server's disk.
+func (p *browserPool) prepareContext(key engineKey, opts ContextOptions, a *creation) (playwright.Browser, playwright.BrowserNewContextOptions, error) {
 	browserType := key.browserType
 	contextOpts := playwright.BrowserNewContextOptions{AcceptDownloads: playwright.Bool(false)}
 
@@ -1050,6 +1056,9 @@ func (p *browserPool) prepareContext(key engineKey, opts ContextOptions) (playwr
 		}
 		l, ok := p.launches[key]
 		if !ok {
+			if a != nil && a.left {
+				return nil, contextOpts, errCreationAbandoned
+			}
 			var err error
 			if l, err = p.startLaunchLocked(key); err != nil {
 				return nil, contextOpts, err

@@ -370,6 +370,40 @@ func TestLaunchPerOwner(t *testing.T) {
 			t.Errorf("NewContext = %v, %v; want nil, %v", c, err, context.DeadlineExceeded)
 		}
 	})
+
+	t.Run("an abandoned launch is not repeated", func(t *testing.T) {
+		// The caller gives up during the launch of a session's engine. The
+		// engine is closed as idle once the launch returns, and the
+		// abandoned creation must not launch it again for nobody.
+		p, l, _ := newOwnerPool(t)
+		release := make(chan struct{})
+		l.gate = func(n int) error {
+			if n == 1 {
+				<-release
+			}
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err := p.NewContext(ctx, BrowserChromium, ContextOptions{Owner: sessionOwner("gone")})
+		var abandoned *AbandonedError
+		if !errors.As(err, &abandoned) {
+			t.Fatalf("NewContext = %v, want an *AbandonedError", err)
+		}
+		close(release)
+		select {
+		case <-abandoned.Done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the abandoned creation did not end")
+		}
+		p.background.Wait()
+		if got := l.count(); got != 1 {
+			t.Errorf("launches = %d, want 1: the abandoned creation launched again", got)
+		}
+		if !l.browser(1).isClosed() {
+			t.Error("the engine no caller waits on was not closed")
+		}
+	})
 }
 
 // TestEngineExit checks when an engine is closed: a session's at once when

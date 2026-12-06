@@ -795,7 +795,7 @@ func TestPrepareContextUserAgent(t *testing.T) {
 				p.userAgents[BrowserChromium] = tt.built
 			}
 
-			_, contextOpts, err := p.prepareContext(zeroKey(BrowserChromium), ContextOptions{UserAgent: tt.session})
+			_, contextOpts, err := p.prepareContext(zeroKey(BrowserChromium), ContextOptions{UserAgent: tt.session}, nil)
 			if err != nil {
 				t.Fatalf("prepareContext: %v", err)
 			}
@@ -820,7 +820,7 @@ func TestPrepareContextRefusesDownloads(t *testing.T) {
 		p := NewBrowserPool().(*browserPool)
 		p.running = true
 		p.browsers[zeroKey(BrowserChromium)] = &readyBrowser{}
-		_, contextOpts, err := p.prepareContext(zeroKey(BrowserChromium), opts)
+		_, contextOpts, err := p.prepareContext(zeroKey(BrowserChromium), opts, nil)
 		if err != nil {
 			t.Fatalf("prepareContext: %v", err)
 		}
@@ -942,14 +942,14 @@ func TestContextOptionsProxy(t *testing.T) {
 	p := NewBrowserPool().(*browserPool)
 	p.running = true
 	p.browsers[zeroKey(BrowserChromium)] = &readyBrowser{}
-	_, opts, err := p.prepareContext(zeroKey(BrowserChromium), ContextOptions{Proxy: "http://127.0.0.1:42000"})
+	_, opts, err := p.prepareContext(zeroKey(BrowserChromium), ContextOptions{Proxy: "http://127.0.0.1:42000"}, nil)
 	if err != nil {
 		t.Fatalf("prepareContext: %v", err)
 	}
 	if opts.Proxy == nil || opts.Proxy.Server != "http://127.0.0.1:42000" || opts.Proxy.Bypass != nil {
 		t.Errorf("Proxy = %+v, want server http://127.0.0.1:42000 and no bypass", opts.Proxy)
 	}
-	_, opts, err = p.prepareContext(zeroKey(BrowserChromium), ContextOptions{})
+	_, opts, err = p.prepareContext(zeroKey(BrowserChromium), ContextOptions{}, nil)
 	if err != nil {
 		t.Fatalf("prepareContext: %v", err)
 	}

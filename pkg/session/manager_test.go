@@ -2468,12 +2468,44 @@ func TestOpenInitialPageConnectedFailure(t *testing.T) {
 	}
 }
 
-// connectedBrowser is a playwright.Browser that is connected.
+// connectedBrowser is a playwright.Browser that is connected until closed.
 type connectedBrowser struct {
 	playwright.Browser
+	closed atomic.Bool
 }
 
-func (*connectedBrowser) IsConnected() bool { return true }
+func (b *connectedBrowser) IsConnected() bool { return !b.closed.Load() }
+
+// TestOpenInitialPageFailureClosesOwnEngine checks that a first page failing
+// on a connected engine is not reported as lost when closing the context
+// closes the session's own engine, as the pool does with auth off.
+func TestOpenInitialPageFailureClosesOwnEngine(t *testing.T) {
+	b := &connectedBrowser{}
+	bc := &mockBrowserContext{newPageErr: errors.New("Invalid timezone ID"), browser: b}
+	pool := &closingPool{mockBrowserPool: mockBrowserPool{newContextFunc: func(context.Context, browser.BrowserType, browser.ContextOptions) (playwright.BrowserContext, error) {
+		return bc, nil
+	}}, browser: b}
+	mgr := NewManagerWithOptions(pool, ManagerOptions{}).(*manager)
+	_, err := mgr.CreateSession(context.Background(), SessionOptions{})
+	if err == nil || errors.Is(err, browser.ErrEngineLost) || !strings.Contains(err.Error(), "Invalid timezone ID") {
+		t.Errorf("CreateSession error = %v, want the page error, not %v", err, browser.ErrEngineLost)
+	}
+	if !b.closed.Load() {
+		t.Error("the session's engine was not closed with its context")
+	}
+}
+
+// closingPool is a mockBrowserPool whose CloseContext also closes browser,
+// as the pool closes a session's own engine with its last context.
+type closingPool struct {
+	mockBrowserPool
+	browser *connectedBrowser
+}
+
+func (p *closingPool) CloseContext(ctx context.Context, browserContext playwright.BrowserContext) error {
+	p.browser.closed.Store(true)
+	return p.mockBrowserPool.CloseContext(ctx, browserContext)
+}
 
 // TestCreateSessionOwner checks the engine owner the manager passes the pool:
 // with ownership enforced, the caller's principal, for a temporary session

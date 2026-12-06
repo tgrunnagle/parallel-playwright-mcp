@@ -624,11 +624,14 @@ func (m *manager) openInitialPage(ctx context.Context, browserType browser.Brows
 			if errors.Is(m.pool.CheckContext(browserContext), browser.ErrEngineLost) {
 				return nil, fmt.Errorf("%w: %w", r.err, browser.ErrEngineLost)
 			}
-			_ = m.pool.CloseContext(detached, browserContext)
 			// The pool handles a disconnect in the background, so the
-			// engine may be gone before it has; the close above untracked
-			// the context either way.
-			if b := browserContext.Browser(); b != nil && !b.IsConnected() {
+			// engine may be gone before it has. Ask before the close below,
+			// which closes a session's own engine with its context.
+			b := browserContext.Browser()
+			lost := b != nil && !b.IsConnected()
+			// The close untracks the context either way.
+			_ = m.pool.CloseContext(detached, browserContext)
+			if lost {
 				return nil, fmt.Errorf("%w: %w", r.err, browser.ErrEngineLost)
 			}
 		}
