@@ -1204,11 +1204,10 @@ func handleInteractionError(err error, tool, target string, locator playwright.L
 	return errorResult(errors.WrapInteractionError(tool, target, err))
 }
 
-// elementStateMarkers are in the lower-cased message of an element action that
-// failed because of the element's state: the locator resolved to an element
-// that never became actionable, or matched nothing it could act on.
+// elementStateMarkers are in the lower-cased message, before any call log, of
+// an element action that failed because of the element's state: it matched
+// nothing it could act on, or an element that is not actionable.
 var elementStateMarkers = []string{
-	"resolved to",
 	"no element matches",
 	"element is not attached",
 	"element is not visible",
@@ -1219,11 +1218,20 @@ var elementStateMarkers = []string{
 }
 
 // isElementStateError reports whether err is an element action failure that
-// handleInteractionError classifies as [-32002].
+// handleInteractionError classifies as [-32002]: its message names a state
+// that blocked the action, or its call log shows the element never became
+// actionable (neverActionable). The call log is not searched for the markers,
+// since it echoes the selector, element previews, and typed text, and its
+// "locator resolved to" entry precedes every action, including one that ran
+// and then ran out of time, such as a slow type.
 func isElementStateError(err error) bool {
-	errMsg := strings.ToLower(err.Error())
+	if neverActionable(err) {
+		return true
+	}
+	head, _, _ := strings.Cut(err.Error(), callLogMarker)
+	head = strings.ToLower(head)
 	for _, marker := range elementStateMarkers {
-		if strings.Contains(errMsg, marker) {
+		if strings.Contains(head, marker) {
 			return true
 		}
 	}
