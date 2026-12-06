@@ -105,7 +105,8 @@ type AuthIssuerConfig struct {
 	// Issuer must equal a token's iss claim exactly.
 	Issuer string `yaml:"issuer"`
 	// Audiences are the aud values accepted from this issuer; a token must
-	// carry at least one. Empty means [Resource].
+	// carry at least one. Empty means [Resource]. No entry may be empty or
+	// only white space.
 	Audiences []string `yaml:"audiences"`
 	// JWKSURI, when set, is used for the issuer's keys instead of discovery.
 	JWKSURI string `yaml:"jwksURI"`
@@ -1221,6 +1222,11 @@ func (ac *AuthConfig) validate() []error {
 		seen[iss.Issuer] = true
 		if err := validateAuthURL("auth issuer", iss.Issuer); err != nil {
 			errs = append(errs, err)
+		}
+		// An empty audience would let a token whose aud lists an empty
+		// string through.
+		if slices.ContainsFunc(iss.Audiences, func(a string) bool { return strings.TrimSpace(a) == "" }) {
+			errs = append(errs, fmt.Errorf("invalid auth issuer %q: audiences must not contain an empty entry", iss.Issuer))
 		}
 		if iss.JWKSURI != "" {
 			if err := validateAuthURL("auth jwksURI", iss.JWKSURI); err != nil {

@@ -2026,6 +2026,13 @@ func TestValidateAuth(t *testing.T) {
 			a.Issuers[0].JWKSURI = "http://localhost:8080/jwks"
 		}},
 		{name: "loopback ipv6 resource", mutate: func(a *AuthConfig) { a.Resource = "http://[::1]:3000/mcp" }},
+		{name: "empty audience", mutate: func(a *AuthConfig) { a.Issuers[0].Audiences = []string{""} },
+			wantErr: `invalid auth issuer "https://idp.example.com/realms/agents": audiences must not contain an empty entry`},
+		{name: "white-space audience", mutate: func(a *AuthConfig) { a.Issuers[0].Audiences = []string{"  "} },
+			wantErr: `invalid auth issuer "https://idp.example.com/realms/agents": audiences must not contain an empty entry`},
+		{name: "empty audience among others", mutate: func(a *AuthConfig) { a.Issuers[0].Audiences = []string{"client-a", "", " "} },
+			wantErr: "audiences must not contain an empty entry"},
+		{name: "client audience", mutate: func(a *AuthConfig) { a.Issuers[0].Audiences = []string{"client-a"} }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
