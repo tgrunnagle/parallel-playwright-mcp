@@ -143,6 +143,7 @@ func TestUpLimitUsageErrors(t *testing.T) {
 		{"--memory", "1073741824"},
 		{"--cpus", "0.01"},
 		{"--cpus", "1.5"},
+		{"--cpus", "1.123456789"},
 		{"--pids-limit", "1"},
 	} {
 		t.Run("accepts "+strings.Join(extra, " "), func(t *testing.T) {
@@ -153,6 +154,79 @@ func TestUpLimitUsageErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpCPUsHostCount(t *testing.T) {
+	t.Run("a --cpus over the host's count fails before anything changes", func(t *testing.T) {
+		f := newFakeDocker(t)
+		f.ncpu = 1
+		e, _, stderr := testEnv(f, "windows")
+		own := f.addDeployment(winRoot, "windows", "49301", e.now())
+		if code := run(context.Background(), upArgs(winRoot, "--cpus", "2"), e); code == 0 {
+			t.Fatal("up exit = 0, want an error")
+		}
+		if !strings.Contains(stderr.String(), "--cpus 2 is more than the 1 CPUs the Docker host has") {
+			t.Errorf("stderr = %q, want it to name the host's CPU count", stderr)
+		}
+		if got := f.mutating(); len(got) != 0 {
+			t.Errorf("up issued %q, want no container changed", got)
+		}
+		if f.lastCall("build") != nil {
+			t.Error("up built the image, want it to stop first")
+		}
+		if c := f.find(own.Name); c == nil || !c.Running {
+			t.Errorf("the previous deployment %s is gone or stopped", own.Name)
+		}
+	})
+
+	t.Run("the default is lowered to the host's count", func(t *testing.T) {
+		f := newFakeDocker(t)
+		f.ncpu = 1
+		e, stdout, stderr := testEnv(f, "windows")
+		if code := run(context.Background(), upArgs(winRoot), e); code != 0 {
+			t.Fatalf("up exit = %d, want 0; stderr: %s", code, stderr)
+		}
+		if got := flagValue(f.lastCall("run"), "--cpus"); got != "1" {
+			t.Errorf("--cpus = %q, want 1", got)
+		}
+		if !strings.Contains(stdout.String(), "the Docker host has 1 CPUs; limiting the deployment to 1") {
+			t.Errorf("stdout = %q, want a note on the lowered limit", stdout)
+		}
+	})
+
+	for _, cpus := range []string{"2", "1.5"} {
+		t.Run("--cpus "+cpus+" on a 2-CPU host is kept", func(t *testing.T) {
+			f := newFakeDocker(t)
+			f.ncpu = 2
+			e, _, stderr := testEnv(f, "windows")
+			if code := run(context.Background(), upArgs(winRoot, "--cpus", cpus), e); code != 0 {
+				t.Fatalf("up exit = %d, want 0; stderr: %s", code, stderr)
+			}
+			if got := flagValue(f.lastCall("run"), "--cpus"); got != cpus {
+				t.Errorf("--cpus = %q, want %s", got, cpus)
+			}
+		})
+	}
+
+	t.Run("a failed docker info fails before anything changes", func(t *testing.T) {
+		f := newFakeDocker(t)
+		f.fail = func(args []string) error {
+			if args[0] == "info" {
+				return errorString("docker info: Cannot connect to the Docker daemon")
+			}
+			return nil
+		}
+		e, _, stderr := testEnv(f, "windows")
+		if code := run(context.Background(), upArgs(winRoot), e); code == 0 {
+			t.Fatal("up exit = 0, want an error")
+		}
+		if !strings.Contains(stderr.String(), "reading the Docker host's CPU count") {
+			t.Errorf("stderr = %q, want the docker info failure", stderr)
+		}
+		if f.lastCall("build") != nil || len(f.mutating()) != 0 {
+			t.Errorf("up issued %q, want no build or container change", f.commands())
+		}
+	})
 }
 
 func TestUpProfilesVolume(t *testing.T) {
@@ -369,6 +443,39 @@ func readmeDockerRun(readme string) []string {
 	return nil
 }
 
+// flagPair is a command-line flag and its value, "" for a flag that takes
+// none.
+type flagPair struct{ flag, value string }
+
+// flagPairs reads words as flags, each followed by its value unless the next
+// word is itself a flag. A word that is neither, such as the command or the
+// image, is skipped.
+func flagPairs(words []string) []flagPair {
+	var pairs []flagPair
+	for i := 0; i < len(words); i++ {
+		if !strings.HasPrefix(words[i], "-") {
+			continue
+		}
+		p := flagPair{flag: words[i]}
+		if i+1 < len(words) && !strings.HasPrefix(words[i+1], "-") {
+			p.value = words[i+1]
+			i++
+		}
+		pairs = append(pairs, p)
+	}
+	return pairs
+}
+
+// anyProfilePath gives every seccomp= value that names the profile file, by
+// whatever path, one form, so the README's relative path and up's absolute
+// one compare equal.
+func anyProfilePath(p flagPair) flagPair {
+	if strings.HasPrefix(p.value, "seccomp=") && strings.HasSuffix(p.value, "/"+filepath.Base(seccompProfile)) {
+		p.value = "seccomp=" + filepath.Base(seccompProfile)
+	}
+	return p
+}
+
 func TestReadmeRunFlags(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
 	if err != nil {
@@ -378,32 +485,28 @@ func TestReadmeRunFlags(t *testing.T) {
 	if words == nil {
 		t.Fatal("README.md has no docker run example with --security-opt")
 	}
-	hardened := hardenedRunArgs("SECCOMP", defaultMemory, defaultCPUs, defaultPidsLimit)
-	for i := 0; i < len(hardened); i++ {
-		flag := hardened[i]
-		if i+1 >= len(hardened) || strings.HasPrefix(hardened[i+1], "--") {
-			if !slices.Contains(words, flag) {
-				t.Errorf("the README's docker run lacks %s", flag)
-			}
-			continue
+	readme := map[flagPair]bool{}
+	for _, p := range flagPairs(words) {
+		readme[anyProfilePath(p)] = true
+	}
+	for _, want := range flagPairs(hardenedRunArgs(seccompProfile, defaultMemory, defaultCPUs, defaultPidsLimit)) {
+		if !readme[anyProfilePath(want)] {
+			t.Errorf("the README's docker run lacks %s %s", want.flag, want.value)
 		}
-		value := hardened[i+1]
-		i++
-		found := false
-		for j := 0; j+1 < len(words); j++ {
-			if words[j] != flag {
-				continue
-			}
-			got := words[j+1]
-			if value == "seccomp=SECCOMP" {
-				found = found || strings.HasPrefix(got, "seccomp=") && strings.HasSuffix(got, "seccomp-chromium.json")
-			} else {
-				found = found || got == value
-			}
-		}
-		if !found {
-			t.Errorf("the README's docker run lacks %s %s", flag, value)
-		}
+	}
+}
+
+func TestFlagPairs(t *testing.T) {
+	words := strings.Fields("docker run -d --init --cap-drop ALL --security-opt seccomp=a/seccomp-chromium.json -e X=1 image")
+	want := []flagPair{{"-d", ""}, {"--init", ""}, {"--cap-drop", "ALL"}, {"--security-opt", "seccomp=a/seccomp-chromium.json"}, {"-e", "X=1"}}
+	if got := flagPairs(words); !slices.Equal(got, want) {
+		t.Errorf("flagPairs = %q, want %q", got, want)
+	}
+	if got, want := anyProfilePath(flagPair{"--security-opt", "seccomp=C:/x/docker/seccomp-chromium.json"}), (flagPair{"--security-opt", "seccomp=seccomp-chromium.json"}); got != want {
+		t.Errorf("anyProfilePath = %q, want %q", got, want)
+	}
+	if got, want := anyProfilePath(flagPair{"--security-opt", "seccomp=other.json"}), (flagPair{"--security-opt", "seccomp=other.json"}); got != want {
+		t.Errorf("anyProfilePath of another file = %q, want %q", got, want)
 	}
 }
 

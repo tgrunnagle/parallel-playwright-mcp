@@ -53,6 +53,8 @@ type fakeDocker struct {
 	// failRun, when set, fails the next docker run with it after the
 	// container is created.
 	failRun error
+	// ncpu is the CPU count docker info reports for the host.
+	ncpu int
 }
 
 func newFakeDocker(t *testing.T) *fakeDocker {
@@ -62,6 +64,7 @@ func newFakeDocker(t *testing.T) *fakeDocker {
 		imageIDs:  map[string]bool{},
 		volumes:   map[string]bool{},
 		nextPort:  49199,
+		ncpu:      8,
 		bindError: "Bind for 127.0.0.1:%s failed: port is already allocated",
 	}
 }
@@ -212,6 +215,8 @@ func (f *fakeDocker) Output(_ context.Context, args ...string) (string, error) {
 		return "127.0.0.1:" + c.HostPort + "\n", nil
 	case "logs":
 		return "server log line\n", nil
+	case "info":
+		return strconv.Itoa(f.ncpu) + "\n", nil
 	case "volume":
 		if args[1] == "ls" {
 			// --filter name= matches a part of the name, as Docker's does.

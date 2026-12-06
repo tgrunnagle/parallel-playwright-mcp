@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -73,6 +74,9 @@ type upOptions struct {
 	Memory    string
 	CPUs      string
 	PidsLimit string
+	// CPUsSet reports whether --cpus was given. A given CPU limit over the
+	// Docker host's count is refused; the default is lowered to that count.
+	CPUsSet bool
 	// Profiles mounts the deployment's profile volume and sets
 	// MCP_PROFILE_DIR.
 	Profiles bool
@@ -94,6 +98,11 @@ func runUp(ctx context.Context, args []string, e *env) error {
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cpus" {
+			o.CPUsSet = true
+		}
+	})
 	if o.Root == "" {
 		fmt.Fprintln(e.stderr, "devdocker up: --root is required")
 		return errUsage
@@ -146,6 +155,11 @@ func up(ctx context.Context, e *env, o upOptions) error {
 	}
 	seccompPath, err := resolveSeccomp(e, o.Root)
 	if err != nil {
+		return err
+	}
+	// docker run refuses a CPU limit over the host's count, and by then the
+	// previous container is gone, so check it before anything changes.
+	if o.CPUs, err = fitCPUs(ctx, e, o); err != nil {
 		return err
 	}
 
@@ -277,7 +291,8 @@ var cpusPattern = regexp.MustCompile(`^\d+(?:\.\d{1,9})?$`)
 // checkLimits reports the first of o's limits docker run would refuse, or
 // that would leave the container without the limit: a memory under 6 MiB or
 // in no unit Docker reads, CPUs under 0.01, or a pid limit that is not a
-// positive integer.
+// positive integer. The upper bound on CPUs depends on the Docker host, so
+// fitCPUs checks it.
 func checkLimits(o upOptions) error {
 	m := memoryPattern.FindStringSubmatch(o.Memory)
 	if m == nil {
@@ -301,6 +316,43 @@ func checkLimits(o upOptions) error {
 		return fmt.Errorf("--pids-limit %q must be a positive integer", o.PidsLimit)
 	}
 	return nil
+}
+
+// hostCPUs returns the number of CPUs the Docker daemon's host has, the most
+// docker run accepts for --cpus.
+func hostCPUs(ctx context.Context, d Docker) (int, error) {
+	out, err := d.Output(ctx, "info", "--format", "{{.NCPU}}")
+	if err != nil {
+		return 0, fmt.Errorf("reading the Docker host's CPU count: %w", err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("docker info reported the CPU count %q, not a positive integer", strings.TrimSpace(out))
+	}
+	return n, nil
+}
+
+// fitCPUs returns the CPU limit to run the deployment with. A --cpus over the
+// Docker host's CPU count is an error, since docker run would refuse it; the
+// default is lowered to the host's count, with a note.
+func fitCPUs(ctx context.Context, e *env, o upOptions) (string, error) {
+	n, err := hostCPUs(ctx, e.docker)
+	if err != nil {
+		return "", err
+	}
+	// checkLimits has already accepted o.CPUs as a number.
+	c, err := strconv.ParseFloat(o.CPUs, 64)
+	if err != nil {
+		return "", fmt.Errorf("--cpus %q must be a number such as 2 or 1.5", o.CPUs)
+	}
+	if c <= float64(n) {
+		return o.CPUs, nil
+	}
+	if o.CPUsSet {
+		return "", fmt.Errorf("--cpus %s is more than the %d CPUs the Docker host has, which docker run refuses; pass --cpus %d or less", o.CPUs, n, n)
+	}
+	fmt.Fprintf(e.stdout, "the Docker host has %d CPUs; limiting the deployment to %d rather than the default %s\n", n, n, o.CPUs)
+	return strconv.Itoa(n), nil
 }
 
 // startContainer runs the container name with runArgs(hostPort). When the
