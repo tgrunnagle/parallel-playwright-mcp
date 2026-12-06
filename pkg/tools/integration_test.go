@@ -4648,9 +4648,14 @@ func TestAccessibilityTreeSemanticRolesIntegration(t *testing.T) {
 			t.Errorf("Expected the block-form password value as •••:\n%s", text)
 		}
 		// Only the value scrub hides these: their role is not textbox, or the
-		// input is in an iframe with a role override.
+		// input is in an iframe with a role override. Playwright 1.62 printed a
+		// name that starts and ends with "/" unquoted; 1.64 quotes it.
 		for _, key := range []string{`searchbox "Search key"`, `combobox "Combo key"`, `searchbox "Frame key"`, `textbox /pw/`} {
-			if !regexp.MustCompile(regexp.QuoteMeta(key) + snapshotAttrsRe + `: •••`).MatchString(text) {
+			keyRe := regexp.QuoteMeta(key)
+			if key == `textbox /pw/` {
+				keyRe = `textbox (/pw/|"/pw/")`
+			}
+			if !regexp.MustCompile(keyRe + snapshotAttrsRe + `: •••`).MatchString(text) {
 				t.Errorf("Expected %s with its value as •••:\n%s", key, text)
 			}
 		}

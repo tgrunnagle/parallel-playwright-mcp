@@ -251,7 +251,7 @@ Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `
 
 ### Updating browsers
 
-A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright driver downloads. One `playwright-go` version fixes all three, so the browser builds change only when the `playwright-go` version in `go.mod` changes, and then all at once. The current pin, `v0.6201.1` (Playwright 1.62.1), installs Chromium 151.0.7922.34, Firefox 153.0, and WebKit 26.5.
+A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright driver downloads. One `playwright-go` version fixes all three, so the browser builds change only when the `playwright-go` version in `go.mod` changes, and then all at once. The current pin, `v0.6401.0` (Playwright 1.64.1), installs Chromium 156.0.8078.4, Firefox 157.0, and WebKit 27.2.
 
 [Dependabot](.github/dependabot.yml) checks weekly for newer Go modules, Docker base images, and GitHub Actions, and opens one pull request per update, so a `playwright-go` bump never shares a pull request with another change. The Dockerfile pins its base images by digest, so a patched base image also arrives as a pull request. To take a browser update:
 
