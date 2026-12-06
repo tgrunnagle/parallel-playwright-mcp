@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net"
@@ -31,6 +32,11 @@ const refusalWindow = 5 * time.Second
 // page can loop.
 const reportWindow = 10 * time.Second
 
+// refusedCommitWait bounds each wait of awaitRefusedNavigation for the commit
+// that ends a refused navigation. The commit comes tens of milliseconds after
+// the failure; the bound matters only when it never comes.
+const refusedCommitWait = 2 * time.Second
+
 // targetRefusal is one entry of a refusal record.
 type targetRefusal struct {
 	reason egress.Reason
@@ -54,9 +60,22 @@ type refusalRecord struct {
 	// entries; nil adds none.
 	network *NetworkLogBuffer
 
+	// commitsErrorPage says whether the session's engine commits a document
+	// in the main frame after a navigation fails: Chromium its error page,
+	// Firefox an error page at the failed URL. A navigation sent before that
+	// commit is interrupted by it. WebKit commits nothing.
+	commitsErrorPage bool
+	// commitWait bounds each wait of awaitRefusedNavigation.
+	commitWait time.Duration
+
 	mu          sync.Mutex
 	targets     map[string]targetRefusal
 	navigations map[playwright.Page]targetRefusal
+	// uncommitted holds, for each page whose main-frame navigation failed
+	// for a refused or unreachable target, a channel closed when the page's
+	// main frame next commits a navigation, which ends the failed one. Only
+	// kept when commitsErrorPage is set.
+	uncommitted map[playwright.Page]chan struct{}
 	// reported holds when each target's refusal, or failed connection, was
 	// last logged, keyed by reportKey.
 	reported map[string]time.Time
@@ -65,15 +84,19 @@ type refusalRecord struct {
 }
 
 // newRefusalRecord returns the empty record of session sessionID, which adds
-// its connection entries to network.
-func newRefusalRecord(sessionID string, network *NetworkLogBuffer) *refusalRecord {
+// its connection entries to network. commitsErrorPage says whether the
+// session's engine commits a document after a failed navigation.
+func newRefusalRecord(sessionID string, network *NetworkLogBuffer, commitsErrorPage bool) *refusalRecord {
 	return &refusalRecord{
-		sessionID:   sessionID,
-		now:         time.Now,
-		network:     network,
-		targets:     make(map[string]targetRefusal),
-		navigations: make(map[playwright.Page]targetRefusal),
-		reported:    make(map[string]time.Time),
+		sessionID:        sessionID,
+		now:              time.Now,
+		network:          network,
+		commitsErrorPage: commitsErrorPage,
+		commitWait:       refusedCommitWait,
+		targets:          make(map[string]targetRefusal),
+		navigations:      make(map[playwright.Page]targetRefusal),
+		uncommitted:      make(map[playwright.Page]chan struct{}),
+		reported:         make(map[string]time.Time),
 	}
 }
 
@@ -161,6 +184,10 @@ func (r *refusalRecord) close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
+	for page, ch := range r.uncommitted {
+		close(ch)
+		delete(r.uncommitted, page)
+	}
 }
 
 // lookup returns the entry for rawURL's host and port, when one was recorded
@@ -182,9 +209,11 @@ func (r *refusalRecord) lookup(rawURL string) (targetRefusal, bool) {
 // requestFailed reads the record for a request the browser reports failed.
 // When its target was refused or unreachable and it was its page's
 // main-frame navigation, the navigation is recorded for
-// takeRefusedNavigation. It reports whether the request is logged as
-// blocked: refused, rather than a target the proxy could not reach. It reads
-// only what the request carries, so it can run on the driver's event loop.
+// takeRefusedNavigation and, on an engine that commits an error page, its
+// page is marked as awaiting that commit until navigationCommitted. It
+// reports whether the request is logged as blocked: refused, rather than a
+// target the proxy could not reach. It reads only what the request carries,
+// so it can run on the driver's event loop.
 func (r *refusalRecord) requestFailed(request playwright.Request) bool {
 	entry, ok := r.lookup(request.URL())
 	if !ok {
@@ -192,12 +221,63 @@ func (r *refusalRecord) requestFailed(request playwright.Request) bool {
 	}
 	if request.IsNavigationRequest() {
 		if frame := request.Frame(); frame != nil && frame.ParentFrame() == nil {
+			page := frame.Page()
 			r.mu.Lock()
-			r.navigations[frame.Page()] = entry
+			r.navigations[page] = entry
+			if r.commitsErrorPage && !r.closed && r.uncommitted[page] == nil {
+				r.uncommitted[page] = make(chan struct{})
+			}
 			r.mu.Unlock()
 		}
 	}
 	return entry.reason != egress.ReasonConnect
+}
+
+// navigationCommitted records that page's main frame committed a navigation,
+// which ends a failed navigation awaiting its commit, and releases the waits
+// on it. It runs on the driver's event loop, after the requestfailed event of
+// the navigation it ends.
+func (r *refusalRecord) navigationCommitted(page playwright.Page) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.releaseLocked(page)
+}
+
+// releaseLocked drops page's mark of a failed navigation awaiting its
+// commit, releasing the waits on it. The caller holds the lock.
+func (r *refusalRecord) releaseLocked(page playwright.Page) {
+	if ch, ok := r.uncommitted[page]; ok {
+		close(ch)
+		delete(r.uncommitted, page)
+	}
+}
+
+// awaitRefusedNavigation waits until the browser has finished a main-frame
+// navigation of page that failed for a refused or unreachable target: until
+// the main frame commits the document that ends it, ctx ends, or commitWait
+// passes, whichever is first. It returns at once when page has no such
+// navigation awaiting its commit. At the bound the mark is dropped, so a
+// commit that never comes delays one wait only.
+func (r *refusalRecord) awaitRefusedNavigation(ctx context.Context, page playwright.Page) {
+	r.mu.Lock()
+	ch := r.uncommitted[page]
+	r.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	timer := time.NewTimer(r.commitWait)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-ctx.Done():
+	case <-timer.C:
+		r.mu.Lock()
+		if r.uncommitted[page] == ch {
+			r.releaseLocked(page)
+		}
+		r.mu.Unlock()
+		slog.Debug("no commit ended the refused navigation in time", "sessionID", LogID(r.sessionID), "wait", r.commitWait)
+	}
 }
 
 // takeRefusedNavigation reports why a main-frame navigation of page failed
@@ -215,9 +295,11 @@ func (r *refusalRecord) takeRefusedNavigation(page playwright.Page) (egress.Reas
 	return entry.reason, entry.detail
 }
 
-// forgetPage drops page's recorded navigation, when it leaves the session.
+// forgetPage drops page's recorded navigation, and its mark of one awaiting
+// its commit, releasing the waits on it, when it leaves the session.
 func (r *refusalRecord) forgetPage(page playwright.Page) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.navigations, page)
+	r.releaseLocked(page)
 }

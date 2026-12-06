@@ -62,7 +62,7 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 	setup := func(t *testing.T) (*refusalRecord, *time.Time, *NetworkLogBuffer, *mockNetworkPage, *BrowserSession) {
 		t.Helper()
 		now := t0
-		record := newRefusalRecord("sess-test", nil)
+		record := newRefusalRecord("sess-test", nil, true)
 		record.now = func() time.Time { return now }
 		buffer := NewNetworkLogBuffer(10)
 		buffer.refusals = record
@@ -157,6 +157,149 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 	t.Run("a session without a listener reports nothing", func(t *testing.T) {
 		if got, detail := (&BrowserSession{}).TakeRefusedNavigation(&mockNetworkPage{}); got != egress.ReasonNone || detail != "" {
 			t.Errorf("TakeRefusedNavigation = %v, %q; want egress.ReasonNone", got, detail)
+		}
+	})
+}
+
+// TestAwaitRefusedNavigation checks the wait for the commit that ends a
+// refused main-frame navigation: it lasts until the page's main frame
+// commits, ctx ends, or the bound passes, and is skipped when nothing awaits
+// a commit, on an engine that commits no error page, and for a session
+// without a listener.
+func TestAwaitRefusedNavigation(t *testing.T) {
+	const bound = 200 * time.Millisecond
+	setup := func(t *testing.T, commitsErrorPage bool) (*mockNetworkPage, *BrowserSession) {
+		t.Helper()
+		record := newRefusalRecord("sess-test", nil, commitsErrorPage)
+		record.commitWait = bound
+		buffer := NewNetworkLogBuffer(10)
+		buffer.refusals = record
+		page := &mockNetworkPage{}
+		t.Cleanup(SetupNetworkLogging(page, buffer))
+		record.Refused("GET", "127.0.0.1", 8080, egress.ReasonPrivate, errors.New("refused"))
+		return page, &BrowserSession{refusals: record}
+	}
+	failNavigation := func(page *mockNetworkPage, rawURL string, parent playwright.Frame) {
+		page.simulateRequestFailed(&navRequest{
+			mockRequest: &mockRequest{method: "GET", url: rawURL, resourceType: "document", frame: &subFrame{mockFrame: &mockFrame{page: page}, parent: parent}},
+			navigation:  true,
+		})
+	}
+	mainFrame := func(page playwright.Page) playwright.Frame {
+		return &subFrame{mockFrame: &mockFrame{page: page}}
+	}
+	// await runs AwaitRefusedNavigation and returns how long it took.
+	await := func(ctx context.Context, sess *BrowserSession, page playwright.Page) time.Duration {
+		start := time.Now()
+		sess.AwaitRefusedNavigation(ctx, page)
+		return time.Since(start)
+	}
+	// quick is well under the bound: a wait that took no longer did not
+	// wait for it.
+	const quick = bound / 2
+
+	t.Run("waits for the main frame's commit", func(t *testing.T) {
+		page, sess := setup(t, true)
+		failNavigation(page, "http://127.0.0.1:8080/", nil)
+		go func() {
+			time.Sleep(bound / 4)
+			// A subframe's commit does not end the main frame's navigation.
+			page.simulateFrameNavigated(&subFrame{mockFrame: &mockFrame{page: page}, parent: mainFrame(page)})
+			time.Sleep(bound / 4)
+			page.simulateFrameNavigated(mainFrame(page))
+		}()
+		if took := await(context.Background(), sess, page); took < bound/2 || took >= bound {
+			t.Errorf("wait took %v, want it to last until the main frame's commit, at %v", took, bound/2)
+		}
+		if took := await(context.Background(), sess, page); took > quick {
+			t.Errorf("wait after the commit took %v, want none", took)
+		}
+	})
+
+	t.Run("commit before the wait", func(t *testing.T) {
+		page, sess := setup(t, true)
+		failNavigation(page, "http://127.0.0.1:8080/", nil)
+		page.simulateFrameNavigated(mainFrame(page))
+		if took := await(context.Background(), sess, page); took > quick {
+			t.Errorf("wait took %v, want none", took)
+		}
+	})
+
+	t.Run("no commit: the bound, then no wait", func(t *testing.T) {
+		page, sess := setup(t, true)
+		failNavigation(page, "http://127.0.0.1:8080/", nil)
+		if took := await(context.Background(), sess, page); took < bound {
+			t.Errorf("wait took %v, want the bound %v", took, bound)
+		}
+		if took := await(context.Background(), sess, page); took > quick {
+			t.Errorf("second wait took %v, want none once the bound dropped the mark", took)
+		}
+	})
+
+	t.Run("ctx ends the wait", func(t *testing.T) {
+		page, sess := setup(t, true)
+		failNavigation(page, "http://127.0.0.1:8080/", nil)
+		ctx, cancel := context.WithTimeout(context.Background(), bound/10)
+		defer cancel()
+		if took := await(ctx, sess, page); took > quick {
+			t.Errorf("wait took %v, want it to end with ctx", took)
+		}
+	})
+
+	t.Run("the page leaving the session ends the wait", func(t *testing.T) {
+		page, sess := setup(t, true)
+		failNavigation(page, "http://127.0.0.1:8080/", nil)
+		go func() {
+			time.Sleep(bound / 10)
+			sess.refusals.forgetPage(page)
+		}()
+		if took := await(context.Background(), sess, page); took > quick {
+			t.Errorf("wait took %v, want it to end when the page left", took)
+		}
+	})
+
+	t.Run("the session closing ends the wait and marks nothing after", func(t *testing.T) {
+		page, sess := setup(t, true)
+		failNavigation(page, "http://127.0.0.1:8080/", nil)
+		go func() {
+			time.Sleep(bound / 10)
+			sess.refusals.close()
+		}()
+		if took := await(context.Background(), sess, page); took > quick {
+			t.Errorf("wait took %v, want it to end when the session closed", took)
+		}
+		failNavigation(page, "http://127.0.0.1:8080/", nil)
+		if took := await(context.Background(), sess, page); took > quick {
+			t.Errorf("wait after close took %v, want none", took)
+		}
+	})
+
+	for _, tc := range []struct {
+		name             string
+		commitsErrorPage bool
+		url              string
+		parent           func(playwright.Page) playwright.Frame
+	}{
+		{name: "engine that commits no error page", url: "http://127.0.0.1:8080/"},
+		{name: "failure the proxy did not cause", commitsErrorPage: true, url: "http://127.0.0.1:8081/"},
+		{name: "subframe navigation", commitsErrorPage: true, url: "http://127.0.0.1:8080/", parent: mainFrame},
+	} {
+		t.Run("no wait: "+tc.name, func(t *testing.T) {
+			page, sess := setup(t, tc.commitsErrorPage)
+			var parent playwright.Frame
+			if tc.parent != nil {
+				parent = tc.parent(page)
+			}
+			failNavigation(page, tc.url, parent)
+			if took := await(context.Background(), sess, page); took > quick {
+				t.Errorf("wait took %v, want none", took)
+			}
+		})
+	}
+
+	t.Run("no wait: session without a listener", func(t *testing.T) {
+		if took := await(context.Background(), &BrowserSession{}, &mockNetworkPage{}); took > quick {
+			t.Errorf("wait took %v, want none", took)
 		}
 	})
 }
@@ -439,7 +582,7 @@ func TestConnectionEntriesCollapse(t *testing.T) {
 
 		const id = "sess-0123456789abcdef"
 		buffer := NewNetworkLogBuffer(0)
-		record := newRefusalRecord(id, buffer)
+		record := newRefusalRecord(id, buffer, true)
 		t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 		now := t0
 		record.now = func() time.Time { return now }

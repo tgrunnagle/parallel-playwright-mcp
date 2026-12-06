@@ -833,10 +833,11 @@ func TestNetworkLogEntry_Fields(t *testing.T) {
 // mockNetworkPage is a mock implementation of playwright.Page for network event testing.
 type mockNetworkPage struct {
 	playwright.Page
-	requestHandlers       []func(playwright.Request)
-	responseHandlers      []func(playwright.Response)
-	requestFailedHandlers []func(playwright.Request)
-	webSocketHandlers     []func(playwright.WebSocket)
+	requestHandlers        []func(playwright.Request)
+	responseHandlers       []func(playwright.Response)
+	requestFailedHandlers  []func(playwright.Request)
+	webSocketHandlers      []func(playwright.WebSocket)
+	frameNavigatedHandlers []func(playwright.Frame)
 }
 
 func (m *mockNetworkPage) On(event string, handler interface{}) {
@@ -857,6 +858,10 @@ func (m *mockNetworkPage) On(event string, handler interface{}) {
 		if h, ok := handler.(func(playwright.WebSocket)); ok {
 			m.webSocketHandlers = append(m.webSocketHandlers, h)
 		}
+	case "framenavigated":
+		if h, ok := handler.(func(playwright.Frame)); ok {
+			m.frameNavigatedHandlers = append(m.frameNavigatedHandlers, h)
+		}
 	}
 }
 
@@ -872,6 +877,8 @@ func (m *mockNetworkPage) RemoveListener(event string, handler interface{}) {
 		m.requestFailedHandlers = nil
 	case "websocket":
 		m.webSocketHandlers = nil
+	case "framenavigated":
+		m.frameNavigatedHandlers = nil
 	}
 }
 
@@ -890,6 +897,12 @@ func (m *mockNetworkPage) simulateResponse(resp playwright.Response) {
 func (m *mockNetworkPage) simulateRequestFailed(req playwright.Request) {
 	for _, h := range m.requestFailedHandlers {
 		h(req)
+	}
+}
+
+func (m *mockNetworkPage) simulateFrameNavigated(frame playwright.Frame) {
+	for _, h := range m.frameNavigatedHandlers {
+		h(frame)
 	}
 }
 

@@ -145,6 +145,7 @@ type policyHandlers struct {
 	extract     func(args map[string]any) *mcp.CallToolResult
 	networkLogs func(args map[string]any) *mcp.CallToolResult
 	tabNew      func(args map[string]any) *mcp.CallToolResult
+	goBack      func(args map[string]any) *mcp.CallToolResult
 }
 
 // newPolicyHandlers builds a manager on pool whose sessions connect through
@@ -166,6 +167,7 @@ func newPolicyHandlersWith(t *testing.T, pool browser.BrowserPool, policy *URLPo
 	extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	logs := GetNetworkLogsHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	tabNew := TabNewHandler(mgr, DefaultTimeoutConfig(), policy)
+	goBack := GoBackHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 	return &policyHandlers{
 		mgr:      mgr,
 		navigate: func(args map[string]any) *mcp.CallToolResult { return callTool(t, navigate, "navigate", args) },
@@ -176,6 +178,7 @@ func newPolicyHandlersWith(t *testing.T, pool browser.BrowserPool, policy *URLPo
 		extract:     func(args map[string]any) *mcp.CallToolResult { return callTool(t, extract, "extract_text", args) },
 		networkLogs: func(args map[string]any) *mcp.CallToolResult { return callTool(t, logs, "get_network_logs", args) },
 		tabNew:      func(args map[string]any) *mcp.CallToolResult { return callTool(t, tabNew, "tab_new", args) },
+		goBack:      func(args map[string]any) *mcp.CallToolResult { return callTool(t, goBack, "go_back", args) },
 	}
 }
 
@@ -380,15 +383,14 @@ func TestURLPolicyIntegration(t *testing.T) {
 			before := redirected()
 			wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
 
-			// A subresource and a page fetch redirected there fail too. A fresh
-			// session loads the page: the refused navigation above can still
-			// finish in the browser after navigate returns and interrupt the
-			// next navigation in its session (#252).
-			pageID := byPort.newSession(t, bt)
-			if r := byPort.navigate(map[string]any{"sessionId": pageID, "url": public.URL + "/redirecting-page"}); r.IsError {
+			// A subresource and a page fetch redirected there fail too. The
+			// same session loads the page at once: navigate returned only once
+			// the browser finished the refused navigation, so it does not
+			// interrupt this one (#252).
+			if r := byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirecting-page"}); r.IsError {
 				t.Fatalf("navigate to the redirecting page failed: %s", extractTextContent(r.Content))
 			}
-			sess, ok := byPort.mgr.GetSession(context.Background(), pageID)
+			sess, ok := byPort.mgr.GetSession(context.Background(), id)
 			if !ok {
 				t.Fatal("session not found")
 			}
@@ -402,6 +404,32 @@ func TestURLPolicyIntegration(t *testing.T) {
 			}
 			if n := redirected() - before; n != 0 {
 				t.Errorf("private routes received %d requests, want 0", n)
+			}
+		})
+
+		t.Run("navigation right after a refused one/"+string(bt), func(t *testing.T) {
+			// Chromium commits its error page, and Firefox the refused hop's,
+			// after page.Goto fails; a navigation sent at once must not be
+			// interrupted by that commit (#252). Each round sends the refused
+			// navigation and then, at once, one of the tools that navigates.
+			id := byPort.newSession(t, bt)
+			for round := range 5 {
+				wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
+				if r := byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/allowed"}); r.IsError {
+					t.Fatalf("round %d: navigate right after the refused navigation failed: %s", round, extractTextContent(r.Content))
+				}
+
+				wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
+				if r := byPort.getLinks(map[string]any{"sessionId": id, "url": public.URL + "/allowed"}); r.IsError {
+					t.Fatalf("round %d: get_links right after the refused navigation failed: %s", round, extractTextContent(r.Content))
+				}
+
+				// go_back leaves the refused navigation's error page, or with
+				// none, as on WebKit, the page before it.
+				wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
+				if r := byPort.goBack(map[string]any{"sessionId": id}); r.IsError {
+					t.Fatalf("round %d: go_back right after the refused navigation failed: %s", round, extractTextContent(r.Content))
+				}
 			}
 		})
 
