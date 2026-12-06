@@ -882,9 +882,10 @@ func TestRegistryRecoversPanic(t *testing.T) {
 		t.Errorf("call after the panics = %v, %v, want success: the panic kept its call slot", extractTextContent(result.Content), err)
 	}
 
-	t.Run("Registry wraps every handler", func(t *testing.T) {
-		// A nil manager makes the session tools panic on their first use of
-		// it; the recovery turns each into the fixed result.
+	t.Run("Registry wraps session_close", func(t *testing.T) {
+		// Registry wraps every handler in one loop, so one tool shows the
+		// wiring. A nil manager makes session_close panic on its first use of
+		// it; the recovery turns that into the fixed result.
 		for _, st := range Registry(nil, nil, nil, nil, true, nil, nil, nil) {
 			if st.Tool.Name != "session_close" {
 				continue

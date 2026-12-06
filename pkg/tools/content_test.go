@@ -999,6 +999,22 @@ func testEvaluateTruncation(t *testing.T) {
 		}
 	})
 
+	t.Run("an evaluation past its timeout is [-32003]", func(t *testing.T) {
+		// The evaluation never returns while the call runs: callWithContext
+		// gives up at the deadline and the handler reports a timeout.
+		release := make(chan struct{})
+		defer close(release)
+		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
+			<-release
+			return boundedText("1"), nil
+		}}
+		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())
+		result := callTool(t, handler, "evaluate", map[string]any{"sessionId": "sess-test", "expression": "spin()", "timeout": float64(50)})
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32003]") {
+			t.Errorf("result = %q, want [-32003]", text)
+		}
+	})
+
 	t.Run("negative maxChars is rejected", func(t *testing.T) {
 		page := &mockContentPage{}
 		handler := EvaluateHandler(sessionWithPage(page), DefaultTimeoutConfig(), DefaultResponseConfig())

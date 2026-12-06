@@ -1493,13 +1493,13 @@ func TestHostilePageOverHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query_selector call failed: %v", err)
 	}
-	// The script runs in the page's world, so the page decides the tag; a
-	// tag that is not a string is an internal error, not a panic.
+	// The script runs in the page's world, so the page's toLowerCase makes the
+	// tag 42; a tag that is not a string is an internal error, not a panic.
 	if len(result.Content) == 0 {
 		t.Fatalf("query_selector = %+v, want a tool result", result)
 	}
-	if text := result.Content[0].Text; !strings.Contains(text, `"tag":"h1"`) && !strings.HasPrefix(text, "[-32603]") {
-		t.Errorf("query_selector = %q, want the element or a [-32603] error", text)
+	if text := result.Content[0].Text; !strings.HasPrefix(text, "[-32603]") || !strings.Contains(text, "unexpected element tag") {
+		t.Errorf("query_selector = %q, want [-32603] for an unexpected element tag", text)
 	}
 
 	result, err = client.CallTool(ctx, "extract_text", map[string]any{"sessionId": sessionID})

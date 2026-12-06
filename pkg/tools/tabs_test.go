@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"regexp"
 	"strings"
@@ -363,6 +364,45 @@ func TestTabNewHandlerNavigationFailure(t *testing.T) {
 				t.Error("the tab whose navigation failed was not closed")
 			}
 		})
+	}
+}
+
+// closePanicPage is a tab whose Close panics.
+type closePanicPage struct {
+	*tabMockPage
+}
+
+func (p closePanicPage) Close(...playwright.PageCloseOptions) error {
+	panic("close panicked")
+}
+
+// TestDiscardNewTabRecoversClosePanic checks discardNewTab's background close
+// runs through safeCall: a Close that panics is logged and the goroutine ends
+// without taking the process with it.
+func TestDiscardNewTabRecoversClosePanic(t *testing.T) {
+	var logs syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prev)
+
+	page := closePanicPage{newTabMockPage()}
+	sess, _, _ := tabSession(page, nil)
+	sess.AddPage("tab-2", page)
+
+	discardNewTab(sess, "tab-2", page)
+	if n := sess.PageCount(); n != 1 {
+		t.Errorf("PageCount = %d, want 1: the tab must leave the session", n)
+	}
+	// The goroutine's last act is to log the failed close.
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "failed to close tab after its load failed") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the background close did not finish; logs: %s", logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := logs.String(); !strings.Contains(got, errCallPanicked.Error()) {
+		t.Errorf("logs = %s, want the close to fail with errCallPanicked", got)
 	}
 }
 
