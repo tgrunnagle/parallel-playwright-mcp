@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -238,6 +239,101 @@ func TestProtectedResourceMetadataMount(t *testing.T) {
 			if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != want {
 				t.Errorf("no token: status = %d, WWW-Authenticate = %q; want 401 %q",
 					rec.Code, rec.Header().Get("WWW-Authenticate"), want)
+			}
+		})
+	}
+}
+
+// TestProtectedResourceMetadataScopes checks that scopes_supported is the
+// union of the issuers' required scopes in config order, and is left out when
+// no issuer requires one.
+func TestProtectedResourceMetadataScopes(t *testing.T) {
+	a, b := authtest.NewIssuer(t), authtest.NewIssuer(t)
+	tests := []struct {
+		name   string
+		scopes [2][]string
+		want   []string
+	}{
+		{"none", [2][]string{nil, nil}, nil},
+		{"union in config order", [2][]string{{"mcp:use", "x"}, {"y", "x"}}, []string{"mcp:use", "x", "y"}},
+		{"second issuer only", [2][]string{nil, {"mcp:use"}}, []string{"mcp:use"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := authConfig(handlerTestResource, a, b)
+			cfg.Auth.Issuers[0].RequiredScopes = tt.scopes[0]
+			cfg.Auth.Issuers[1].RequiredScopes = tt.scopes[1]
+			handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+
+			rec := serve(handler, httptest.NewRequest(http.MethodGet, "/.well-known/oauth-protected-resource/mcp", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+				t.Fatalf("decoding metadata: %v", err)
+			}
+			got, present := doc["scopes_supported"]
+			if tt.want == nil {
+				if present {
+					t.Errorf("scopes_supported = %v, want it left out", got)
+				}
+				return
+			}
+			list, _ := got.([]any)
+			if len(list) != len(tt.want) {
+				t.Fatalf("scopes_supported = %v, want %v", got, tt.want)
+			}
+			for i, s := range tt.want {
+				if list[i] != s {
+					t.Errorf("scopes_supported = %v, want %v", got, tt.want)
+					break
+				}
+			}
+		})
+	}
+}
+
+// TestAuthIssuerPolicyReachesVerifier checks that an issuer's allowedClients,
+// requiredScopes, and requireAccessTokenType reach the verifier through
+// newHTTPHandler: each token below fails exactly one of them.
+func TestAuthIssuerPolicyReachesVerifier(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	cfg := authConfig(handlerTestResource, iss)
+	cfg.Auth.Issuers[0].AllowedClients = []string{"agent-client"}
+	cfg.Auth.Issuers[0].RequiredScopes = []string{"mcp:use"}
+	cfg.Auth.Issuers[0].RequireAccessTokenType = true
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+
+	tests := []struct {
+		name      string
+		typ       string
+		client    string
+		scope     string
+		status    int
+		challenge string // a substring of WWW-Authenticate, or "" for none
+	}{
+		{"meets every rule", "at+jwt", "agent-client", "mcp:use", http.StatusOK, ""},
+		{"client not allowed", "at+jwt", "other-client", "mcp:use", http.StatusForbidden, ""},
+		{"scope missing", "at+jwt", "agent-client", "other", http.StatusForbidden, `error="insufficient_scope"`},
+		{"typ JWT", "JWT", "agent-client", "mcp:use", http.StatusUnauthorized, `error="invalid_token"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			claims := iss.Claims("alice", handlerTestResource)
+			claims["azp"] = tt.client
+			claims["scope"] = tt.scope
+			token := iss.SignWithHeader(t, map[string]any{"typ": tt.typ}, claims)
+			rec := serve(handler, modernToolsList(token))
+			if rec.Code != tt.status {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, tt.status, rec.Body)
+			}
+			got := rec.Header().Get("WWW-Authenticate")
+			if tt.challenge == "" && got != "" {
+				t.Errorf("WWW-Authenticate = %q, want none", got)
+			}
+			if !strings.Contains(got, tt.challenge) {
+				t.Errorf("WWW-Authenticate = %q, want it to contain %q", got, tt.challenge)
 			}
 		})
 	}
@@ -470,5 +566,117 @@ func TestSessionListSkippedFromDescriptions(t *testing.T) {
 	defer mu.Unlock()
 	if warns != 1 {
 		t.Errorf("startup logged %d warnings naming session_list, want 1", warns)
+	}
+}
+
+// legacyRequest is a legacy (2025-11-25) request to /mcp: method with body,
+// carrying token and the MCP session ID sid when they are set.
+func legacyRequest(method, body, token, sid string) *http.Request {
+	req := httptest.NewRequest(method, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+		req.Header.Set("MCP-Protocol-Version", "2025-11-25")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return req
+}
+
+// legacyInitialize runs a legacy initialize on handler with token and
+// returns the MCP session ID and the response.
+func legacyInitialize(t *testing.T, handler http.Handler, token string) (string, *httptest.ResponseRecorder) {
+	t.Helper()
+	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",` +
+		`"capabilities":{},"clientInfo":{"name":"handler-test","version":"1.0.0"}}}`
+	rec := serve(handler, legacyRequest(http.MethodPost, body, token, ""))
+	sid := rec.Header().Get("Mcp-Session-Id")
+	if rec.Code != http.StatusOK || sid == "" {
+		t.Fatalf("initialize: status = %d, Mcp-Session-Id = %q; body: %s", rec.Code, sid, rec.Body)
+	}
+	return sid, rec
+}
+
+// TestLegacyStreamDisabled checks that a legacy GET /mcp, the standalone
+// stream, answers 405 for a well-formed Mcp-Session-Id: with auth off, and
+// with auth on for the ID's creator and for another principal. It also checks
+// that another principal's DELETE of the ID leaves its creator's tools/list
+// working.
+func TestLegacyStreamDisabled(t *testing.T) {
+	// get sends a legacy GET. A stream that opens is ended after a second, so
+	// the test fails rather than waits.
+	get := func(handler http.Handler, token, sid string) *httptest.ResponseRecorder {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		req := legacyRequest(http.MethodGet, "", token, sid).WithContext(ctx)
+		req.Header.Set("Accept", "text/event-stream")
+		return serve(handler, req)
+	}
+
+	t.Run("auth off", func(t *testing.T) {
+		cfg := config.LoadWithDefaults()
+		handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+		sid, _ := legacyInitialize(t, handler, "")
+		if rec := get(handler, "", sid); rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET /mcp: status = %d, want 405; body: %s", rec.Code, rec.Body)
+		}
+	})
+
+	iss := authtest.NewIssuer(t)
+	cfg := authConfig(handlerTestResource, iss)
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+	alice := iss.Token(t, "alice", handlerTestResource)
+	bob := iss.Token(t, "bob", handlerTestResource)
+	sid, _ := legacyInitialize(t, handler, alice)
+
+	t.Run("auth on, creator", func(t *testing.T) {
+		if rec := get(handler, alice, sid); rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET /mcp: status = %d, want 405; body: %s", rec.Code, rec.Body)
+		}
+	})
+
+	t.Run("auth on, another principal", func(t *testing.T) {
+		if rec := get(handler, bob, sid); rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET /mcp: status = %d, want 405; body: %s", rec.Code, rec.Body)
+		}
+	})
+
+	t.Run("foreign DELETE is inert", func(t *testing.T) {
+		if rec := serve(handler, legacyRequest(http.MethodDelete, "", bob, sid)); rec.Code != http.StatusOK {
+			t.Errorf("bob's DELETE: status = %d, want 200; body: %s", rec.Code, rec.Body)
+		}
+		list := `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`
+		rec := serve(handler, legacyRequest(http.MethodPost, list, alice, sid))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"session_create"`) {
+			t.Errorf("alice's tools/list after bob's DELETE: status = %d, body: %s", rec.Code, rec.Body)
+		}
+	})
+}
+
+// TestServerDeclaresOnlyTools checks that a legacy initialize result declares
+// the tools capability and no other. A capability that sends on streams, such
+// as logging or resources with subscriptions, would need the standalone stream
+// TestLegacyStreamDisabled turns off, and an Mcp-Session-Id bound to its
+// principal.
+func TestServerDeclaresOnlyTools(t *testing.T) {
+	cfg := config.LoadWithDefaults()
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+	_, rec := legacyInitialize(t, handler, "")
+	var resp struct {
+		Result struct {
+			Capabilities map[string]json.RawMessage `json:"capabilities"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decoding initialize: %v; body: %s", err, rec.Body)
+	}
+	var names []string
+	for name := range resp.Result.Capabilities {
+		names = append(names, name)
+	}
+	if len(names) != 1 || names[0] != "tools" {
+		t.Errorf("capabilities = %v, want only tools; body: %s", names, rec.Body)
 	}
 }

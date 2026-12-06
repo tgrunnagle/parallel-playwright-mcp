@@ -16,16 +16,21 @@ type toolHints struct {
 	// idempotent is true when repeating the call with the same arguments has no
 	// further effect. It is meaningful only when readOnly is false.
 	idempotent bool
-	// openWorld is true when the tool reaches or reads web content, which this
-	// server does not control.
+	// openWorld is true when the tool loads a page or its result can carry
+	// page content: text a page controls, such as element text, titles, URLs,
+	// console messages, or script results. Registry ends the description of
+	// every such tool with pageContentNotice.
 	openWorld bool
 }
 
 // Hint sets shared by groups of tools.
 var (
-	// readOnlyLocalHints is for tools that read server-held state only.
+	// readOnlyLocalHints is for tools that read server-held state only, none
+	// of it page content.
 	readOnlyLocalHints = toolHints{readOnly: true}
-	// readOnlyPageHints is for tools that read the page without changing it.
+	// readOnlyPageHints is for tools that read the page without changing it,
+	// or read server-held state that holds page content, such as console
+	// messages, request URLs, and tab titles.
 	readOnlyPageHints = toolHints{readOnly: true, openWorld: true}
 	// pageChangeHints is for tools that load or move between pages but do not
 	// submit anything on the user's behalf.
@@ -46,8 +51,8 @@ var (
 	sessionSaveProfileHints = toolHints{destructive: true, idempotent: true}
 	// tabSwitchHints is for tab_switch: it changes which tab the session's
 	// tools act on, and switching to the same tab again changes nothing
-	// further. It loads no page.
-	tabSwitchHints = toolHints{idempotent: true}
+	// further. It loads no page, but returns the tab's URL and title.
+	tabSwitchHints = toolHints{idempotent: true, openWorld: true}
 	// tabCloseHints is for tab_close: it closes a page for good, and closing
 	// a closed tab changes nothing further. It loads no page.
 	tabCloseHints = toolHints{destructive: true, idempotent: true}

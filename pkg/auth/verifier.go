@@ -42,9 +42,19 @@ var ValidAlgorithms = []string{
 // at fault; the server cannot judge the token yet.
 var ErrKeysUnavailable = errors.New("issuer signing keys unavailable")
 
+// ErrClientNotAllowed reports a verified token from an issuer with
+// AllowedClients that names no client, or a client not in the list. Another
+// token from the same client would fare no better.
+var ErrClientNotAllowed = errors.New("token client is not allowed")
+
+// ErrInsufficientScope reports a verified token that lacks one of its issuer's
+// RequiredScopes. The *TokenError carries them, so the caller can name them.
+var ErrInsufficientScope = errors.New("token lacks a required scope")
+
 var (
 	errUnknownIssuer  = errors.New("token issuer is not configured")
 	errMissingSubject = errors.New("token has no sub claim")
+	errNotAccessToken = errors.New("token is not an access token")
 	errNoAudiences    = errors.New("issuer has no accepted audiences")
 )
 
@@ -57,6 +67,16 @@ type IssuerConfig struct {
 	Audiences []string
 	// JWKSURI, when set, is used instead of discovery.
 	JWKSURI string
+	// AllowedClients, when set, are the only clients whose tokens are
+	// accepted: a token must carry at least one client claim (client_id, azp,
+	// cid, appid), and each it carries must be a string in the list.
+	AllowedClients []string
+	// RequiredScopes, when set, must all be among a token's granted scopes,
+	// the union of its scope and scp claims.
+	RequiredScopes []string
+	// RequireAccessTokenType refuses a token whose typ header is not at+jwt
+	// (RFC 9068), absent included. Without it, typ may also be JWT or absent.
+	RequireAccessTokenType bool
 }
 
 // Options tune a Verifier. Zero values select the defaults.
@@ -80,10 +100,12 @@ type Options struct {
 // TokenError is a rejected token. Issuer is the token's iss claim as sent,
 // unverified, for logging; it is empty when the token could not be decoded.
 // The error's message can quote values the caller chose, such as an unknown
-// kid, so log Reason(err) rather than the message.
+// kid, so log Reason(err) rather than the message. When Err is
+// ErrInsufficientScope, RequiredScopes are the issuer's required scopes.
 type TokenError struct {
-	Issuer string
-	Err    error
+	Issuer         string
+	Err            error
+	RequiredScopes []string
 }
 
 func (e *TokenError) Error() string { return e.Err.Error() }
@@ -102,6 +124,12 @@ func Reason(err error) string {
 		return "issuer not configured"
 	case errors.Is(err, errNoAudiences):
 		return "issuer has no accepted audiences"
+	case errors.Is(err, errNotAccessToken):
+		return "not an access token"
+	case errors.Is(err, ErrClientNotAllowed):
+		return "client not allowed"
+	case errors.Is(err, ErrInsufficientScope):
+		return "insufficient scope"
 	case errors.Is(err, errMissingSubject):
 		return "missing sub claim"
 	case errors.Is(err, jwt.ErrTokenMalformed):
@@ -181,6 +209,7 @@ func NewVerifier(ctx context.Context, issuers []IssuerConfig, opts Options) *Ver
 		ctx:  ctx,
 		opts: opts,
 		client: &http.Client{
+			Transport:     &cappedTransport{base: http.DefaultTransport, limit: maxResponseBytes},
 			Timeout:       DefaultHTTPTimeout,
 			CheckRedirect: checkRedirect,
 		},
@@ -229,9 +258,21 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Principal, error) {
 		return kf.KeyfuncCtx(ctx)(token)
 	}
 
-	var claims jwt.RegisteredClaims
-	if _, err := st.parser.ParseWithClaims(raw, &claims, keyFunc); err != nil {
+	// Every check below reads only the verified token and the issuer's
+	// fixed configuration, in this order: token type, client, scope, sub.
+	var claims tokenClaims
+	token, err := st.parser.ParseWithClaims(raw, &claims, keyFunc)
+	if err != nil {
 		return Principal{}, &TokenError{Issuer: unverified.Issuer, Err: err}
+	}
+	if !claims.isAccessToken(token.Header, st.cfg.RequireAccessTokenType) {
+		return Principal{}, &TokenError{Issuer: unverified.Issuer, Err: errNotAccessToken}
+	}
+	if len(st.cfg.AllowedClients) > 0 && !claims.clientAllowed(st.cfg.AllowedClients) {
+		return Principal{}, &TokenError{Issuer: unverified.Issuer, Err: ErrClientNotAllowed}
+	}
+	if len(st.cfg.RequiredScopes) > 0 && !claims.hasScopes(st.cfg.RequiredScopes) {
+		return Principal{}, &TokenError{Issuer: unverified.Issuer, Err: ErrInsufficientScope, RequiredScopes: st.cfg.RequiredScopes}
 	}
 	if claims.Subject == "" {
 		return Principal{}, &TokenError{Issuer: unverified.Issuer, Err: errMissingSubject}

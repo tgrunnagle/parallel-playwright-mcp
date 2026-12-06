@@ -159,29 +159,10 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
-	// Configure logging level based on config
-	var logLevel slog.Level
-	switch cfg.Logging.Level {
-	case "debug":
-		logLevel = slog.LevelDebug
-	case "info":
-		logLevel = slog.LevelInfo
-	case "warn":
-		logLevel = slog.LevelWarn
-	case "error":
-		logLevel = slog.LevelError
-	default:
-		logLevel = slog.LevelInfo
-	}
-
-	// Set up slog handler with configured level
-	var logHandler slog.Handler
-	if cfg.Logging.Format == "text" {
-		logHandler = slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel})
-	} else {
-		logHandler = slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel})
-	}
-	slog.SetDefault(slog.New(logHandler))
+	// Log at the configured level and format through the log redaction rule.
+	// This runs before anything that keeps slog.Default, mcp-go's transport
+	// among them, so every line passes through the rule.
+	slog.SetDefault(slog.New(newLogHandler(os.Stderr, cfg.Logging.Format, cfg.Logging.Level)))
 
 	if warning, ok := upstreamProxyWarning(cfg, os.Getenv); ok {
 		slog.Warn(warning, "setting", "tools.allowUpstreamProxy")
@@ -435,6 +416,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 		serverName,
 		serverVersion,
 		server.WithToolCapabilities(true),
+		server.WithInstructions(tools.ServerInstructions),
 	)
 
 	// Error hints and tool descriptions name only the tools served, so the
@@ -476,7 +458,19 @@ func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.M
 	// mcp-go refuses a non-loopback Host on loopback connections; with
 	// server.allowedHosts set it refuses any Host that is neither a loopback
 	// name nor listed, whatever address the request arrived on.
-	var mcpHandler http.Handler = server.NewStreamableHTTPServer(mcpServer, server.WithAllowedHosts(cfg.Server.AllowedHosts...))
+	//
+	// A legacy GET, the standalone stream, answers 405. mcp-go hands that
+	// stream to anyone who presents its Mcp-Session-Id, which is tied to no
+	// principal, and the server sends nothing on it, since it declares only
+	// the tools capability. A legacy DELETE still answers 200 for any caller
+	// and drops mcp-go's per-MCP-session bookkeeping for the ID, which the
+	// server does not use; no browser session or stream is affected.
+	// Per-MCP-session state or session hooks would need a session ID manager
+	// bound to the principal first.
+	var mcpHandler http.Handler = server.NewStreamableHTTPServer(mcpServer,
+		server.WithAllowedHosts(cfg.Server.AllowedHosts...),
+		server.WithDisableStreaming(true),
+	)
 
 	// Create custom HTTP mux with health endpoint and MCP handler
 	mux := http.NewServeMux()
@@ -488,9 +482,12 @@ func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.M
 		servers := make([]string, 0, len(cfg.Auth.Issuers))
 		for _, iss := range cfg.Auth.Issuers {
 			issuers = append(issuers, auth.IssuerConfig{
-				Issuer:    iss.Issuer,
-				Audiences: cfg.Auth.EffectiveAudiences(iss),
-				JWKSURI:   iss.JWKSURI,
+				Issuer:                 iss.Issuer,
+				Audiences:              cfg.Auth.EffectiveAudiences(iss),
+				JWKSURI:                iss.JWKSURI,
+				AllowedClients:         iss.AllowedClients,
+				RequiredScopes:         iss.RequiredScopes,
+				RequireAccessTokenType: iss.RequireAccessTokenType,
 			})
 			servers = append(servers, iss.Issuer)
 		}
@@ -500,6 +497,7 @@ func newHTTPHandler(ctx context.Context, cfg *config.Config, mcpServer *server.M
 		mux.Handle(metadataPath, server.NewProtectedResourceMetadataHandler(server.ProtectedResourceMetadataConfig{
 			Resource:               cfg.Auth.Resource,
 			AuthorizationServers:   servers,
+			ScopesSupported:        cfg.Auth.ScopesSupported(),
 			BearerMethodsSupported: []string{"header"},
 		}))
 	}
