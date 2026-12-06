@@ -732,10 +732,14 @@ func (s *BrowserSession) TakeRefusedNavigation(page playwright.Page) (egress.Rea
 }
 
 // closeEgress closes the session's egress listener and its connections, open
-// tunnels included.
+// tunnels included, and its refusal record, so a connection the proxy is
+// still refusing adds nothing to the session's network log once it returns.
 func (s *BrowserSession) closeEgress() {
 	if s.egress != nil {
 		s.egress.Close()
+	}
+	if s.refusals != nil {
+		s.refusals.close()
 	}
 }
 

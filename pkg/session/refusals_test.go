@@ -2,10 +2,12 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -60,7 +62,7 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 	setup := func(t *testing.T) (*refusalRecord, *time.Time, *NetworkLogBuffer, *mockNetworkPage, *BrowserSession) {
 		t.Helper()
 		now := t0
-		record := newRefusalRecord("sess-test")
+		record := newRefusalRecord("sess-test", nil)
 		record.now = func() time.Time { return now }
 		buffer := NewNetworkLogBuffer(10)
 		buffer.refusals = record
@@ -95,7 +97,7 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record, now, buffer, page, sess := setup(t)
-			record.Refused(tc.host, tc.port, tc.reason, errors.New("refused"))
+			record.Refused("GET", tc.host, tc.port, tc.reason, errors.New("refused"))
 			*now = now.Add(tc.after)
 			page.simulateRequestFailed(request(page, tc.url, true, nil))
 			entries := loggedEntries(t, buffer, 1)
@@ -114,7 +116,7 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 	t.Run("unreachable target", func(t *testing.T) {
 		record, _, buffer, page, sess := setup(t)
 		cause := &egress.ConnectError{Target: "127.0.0.1:9999", Err: errors.New("connection refused")}
-		record.Refused("127.0.0.1", 9999, egress.ReasonConnect, cause)
+		record.Refused("GET", "127.0.0.1", 9999, egress.ReasonConnect, cause)
 		page.simulateRequestFailed(request(page, "http://127.0.0.1:9999/", true, nil))
 		if entries := loggedEntries(t, buffer, 1); entries[0].Blocked {
 			t.Error("an unreachable target's entry is blocked, want failed")
@@ -127,7 +129,7 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 
 	t.Run("subresource and subframe are not refused navigations", func(t *testing.T) {
 		record, _, buffer, page, sess := setup(t)
-		record.Refused("127.0.0.1", 8080, egress.ReasonPrivate, errors.New("refused"))
+		record.Refused("GET", "127.0.0.1", 8080, egress.ReasonPrivate, errors.New("refused"))
 		page.simulateRequestFailed(request(page, "http://127.0.0.1:8080/x.png", false, nil))
 		page.simulateRequestFailed(request(page, "http://127.0.0.1:8080/frame", true, &mockFrame{page: page}))
 		for _, e := range loggedEntries(t, buffer, 2) {
@@ -142,9 +144,9 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 
 	t.Run("expired records are pruned", func(t *testing.T) {
 		record, now, _, _, _ := setup(t)
-		record.Refused("a.test", 80, egress.ReasonPrivate, nil)
+		record.Refused("GET", "a.test", 80, egress.ReasonPrivate, nil)
 		*now = now.Add(refusalWindow)
-		record.Refused("b.test", 80, egress.ReasonPrivate, nil)
+		record.Refused("GET", "b.test", 80, egress.ReasonPrivate, nil)
 		record.mu.Lock()
 		defer record.mu.Unlock()
 		if _, ok := record.targets["a.test:80"]; ok || len(record.targets) != 1 {
@@ -420,4 +422,121 @@ func TestSessionListenerLifecycle(t *testing.T) {
 		}
 		mgr.CloseAll(context.Background())
 	})
+}
+
+// TestConnectionEntriesCollapse checks the connection entries and debug lines
+// the refusal record adds for refused targets: one of each per target per 10
+// seconds, measured on the record's clock, none for a failed connection to an
+// allowed target beyond its own debug line, and, through the egress proxy,
+// each session's refusals in its own network log.
+func TestConnectionEntriesCollapse(t *testing.T) {
+	t.Run("one entry and one debug line per target per window", func(t *testing.T) {
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+		lines := func() int { return strings.Count(logs.String(), "egress proxy refused a connection") }
+
+		const id = "sess-0123456789abcdef"
+		buffer := NewNetworkLogBuffer(0)
+		record := newRefusalRecord(id, buffer)
+		t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+		now := t0
+		record.now = func() time.Time { return now }
+		want := func(entries, debugLines int) {
+			t.Helper()
+			if n := buffer.Len(); n != entries {
+				t.Errorf("network log holds %d entries, want %d", n, entries)
+			}
+			if n := lines(); n != debugLines {
+				t.Errorf("%d debug lines logged, want %d", n, debugLines)
+			}
+		}
+
+		// Ten refusals of one target within 10 seconds.
+		for i := range 10 {
+			now = t0.Add(time.Duration(i) * 900 * time.Millisecond)
+			record.Refused(http.MethodConnect, "127.0.0.1", 4100, egress.ReasonPrivate, errors.New("refused"))
+		}
+		want(1, 1)
+		got := buffer.Entries(0)[0]
+		if got.URL != "127.0.0.1:4100" || got.Method != http.MethodConnect || got.Status != 0 || got.ResourceType != ResourceTypeConnection || !got.Blocked || !got.Timestamp.Equal(t0) {
+			t.Errorf("entry = %+v, want CONNECT 127.0.0.1:4100, status 0, resourceType connection, blocked, at the first refusal", got)
+		}
+		if out := logs.String(); !strings.Contains(out, LogID(id)) || strings.Contains(out, id) || !strings.Contains(out, "host=127.0.0.1") || !strings.Contains(out, "port=4100") || !strings.Contains(out, "reason=private") {
+			t.Errorf("debug line = %q, want host, port, reason, and only the short session ID", out)
+		}
+
+		// A second target, named in another case: its own entry, with the
+		// plain request's method.
+		record.Refused(http.MethodGet, "Private.TEST.", 80, egress.ReasonUnresolved, errors.New("no such host"))
+		want(2, 2)
+		if got := buffer.Entries(0)[1]; got.URL != "private.test:80" || got.Method != http.MethodGet || !got.Blocked {
+			t.Errorf("entry = %+v, want GET private.test:80, blocked", got)
+		}
+
+		// The first target once its window has passed, then again inside
+		// the new window.
+		now = t0.Add(reportWindow)
+		record.Refused(http.MethodConnect, "127.0.0.1", 4100, egress.ReasonPrivate, errors.New("refused"))
+		want(3, 3)
+		now = now.Add(reportWindow - time.Millisecond)
+		record.Refused(http.MethodConnect, "127.0.0.1", 4100, egress.ReasonPrivate, errors.New("refused"))
+		want(3, 3)
+
+		// A failed connection to an allowed target logs a debug line,
+		// collapsed the same way, and adds no entry.
+		cause := &egress.ConnectError{Target: "203.0.113.7:443", Err: errors.New("connection refused")}
+		for range 3 {
+			record.Refused(http.MethodConnect, "203.0.113.7", 443, egress.ReasonConnect, cause)
+		}
+		want(3, 4)
+	})
+
+	t.Run("refusals on two sessions' listeners land in their own buffers", func(t *testing.T) {
+		policy := &portPolicy{private: map[int]bool{4201: true, 4202: true}}
+		proxy := egress.New(policy)
+		t.Cleanup(func() { proxy.Close() })
+		mgr := NewManagerWithOptions(&mockBrowserPool{}, ManagerOptions{Egress: proxy})
+		t.Cleanup(func() { mgr.CloseAll(context.Background()) })
+		a, err := mgr.CreateSession(context.Background(), SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		b, err := mgr.CreateSession(context.Background(), SessionOptions{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		for range 3 {
+			refuseThrough(t, a, 4201)
+			refuseThrough(t, b, 4202)
+		}
+		for _, tc := range []struct {
+			sess *BrowserSession
+			port int
+		}{{a, 4201}, {b, 4202}} {
+			entries := tc.sess.NetworkLogs.Entries(0)
+			want := fmt.Sprintf("127.0.0.1:%d", tc.port)
+			if len(entries) != 1 || entries[0].URL != want || entries[0].ResourceType != ResourceTypeConnection || !entries[0].Blocked || entries[0].Method != http.MethodConnect {
+				t.Errorf("session %s network log = %+v, want one blocked CONNECT %s connection entry", tc.sess.ID, entries, want)
+			}
+		}
+	})
+}
+
+// refuseThrough sends CONNECT 127.0.0.1:port through sess's egress listener
+// and checks that the proxy refuses it.
+func refuseThrough(t *testing.T, sess *BrowserSession, port int) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", sess.egress.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial the session listener: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n", port, port)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("CONNECT 127.0.0.1:%d answered %v, %v; want 403", port, resp, err)
+	}
 }
