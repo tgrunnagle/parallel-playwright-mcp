@@ -42,7 +42,7 @@ func TestNonHTMLDocumentIntegration(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	navigateAndExtract := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+	navigateAndExtract := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 	wantRefused := func(t *testing.T, text string, isError bool) {
 		t.Helper()
 		const want = "(reason: the document is application/xml, not an HTML page; use fetch to read it)"

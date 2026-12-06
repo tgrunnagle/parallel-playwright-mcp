@@ -99,8 +99,10 @@ func SessionCreateTool() mcp.Tool {
 // SessionCreateHandler returns the handler function for session_create.
 // profiles locates saved sign-ins; nil disables them. headless is the server's
 // browser.headless setting: a headless argument that differs from it is
-// rejected, since the browser is launched once for every session.
-func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, profiles *ProfileConfig, headless bool) server.ToolHandlerFunc {
+// rejected, since the browser is launched once for every session. engines are
+// the browser types a call may ask for and the one it gets without asking;
+// nil allows all three, with Chromium the default.
+func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, profiles *ProfileConfig, headless bool, engines *BrowserTypes) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		slog.Debug("tool handler called", "tool", "session_create")
 
@@ -109,27 +111,17 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 		ctx, cancel := ApplyTimeout(ctx, args, TimeoutDefault, timeoutConfig)
 		defer cancel()
 
-		// Parse arguments with defaults
+		// Parse arguments with defaults. An engine the server has not
+		// enabled is refused before the manager is called.
+		browserType, bad := engines.resolve(req.GetString("browserType", ""))
+		if bad != nil {
+			slog.Debug("browser type refused", "tool", "session_create", "browserType", req.GetString("browserType", ""))
+			return bad, nil
+		}
 		opts := session.SessionOptions{
-			BrowserType: browser.BrowserChromium,
+			BrowserType: browserType,
 			Headless:    headless,
 			Viewport:    &browser.Viewport{Width: defaultViewportWidth, Height: defaultViewportHeight},
-		}
-
-		// Parse browserType if provided
-		browserType := req.GetString("browserType", "")
-		if browserType != "" {
-			switch browserType {
-			case "chromium":
-				opts.BrowserType = browser.BrowserChromium
-			case "firefox":
-				opts.BrowserType = browser.BrowserFirefox
-			case "webkit":
-				opts.BrowserType = browser.BrowserWebKit
-			default:
-				slog.Error("invalid browser type", "tool", "session_create", "browserType", browserType)
-				return paramErrorResult("browserType", fmt.Sprintf("Invalid browserType: %s. Must be chromium, firefox, or webkit", browserType)), nil
-			}
 		}
 
 		if bad := checkHeadless(args, headless); bad != nil {
@@ -164,6 +156,10 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 			}
 			if result, ok := engineErrorResult(err); ok {
 				slog.Debug("browser engine refused session creation", "tool", "session_create", "error", err)
+				return result, nil
+			}
+			if result, ok := engines.disabledErrorResult(err, opts.BrowserType); ok {
+				slog.Debug("browser pool refused a disabled browser type", "tool", "session_create", "browserType", opts.BrowserType)
 				return result, nil
 			}
 			if stderrors.Is(err, browser.ErrStorageState) {
@@ -647,9 +643,10 @@ func viewportDimension(v any) (int, bool) {
 // that closes it. It counts toward maxTotal like any session. The close runs
 // without ctx's deadline, which may have passed by then. When the session
 // cannot be created it returns the error result instead: the session-limit
-// error, [-32003] when ctx ended first or the engine is not responding, or
-// [-32603].
-func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManager, tool string, browserType browser.BrowserType) (*session.BrowserSession, func(), *mcp.CallToolResult) {
+// error, [-32003] when ctx ended first or the engine is not responding,
+// [-32602] when the pool refuses browserType as not enabled (engines name the
+// enabled types), or [-32603].
+func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManager, tool string, browserType browser.BrowserType, engines *BrowserTypes) (*session.BrowserSession, func(), *mcp.CallToolResult) {
 	slog.Debug("creating temporary session", "tool", tool, "browserType", browserType)
 	sess, err := mgr.CreateSession(ctx, session.SessionOptions{
 		BrowserType: browserType,
@@ -663,6 +660,10 @@ func createTemporarySession(ctx context.Context, mgr session.BrowserSessionManag
 		}
 		if result, ok := engineErrorResult(err); ok {
 			slog.Debug("browser engine refused temporary session creation", "tool", tool, "error", err)
+			return nil, nil, result
+		}
+		if result, ok := engines.disabledErrorResult(err, browserType); ok {
+			slog.Debug("browser pool refused a disabled browser type", "tool", tool, "browserType", browserType)
 			return nil, nil, result
 		}
 		if result, ok := sessionCreateTimeoutResult(err); ok {

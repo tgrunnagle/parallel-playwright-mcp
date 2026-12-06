@@ -19,6 +19,7 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/config"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/egress"
 	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/middleware"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
@@ -163,58 +164,32 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	// among them, so every line passes through the rule.
 	slog.SetDefault(slog.New(newLogHandler(os.Stderr, cfg.Logging.Format, cfg.Logging.Level)))
 
-	if warning, ok := fetchProxyWarning(cfg, os.Getenv); ok {
+	if warning, ok := upstreamProxyWarning(cfg, os.Getenv); ok {
 		slog.Warn(warning, "setting", "tools.allowUpstreamProxy")
 	}
 	addr := cfg.Server.ListenAddr()
 	logStartupNotices(slog.Default(), cfg, addr)
+	logLaunchNotices(slog.Default(), cfg)
+
+	// While private network addresses are refused, every browser connection
+	// goes through the egress proxy: each launch gets its sink listener,
+	// which refuses everything, and each session its own listener.
+	urlPolicy := cfg.Tools.ToURLPolicy()
+	var egressProxy *egress.Proxy
+	var egressSink string
+	if urlPolicy.RefusesPrivateNetwork() {
+		egressProxy = egress.New(urlPolicy)
+		defer egressProxy.Close()
+		sink, err := egressProxy.ListenSink()
+		if err != nil {
+			return fmt.Errorf("failed to start the egress proxy: %w", err)
+		}
+		egressSink = sink.URL()
+		slog.Info("egress proxy started: browser sessions connect only where the URL policy allows", "sink", sink.Addr(), "allowUpstreamProxy", cfg.Tools.AllowUpstreamProxy)
+	}
 
 	// Create and start browser pool with configured launch options
-	poolOpts := browser.PoolOptions{
-		DefaultHeadless: cfg.Browser.Headless,
-	}
-
-	// Pass browser-specific launch options from config
-	if len(cfg.Browser.Chromium.Args) > 0 || cfg.Browser.Chromium.Channel != "" || cfg.Browser.Chromium.UserAgent != "" {
-		poolOpts.ChromiumOptions = &browser.BrowserLaunchOptions{
-			Args:      cfg.Browser.Chromium.Args,
-			Channel:   cfg.Browser.Chromium.Channel,
-			UserAgent: cfg.Browser.Chromium.UserAgent,
-		}
-	}
-	if len(cfg.Browser.Firefox.Args) > 0 || cfg.Browser.Firefox.Channel != "" || cfg.Browser.Firefox.UserAgent != "" {
-		poolOpts.FirefoxOptions = &browser.BrowserLaunchOptions{
-			Args:      cfg.Browser.Firefox.Args,
-			Channel:   cfg.Browser.Firefox.Channel,
-			UserAgent: cfg.Browser.Firefox.UserAgent,
-		}
-	}
-	if len(cfg.Browser.WebKit.Args) > 0 || cfg.Browser.WebKit.Channel != "" || cfg.Browser.WebKit.UserAgent != "" {
-		poolOpts.WebKitOptions = &browser.BrowserLaunchOptions{
-			Args:      cfg.Browser.WebKit.Args,
-			Channel:   cfg.Browser.WebKit.Channel,
-			UserAgent: cfg.Browser.WebKit.UserAgent,
-		}
-	}
-
-	// Pass slowMo if configured
-	if cfg.Browser.SlowMo > 0 {
-		slowMo := float64(cfg.Browser.SlowMo)
-		if poolOpts.ChromiumOptions == nil {
-			poolOpts.ChromiumOptions = &browser.BrowserLaunchOptions{}
-		}
-		poolOpts.ChromiumOptions.SlowMo = &slowMo
-		if poolOpts.FirefoxOptions == nil {
-			poolOpts.FirefoxOptions = &browser.BrowserLaunchOptions{}
-		}
-		poolOpts.FirefoxOptions.SlowMo = &slowMo
-		if poolOpts.WebKitOptions == nil {
-			poolOpts.WebKitOptions = &browser.BrowserLaunchOptions{}
-		}
-		poolOpts.WebKitOptions.SlowMo = &slowMo
-	}
-
-	pool := browser.NewBrowserPoolWithOptions(poolOpts)
+	pool := browser.NewBrowserPoolWithOptions(newPoolOptions(cfg, egressSink))
 
 	if err := pool.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start browser pool: %w", err)
@@ -222,21 +197,15 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 
 	// Create the session manager with the configured session limit. With auth
 	// on, each session belongs to the principal that created it.
-	sessionMgr := session.NewManagerWithOptions(pool, session.ManagerOptions{
+	managerOpts := session.ManagerOptions{
 		MaxTotal:         cfg.Session.MaxTotal,
 		EnforceOwnership: cfg.Auth.Enabled,
 		MaxPerPrincipal:  cfg.Session.MaxPerPrincipal,
-		// While private network addresses are refused, every session routes
-		// its requests to refuse them.
-		HostPolicy: cfg.Tools.ToURLPolicy().HostPolicy(),
-		// A proxied browser may reach names the server cannot resolve, so
-		// its sessions refuse them.
-		ProxiedBrowsers: map[browser.BrowserType]bool{
-			browser.BrowserChromium: browser.HasProxyArg(cfg.Browser.Chromium.Args),
-			browser.BrowserFirefox:  browser.HasProxyArg(cfg.Browser.Firefox.Args),
-			browser.BrowserWebKit:   browser.HasProxyArg(cfg.Browser.WebKit.Args),
-		},
-	})
+	}
+	if egressProxy != nil {
+		managerOpts.Egress = egressProxy
+	}
+	sessionMgr := session.NewManagerWithOptions(pool, managerOpts)
 
 	// Create request tracker for connection draining
 	requestTracker := shutdown.NewRequestTracker()
@@ -313,6 +282,61 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	}
 }
 
+// newPoolOptions builds the browser pool's options from cfg. sink is the
+// egress proxy's sink listener every browser is launched with; "" for none.
+// The pool serves only browser.enabledTypes. Chromium's options are built
+// whenever its sandbox is on, so the launch asks for the sandbox.
+func newPoolOptions(cfg *config.Config, sink string) browser.PoolOptions {
+	poolOpts := browser.PoolOptions{
+		DefaultHeadless: cfg.Browser.Headless,
+		Proxy:           sink,
+		EnabledTypes:    cfg.Browser.ToBrowserTypes().Enabled,
+	}
+
+	// Pass browser-specific launch options from config
+	sandbox := cfg.Browser.ChromiumSandboxEnabled()
+	if sandbox || len(cfg.Browser.Chromium.Args) > 0 || cfg.Browser.Chromium.Channel != "" || cfg.Browser.Chromium.UserAgent != "" {
+		poolOpts.ChromiumOptions = &browser.BrowserLaunchOptions{
+			Args:      cfg.Browser.Chromium.Args,
+			Channel:   cfg.Browser.Chromium.Channel,
+			UserAgent: cfg.Browser.Chromium.UserAgent,
+			Sandbox:   sandbox,
+		}
+	}
+	if len(cfg.Browser.Firefox.Args) > 0 || cfg.Browser.Firefox.Channel != "" || cfg.Browser.Firefox.UserAgent != "" {
+		poolOpts.FirefoxOptions = &browser.BrowserLaunchOptions{
+			Args:      cfg.Browser.Firefox.Args,
+			Channel:   cfg.Browser.Firefox.Channel,
+			UserAgent: cfg.Browser.Firefox.UserAgent,
+		}
+	}
+	if len(cfg.Browser.WebKit.Args) > 0 || cfg.Browser.WebKit.Channel != "" || cfg.Browser.WebKit.UserAgent != "" {
+		poolOpts.WebKitOptions = &browser.BrowserLaunchOptions{
+			Args:      cfg.Browser.WebKit.Args,
+			Channel:   cfg.Browser.WebKit.Channel,
+			UserAgent: cfg.Browser.WebKit.UserAgent,
+		}
+	}
+
+	// Pass slowMo if configured
+	if cfg.Browser.SlowMo > 0 {
+		slowMo := float64(cfg.Browser.SlowMo)
+		if poolOpts.ChromiumOptions == nil {
+			poolOpts.ChromiumOptions = &browser.BrowserLaunchOptions{}
+		}
+		poolOpts.ChromiumOptions.SlowMo = &slowMo
+		if poolOpts.FirefoxOptions == nil {
+			poolOpts.FirefoxOptions = &browser.BrowserLaunchOptions{}
+		}
+		poolOpts.FirefoxOptions.SlowMo = &slowMo
+		if poolOpts.WebKitOptions == nil {
+			poolOpts.WebKitOptions = &browser.BrowserLaunchOptions{}
+		}
+		poolOpts.WebKitOptions.SlowMo = &slowMo
+	}
+	return poolOpts
+}
+
 // newFetchOptions configures fetch from cfg: the user agent of session-less
 // requests and the fetch slots. pool supplies the user agent Chromium was
 // launched with; nil leaves the configured or built-in one.
@@ -349,14 +373,14 @@ func newCallLimits(cfg *config.Config) *tools.CallLimits {
 // reads a proxy from, one pair per scheme, each tried uppercase first.
 var proxyVariables = [][2]string{{"HTTPS_PROXY", "https_proxy"}, {"HTTP_PROXY", "http_proxy"}}
 
-// fetchProxyWarning returns the startup warning for a server whose fetch
-// tool will refuse every request the environment sends through a proxy: the
-// URL policy refuses private network addresses, tools.allowUpstreamProxy is
-// off, fetch is enabled, and a proxy variable is set. The warning names the
-// variables set, never their values, which may hold credentials. getenv reads
-// the environment.
-func fetchProxyWarning(cfg *config.Config, getenv func(string) string) (string, bool) {
-	if cfg.Tools.AllowPrivateNetwork || cfg.Tools.AllowUpstreamProxy || !cfg.ToolEnabled("fetch") {
+// upstreamProxyWarning returns the startup warning for a server whose browser
+// sessions and fetch tool will refuse every connection the environment sends
+// through an upstream proxy: the URL policy refuses private network
+// addresses, tools.allowUpstreamProxy is off, and a proxy variable is set.
+// The warning names the variables set, never their values, which may hold
+// credentials. getenv reads the environment.
+func upstreamProxyWarning(cfg *config.Config, getenv func(string) string) (string, bool) {
+	if cfg.Tools.AllowPrivateNetwork || cfg.Tools.AllowUpstreamProxy {
 		return "", false
 	}
 	var set []string
@@ -373,7 +397,7 @@ func fetchProxyWarning(cfg *config.Config, getenv func(string) string) (string, 
 	if len(set) == 0 {
 		return "", false
 	}
-	return fmt.Sprintf("%s set, but fetch refuses requests sent through a proxy while tools.allowUpstreamProxy is off, since the proxy resolves the host again; "+
+	return fmt.Sprintf("%s set, but browser sessions and fetch refuse connections sent through a proxy while tools.allowUpstreamProxy is off, since the proxy resolves the host again; "+
 		"set tools.allowUpstreamProxy: true or MCP_ALLOW_UPSTREAM_PROXY=true if the proxy denies private destinations", strings.Join(set, ", ")), true
 }
 
@@ -410,7 +434,7 @@ func newMCPServer(cfg *config.Config, sessionMgr session.BrowserSessionManager, 
 	}
 	mcperrors.SetEnabledTools(enabled)
 
-	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool), newCallLimits(cfg)) {
+	for _, st := range tools.Registry(sessionMgr, timeoutConfig, responseConfig, cfg.ToProfileConfig(), cfg.Browser.Headless, cfg.Tools.ToURLPolicy(), newFetchOptions(cfg, pool), newCallLimits(cfg), cfg.Browser.ToBrowserTypes()) {
 		if cfg.ToolEnabled(st.Tool.Name) {
 			mcpServer.AddTool(st.Tool, st.Handler)
 		}

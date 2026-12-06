@@ -62,16 +62,19 @@ var AllToolNames = []string{
 // and addresses the tools that load a URL may reach; nil applies the scheme
 // rules only and allows private network addresses. fetchOptions configures
 // fetch's user agent and its fetch slots; nil sets no limit on them.
-// callLimits bounds the tool calls in flight; nil sets no limit.
+// callLimits bounds the tool calls in flight; nil sets no limit. engines are
+// the browser types session_create, navigate_and_extract_text, and fetch's PDF
+// session may use, and the default one; nil allows all three, with Chromium
+// the default.
 //
 // withTimeoutCheck wraps every handler outermost: it rejects a timeout outside
 // 1 to MaxTimeoutMs before the handler runs, so a rejected call takes no call
 // slot. Inside it, one call limiter shared by every handler holds a call slot
 // until the handler returns and refuses a call over callLimits at once.
-func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool, urlPolicy *URLPolicy, fetchOptions *FetchOptions, callLimits *CallLimits) []server.ServerTool {
+func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, responseConfig *ResponseConfig, profiles *ProfileConfig, headless bool, urlPolicy *URLPolicy, fetchOptions *FetchOptions, callLimits *CallLimits, engines *BrowserTypes) []server.ServerTool {
 	tools := []server.ServerTool{
 		// Session management
-		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles, headless)},
+		{Tool: SessionCreateTool(), Handler: SessionCreateHandler(mgr, timeoutConfig, profiles, headless, engines)},
 		{Tool: SessionCloseTool(), Handler: SessionCloseHandler(mgr, timeoutConfig)},
 		{Tool: SessionSaveProfileTool(), Handler: SessionSaveProfileHandler(mgr, timeoutConfig, profiles)},
 		{Tool: SessionDeleteProfileTool(), Handler: SessionDeleteProfileHandler(timeoutConfig, profiles)},
@@ -87,9 +90,9 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: EvaluateTool(), Handler: EvaluateHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: QuerySelectorTool(), Handler: QuerySelectorHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: GetAccessibilityTreeTool(), Handler: GetAccessibilityTreeHandler(mgr, timeoutConfig, responseConfig)},
-		{Tool: NavigateAndExtractTextTool(), Handler: NavigateAndExtractTextHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},
+		{Tool: NavigateAndExtractTextTool(), Handler: NavigateAndExtractTextHandler(mgr, timeoutConfig, responseConfig, urlPolicy, engines)},
 		{Tool: GetLinksTool(), Handler: GetLinksHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},
-		{Tool: FetchTool(), Handler: FetchHandler(mgr, timeoutConfig, responseConfig, urlPolicy, fetchOptions)},
+		{Tool: FetchTool(), Handler: FetchHandler(mgr, timeoutConfig, responseConfig, urlPolicy, fetchOptions, engines)},
 
 		// Navigation
 		{Tool: NavigateTool(), Handler: NavigateHandler(mgr, timeoutConfig, responseConfig, urlPolicy)},

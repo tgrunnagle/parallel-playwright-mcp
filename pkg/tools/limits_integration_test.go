@@ -30,7 +30,7 @@ func TestNavigateAndExtractTextLimitsIntegration(t *testing.T) {
 	mgr := session.NewManagerWithOptions(pool, session.ManagerOptions{MaxTotal: 2})
 	defer mgr.CloseAll(ctx)
 
-	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 	call := func() *mcp.CallToolResult {
 		t.Helper()
 		result, err := handler(ctx, mcp.CallToolRequest{
@@ -115,7 +115,7 @@ func TestNavigateAndExtractTextTimeoutClosesSession(t *testing.T) {
 	active := func() int { return pool.Stats().Browsers[browser.BrowserChromium].ActiveContexts }
 	before := active()
 
-	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+	handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 	result, err := handler(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "navigate_and_extract_text", Arguments: map[string]any{
 			"url":     ts.URL,

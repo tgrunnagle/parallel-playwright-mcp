@@ -15,6 +15,7 @@ import (
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/auth"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/egress"
 )
 
 // closeTimeout is how long a close path waits for one session's pages and
@@ -98,16 +99,19 @@ type ManagerOptions struct {
 	// MaxPerPrincipal caps the sessions one principal holds at once,
 	// temporary sessions included. It applies only with EnforceOwnership.
 	MaxPerPrincipal int
-	// HostPolicy, when set, judges the host of every request a session's
-	// pages make, and the session aborts the ones it refuses. Each session
-	// then routes all its requests, which turns off the browser's HTTP cache.
-	// Nil judges no host and adds no route.
-	HostPolicy HostPolicy
-	// ProxiedBrowsers are the browser types launched with a proxy
-	// (browser.HasProxyArg). Their sessions' host policy refuses a name the
-	// server's resolver does not find, since the proxy's resolver may find it
-	// at a private address.
-	ProxiedBrowsers map[browser.BrowserType]bool
+	// Egress, when set, is the filtering proxy every session's browser
+	// context connects through. Each session gets its own listener, opened
+	// before its context and closed when the session closes, its creation
+	// fails, or its engine is lost. Nil, as when private network addresses
+	// are allowed, lets browsers connect by themselves.
+	Egress EgressProxy
+}
+
+// EgressProxy opens a session's listener on the egress proxy. *egress.Proxy
+// implements it.
+type EgressProxy interface {
+	// Listen opens a listener on 127.0.0.1 whose refusals are told to rec.
+	Listen(rec egress.Recorder) (*egress.Listener, error)
 }
 
 // SessionOptions configures a new browser session.
@@ -432,6 +436,7 @@ func (m *manager) CreateSession(ctx context.Context, opts SessionOptions) (*Brow
 	// CheckContext never waits on the pool lock, which a launch holds.
 	if err := m.pool.CheckContext(session.Context); err != nil {
 		m.releaseLocked(owner)
+		session.closeEgress()
 		slog.Warn("browser session lost before it was ready", "sessionID", LogID(session.ID), "browserType", session.BrowserType, "error", err)
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
 	}
@@ -471,11 +476,32 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		StorageStatePath: opts.StorageStatePath,
 	}
 
+	// Open the session's egress listener first, so its context sends every
+	// connection through it from the start. Any failure below closes it.
+	var refusals *refusalRecord
+	var listener *egress.Listener
+	if m.opts.Egress != nil {
+		refusals = newRefusalRecord(sessionID)
+		var err error
+		listener, err = m.opts.Egress.Listen(refusals)
+		if err != nil {
+			slog.Error("failed to open the session's egress listener", "sessionID", LogID(sessionID), "error", err)
+			return nil, fmt.Errorf("failed to create browser context: %w", err)
+		}
+		contextOpts.Proxy = listener.URL()
+	}
+	closeListener := func() {
+		if listener != nil {
+			listener.Close()
+		}
+	}
+
 	// Create browser context via pool (may trigger lazy browser launch). The
 	// pool returns an *AbandonedError wrapping ctx's error when ctx ends
 	// first.
 	browserContext, err := m.pool.NewContext(ctx, browserType, contextOpts)
 	if err != nil {
+		closeListener()
 		var abandoned *browser.AbandonedError
 		if errors.As(err, &abandoned) {
 			return nil, &abandonedCreation{
@@ -490,6 +516,8 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		case errors.Is(err, browser.ErrEngineUnresponsive):
 			// The pool logs the engine's state when it changes, not per call.
 			slog.Debug("browser engine is not responding; session not created", "browserType", browserType)
+		case errors.Is(err, browser.ErrBrowserTypeDisabled):
+			slog.Debug("browser type not enabled; session not created", "browserType", browserType)
 		default:
 			slog.Error("failed to create browser context for session", "browserType", browserType, "error", err)
 		}
@@ -498,14 +526,11 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 
 	// Initialize network log buffer before any route can mark a request in it
 	networkLogs := NewNetworkLogBuffer(DefaultNetworkLogBufferSize)
+	networkLogs.refusals = refusals
 
-	// One route serves both the host policy and resource blocking.
-	var guard *hostGuard
-	if m.opts.HostPolicy != nil {
-		guard = newHostGuard(m.opts.HostPolicy, sessionID, m.opts.ProxiedBrowsers[browserType])
-	}
-	page, err := m.openInitialPage(ctx, browserType, browserContext, opts.BlockResources, guard, networkLogs)
+	page, err := m.openInitialPage(ctx, browserType, browserContext, opts.BlockResources, networkLogs)
 	if err != nil {
+		closeListener()
 		// CreateSession logs an abandoned creation.
 		if ctx.Err() == nil {
 			slog.Error("failed to set up session page", "sessionID", LogID(sessionID), "error", err)
@@ -539,20 +564,21 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions) (*Browser
 		Metadata:        make(map[string]any),
 		ExtraHeaders:    opts.ExtraHeaders,
 		networkCleanups: map[string]func(){initialTabID: networkCleanup},
-		guard:           guard,
+		refusals:        refusals,
+		egress:          listener,
 	}
 	session.trackTabs(initialTabID, page)
 	return session, nil
 }
 
-// openInitialPage registers the session's route, when blockResources or guard
-// is set, and opens the session's first page in browserContext. As in the
+// openInitialPage registers the session's route, when blockResources is set,
+// and opens the session's first page in browserContext. As in the
 // pool's NewContext, the calls run in their own goroutine and openInitialPage
 // returns an *abandonedCreation wrapping ctx's error as soon as ctx ends. On
 // any failure the context is closed through the pool, in the background when
 // ctx ended, since the browser may not be answering; the abandoned creation
 // is done once that close returns.
-func (m *manager) openInitialPage(ctx context.Context, browserType browser.BrowserType, browserContext playwright.BrowserContext, blockResources []string, guard *hostGuard, networkLogs *NetworkLogBuffer) (playwright.Page, error) {
+func (m *manager) openInitialPage(ctx context.Context, browserType browser.BrowserType, browserContext playwright.BrowserContext, blockResources []string, networkLogs *NetworkLogBuffer) (playwright.Page, error) {
 	type result struct {
 		page playwright.Page
 		err  error
@@ -561,8 +587,8 @@ func (m *manager) openInitialPage(ctx context.Context, browserType browser.Brows
 	go func() {
 		// The route is registered only when it has something to refuse,
 		// since routing turns off the browser's HTTP cache.
-		if len(blockResources) > 0 || guard != nil {
-			if err := routeRequests(browserContext, blockResources, guard, networkLogs); err != nil {
+		if len(blockResources) > 0 {
+			if err := routeRequests(browserContext, blockResources, networkLogs); err != nil {
 				done <- result{err: fmt.Errorf("failed to route requests: %w", err)}
 				return
 			}
@@ -851,11 +877,13 @@ func (m *manager) visible(ctx context.Context, session *BrowserSession) bool {
 	return ok && p == session.Owner
 }
 
-// removeLocked removes a session from the map and releases its slot.
-// Caller must hold the write lock.
+// removeLocked removes a session from the map, releases its slot, and closes
+// its egress listener, so nothing its browser context still holds can
+// connect anywhere. Caller must hold the write lock.
 func (m *manager) removeLocked(session *BrowserSession) {
 	delete(m.sessions, session.ID)
 	m.releaseLocked(session.Owner)
+	session.closeEgress()
 }
 
 // closeSessionResources closes a session's pages and browser context through

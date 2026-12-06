@@ -845,24 +845,80 @@ func TestStopResetsUserAgents(t *testing.T) {
 	}
 }
 
-// TestHasProxyArg checks the launch arguments that send a browser's requests
-// through a proxy.
-func TestHasProxyArg(t *testing.T) {
+// TestBuildLaunchOptions checks the options a launch gets: the egress
+// proxy's sink listener as its proxy, with no bypass, when the pool has one,
+// and no proxy when it has none, as with a nil URL policy or one allowing
+// private network addresses; and the configured options either way.
+func TestBuildLaunchOptions(t *testing.T) {
+	slowMo := 25.0
+	configured := &BrowserLaunchOptions{
+		Args:           []string{"--disable-gpu"},
+		Headless:       playwright.Bool(false),
+		SlowMo:         &slowMo,
+		ExecutablePath: "/opt/chromium",
+		Channel:        "chromium",
+	}
 	for _, tc := range []struct {
-		args []string
-		want bool
+		name  string
+		opts  *BrowserLaunchOptions
+		proxy string
 	}{
-		{nil, false},
-		{[]string{"--disable-gpu"}, false},
-		{[]string{"--proxy-server=http://proxy:3128"}, true},
-		{[]string{"-proxy-server=socks5://proxy:1080"}, true},
-		{[]string{"--disable-gpu", "--proxy-pac-url=http://pac/proxy.pac"}, true},
-		{[]string{"--proxy-bypass-list=*.internal"}, false},
-		{[]string{"--no-proxy-server"}, false},
+		{name: "sink, configured options", opts: configured, proxy: "http://127.0.0.1:41000"},
+		{name: "sink, no options", proxy: "http://127.0.0.1:41000"},
+		{name: "no proxy", opts: configured},
+		{name: "no proxy, no options"},
 	} {
-		if got := HasProxyArg(tc.args); got != tc.want {
-			t.Errorf("HasProxyArg(%q) = %v, want %v", tc.args, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildLaunchOptions(BrowserChromium, true, tc.opts, tc.proxy)
+			switch {
+			case tc.proxy == "" && got.Proxy != nil:
+				t.Errorf("Proxy = %+v, want none", got.Proxy)
+			case tc.proxy != "" && (got.Proxy == nil || got.Proxy.Server != tc.proxy):
+				t.Errorf("Proxy = %+v, want server %s", got.Proxy, tc.proxy)
+			case tc.proxy != "" && (got.Proxy.Bypass != nil || got.Proxy.Username != nil || got.Proxy.Password != nil):
+				t.Errorf("Proxy = %+v, want no bypass and no credentials", got.Proxy)
+			}
+			if tc.opts == nil {
+				if got.Headless == nil || !*got.Headless {
+					t.Errorf("Headless = %v, want the pool default true", got.Headless)
+				}
+				if len(got.Args) != 0 || got.SlowMo != nil || got.ExecutablePath != nil || got.Channel != nil {
+					t.Errorf("options = %+v, want only the defaults", got)
+				}
+				return
+			}
+			if got.Headless == nil || *got.Headless {
+				t.Errorf("Headless = %v, want the configured false", got.Headless)
+			}
+			if len(got.Args) != 1 || got.Args[0] != "--disable-gpu" {
+				t.Errorf("Args = %q, want the configured args", got.Args)
+			}
+			if got.SlowMo == nil || *got.SlowMo != slowMo || got.ExecutablePath == nil || *got.ExecutablePath != "/opt/chromium" || got.Channel == nil || *got.Channel != "chromium" {
+				t.Errorf("options = %+v, want the configured slowMo, executable path, and channel", got)
+			}
+		})
+	}
+}
+
+// TestContextOptionsProxy checks that a context's proxy reaches its
+// Playwright options, with no bypass.
+func TestContextOptionsProxy(t *testing.T) {
+	p := NewBrowserPool().(*browserPool)
+	p.running = true
+	p.browsers[BrowserChromium] = &readyBrowser{}
+	_, opts, err := p.prepareContext(BrowserChromium, ContextOptions{Proxy: "http://127.0.0.1:42000"})
+	if err != nil {
+		t.Fatalf("prepareContext: %v", err)
+	}
+	if opts.Proxy == nil || opts.Proxy.Server != "http://127.0.0.1:42000" || opts.Proxy.Bypass != nil {
+		t.Errorf("Proxy = %+v, want server http://127.0.0.1:42000 and no bypass", opts.Proxy)
+	}
+	_, opts, err = p.prepareContext(BrowserChromium, ContextOptions{})
+	if err != nil {
+		t.Fatalf("prepareContext: %v", err)
+	}
+	if opts.Proxy != nil {
+		t.Errorf("Proxy = %+v with no context proxy, want none", opts.Proxy)
 	}
 }
 
@@ -1913,5 +1969,32 @@ func TestCloseContextFailure(t *testing.T) {
 	}
 	if got := p.Stats().Browsers[BrowserChromium]; got.ActiveContexts != 0 || got.TotalClosed != 1 {
 		t.Errorf("stats = %+v, want ActiveContexts 0 and TotalClosed 1", got)
+	}
+}
+
+// TestBuildLaunchOptionsSandbox checks that a Chromium launch with Sandbox
+// set asks for the sandbox, and that a Chromium launch without it, and every
+// Firefox and WebKit launch, leaves the option unset.
+func TestBuildLaunchOptionsSandbox(t *testing.T) {
+	for _, tc := range []struct {
+		browserType BrowserType
+		opts        *BrowserLaunchOptions
+		want        bool
+	}{
+		{BrowserChromium, &BrowserLaunchOptions{Sandbox: true}, true},
+		{BrowserChromium, &BrowserLaunchOptions{Sandbox: true, Args: []string{"--disable-dev-shm-usage"}}, true},
+		{BrowserChromium, &BrowserLaunchOptions{Sandbox: false}, false},
+		{BrowserChromium, nil, false},
+		{BrowserFirefox, &BrowserLaunchOptions{Sandbox: true}, false},
+		{BrowserWebKit, &BrowserLaunchOptions{Sandbox: true}, false},
+		{BrowserFirefox, &BrowserLaunchOptions{}, false},
+	} {
+		got := buildLaunchOptions(tc.browserType, true, tc.opts, "")
+		switch {
+		case tc.want && (got.ChromiumSandbox == nil || !*got.ChromiumSandbox):
+			t.Errorf("%s with %+v: ChromiumSandbox = %v, want true", tc.browserType, tc.opts, got.ChromiumSandbox)
+		case !tc.want && got.ChromiumSandbox != nil:
+			t.Errorf("%s with %+v: ChromiumSandbox = %v, want unset", tc.browserType, tc.opts, *got.ChromiumSandbox)
+		}
 	}
 }

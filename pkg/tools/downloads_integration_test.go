@@ -79,7 +79,7 @@ func TestDownloadsRefusedIntegration(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)
+	create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil)
 	navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 	evaluate := EvaluateHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 

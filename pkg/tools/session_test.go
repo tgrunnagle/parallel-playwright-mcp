@@ -481,7 +481,7 @@ func TestSessionCreateHandler(t *testing.T) {
 			if tt.missingDirCfg {
 				profiles = &ProfileConfig{Dir: filepath.Join(t.TempDir(), "missing")}
 			}
-			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles, !tt.headedServer)
+			handler := SessionCreateHandler(mgr, DefaultTimeoutConfig(), profiles, !tt.headedServer, nil)
 
 			req := mcp.CallToolRequest{
 				Params: mcp.CallToolParams{
@@ -554,7 +554,7 @@ func TestSessionCreateHandler(t *testing.T) {
 					return nil, tc.err
 				},
 			}
-			result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)(context.Background(), mcp.CallToolRequest{
+			result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil)(context.Background(), mcp.CallToolRequest{
 				Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
 			})
 			if err != nil {
@@ -591,7 +591,7 @@ func TestSessionCreateHandler(t *testing.T) {
 				return &session.BrowserSession{ID: "sess-test-123"}, nil
 			},
 		}
-		result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)(context.Background(), mcp.CallToolRequest{
+		result, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil)(context.Background(), mcp.CallToolRequest{
 			Params: mcp.CallToolParams{Name: "session_create", Arguments: args},
 		})
 		if err != nil {
@@ -650,6 +650,59 @@ func TestSessionCreateHandler(t *testing.T) {
 					t.Error("the manager was asked to create a session")
 				}
 			})
+		}
+	})
+
+	firefoxOnly := &BrowserTypes{Enabled: []browser.BrowserType{browser.BrowserFirefox}, Default: browser.BrowserFirefox}
+	chromiumOnly := &BrowserTypes{Enabled: []browser.BrowserType{browser.BrowserChromium}, Default: browser.BrowserChromium}
+
+	t.Run("default engine", func(t *testing.T) {
+		mgr := &mockSessionManager{}
+		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, firefoxOnly), "session_create", map[string]any{})
+		if result.IsError {
+			t.Fatalf("session_create failed: %s", extractTextContent(result.Content))
+		}
+		if mgr.lastCreateOpts.BrowserType != browser.BrowserFirefox {
+			t.Errorf("BrowserType = %q, want the server's default firefox", mgr.lastCreateOpts.BrowserType)
+		}
+	})
+
+	t.Run("disabled engine", func(t *testing.T) {
+		for _, requested := range []string{"firefox", "webkit"} {
+			called := false
+			mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+				called = true
+				return nil, fmt.Errorf("must not be called")
+			}}
+			result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, chromiumOnly), "session_create", map[string]any{"browserType": requested})
+			want := "[-32602] Invalid parameters (parameter: browserType) (reason: browserType " + requested + " is not enabled on this server; enabled: chromium"
+			if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, want) {
+				t.Errorf("result = %q (error %v), want %q", text, result.IsError, want)
+			}
+			if called {
+				t.Errorf("%s: the session manager was called for a disabled engine", requested)
+			}
+		}
+	})
+
+	t.Run("disabled engine refused by the pool", func(t *testing.T) {
+		mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			return nil, fmt.Errorf("failed to create browser context: %w: firefox", browser.ErrBrowserTypeDisabled)
+		}}
+		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil), "session_create", map[string]any{"browserType": "firefox"})
+		want := "browserType firefox is not enabled on this server; enabled: chromium, firefox, webkit"
+		if text := extractTextContent(result.Content); !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, want) {
+			t.Errorf("result = %q (error %v), want [-32602] containing %q", text, result.IsError, want)
+		}
+	})
+
+	t.Run("nil engines accept all three", func(t *testing.T) {
+		for _, requested := range []browser.BrowserType{browser.BrowserChromium, browser.BrowserFirefox, browser.BrowserWebKit} {
+			mgr := &mockSessionManager{}
+			result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil), "session_create", map[string]any{"browserType": string(requested)})
+			if result.IsError || mgr.lastCreateOpts.BrowserType != requested {
+				t.Errorf("%s: result %q, BrowserType %q; want success on %s", requested, extractTextContent(result.Content), mgr.lastCreateOpts.BrowserType, requested)
+			}
 		}
 	})
 }
@@ -939,7 +992,7 @@ func TestSessionCreateHandlerLoadsSavedProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr := &mockSessionManager{}
-	result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true), "session_create", map[string]any{"profile": "edgar"})
+	result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true, nil), "session_create", map[string]any{"profile": "edgar"})
 	if result.IsError {
 		t.Fatalf("session_create failed: %s", extractTextContent(result.Content))
 	}
@@ -1200,7 +1253,7 @@ func TestSessionCreateUnreadableProfile(t *testing.T) {
 	mgr := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
 		return nil, fmt.Errorf("failed to create browser context: %w", fmt.Errorf("%w: open %s: bad json", browser.ErrStorageState, dir))
 	}}
-	r := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true), "session_create", map[string]any{"profile": "shop"})
+	r := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true, nil), "session_create", map[string]any{"profile": "shop"})
 	want := "[-32603] Failed to load profile shop: the saved profile could not be read; save it again or delete it with session_delete_profile"
 	if text := extractTextContent(r.Content); !r.IsError || text != want {
 		t.Errorf("session_create = %q, want %q", text, want)
