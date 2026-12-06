@@ -179,11 +179,10 @@ tools:
 # Authentication (off by default). When enabled, every request to /mcp must
 # carry "Authorization: Bearer <jwt>", an access token (never an ID token) from
 # one of the issuers, issued for one of its audiences. Clients bring their own
-# token. The RFC 9728 metadata is served
-# at /.well-known/oauth-protected-resource plus the resource's path. With auth
-# on, each browser session and saved profile belongs to the principal (iss, sub)
-# that created it, session_list and session_list_profiles are served, and
-# session.maxPerPrincipal applies.
+# token. The RFC 9728 metadata is served at /.well-known/oauth-protected-resource
+# plus the resource's path. With auth on, each browser session and saved
+# profile belongs to the principal (iss, sub) that created it, session_list and
+# session_list_profiles are served, and session.maxPerPrincipal applies.
 # No environment variable overrides; mount a config file with MCP_CONFIG_PATH.
 # auth:
 #   enabled: true

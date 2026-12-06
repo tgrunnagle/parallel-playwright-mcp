@@ -294,6 +294,51 @@ func TestProtectedResourceMetadataScopes(t *testing.T) {
 	}
 }
 
+// TestAuthIssuerPolicyReachesVerifier checks that an issuer's allowedClients,
+// requiredScopes, and requireAccessTokenType reach the verifier through
+// newHTTPHandler: each token below fails exactly one of them.
+func TestAuthIssuerPolicyReachesVerifier(t *testing.T) {
+	iss := authtest.NewIssuer(t)
+	cfg := authConfig(handlerTestResource, iss)
+	cfg.Auth.Issuers[0].AllowedClients = []string{"agent-client"}
+	cfg.Auth.Issuers[0].RequiredScopes = []string{"mcp:use"}
+	cfg.Auth.Issuers[0].RequireAccessTokenType = true
+	handler := newHTTPHandler(t.Context(), cfg, newMCPServer(cfg, session.NewManager(nil), nil), shutdown.NewRequestTracker(), nil)
+
+	tests := []struct {
+		name      string
+		typ       string
+		client    string
+		scope     string
+		status    int
+		challenge string // a substring of WWW-Authenticate, or "" for none
+	}{
+		{"meets every rule", "at+jwt", "agent-client", "mcp:use", http.StatusOK, ""},
+		{"client not allowed", "at+jwt", "other-client", "mcp:use", http.StatusForbidden, ""},
+		{"scope missing", "at+jwt", "agent-client", "other", http.StatusForbidden, `error="insufficient_scope"`},
+		{"typ JWT", "JWT", "agent-client", "mcp:use", http.StatusUnauthorized, `error="invalid_token"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			claims := iss.Claims("alice", handlerTestResource)
+			claims["azp"] = tt.client
+			claims["scope"] = tt.scope
+			token := iss.SignWithHeader(t, map[string]any{"typ": tt.typ}, claims)
+			rec := serve(handler, modernToolsList(token))
+			if rec.Code != tt.status {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, tt.status, rec.Body)
+			}
+			got := rec.Header().Get("WWW-Authenticate")
+			if tt.challenge == "" && got != "" {
+				t.Errorf("WWW-Authenticate = %q, want none", got)
+			}
+			if !strings.Contains(got, tt.challenge) {
+				t.Errorf("WWW-Authenticate = %q, want it to contain %q", got, tt.challenge)
+			}
+		})
+	}
+}
+
 // TestAuthChallengeIgnoresHost checks that the challenge names the metadata
 // under auth.resource's host, whatever Host the request carries.
 func TestAuthChallengeIgnoresHost(t *testing.T) {
