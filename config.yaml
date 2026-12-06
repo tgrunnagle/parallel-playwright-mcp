@@ -143,7 +143,8 @@ tools:
   # proxy inside the server that refuses them, redirects, WebSockets, and
   # service workers included, and Chromium and Firefox send no UDP around it
   # (WebRTC works only over TURN/TCP, on Chromium; WebKit gets no UDP switch,
-  # and on Linux still sends WebRTC UDP, macOS unmeasured, see #217). While it
+  # and on Linux still sends WebRTC UDP, macOS unmeasured, so deny UDP to
+  # private ranges in the network: README "Network egress"). While it
   # is off, proxy launch arguments
   # (--proxy-server, --proxy-pac-url, --proxy-bypass-list, --no-proxy-server,
   # --proxy-auto-detect) and the arguments that would let UDP around it

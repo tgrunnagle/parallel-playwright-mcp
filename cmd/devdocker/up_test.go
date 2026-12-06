@@ -93,7 +93,7 @@ func TestUpPassesToolsAndConfig(t *testing.T) {
 	f := newFakeDocker(t)
 	e, _, stderr := testEnv(f, runtime.GOOS)
 	e.stat = os.Stat
-	root := t.TempDir()
+	root := checkoutRoot(t)
 
 	args := []string{"up", "--root", root, "--config", cfgFile, "--enabled-tools", "navigate,fetch", "--allowed-hosts", "localhost,mcp.internal"}
 	if code := run(context.Background(), args, e); code != 0 {
@@ -444,6 +444,39 @@ func TestUpConfigErrors(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name string
+		root func(t *testing.T) string
+	}{
+		{"a missing seccomp profile", func(t *testing.T) string { return t.TempDir() }},
+		{"a seccomp profile that is a directory", func(t *testing.T) string {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(seccompProfile)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return root
+		}},
+	} {
+		t.Run(tc.name+" fails before the build, naming the path", func(t *testing.T) {
+			f := newFakeDocker(t)
+			e, _, stderr := testEnv(f, runtime.GOOS)
+			e.stat = os.Stat
+			root := tc.root(t)
+
+			if code := run(context.Background(), []string{"up", "--root", root}, e); code != 1 {
+				t.Fatalf("up exit = %d, want 1", code)
+			}
+			if want := filepath.Join(root, filepath.FromSlash(seccompProfile)); !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr = %q, want it to name %s", stderr, want)
+			}
+			for _, c := range f.calls {
+				if c[0] == "build" || c[0] == "run" || c[0] == "rm" {
+					t.Errorf("up issued %q without the seccomp profile", strings.Join(c, " "))
+				}
+			}
+		})
+	}
+
 	t.Run("a relative path is mounted as an absolute one", func(t *testing.T) {
 		t.Chdir(t.TempDir())
 		cwd, err := os.Getwd()
@@ -457,7 +490,7 @@ func TestUpConfigErrors(t *testing.T) {
 		e, _, stderr := testEnv(f, runtime.GOOS)
 		e.stat = os.Stat
 
-		if code := run(context.Background(), []string{"up", "--root", t.TempDir(), "--config", "custom.yaml"}, e); code != 0 {
+		if code := run(context.Background(), []string{"up", "--root", checkoutRoot(t), "--config", "custom.yaml"}, e); code != 0 {
 			t.Fatalf("up exit = %d, want 0; stderr: %s", code, stderr)
 		}
 		if got, want := flagValue(f.lastCall("run"), "-v"), filepath.Join(cwd, "custom.yaml")+":"+containerConfigPath+":ro"; got != want {

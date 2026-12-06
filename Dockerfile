@@ -62,9 +62,12 @@ RUN groupadd --system --gid 10001 mcpuser && \
 
 WORKDIR /app
 
-# Copy server binary and default config
+# Copy the server binary, the default config, and the seccomp profile Chromium's
+# sandbox needs (read it out with: docker run --rm --entrypoint cat <image>
+# /app/seccomp-chromium.json). All stay owned by root.
 COPY --from=builder /build/playwright-mcp-server .
 COPY config.yaml .
+COPY docker/seccomp-chromium.json .
 
 USER mcpuser
 

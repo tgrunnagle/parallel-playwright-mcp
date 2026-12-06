@@ -5,6 +5,7 @@
 // variables as flags; it reads no MCP_* variables from its own environment.
 //
 //	devdocker up --root <dir> [--port <n>] [--config <file>] [--enabled-tools <list>] [--allowed-hosts <list>]
+//	             [--memory <size>] [--cpus <n>] [--pids-limit <n>] [--profiles]
 //	devdocker down --root <dir>
 //	devdocker gc [--yes] [--older-than <hours>]
 package main

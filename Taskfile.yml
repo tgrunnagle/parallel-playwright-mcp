@@ -10,6 +10,12 @@ vars:
   MCP_CONFIG_PATH: ''
   MCP_ENABLED_TOOLS: ''
   MCP_ALLOWED_HOSTS: 'localhost'
+  # The deployment's limits (docker run --memory, also --memory-swap, --cpus,
+  # and --pids-limit), and whether it mounts a volume for saved profiles.
+  MCP_MEMORY: '4g'
+  MCP_CPUS: '2'
+  MCP_PIDS_LIMIT: '4096'
+  MCP_PROFILES: 'false'
   MIN_TOOLS: 'session_create,session_close,navigate,wait_for,scroll,extract_text,get_links,navigate_and_extract_text,fetch'
 
 tasks:
@@ -115,6 +121,10 @@ tasks:
         --config {{shellQuote .MCP_CONFIG_PATH}}
         --enabled-tools {{shellQuote .MCP_ENABLED_TOOLS}}
         --allowed-hosts {{shellQuote .MCP_ALLOWED_HOSTS}}
+        --memory {{shellQuote .MCP_MEMORY}}
+        --cpus {{shellQuote .MCP_CPUS}}
+        --pids-limit {{shellQuote .MCP_PIDS_LIMIT}}
+        --profiles={{shellQuote .MCP_PROFILES}}
 
   docker:up:min-tools:
     desc: Run this checkout's deployment with a minimal tool set (override with `task docker:up:min-tools MIN_TOOLS=...`)
