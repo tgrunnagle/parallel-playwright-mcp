@@ -61,11 +61,13 @@ browser:
   # process shares the display's clipboard, and the server warns at startup.
   headless: true
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
-  # Shut down and exit with status 1 once a browser engine has failed five
-  # probes in a row over at least 60 seconds (an unresponsive engine is
-  # reprobed every 10 seconds; one that answers starts the count over), so a
-  # supervisor that restarts the server on exit (e.g. docker run --restart
-  # on-failure) replaces the engine. Ends every session. A crashed engine
+  # Shut down and exit with status 1 once a browser type is reported
+  # unresponsive (every engine unresponsive, across at least two owners) and
+  # its smallest failed-probe streak is at least five probes over at least 60
+  # seconds (an unresponsive engine is reprobed every 10 seconds; one that
+  # answers starts the count over), so a supervisor that restarts the server
+  # on exit (e.g. docker run --restart on-failure) replaces the engines. One
+  # owner's engine never causes it. Ends every session. A crashed engine
   # needs no restart: the next session relaunches it.
   exitWhenUnresponsive: false
   # The most browser processes running at once (MCP_MAX_BROWSER_PROCESSES; at

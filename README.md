@@ -192,7 +192,7 @@ A process holds its slot from the start of its launch until it has exited; a lau
 
 `[-32603] Browser limit reached: the server-wide limit of browser.maxProcesses (<n>) browser processes is in use. Close a session or retry shortly.`
 
-With auth off one caller can hold every slot. Each refusal is logged at `debug`, with at most one `warn` every 10 seconds. A process the server closed that has not exited 10 seconds later is logged once as an `error`, and keeps its slot until it does.
+With auth off one caller can hold every slot. Each refusal is logged at `debug`, with at most one `warn` every 10 seconds. A process the server closed that has not exited 10 seconds later is logged once as an `error`, and keeps its slot until it does. Until then its owner's next session of that browser type is refused with `[-32003]` and `the <type> engine is not responding`, advising a later retry, rather than starting another process, so a browser that never exits holds one slot per owner and browser type, not one per close.
 
 > **Breaking on upgrade: with auth off, the default allows 10 sessions at once, not 50.** With auth off and `browser.maxProcesses` below `session.maxTotal`, the server logs a warning at startup naming both. To allow more, raise `browser.maxProcesses` together with the container's limits. Each process costs far more than a session in a shared one; measured in the image, headless, on blank pages:
 >
@@ -394,7 +394,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_BROWSER_HEADLESS` | Headless mode | `true` |
 | `MCP_ENABLED_BROWSER_TYPES` | Comma-separated browser engines callers may use (`browser.enabledTypes`); see [Browser engines and sandbox](#browser-engines-and-sandbox) | `chromium` |
 | `MCP_CHROMIUM_SANDBOX` | Chromium's sandbox (`browser.chromiumSandbox`; true/false, 1/0, yes/no, on/off); see [Browser engines and sandbox](#browser-engines-and-sandbox) | on, unless `browser.chromium.args` has `--no-sandbox`; the shipped `config.yaml` sets it off |
-| `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has failed five probes in a row over at least 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
+| `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser type is reported unresponsive (every process unresponsive, across at least two owners) and its smallest failed-probe streak is at least five probes over at least 60 seconds, so a supervisor restarts the server; one owner's process never causes it (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
 | `MCP_MAX_BROWSER_PROCESSES` | Most browser processes running at once (`browser.maxProcesses`; at least 1); with auth off, also the most sessions at once; see [Browser processes](#browser-processes) | `10` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
