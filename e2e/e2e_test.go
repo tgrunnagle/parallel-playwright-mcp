@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1602,6 +1603,145 @@ func TestBrowserEgressRefusesPrivateWebSocket(t *testing.T) {
 			}
 		})
 	}
+}
+
+// skipClipboardOffLinux skips a clipboard test off Linux: only there, headless,
+// is the clipboard per browser process. On Windows WebKit writes the host's.
+func skipClipboardOffLinux(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("the clipboard is per browser process only on Linux")
+	}
+}
+
+// copyInSession types text into an input in the session's page and copies it
+// with Control+C, through the tools.
+func copyInSession(ctx context.Context, t *testing.T, client *helpers.MCPClient, sessionID, text string) {
+	t.Helper()
+	callTool(t, ctx, client, "navigate", map[string]any{"sessionId": sessionID, "url": "data:text/html,<input id=f>"})
+	callTool(t, ctx, client, "fill", map[string]any{"sessionId": sessionID, "selector": "#f", "value": text})
+	callTool(t, ctx, client, "press_key", map[string]any{"sessionId": sessionID, "selector": "#f", "key": "a", "modifiers": []any{"Control"}})
+	callTool(t, ctx, client, "press_key", map[string]any{"sessionId": sessionID, "selector": "#f", "key": "c", "modifiers": []any{"Control"}})
+}
+
+// pasteInSession presses Control+V in an empty input in the session's page,
+// through the tools, and returns what the input holds.
+func pasteInSession(ctx context.Context, t *testing.T, client *helpers.MCPClient, sessionID string) string {
+	t.Helper()
+	callTool(t, ctx, client, "navigate", map[string]any{"sessionId": sessionID, "url": "data:text/html,<input id=f>"})
+	callTool(t, ctx, client, "press_key", map[string]any{"sessionId": sessionID, "selector": "#f", "key": "v", "modifiers": []any{"Control"}})
+	return evaluateString(t, ctx, client, sessionID, "document.getElementById('f').value")
+}
+
+// TestBrowserPerSession verifies that with auth off each session has its own
+// browser process: text copied in one session is not pasted in another.
+func TestBrowserPerSession(t *testing.T) {
+	skipClipboardOffLinux(t)
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	first, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("session_create: %v", err)
+	}
+	defer client.CloseSession(ctx, first)
+	second, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("session_create: %v", err)
+	}
+	defer client.CloseSession(ctx, second)
+
+	copyInSession(ctx, t, client, first, "copied in the first session")
+	if got := pasteInSession(ctx, t, client, second); got != "" {
+		t.Errorf("the second session pasted %q, want nothing: the first session's copy reached it", got)
+	}
+}
+
+// TestBrowserProcessLimit verifies browser.maxProcesses with auth off, where
+// each session has its own browser process: at the cap of 2 a third session,
+// a navigate_and_extract_text, and a PDF fetch without sessionId are refused
+// with the limit's text, and once a session is closed its process has exited
+// and a new session is created.
+func TestBrowserProcessLimit(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	server := helpers.NewTestServer(t, helpers.WithEnv("MCP_MAX_BROWSER_PROCESSES=2"))
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer server.Stop()
+	client := helpers.NewMCPClient(server.MCPURL())
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("failed to initialize: %v", err)
+	}
+	defer client.Close(ctx)
+
+	pdf, err := os.ReadFile(filepath.Join("..", "pkg", "tools", "testdata", "two-page.pdf"))
+	if err != nil {
+		t.Fatalf("reading the PDF fixture: %v", err)
+	}
+	pdfServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write(pdf)
+	}))
+	defer pdfServer.Close()
+
+	var sessions []string
+	for range 2 {
+		id, err := client.CreateSession(ctx, "chromium", true)
+		if err != nil {
+			t.Fatalf("session_create under the cap: %v", err)
+		}
+		sessions = append(sessions, id)
+	}
+	defer func() {
+		for _, id := range sessions {
+			client.CloseSession(ctx, id)
+		}
+	}()
+
+	const want = "[-32603] Browser limit reached: the server-wide limit of browser.maxProcesses (2) browser processes is in use. Close a session or retry shortly."
+	refusals := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"session_create", map[string]any{"browserType": "chromium"}},
+		{"navigate_and_extract_text", map[string]any{"url": "data:text/html,<p>capped</p>"}},
+		{"fetch", map[string]any{"url": pdfServer.URL + "/doc.pdf"}},
+	}
+	for _, r := range refusals {
+		if got := callToolError(t, ctx, client, r.tool, r.args); got != want {
+			t.Errorf("%s at the cap = %q, want %q", r.tool, got, want)
+		}
+	}
+
+	// The slot comes back only once the closed session's browser process
+	// has disconnected, so a new session proves it has.
+	if err := client.CloseSession(ctx, sessions[0]); err != nil {
+		t.Fatalf("session_close: %v", err)
+	}
+	sessions = sessions[1:]
+	id, err := client.CreateSession(ctx, "chromium", true)
+	if err != nil {
+		t.Fatalf("session_create after session_close: %v", err)
+	}
+	sessions = append(sessions, id)
 }
 
 // serverInstructions is the instructions sentence the server sends in its

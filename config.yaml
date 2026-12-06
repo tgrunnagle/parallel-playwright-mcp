@@ -35,7 +35,7 @@ server:
 # Browser Configuration
 browser:
   # Browser engines callers may use (MCP_ENABLED_BROWSER_TYPES,
-  # comma-separated). Any other browserType returns [-32602]. Every
+  # comma-separated). Any other browserType returns [-32602]. Each
   # principal's sessions share one browser process per engine, and Firefox and
   # WebKit isolate contexts less than Chromium does, so list them only when
   # callers need them. At least one; defaultType must be among them.
@@ -60,15 +60,33 @@ browser:
   # the server refuses to start with one in any engine's args; on, it starts
   # and logs a warning listing them. No environment variable.
   allowUnsafeArgs: false
-  headless: true           # Run browsers in headless mode (no visible window)
+  # Run browsers in headless mode (no visible window). Headed, every browser
+  # process shares the display's clipboard, and the server warns at startup.
+  headless: true
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
-  # Shut down and exit with status 1 once a browser engine has failed five
-  # probes in a row over at least 60 seconds (an unresponsive engine is
-  # reprobed every 10 seconds; one that answers starts the count over), so a
-  # supervisor that restarts the server on exit (e.g. docker run --restart
-  # on-failure) replaces the engine. Ends every session. A crashed engine
+  # Shut down and exit with status 1 once a browser type is reported
+  # unresponsive (every engine unresponsive, across at least two owners) and
+  # its smallest failed-probe streak is at least five probes over at least 60
+  # seconds (an unresponsive engine is reprobed every 10 seconds; one that
+  # answers starts the count over), so a supervisor that restarts the server
+  # on exit (e.g. docker run --restart on-failure) replaces the engines. One
+  # owner's engine never causes it. Ends every session. A crashed engine
   # needs no restart: the next session relaunches it.
   exitWhenUnresponsive: false
+  # The most browser processes running at once (MCP_MAX_BROWSER_PROCESSES; at
+  # least 1). Each principal (auth on), or each session (auth off, temporary
+  # sessions included), gets its own process per engine; a principal's exits
+  # 60 s after its last session of that engine closes, a session's with it.
+  # A session that needs a new process while all are running is refused with
+  # [-32603] Browser limit reached. With auth off this is also the most
+  # sessions at once, 10 rather than session.maxTotal's 50. Measured headless
+  # in the image, a Chromium process takes 95 pids and 100 MiB and each session
+  # 10 pids and 25 MiB more, plus 20 pids and 160 MiB for the server: for P
+  # processes and S sessions, pids = 20 + 95 P + 10 S and MiB = 160 + 100 P +
+  # 25 S, plus page content. Raise it only with the container's pid and memory
+  # limits (10 processes: about 1,070 pids and 2.4 GiB; 50: 5,270 pids and
+  # 7.3 GiB).
+  maxProcesses: 10
 
   # Browser-specific launch arguments and user agent overrides. Without a
   # userAgent here or on session_create, Chromium and Firefox sessions use a
@@ -218,6 +236,7 @@ tools:
 #   MCP_ALLOW_UNAUTHENTICATED - Override server.allowUnauthenticated (true/false, 1/0, yes/no, on/off; default false)
 #   MCP_BROWSER_HEADLESS   - Override browser.headless (true/false, 1/0, yes/no, on/off)
 #   MCP_EXIT_WHEN_UNRESPONSIVE - Override browser.exitWhenUnresponsive (true/false, 1/0, yes/no, on/off)
+#   MCP_MAX_BROWSER_PROCESSES - Override browser.maxProcesses (at least 1, default 10)
 #   MCP_LOG_LEVEL          - Override logging.level (debug, info, warn, error)
 #   MCP_TIMEOUT_DEFAULT    - Override session.timeout.default (milliseconds)
 #   MCP_TIMEOUT_NAVIGATION - Override session.timeout.navigation (milliseconds)

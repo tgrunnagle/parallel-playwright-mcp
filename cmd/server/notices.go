@@ -40,7 +40,8 @@ func logStartupNotices(logger *slog.Logger, cfg *config.Config, addr string) {
 //     session: error with auth on, where sessions belong to different
 //     principals, and warn with auth off.
 //   - With auth on, one warn per enabled engine other than Chromium: its
-//     isolation between contexts is weaker, and every principal shares it.
+//     isolation between contexts is weaker, and each principal's sessions
+//     share its process.
 //   - With browser.allowUnsafeArgs on and a launch argument that weakens
 //     isolation configured, one warn lists every such argument.
 func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
@@ -57,7 +58,7 @@ func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
 	if cfg.Auth.Enabled {
 		for _, engine := range cfg.Browser.ToBrowserTypes().Enabled {
 			if engine != browser.BrowserChromium {
-				logger.Warn("a browser engine other than Chromium is enabled with auth on: its isolation between contexts is weaker, and every principal's sessions share its process",
+				logger.Warn("a browser engine other than Chromium is enabled with auth on: its isolation between contexts is weaker, and each principal's sessions share its process",
 					"browserType", engine, "setting", "browser.enabledTypes")
 			}
 		}
@@ -66,5 +67,24 @@ func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
 	if unsafe := cfg.UnsafeLaunchArgs(); cfg.Browser.AllowUnsafeArgs && len(unsafe) > 0 {
 		logger.Warn("starting with browser launch arguments that weaken isolation between sessions, as browser.allowUnsafeArgs allows",
 			"args", unsafe, "setting", "browser.allowUnsafeArgs")
+	}
+}
+
+// logProcessNotices logs, once at startup, the warnings the browser process
+// settings call for. Startup goes on in every case.
+//   - With browser.headless false, every browser process draws on the one
+//     display, whose clipboard they all share: text one session copies can
+//     be pasted in another.
+//   - With auth off, every session has its own browser process, so
+//     browser.maxProcesses below session.maxTotal caps the sessions at once
+//     below maxTotal.
+func logProcessNotices(logger *slog.Logger, cfg *config.Config) {
+	if !cfg.Browser.Headless {
+		logger.Warn("browsers run headed: every browser process shares the display's clipboard, so text one session copies can be pasted in another; run headless to keep it per process",
+			"setting", "browser.headless")
+	}
+	if !cfg.Auth.Enabled && cfg.Browser.MaxProcesses < cfg.Session.MaxTotal {
+		logger.Warn("with auth off every session has its own browser process, so browser.maxProcesses caps the sessions at once below session.maxTotal",
+			"maxProcesses", cfg.Browser.MaxProcesses, "maxTotal", cfg.Session.MaxTotal)
 	}
 }

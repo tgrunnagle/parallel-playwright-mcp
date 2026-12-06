@@ -61,7 +61,8 @@ func TestNewCallLimits(t *testing.T) {
 }
 
 // TestNewPoolOptions checks that the pool's Chromium options carry the
-// sandbox value in effect, and exist whenever the sandbox is on.
+// sandbox value in effect, and exist whenever the sandbox is on, and that the
+// pool gets browser.maxProcesses.
 func TestNewPoolOptions(t *testing.T) {
 	cfg := config.LoadWithDefaults()
 	opts := newPoolOptions(cfg, "http://127.0.0.1:41000")
@@ -76,6 +77,9 @@ func TestNewPoolOptions(t *testing.T) {
 	}
 	if want := []browser.BrowserType{browser.BrowserChromium}; !slices.Equal(opts.EnabledTypes, want) {
 		t.Errorf("EnabledTypes = %v, want %v", opts.EnabledTypes, want)
+	}
+	if opts.MaxProcesses != config.DefaultMaxProcesses {
+		t.Errorf("MaxProcesses = %d, want %d", opts.MaxProcesses, config.DefaultMaxProcesses)
 	}
 	cfg.Browser.EnabledTypes = []string{"webkit", "chromium"}
 	if want := []browser.BrowserType{browser.BrowserWebKit, browser.BrowserChromium}; !slices.Equal(newPoolOptions(cfg, "").EnabledTypes, want) {
