@@ -150,7 +150,7 @@ func newTabErrorResult(ctx context.Context, sessionID string, err error) *mcp.Ca
 // load), and returns the navigation's response and a nil result when it
 // loads. When it fails, the tab leaves the session and is closed in the
 // background, since the browser may not be answering, and the error result is
-// returned: [-32004] for a navigation the session's host policy refused, that
+// returned: [-32004] for a navigation the session's egress proxy refused, that
 // failed, or that shows a PDF in the browser's viewer, [-32003] for one that
 // ran out of time.
 func loadNewTab(ctx context.Context, sess *session.BrowserSession, tabID string, page playwright.Page, url string, waitUntil *playwright.WaitUntilState) (playwright.Response, *mcp.CallToolResult) {

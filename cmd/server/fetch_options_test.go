@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
@@ -56,5 +57,40 @@ func TestNewCallLimits(t *testing.T) {
 	cfg.Auth.Enabled = true
 	if got := newCallLimits(cfg); got.Total != 7 || got.PerPrincipal != 3 {
 		t.Errorf("auth on: %+v, want Total 7 and PerPrincipal 3", *got)
+	}
+}
+
+// TestNewPoolOptions checks that the pool's Chromium options carry the
+// sandbox value in effect, and exist whenever the sandbox is on.
+func TestNewPoolOptions(t *testing.T) {
+	cfg := config.LoadWithDefaults()
+	opts := newPoolOptions(cfg, "http://127.0.0.1:41000")
+	if opts.ChromiumOptions == nil || !opts.ChromiumOptions.Sandbox {
+		t.Errorf("ChromiumOptions = %+v with no config, want Sandbox true", opts.ChromiumOptions)
+	}
+	if opts.Proxy != "http://127.0.0.1:41000" || !opts.DefaultHeadless {
+		t.Errorf("Proxy, DefaultHeadless = %q, %v; want the sink and true", opts.Proxy, opts.DefaultHeadless)
+	}
+	if opts.FirefoxOptions != nil || opts.WebKitOptions != nil {
+		t.Errorf("Firefox, WebKit options = %+v, %+v; want none", opts.FirefoxOptions, opts.WebKitOptions)
+	}
+	if want := []browser.BrowserType{browser.BrowserChromium}; !slices.Equal(opts.EnabledTypes, want) {
+		t.Errorf("EnabledTypes = %v, want %v", opts.EnabledTypes, want)
+	}
+	cfg.Browser.EnabledTypes = []string{"webkit", "chromium"}
+	if want := []browser.BrowserType{browser.BrowserWebKit, browser.BrowserChromium}; !slices.Equal(newPoolOptions(cfg, "").EnabledTypes, want) {
+		t.Errorf("EnabledTypes = %v, want %v", newPoolOptions(cfg, "").EnabledTypes, want)
+	}
+
+	cfg.Browser.ChromiumSandbox = new(false)
+	if opts := newPoolOptions(cfg, ""); opts.ChromiumOptions != nil {
+		t.Errorf("ChromiumOptions = %+v with the sandbox off and nothing else set, want none", opts.ChromiumOptions)
+	}
+
+	cfg.Browser.ChromiumSandbox = nil
+	cfg.Browser.Chromium.Args = []string{"--no-sandbox", "--disable-dev-shm-usage"}
+	opts = newPoolOptions(cfg, "")
+	if opts.ChromiumOptions == nil || opts.ChromiumOptions.Sandbox || len(opts.ChromiumOptions.Args) != 2 {
+		t.Errorf("ChromiumOptions = %+v with --no-sandbox, want the args and Sandbox false", opts.ChromiumOptions)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,9 @@ var (
 	ErrPoolAlreadyRunning = errors.New("browser pool is already running")
 	// ErrInvalidBrowserType indicates an unsupported browser type was requested.
 	ErrInvalidBrowserType = errors.New("invalid browser type")
+	// ErrBrowserTypeDisabled indicates a context was requested for a browser
+	// type outside PoolOptions.EnabledTypes. Nothing is launched.
+	ErrBrowserTypeDisabled = errors.New("browser type is not enabled")
 	// ErrNilBrowserContext indicates a nil browser context was provided.
 	ErrNilBrowserContext = errors.New("browser context is nil")
 	// ErrEngineLost indicates the browser engine disconnected, for example
@@ -212,6 +216,10 @@ type ContextOptions struct {
 	// Playwright storage state file once the context is created, before any
 	// page opens. Empty starts a clean context.
 	StorageStatePath string
+	// Proxy is the proxy server the context sends every connection through,
+	// such as the session's egress listener (http://127.0.0.1:<port>), with
+	// no bypass. Empty leaves the launch's proxy, if any, in effect.
+	Proxy string
 }
 
 // BrowserStats holds statistics for a single browser type.
@@ -232,20 +240,6 @@ type PoolStats struct {
 	Browsers map[BrowserType]BrowserStats
 }
 
-// HasProxyArg reports whether args send the browser's requests through a
-// proxy: Chromium's --proxy-server or --proxy-pac-url switch, with one dash or
-// two, with or without a value. A proxy set in the system settings is not
-// seen.
-func HasProxyArg(args []string) bool {
-	for _, arg := range args {
-		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		if name == "proxy-server" || name == "proxy-pac-url" {
-			return true
-		}
-	}
-	return false
-}
-
 // BrowserLaunchOptions configures browser launch behavior per browser type.
 type BrowserLaunchOptions struct {
 	// Args are command-line arguments passed to the browser process.
@@ -263,7 +257,15 @@ type BrowserLaunchOptions struct {
 	Timeout *float64
 	// UserAgent overrides the default user agent string for contexts created with this browser.
 	UserAgent string
+	// Sandbox launches Chromium with its sandbox; without it, Playwright adds
+	// --no-sandbox. Other engines ignore it. A launch that fails with it is
+	// not retried without it.
+	Sandbox bool
 }
+
+// sandboxLaunchHint is added to the log line of a Chromium launch that fails
+// with the sandbox on.
+const sandboxLaunchHint = "the Chromium sandbox needs unprivileged user namespaces; allow them (for Docker, a seccomp profile) or set browser.chromiumSandbox: false"
 
 // PoolOptions configures the browser pool.
 type PoolOptions struct {
@@ -275,6 +277,15 @@ type PoolOptions struct {
 	FirefoxOptions *BrowserLaunchOptions
 	// WebKitOptions are launch options specific to WebKit.
 	WebKitOptions *BrowserLaunchOptions
+	// Proxy is the proxy server every browser is launched with, the egress
+	// proxy's sink listener, which refuses every request, so a context
+	// created without a proxy of its own reaches nothing. Empty launches
+	// browsers with no proxy.
+	Proxy string
+	// EnabledTypes lists the browser types NewContext serves; a context for
+	// any other type returns ErrBrowserTypeDisabled without a launch. Empty
+	// serves every type.
+	EnabledTypes []BrowserType
 }
 
 // DefaultPoolOptions returns sensible default options.
@@ -344,7 +355,12 @@ type browserPool struct {
 	// entry has never been probed and counts as ok.
 	health          map[playwright.Browser]*engineHealth
 	defaultHeadless bool
-	running         bool
+	// proxy is the proxy server every browser is launched with; "" for none.
+	proxy string
+	// enabledTypes are the browser types NewContext serves; empty serves
+	// every type. It never changes, so it is read without mu.
+	enabledTypes []BrowserType
+	running      bool
 	// lostHandler is told of the contexts a lost engine took with it.
 	lostHandler ContextsLostHandler
 
@@ -408,6 +424,8 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		health:          make(map[playwright.Browser]*engineHealth),
 		lost:            make(map[playwright.BrowserContext]struct{}),
 		defaultHeadless: opts.DefaultHeadless,
+		proxy:           opts.Proxy,
+		enabledTypes:    slices.Clone(opts.EnabledTypes),
 		now:             time.Now,
 		probeTimeout:    probeTimeout,
 		reprobeInterval: reprobeInterval,
@@ -536,6 +554,13 @@ func (p *browserPool) NewContext(ctx context.Context, browserType BrowserType, o
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	default:
+	}
+
+	// A disabled type is refused before the pool lock, which a launch of
+	// another engine may hold.
+	if len(p.enabledTypes) > 0 && !slices.Contains(p.enabledTypes, browserType) {
+		slog.Debug("browser type not enabled; context refused", "browserType", browserType)
+		return nil, fmt.Errorf("%w: %s", ErrBrowserTypeDisabled, browserType)
 	}
 
 	type result struct {
@@ -777,7 +802,15 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 		var err error
 		browser, err = p.launchBrowser(browserType)
 		if err != nil {
-			slog.Error("failed to launch browser engine", "browserType", browserType, "error", err)
+			attrs := []any{"browserType", browserType, "error", err}
+			if browserType == BrowserChromium {
+				sandbox := p.launchOptions[browserType] != nil && p.launchOptions[browserType].Sandbox
+				attrs = append(attrs, "chromiumSandbox", sandbox)
+				if sandbox {
+					attrs = append(attrs, "hint", sandboxLaunchHint)
+				}
+			}
+			slog.Error("failed to launch browser engine", attrs...)
 			return nil, contextOpts, fmt.Errorf("failed to launch %s: %w", browserType, err)
 		}
 		p.browsers[browserType] = browser
@@ -837,6 +870,9 @@ func (p *browserPool) prepareContext(browserType BrowserType, opts ContextOption
 	}
 	if len(opts.ExtraHeaders) > 0 {
 		contextOpts.ExtraHttpHeaders = opts.ExtraHeaders
+	}
+	if opts.Proxy != "" {
+		contextOpts.Proxy = &playwright.Proxy{Server: opts.Proxy}
 	}
 
 	return browser, contextOpts, nil
@@ -916,12 +952,34 @@ func (p *browserPool) Stats() PoolStats {
 
 // launchBrowser launches the specified browser type with configured options.
 func (p *browserPool) launchBrowser(browserType BrowserType) (playwright.Browser, error) {
+	launchOpts := buildLaunchOptions(browserType, p.defaultHeadless, p.launchOptions[browserType], p.proxy)
+	switch browserType {
+	case BrowserChromium:
+		return p.playwright.Chromium.Launch(launchOpts)
+	case BrowserFirefox:
+		return p.playwright.Firefox.Launch(launchOpts)
+	case BrowserWebKit:
+		return p.playwright.WebKit.Launch(launchOpts)
+	default:
+		return nil, ErrInvalidBrowserType
+	}
+}
+
+// buildLaunchOptions builds the options a browserType launch gets: the
+// pool's headless default, the configured options, and proxy, the egress
+// proxy's sink listener, with no bypass. An empty proxy sets none. A Chromium
+// launch whose options set Sandbox gets ChromiumSandbox; no other launch sets
+// it.
+func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *BrowserLaunchOptions, proxy string) playwright.BrowserTypeLaunchOptions {
 	launchOpts := playwright.BrowserTypeLaunchOptions{
-		Headless: playwright.Bool(p.defaultHeadless),
+		Headless: playwright.Bool(defaultHeadless),
+	}
+	if proxy != "" {
+		launchOpts.Proxy = &playwright.Proxy{Server: proxy}
 	}
 
 	// Apply browser-specific options if configured
-	if opts, ok := p.launchOptions[browserType]; ok && opts != nil {
+	if opts != nil {
 		if len(opts.Args) > 0 {
 			launchOpts.Args = opts.Args
 			slog.Info("applying browser launch args", "browserType", browserType, "args", opts.Args)
@@ -942,18 +1000,11 @@ func (p *browserPool) launchBrowser(browserType BrowserType) (playwright.Browser
 		if opts.Timeout != nil {
 			launchOpts.Timeout = opts.Timeout
 		}
+		if opts.Sandbox && browserType == BrowserChromium {
+			launchOpts.ChromiumSandbox = playwright.Bool(true)
+		}
 	}
-
-	switch browserType {
-	case BrowserChromium:
-		return p.playwright.Chromium.Launch(launchOpts)
-	case BrowserFirefox:
-		return p.playwright.Firefox.Launch(launchOpts)
-	case BrowserWebKit:
-		return p.playwright.WebKit.Launch(launchOpts)
-	default:
-		return nil, ErrInvalidBrowserType
-	}
+	return launchOpts
 }
 
 // isValidBrowserType checks if the given browser type is supported.

@@ -129,7 +129,7 @@ func fetchMockManager(userAgent string, headers map[string]string) *mockSessionM
 
 func callFetch(t *testing.T, mgr session.BrowserSessionManager, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, nil)
+	handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, nil, nil)
 	result, err := handler(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
 	})
@@ -405,6 +405,33 @@ func TestFetchHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("default engine", func(t *testing.T) {
+		m := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			return nil, &session.LimitError{Limit: session.LimitMaxTotal, Value: 1}
+		}}
+		engines := &BrowserTypes{Enabled: []browser.BrowserType{browser.BrowserFirefox}, Default: browser.BrowserFirefox}
+		handler := FetchHandler(m, DefaultTimeoutConfig(), nil, nil, nil, engines)
+		if _, err := handler(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "fetch", Arguments: map[string]any{"url": ts.URL + "/doc.pdf"}},
+		}); err != nil {
+			t.Fatalf("handler returned error: %v", err)
+		}
+		if !m.lastCreateOpts.Temporary || m.lastCreateOpts.BrowserType != browser.BrowserFirefox {
+			t.Errorf("session options = %+v, want a temporary session on the server's default firefox", m.lastCreateOpts)
+		}
+	})
+
+	t.Run("pdf session on a disabled engine", func(t *testing.T) {
+		m := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
+			return nil, fmt.Errorf("failed to create browser context: %w: chromium", browser.ErrBrowserTypeDisabled)
+		}}
+		result := callFetch(t, m, map[string]any{"url": ts.URL + "/doc.pdf"})
+		text := extractTextContent(result.Content)
+		if !result.IsError || !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "browserType chromium is not enabled on this server") {
+			t.Errorf("result = %q (error %v), want the [-32602] disabled-engine error", text, result.IsError)
+		}
+	})
+
 	t.Run("pdf at the session limit", func(t *testing.T) {
 		m := &mockSessionManager{createSessionFunc: func(context.Context, session.SessionOptions) (*session.BrowserSession, error) {
 			return nil, &session.LimitError{Limit: session.LimitMaxTotal, Value: 3}
@@ -581,7 +608,7 @@ func TestFetchHandler(t *testing.T) {
 			{"empty from the function", &FetchOptions{UserAgent: func() string { return "" }}, browser.BuiltinUserAgent(browser.BrowserChromium)},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, tc.opts)
+				handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, tc.opts, nil)
 				result, err := handler(context.Background(), mcp.CallToolRequest{
 					Params: mcp.CallToolParams{Name: "fetch", Arguments: map[string]any{"url": ts.URL + "/echo"}},
 				})
@@ -984,7 +1011,7 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 		}
 	}
 	newHandler := func(limit int) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: limit})
+		return FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: limit}, nil)
 	}
 	wantSlotTimeout := func(t *testing.T, result *mcp.CallToolResult) {
 		t.Helper()
@@ -1054,7 +1081,7 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 	})
 
 	t.Run("fetches with a session are counted", func(t *testing.T) {
-		handler := FetchHandler(fetchMockManager("", nil), DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 2})
+		handler := FetchHandler(fetchMockManager("", nil), DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 2}, nil)
 		held := make(chan *mcp.CallToolResult, 2)
 		for range 2 {
 			go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold", "sessionId": "sess-fetch"}) }()
@@ -1084,7 +1111,7 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 			}
 			return lookup(id)
 		}
-		handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 1})
+		handler := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 1}, nil)
 		held := make(chan *mcp.CallToolResult, 1)
 		go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
 		<-started
@@ -1108,7 +1135,7 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 	})
 
 	t.Run("one principal cannot take every slot", func(t *testing.T) {
-		handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 5, MaxConcurrentPerPrincipal: 2})
+		handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 5, MaxConcurrentPerPrincipal: 2}, nil)
 		a := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "alice"})
 		b := auth.WithPrincipal(context.Background(), auth.Principal{Issuer: "https://idp.example", Subject: "bob"})
 		held := make(chan *mcp.CallToolResult, 3)
@@ -1171,7 +1198,7 @@ func TestFetchConcurrencyLimit(t *testing.T) {
 	t.Run("no share with auth off", func(t *testing.T) {
 		// With auth off there is no principal and no share: one caller may
 		// hold every slot of the server-wide limit.
-		handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 3})
+		handler := FetchHandler(&mockSessionManager{}, DefaultTimeoutConfig(), nil, nil, &FetchOptions{MaxConcurrent: 3}, nil)
 		held := make(chan *mcp.CallToolResult, 3)
 		for range 3 {
 			go func() { held <- call(handler, map[string]any{"url": ts.URL + "/hold"}) }()
@@ -1720,7 +1747,7 @@ func TestFetchSendsSessionCookies(t *testing.T) {
 // callFetchWithPolicy calls fetch through a handler built with policy.
 func callFetchWithPolicy(t *testing.T, mgr session.BrowserSessionManager, policy *URLPolicy, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
-	result, err := FetchHandler(mgr, DefaultTimeoutConfig(), nil, policy, nil)(context.Background(), mcp.CallToolRequest{
+	result, err := FetchHandler(mgr, DefaultTimeoutConfig(), nil, policy, nil, nil)(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "fetch", Arguments: args},
 	})
 	if err != nil {
@@ -1776,7 +1803,7 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 	} {
 		t.Run(target, func(t *testing.T) {
 			policy := NewURLPolicy(false)
-			policy.proxy = noProxy
+			policy.ProxyFunc = noProxy
 			start := time.Now()
 			result := callFetchWithPolicy(t, mgr, policy, map[string]any{"url": target, "sessionId": "sess-fetch"})
 			text := extractTextContent(result.Content)
@@ -1806,7 +1833,7 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		})
 		privatePort := serverPort(t, private)
 		policy := NewURLPolicy(false)
-		policy.proxy = noProxy
+		policy.ProxyFunc = noProxy
 		policy.PrivateAddr = func(_ netip.Addr, port int) bool { return port == privatePort }
 
 		// The route the test declares public is reachable.
@@ -1832,9 +1859,9 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		})
 		proxyURL, _ := url.Parse(proxy.URL)
 		policy := NewURLPolicy(false)
-		policy.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+		policy.ProxyFunc = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
 		var lookups atomic.Int32
-		policy.lookup = func(context.Context, string) ([]netip.Addr, error) {
+		policy.Lookup = func(context.Context, string) ([]netip.Addr, error) {
 			lookups.Add(1)
 			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 		}
@@ -1869,7 +1896,7 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		// The loopback server stands for a public site and is reached
 		// directly; only proxied.test goes through the proxy.
 		policy.PrivateAddr = func(netip.Addr, int) bool { return false }
-		policy.proxy = func(r *http.Request) (*url.URL, error) {
+		policy.ProxyFunc = func(r *http.Request) (*url.URL, error) {
 			if r.URL.Hostname() == "proxied.test" {
 				return proxyURL, nil
 			}
@@ -1898,8 +1925,8 @@ func TestFetchPrivateNetworkRefused(t *testing.T) {
 		proxyURL, _ := url.Parse(proxy.URL)
 		policy := NewURLPolicy(false)
 		policy.AllowUpstreamProxy = true
-		policy.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
-		policy.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		policy.ProxyFunc = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+		policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
 			switch host {
 			case "internal.test":
 				return []netip.Addr{netip.MustParseAddr("10.0.0.7")}, nil

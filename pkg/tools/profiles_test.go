@@ -228,7 +228,7 @@ func TestSessionCreateProfileLoadErrors(t *testing.T) {
 			created = true
 			return &session.BrowserSession{ID: "sess-1"}, nil
 		}}
-		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true), "session_create", map[string]any{"profile": "edgar"})
+		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true, nil), "session_create", map[string]any{"profile": "edgar"})
 		text := extractTextContent(result.Content)
 		if !result.IsError || text != storageText("load", "edgar") || strings.Contains(text, dir) {
 			t.Errorf("result = %q (error %v), want %q", text, result.IsError, storageText("load", "edgar"))
@@ -251,7 +251,7 @@ func TestSessionCreateProfileLoadErrors(t *testing.T) {
 			created = true
 			return &session.BrowserSession{ID: "sess-1"}, nil
 		}}
-		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true), "session_create", map[string]any{"profile": "edgar"})
+		result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), &ProfileConfig{Dir: dir}, true, nil), "session_create", map[string]any{"profile": "edgar"})
 		text := extractTextContent(result.Content)
 		if !result.IsError || text != storageText("load", "edgar") || strings.Contains(text, dir) {
 			t.Errorf("result = %q (error %v), want %q", text, result.IsError, storageText("load", "edgar"))
@@ -428,7 +428,7 @@ func TestProfileDirPerPrincipal(t *testing.T) {
 					return &session.BrowserSession{ID: "sess-1", Context: &storageStateContext{content: "{}"}}, true
 				},
 			}
-			result := callToolAs(t, alice, SessionCreateHandler(mgr, DefaultTimeoutConfig(), cfg, true), "session_create", map[string]any{"profile": "shop"})
+			result := callToolAs(t, alice, SessionCreateHandler(mgr, DefaultTimeoutConfig(), cfg, true, nil), "session_create", map[string]any{"profile": "shop"})
 			if text := extractTextContent(result.Content); !result.IsError || text != storageText("load", "shop") {
 				t.Errorf("session_create = %q, want %q", text, storageText("load", "shop"))
 			}
@@ -465,7 +465,7 @@ func createFrom(t *testing.T, cfg *ProfileConfig, profile string) (*mcp.CallTool
 		created = true
 		return &session.BrowserSession{ID: "sess-1"}, nil
 	}}
-	result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), cfg, true), "session_create", map[string]any{"profile": profile})
+	result := callTool(t, SessionCreateHandler(mgr, DefaultTimeoutConfig(), cfg, true, nil), "session_create", map[string]any{"profile": profile})
 	return result, created
 }
 
@@ -796,7 +796,7 @@ func TestProfileErrorsCarryNoPath(t *testing.T) {
 				handler server.ToolHandlerFunc
 				want    string
 			}{
-				{"session_create", SessionCreateHandler(mgr, DefaultTimeoutConfig(), cfg, true), storageText("load", "shop")},
+				{"session_create", SessionCreateHandler(mgr, DefaultTimeoutConfig(), cfg, true, nil), storageText("load", "shop")},
 				{"session_save_profile", SessionSaveProfileHandler(mgr, DefaultTimeoutConfig(), cfg), storageText("save", "shop")},
 				{"session_delete_profile", SessionDeleteProfileHandler(DefaultTimeoutConfig(), cfg), storageText("delete", "shop")},
 				{"session_list_profiles", SessionListProfilesHandler(DefaultTimeoutConfig(), cfg), "[-32603] Failed to list profiles: profile storage is unavailable; the server's log has the cause"},

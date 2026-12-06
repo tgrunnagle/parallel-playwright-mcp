@@ -99,7 +99,7 @@ func TestFetchIntegration(t *testing.T) {
 	ts := startFetchTestServer(t)
 	ctx := context.Background()
 
-	fetch := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, nil)
+	fetch := FetchHandler(mgr, DefaultTimeoutConfig(), nil, nil, nil, nil)
 	call := func(t *testing.T, args map[string]any) *mcp.CallToolResult {
 		t.Helper()
 		result, err := fetch(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fetch", Arguments: args}})
@@ -109,7 +109,7 @@ func TestFetchIntegration(t *testing.T) {
 		return result
 	}
 
-	createResult, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)(ctx, mcp.CallToolRequest{
+	createResult, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil)(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}},
 	})
 	if err != nil {
@@ -157,7 +157,7 @@ func TestFetchIntegration(t *testing.T) {
 			t.Fatalf("creating the one session: %v", err)
 		}
 		defer limited.CloseSession(ctx, held.ID)
-		limitedFetch := FetchHandler(limited, DefaultTimeoutConfig(), nil, nil, nil)
+		limitedFetch := FetchHandler(limited, DefaultTimeoutConfig(), nil, nil, nil, nil)
 		callLimited := func(t *testing.T, args map[string]any) *mcp.CallToolResult {
 			t.Helper()
 			result, err := limitedFetch(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fetch", Arguments: args}})
@@ -554,7 +554,7 @@ func TestFetchIntegration(t *testing.T) {
 	t.Run("pdf in other engines", func(t *testing.T) {
 		for _, browserType := range []string{"firefox", "webkit"} {
 			t.Run(browserType, func(t *testing.T) {
-				created, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)(ctx, mcp.CallToolRequest{
+				created, err := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil)(ctx, mcp.CallToolRequest{
 					Params: mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{"browserType": browserType}},
 				})
 				if err != nil {

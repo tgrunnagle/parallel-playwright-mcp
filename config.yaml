@@ -34,7 +34,29 @@ server:
 
 # Browser Configuration
 browser:
-  defaultType: "chromium"  # Validated but not used yet: session_create defaults to chromium
+  # Browser engines callers may use (MCP_ENABLED_BROWSER_TYPES,
+  # comma-separated). Any other browserType returns [-32602]. Every
+  # principal's sessions share one browser process per engine, and Firefox and
+  # WebKit isolate contexts less than Chromium does, so list them only when
+  # callers need them. At least one; defaultType must be among them.
+  enabledTypes: ["chromium"]
+  # The engine a call that names no browserType uses: session_create,
+  # navigate_and_extract_text, and the temporary session fetch reads a PDF in.
+  defaultType: "chromium"
+  # Chromium's sandbox (MCP_CHROMIUM_SANDBOX). Without it, a page that exploits
+  # the renderer runs as the server's user and can reach every session, and the
+  # server logs that at startup. On Linux the sandbox needs unprivileged user
+  # namespaces, which Docker's default seccomp profile denies; the image loads
+  # this file, so it is off here. Set it true where they are allowed, and on
+  # Windows or macOS. Unset, it is off when chromium.args has --no-sandbox and
+  # on otherwise; true with --no-sandbox, or on with a --disable-*-sandbox
+  # argument, fails to start.
+  chromiumSandbox: false
+  # Accept launch arguments that weaken isolation between sessions, such as
+  # --remote-debugging-port, --disable-web-security, or --user-data-dir. Off,
+  # the server refuses to start with one in any engine's args; on, it starts
+  # and logs a warning listing them. No environment variable.
+  allowUnsafeArgs: false
   headless: true           # Run browsers in headless mode (no visible window)
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
   # Shut down and exit with status 1 once a browser engine has failed five
@@ -50,7 +72,7 @@ browser:
   # default user agent carrying the launched browser's major version.
   chromium:
     channel: "chromium"  # Use full Chromium (new headless mode) instead of headless_shell
-    args: ["--no-sandbox", "--disable-dev-shm-usage"]  # Required for Docker/container environments
+    args: ["--disable-dev-shm-usage"]  # Required for Docker/container environments
     # userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
   firefox:
     args: []  # Additional Firefox launch arguments
@@ -117,17 +139,22 @@ tools:
   # RFC 1918, link-local (169.254.0.0/16, fe80::/10), carrier-grade NAT,
   # unique local, and other reserved addresses (see docs/design §5.4). Off by
   # default: navigate, get_links, navigate_and_extract_text, and fetch refuse
-  # them with [-32602], and every browser session routes its requests to
-  # refuse them, which turns off the browser's HTTP cache. Turn it on to
-  # browse sites on this host or network.
-  # Server redirects to a private address are not refused in the browser.
+  # them with [-32602], and every browser connection goes through a filtering
+  # proxy inside the server that refuses them, redirects, WebSockets, and
+  # service workers included. While it is off, proxy launch arguments
+  # (--proxy-server, --proxy-pac-url, --proxy-bypass-list, --no-proxy-server,
+  # --proxy-auto-detect) in browser.<engine>.args are refused, and the server
+  # does not start while PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK is
+  # set. Turn it on to browse sites on this host or network.
   allowPrivateNetwork: false
-  # Let outbound requests the URL policy governs go through an upstream proxy
-  # (HTTP_PROXY, HTTPS_PROXY, NO_PROXY), which resolves host names itself and
-  # must deny private destinations. Off by default: while allowPrivateNetwork
-  # is off, fetch refuses with [-32602] any request the environment would send
-  # through a proxy, since the proxy's lookup cannot be held to the URL policy.
-  # Turn it on only for a proxy that refuses private network addresses itself.
+  # Let outbound connections the URL policy governs, fetch's and browser
+  # sessions', go through an upstream proxy (HTTP_PROXY, HTTPS_PROXY,
+  # NO_PROXY), which resolves host names itself and must deny private
+  # destinations. Off by default: while allowPrivateNetwork is off, any
+  # connection the environment would send through a proxy is refused, since
+  # the proxy's lookup cannot be held to the URL policy. To use an upstream
+  # proxy, set HTTPS_PROXY or HTTP_PROXY and turn this on, only for a proxy
+  # that refuses private network addresses itself.
   allowUpstreamProxy: false
   # Tool calls in flight at once, every tool counted, from when a call is
   # admitted until it returns. A call over a limit is refused at once with

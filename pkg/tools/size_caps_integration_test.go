@@ -165,7 +165,7 @@ func TestSizeCapsIntegration(t *testing.T) {
 
 		extract := ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
 		getHTML := GetHTMLHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig())
-		navExtract := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil)
+		navExtract := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
 
 		var result *mcp.CallToolResult
 		checkSysGrowth(t, "extract_text", sysGrowth(func() {
@@ -241,7 +241,7 @@ func TestSizeCapsIntegration(t *testing.T) {
 	})
 
 	t.Run("expression forms under CSP", func(t *testing.T) {
-		create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true)
+		create := SessionCreateHandler(mgr, DefaultTimeoutConfig(), nil, true, nil)
 		navigate := NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil)
 		forms := []struct{ expression, want string }{
 			{"var a = 1; a + 1", "2"},

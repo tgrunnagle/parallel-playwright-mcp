@@ -8,10 +8,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 )
 
 func TestLoadWithDefaults(t *testing.T) {
@@ -50,6 +53,12 @@ func TestLoadWithDefaults(t *testing.T) {
 	}
 
 	// Browser defaults
+	if !reflect.DeepEqual(cfg.Browser.EnabledTypes, []string{"chromium"}) {
+		t.Errorf("Browser.EnabledTypes = %q, want [chromium]", cfg.Browser.EnabledTypes)
+	}
+	if !cfg.Browser.ChromiumSandboxEnabled() || cfg.Browser.AllowUnsafeArgs {
+		t.Errorf("ChromiumSandboxEnabled, AllowUnsafeArgs = %v, %v; want true, false", cfg.Browser.ChromiumSandboxEnabled(), cfg.Browser.AllowUnsafeArgs)
+	}
 	if cfg.Browser.DefaultType != DefaultBrowserType {
 		t.Errorf("Browser.DefaultType = %q, want %q", cfg.Browser.DefaultType, DefaultBrowserType)
 	}
@@ -118,6 +127,7 @@ server:
   port: 8080
   allowUnauthenticated: true
 browser:
+  enabledTypes: ["chromium", "firefox"]
   defaultType: "firefox"
   headless: false
   slowMo: 100
@@ -333,6 +343,14 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			wantDesc: "Server.AllowUnauthenticated = false",
 		},
 		{
+			name:    "MCP_ENABLED_BROWSER_TYPES override",
+			envVars: map[string]string{"MCP_ENABLED_BROWSER_TYPES": " chromium , firefox,,webkit "},
+			checkFn: func(c *Config) bool {
+				return reflect.DeepEqual(c.Browser.EnabledTypes, []string{"chromium", "firefox", "webkit"})
+			},
+			wantDesc: "Browser.EnabledTypes = [chromium firefox webkit]",
+		},
+		{
 			name:     "MCP_PORT override",
 			envVars:  map[string]string{"MCP_PORT": "9999"},
 			checkFn:  func(c *Config) bool { return c.Server.Port == 9999 },
@@ -446,6 +464,8 @@ server:
   host: "10.0.0.1"
   port: 5000
 browser:
+  enabledTypes: ["chromium", "firefox"]
+  defaultType: "webkit"
   headless: false
 logging:
   level: "warn"
@@ -457,6 +477,7 @@ logging:
 	}
 
 	// Set env vars to override YAML values
+	t.Setenv("MCP_ENABLED_BROWSER_TYPES", "webkit")
 	t.Setenv("MCP_HOST", "envhost")
 	t.Setenv("MCP_ALLOW_UNAUTHENTICATED", "true")
 	t.Setenv("MCP_PORT", "6000")
@@ -480,6 +501,10 @@ logging:
 	}
 	if cfg.Logging.Level != "error" {
 		t.Errorf("Logging.Level = %q, want %q (env override)", cfg.Logging.Level, "error")
+	}
+	// The override replaces the file's list rather than adding to it.
+	if !reflect.DeepEqual(cfg.Browser.EnabledTypes, []string{"webkit"}) {
+		t.Errorf("Browser.EnabledTypes = %q, want [webkit] (env override)", cfg.Browser.EnabledTypes)
 	}
 }
 
@@ -676,6 +701,7 @@ func TestValidateBrowserType(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.browserType, func(t *testing.T) {
 			cfg := LoadWithDefaults()
+			cfg.Browser.EnabledTypes = ValidBrowserTypes
 			cfg.Browser.DefaultType = tt.browserType
 			errs := cfg.Validate()
 
@@ -2120,4 +2146,389 @@ func TestValidateProfileLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestValidateBrowserProxyArgs checks that, while tools.allowPrivateNetwork
+// is off, every launch argument that would send a browser around the egress
+// proxy fails Validate naming it, in every engine's args, and that startup
+// fails naming the environment variable that does the same. With the setting
+// on, and for the shipped config.yaml, the config loads.
+func TestValidateBrowserProxyArgs(t *testing.T) {
+	engines := map[string]func(*Config) *[]string{
+		"chromium": func(c *Config) *[]string { return &c.Browser.Chromium.Args },
+		"firefox":  func(c *Config) *[]string { return &c.Browser.Firefox.Args },
+		"webkit":   func(c *Config) *[]string { return &c.Browser.WebKit.Args },
+	}
+	var args []string
+	for _, row := range refusedLaunchArgs {
+		if row.unsafe {
+			continue
+		}
+		refused := row.name
+		args = append(args,
+			"--"+refused, "-"+refused, "--"+refused+"=http://proxy:3128", "-"+refused+"=x", "/"+refused+"=x")
+	}
+	for engine, field := range engines {
+		for _, arg := range args {
+			t.Run(engine+"/"+arg, func(t *testing.T) {
+				cfg := LoadWithDefaults()
+				*field(cfg) = []string{"--disable-gpu", arg}
+				errs := cfg.Validate()
+				if len(errs) != 1 || !strings.Contains(errs[0].Error(), arg) || !strings.Contains(errs[0].Error(), "browser."+engine+".args") {
+					t.Errorf("Validate() = %v, want one error naming %q in browser.%s.args", errs, arg, engine)
+				}
+				cfg.Tools.AllowPrivateNetwork = true
+				if errs := cfg.Validate(); len(errs) != 0 {
+					t.Errorf("Validate() with allowPrivateNetwork = %v, want none", errs)
+				}
+			})
+		}
+	}
+
+	t.Run("other arguments pass", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Browser.Chromium.Args = []string{"--no-sandbox", "--disable-dev-shm-usage", "--proxy", "proxy-server", "--host-rules=MAP x 1.2.3.4"}
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("Validate() = %v, want none", errs)
+		}
+	})
+
+	t.Run("environment variable", func(t *testing.T) {
+		const name = "PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK"
+		for _, value := range []string{"1", ""} {
+			cfg := LoadWithDefaults()
+			lookup := func(key string) (string, bool) {
+				if key == name {
+					return value, true
+				}
+				return "", false
+			}
+			if err := cfg.CheckLaunchEnvironment(lookup); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("CheckLaunchEnvironment with %s=%q = %v, want an error naming it", name, value, err)
+			}
+			cfg.Tools.AllowPrivateNetwork = true
+			if err := cfg.CheckLaunchEnvironment(lookup); err != nil {
+				t.Errorf("CheckLaunchEnvironment with allowPrivateNetwork = %v, want nil", err)
+			}
+		}
+		if err := LoadWithDefaults().CheckLaunchEnvironment(func(string) (string, bool) { return "", false }); err != nil {
+			t.Errorf("CheckLaunchEnvironment with nothing set = %v, want nil", err)
+		}
+
+		t.Setenv(name, "1")
+		t.Setenv("MCP_CONFIG_PATH", "/nonexistent/path/config.yaml")
+		if _, err := Load(""); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("Load() = %v, want startup to fail naming %s", err, name)
+		}
+		t.Setenv("MCP_ALLOW_PRIVATE_NETWORK", "true")
+		if _, err := Load(""); err != nil {
+			t.Errorf("Load() with MCP_ALLOW_PRIVATE_NETWORK=true = %v, want nil", err)
+		}
+	})
+
+	t.Run("shipped config.yaml loads", func(t *testing.T) {
+		if _, err := Load(filepath.Join("..", "..", "config.yaml")); err != nil {
+			t.Errorf("Load(config.yaml) = %v", err)
+		}
+	})
+}
+
+// TestValidateUnsafeBrowserArgs checks that every launch argument that
+// weakens isolation between sessions fails Validate, with one dash or two and
+// with or without a value, in every engine's args, naming the engine, the
+// argument, and browser.allowUnsafeArgs; that ordinary arguments load; and
+// that with browser.allowUnsafeArgs the same configs load while the proxy
+// arguments are still refused.
+func TestValidateUnsafeBrowserArgs(t *testing.T) {
+	engines := map[string]func(*Config) *[]string{
+		"chromium": func(c *Config) *[]string { return &c.Browser.Chromium.Args },
+		"firefox":  func(c *Config) *[]string { return &c.Browser.Firefox.Args },
+		"webkit":   func(c *Config) *[]string { return &c.Browser.WebKit.Args },
+	}
+	unsafeArgs := []string{
+		"--remote-debugging-port=0", "-remote-debugging-port=9222", "--remote-debugging-pipe", "-remote-debugging-address",
+		"--remote-allow-origins=*", "-remote-allow-origins",
+		"--start-debugger-server", "-start-debugger-server=6000",
+		"--marionette", "-marionette-port=2828",
+		"--disable-web-security", "-disable-web-security=1",
+		"--disable-site-isolation-trials", "-disable-site-isolation-trials=1",
+		"--single-process", "-single-process=1",
+		"--allow-file-access-from-files", "-allow-file-access-from-files=1",
+		"--disable-features=IsolateOrigins", "-disable-features=Translate,site-per-process",
+		"--disable-features=SitePerProcess", "--disable-features=isolateorigins,Translate",
+		"--user-data-dir=/tmp/shared", "-user-data-dir",
+		"--load-extension=/srv/ext", "-load-extension",
+		"--disable-extensions-except=/srv/ext", "-disable-extensions-except",
+	}
+	for engine, field := range engines {
+		for _, arg := range unsafeArgs {
+			t.Run(engine+"/"+arg, func(t *testing.T) {
+				cfg := LoadWithDefaults()
+				*field(cfg) = []string{"--disable-gpu", arg}
+				errs := cfg.Validate()
+				if len(errs) != 1 {
+					t.Fatalf("Validate() = %v, want one error", errs)
+				}
+				for _, want := range []string{arg, "browser." + engine + ".args", "browser.allowUnsafeArgs"} {
+					if !strings.Contains(errs[0].Error(), want) {
+						t.Errorf("Validate() = %v, want it to name %q", errs[0], want)
+					}
+				}
+				if got, want := cfg.UnsafeLaunchArgs(), []string{engine + ": " + arg}; !slices.Equal(got, want) {
+					t.Errorf("UnsafeLaunchArgs() = %q, want %q", got, want)
+				}
+			})
+			t.Run("allowed/"+engine+"/"+arg, func(t *testing.T) {
+				cfg := LoadWithDefaults()
+				cfg.Browser.AllowUnsafeArgs = true
+				*field(cfg) = []string{"--disable-gpu", arg}
+				if errs := cfg.Validate(); len(errs) != 0 {
+					t.Errorf("Validate() with allowUnsafeArgs = %v, want none", errs)
+				}
+			})
+		}
+	}
+
+	t.Run("ordinary arguments load", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		args := []string{"--disable-features=Translate", "--disable-gpu", "--disable-dev-shm-usage", "--disable-features", "--remote-debugging", "--user-data"}
+		cfg.Browser.Chromium.Args = args
+		cfg.Browser.Firefox.Args = args
+		cfg.Browser.WebKit.Args = args
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Errorf("Validate() = %v, want none", errs)
+		}
+		if got := cfg.UnsafeLaunchArgs(); len(got) != 0 {
+			t.Errorf("UnsafeLaunchArgs() = %q, want none", got)
+		}
+	})
+
+	t.Run("allowed/proxy arguments still fail", func(t *testing.T) {
+		for engine, field := range engines {
+			cfg := LoadWithDefaults()
+			cfg.Browser.AllowUnsafeArgs = true
+			*field(cfg) = []string{"--remote-debugging-port=0", "--proxy-server=http://proxy:3128"}
+			errs := cfg.Validate()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "--proxy-server=http://proxy:3128") || !strings.Contains(errs[0].Error(), "tools.allowPrivateNetwork") {
+				t.Errorf("%s: Validate() with allowUnsafeArgs = %v, want one error naming the proxy argument", engine, errs)
+			}
+		}
+	})
+
+	t.Run("allowed/from the file", func(t *testing.T) {
+		yamlContent := `
+browser:
+  allowUnsafeArgs: true
+  chromium:
+    args: ["--remote-debugging-port=0", "--single-process"]
+`
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(yamlContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() = %v, want nil", err)
+		}
+		want := []string{"chromium: --remote-debugging-port=0", "chromium: --single-process"}
+		if got := cfg.UnsafeLaunchArgs(); !slices.Equal(got, want) {
+			t.Errorf("UnsafeLaunchArgs() = %q, want %q", got, want)
+		}
+
+		if err := os.WriteFile(path, []byte(strings.Replace(yamlContent, "allowUnsafeArgs: true", "allowUnsafeArgs: false", 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "--remote-debugging-port=0") || !strings.Contains(err.Error(), "--single-process") {
+			t.Errorf("Load() without allowUnsafeArgs = %v, want an error naming both arguments", err)
+		}
+	})
+}
+
+// TestChromiumSandboxSetting checks the value of browser.chromiumSandbox in
+// effect: on with no file, off when the file or MCP_CHROMIUM_SANDBOX says so,
+// off for a file with --no-sandbox in chromium.args and no key, and off for
+// the repository's config.yaml; an unparsable override fails the load.
+func TestChromiumSandboxSetting(t *testing.T) {
+	writeConfig := func(t *testing.T, content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tt := range []struct {
+		name string
+		file string // "" for no file
+		env  string // MCP_CHROMIUM_SANDBOX, "" for unset
+		want bool
+	}{
+		{name: "no file", want: true},
+		{name: "file without the key or --no-sandbox", file: "browser:\n  chromium:\n    args: [\"--disable-dev-shm-usage\"]\n", want: true},
+		{name: "file sets false", file: "browser:\n  chromiumSandbox: false\n", want: false},
+		{name: "override sets false", env: "false", want: false},
+		{name: "override sets off over a file's true", file: "browser:\n  chromiumSandbox: true\n", env: "off", want: false},
+		{name: "override sets true over a file's false", file: "browser:\n  chromiumSandbox: false\n", env: "1", want: true},
+		{name: "file with --no-sandbox and no key", file: "browser:\n  chromium:\n    args: [\"--no-sandbox\", \"--disable-dev-shm-usage\"]\n", want: false},
+		{name: "file with -no-sandbox=1 and no key", file: "browser:\n  chromium:\n    args: [\"-no-sandbox=1\"]\n", want: false},
+		{name: "--no-sandbox in firefox args leaves it on", file: "browser:\n  firefox:\n    args: [\"--no-sandbox\"]\n", want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := "/nonexistent/path/config.yaml"
+			if tt.file != "" {
+				path = writeConfig(t, tt.file)
+			}
+			if tt.env != "" {
+				t.Setenv("MCP_CHROMIUM_SANDBOX", tt.env)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load() = %v", err)
+			}
+			if got := cfg.Browser.ChromiumSandboxEnabled(); got != tt.want {
+				t.Errorf("ChromiumSandboxEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("unparsable override", func(t *testing.T) {
+		t.Setenv("MCP_CHROMIUM_SANDBOX", "maybe")
+		if _, err := Load("/nonexistent/path/config.yaml"); err == nil || !strings.Contains(err.Error(), "MCP_CHROMIUM_SANDBOX") {
+			t.Errorf("Load() = %v, want an error naming MCP_CHROMIUM_SANDBOX", err)
+		}
+	})
+
+	t.Run("repository config.yaml", func(t *testing.T) {
+		cfg, err := Load(filepath.Join("..", "..", "config.yaml"))
+		if err != nil {
+			t.Fatalf("Load(config.yaml) = %v", err)
+		}
+		if cfg.Browser.ChromiumSandboxEnabled() {
+			t.Error("ChromiumSandboxEnabled() = true for config.yaml, want false")
+		}
+		if cfg.Browser.ChromiumSandbox == nil || *cfg.Browser.ChromiumSandbox {
+			t.Errorf("ChromiumSandbox = %v, want config.yaml to set false", cfg.Browser.ChromiumSandbox)
+		}
+		if slices.ContainsFunc(cfg.Browser.Chromium.Args, isNoSandboxArg) {
+			t.Errorf("chromium.args = %q, want no --no-sandbox", cfg.Browser.Chromium.Args)
+		}
+	})
+}
+
+// TestValidateChromiumSandbox checks that chromium.args contradicting the
+// sandbox setting fail Validate naming the argument and the setting, and that
+// browser.allowUnsafeArgs lifts neither rule.
+func TestValidateChromiumSandbox(t *testing.T) {
+	on, off := true, false
+	for _, tt := range []struct {
+		name    string
+		sandbox *bool
+		args    []string
+		allow   bool
+		wantArg string // the argument the one error names, or "" for none
+	}{
+		{name: "true with --no-sandbox", sandbox: &on, args: []string{"--no-sandbox"}, wantArg: "--no-sandbox"},
+		{name: "true with -no-sandbox=1", sandbox: &on, args: []string{"--disable-gpu", "-no-sandbox=1"}, wantArg: "-no-sandbox=1"},
+		{name: "true with --no-sandbox and allowUnsafeArgs", sandbox: &on, args: []string{"--no-sandbox"}, allow: true, wantArg: "--no-sandbox"},
+		{name: "unset on with --disable-setuid-sandbox", args: []string{"--disable-setuid-sandbox"}, wantArg: "--disable-setuid-sandbox"},
+		{name: "true with --disable-gpu-sandbox", sandbox: &on, args: []string{"--disable-gpu-sandbox"}, wantArg: "--disable-gpu-sandbox"},
+		{name: "on with --disable-setuid-sandbox and allowUnsafeArgs", sandbox: &on, args: []string{"--disable-setuid-sandbox"}, allow: true, wantArg: "--disable-setuid-sandbox"},
+		{name: "false with --disable-setuid-sandbox", sandbox: &off, args: []string{"--disable-setuid-sandbox"}},
+		{name: "unset with --no-sandbox and --disable-setuid-sandbox", args: []string{"--no-sandbox", "--disable-setuid-sandbox"}},
+		{name: "false with --no-sandbox", sandbox: &off, args: []string{"--no-sandbox"}},
+		{name: "true with other arguments", sandbox: &on, args: []string{"--disable-dev-shm-usage", "--disable-gpu"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Browser.ChromiumSandbox = tt.sandbox
+			cfg.Browser.Chromium.Args = tt.args
+			cfg.Browser.AllowUnsafeArgs = tt.allow
+			errs := cfg.Validate()
+			if tt.wantArg == "" {
+				if len(errs) != 0 {
+					t.Errorf("Validate() = %v, want none", errs)
+				}
+				return
+			}
+			if len(errs) != 1 {
+				t.Fatalf("Validate() = %v, want one error", errs)
+			}
+			for _, want := range []string{strconv.Quote(tt.wantArg), "browser.chromiumSandbox"} {
+				if !strings.Contains(errs[0].Error(), want) {
+					t.Errorf("Validate() = %v, want it to name %s", errs[0], want)
+				}
+			}
+		})
+	}
+}
+
+// TestValidateEnabledTypes checks browser.enabledTypes and browser.defaultType:
+// an empty list, an unknown type, and a defaultType that is not enabled each
+// fail Validate naming the keys, and ToBrowserTypes carries the list, without
+// repeats, and the default.
+func TestValidateEnabledTypes(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		enabled     []string
+		defaultType string
+		want        []string // substrings of the one error, or nil for none
+	}{
+		{name: "default", enabled: []string{"chromium"}, defaultType: "chromium"},
+		{name: "all three", enabled: []string{"chromium", "firefox", "webkit"}, defaultType: "webkit"},
+		{name: "firefox only", enabled: []string{"firefox"}, defaultType: "firefox"},
+		{name: "empty list", enabled: []string{}, defaultType: "chromium", want: []string{"browser.enabledTypes", "MCP_ENABLED_BROWSER_TYPES"}},
+		{name: "nil list", enabled: nil, defaultType: "chromium", want: []string{"browser.enabledTypes"}},
+		{name: "unknown type", enabled: []string{"chromium", "chrome"}, defaultType: "chromium", want: []string{"browser.enabledTypes", `"chrome"`}},
+		{name: "default not enabled", enabled: []string{"chromium"}, defaultType: "firefox", want: []string{"browser.defaultType", "browser.enabledTypes", `"firefox"`}},
+		{name: "default unknown", enabled: []string{"chromium"}, defaultType: "safari", want: []string{"browser.defaultType", `"safari"`}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Browser.EnabledTypes = tt.enabled
+			cfg.Browser.DefaultType = tt.defaultType
+			errs := cfg.Validate()
+			if tt.want == nil {
+				if len(errs) != 0 {
+					t.Errorf("Validate() = %v, want none", errs)
+				}
+				return
+			}
+			if len(errs) != 1 {
+				t.Fatalf("Validate() = %v, want one error", errs)
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(errs[0].Error(), want) {
+					t.Errorf("Validate() = %v, want it to name %s", errs[0], want)
+				}
+			}
+		})
+	}
+
+	t.Run("ToBrowserTypes", func(t *testing.T) {
+		cfg := LoadWithDefaults()
+		cfg.Browser.EnabledTypes = []string{"webkit", "chromium", "webkit"}
+		cfg.Browser.DefaultType = "chromium"
+		got := cfg.Browser.ToBrowserTypes()
+		want := []browser.BrowserType{browser.BrowserWebKit, browser.BrowserChromium}
+		if !slices.Equal(got.Enabled, want) || got.Default != browser.BrowserChromium {
+			t.Errorf("ToBrowserTypes() = %+v, want Enabled %v and Default chromium", got, want)
+		}
+		if !cfg.Browser.TypeEnabled("webkit") || cfg.Browser.TypeEnabled("firefox") {
+			t.Errorf("TypeEnabled(webkit), TypeEnabled(firefox) = %v, %v; want true, false", cfg.Browser.TypeEnabled("webkit"), cfg.Browser.TypeEnabled("firefox"))
+		}
+	})
+
+	t.Run("upgrade with defaultType firefox fails to load", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("browser:\n  defaultType: \"firefox\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "browser.enabledTypes") {
+			t.Errorf("Load() = %v, want an error naming browser.enabledTypes", err)
+		}
+		t.Setenv("MCP_ENABLED_BROWSER_TYPES", "chromium,firefox")
+		if _, err := Load(path); err != nil {
+			t.Errorf("Load() with MCP_ENABLED_BROWSER_TYPES=chromium,firefox = %v, want nil", err)
+		}
+	})
 }
