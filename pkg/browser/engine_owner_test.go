@@ -40,6 +40,8 @@ type ownerBrowser struct {
 	create func() error
 	// keepConnected keeps the browser connected after Close.
 	keepConnected bool
+	// storageErr is what its contexts' SetStorageState returns.
+	storageErr error
 
 	mu           sync.Mutex
 	closed       bool
@@ -131,6 +133,8 @@ type ownerContext struct {
 	fakeBrowserContext
 	browser *ownerBrowser
 }
+
+func (c *ownerContext) SetStorageState(string) error { return c.browser.storageErr }
 
 // browserOf returns the fake browser that made c.
 func browserOf(t *testing.T, c playwright.BrowserContext) *ownerBrowser {
@@ -715,6 +719,46 @@ func TestProcessLimit(t *testing.T) {
 		l.browser(1).disconnect()
 		p.background.Wait()
 		mustContext(t, p, BrowserChromium, sessionOwner("three"))
+	})
+
+	t.Run("a failed creation closes the session's engine", func(t *testing.T) {
+		// A session's first context fails on its new engine, at creation or
+		// while loading its profile: the engine no caller waits on is
+		// closed and its slot comes back, so the next session launches.
+		for _, tt := range []struct {
+			name      string
+			configure func(b *ownerBrowser)
+			opts      ContextOptions
+		}{
+			{"creation", func(b *ownerBrowser) { b.create = func() error { return errors.New("bad context option") } }, ContextOptions{}},
+			{"profile", func(b *ownerBrowser) { b.storageErr = errors.New("malformed profile") }, ContextOptions{StorageStatePath: "profile.json"}},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				p, l, _ := newOwnerPool(t)
+				p.maxProcesses = 1
+				l.configure = func(n int, b *ownerBrowser) {
+					if n == 1 {
+						tt.configure(b)
+					}
+				}
+				opts := tt.opts
+				opts.Owner = sessionOwner("bad")
+				c, err := p.NewContext(ctx, BrowserChromium, opts)
+				if err == nil || errors.Is(err, ErrEngineLost) || c != nil {
+					t.Fatalf("NewContext = %v, %v; want the creation's own error", c, err)
+				}
+				if tt.name == "profile" && !errors.Is(err, ErrStorageState) {
+					t.Errorf("NewContext error = %v, want %v", err, ErrStorageState)
+				}
+				p.background.Wait()
+				if !l.browser(1).isClosed() {
+					t.Fatal("the failed session's engine was not closed")
+				}
+				if next := mustContext(t, p, BrowserChromium, sessionOwner("next")); browserOf(t, next) != l.browser(2) {
+					t.Error("the next session's context did not come from a new launch")
+				}
+			})
+		}
 	})
 
 	t.Run("a failed launch keeps no slot", func(t *testing.T) {
