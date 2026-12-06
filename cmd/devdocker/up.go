@@ -77,6 +77,8 @@ type upOptions struct {
 	// CPUsSet reports whether --cpus was given. A given CPU limit over the
 	// Docker host's count is refused; the default is lowered to that count.
 	CPUsSet bool
+	// cpuLimit is CPUs as a number, as checkLimits parsed it.
+	cpuLimit float64
 	// Profiles mounts the deployment's profile volume and sets
 	// MCP_PROFILE_DIR.
 	Profiles bool
@@ -107,10 +109,12 @@ func runUp(ctx context.Context, args []string, e *env) error {
 		fmt.Fprintln(e.stderr, "devdocker up: --root is required")
 		return errUsage
 	}
-	if err := checkLimits(o); err != nil {
+	cpuLimit, err := checkLimits(o)
+	if err != nil {
 		fmt.Fprintf(e.stderr, "devdocker up: %v\n", err)
 		return errUsage
 	}
+	o.cpuLimit = cpuLimit
 	if port != "" {
 		p, err := strconv.Atoi(port)
 		if err != nil || p < 1 || p > 65535 {
@@ -291,31 +295,32 @@ var cpusPattern = regexp.MustCompile(`^\d+(?:\.\d{1,9})?$`)
 // checkLimits reports the first of o's limits docker run would refuse, or
 // that would leave the container without the limit: a memory under 6 MiB or
 // in no unit Docker reads, CPUs under 0.01, or a pid limit that is not a
-// positive integer. The upper bound on CPUs depends on the Docker host, so
-// fitCPUs checks it.
-func checkLimits(o upOptions) error {
+// positive integer. It returns the CPU limit as a number. The upper bound on
+// CPUs depends on the Docker host, so fitCPUs checks it.
+func checkLimits(o upOptions) (float64, error) {
 	m := memoryPattern.FindStringSubmatch(o.Memory)
 	if m == nil {
-		return fmt.Errorf("--memory %q must be a size such as 4g, 1536m, or 1073741824", o.Memory)
+		return 0, fmt.Errorf("--memory %q must be a size such as 4g, 1536m, or 1073741824", o.Memory)
 	}
 	n, err := strconv.ParseFloat(m[1], 64)
 	if err != nil {
-		return fmt.Errorf("--memory %q must be a size such as 4g, 1536m, or 1073741824", o.Memory)
+		return 0, fmt.Errorf("--memory %q must be a size such as 4g, 1536m, or 1073741824", o.Memory)
 	}
 	unit := map[string]float64{"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}[strings.ToLower(m[2])]
 	if n*unit < minMemoryBytes {
-		return fmt.Errorf("--memory %q is under Docker's minimum of 6m", o.Memory)
+		return 0, fmt.Errorf("--memory %q is under Docker's minimum of 6m", o.Memory)
 	}
 	if !cpusPattern.MatchString(o.CPUs) {
-		return fmt.Errorf("--cpus %q must be a number such as 2 or 1.5", o.CPUs)
+		return 0, fmt.Errorf("--cpus %q must be a number such as 2 or 1.5", o.CPUs)
 	}
-	if c, err := strconv.ParseFloat(o.CPUs, 64); err != nil || c < 0.01 {
-		return fmt.Errorf("--cpus %q must be at least 0.01", o.CPUs)
+	cpus, err := strconv.ParseFloat(o.CPUs, 64)
+	if err != nil || cpus < 0.01 {
+		return 0, fmt.Errorf("--cpus %q must be at least 0.01", o.CPUs)
 	}
 	if p, err := strconv.Atoi(o.PidsLimit); err != nil || p < 1 {
-		return fmt.Errorf("--pids-limit %q must be a positive integer", o.PidsLimit)
+		return 0, fmt.Errorf("--pids-limit %q must be a positive integer", o.PidsLimit)
 	}
-	return nil
+	return cpus, nil
 }
 
 // hostCPUs returns the number of CPUs the Docker daemon's host has, the most
@@ -340,18 +345,13 @@ func fitCPUs(ctx context.Context, e *env, o upOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// checkLimits has already accepted o.CPUs as a number.
-	c, err := strconv.ParseFloat(o.CPUs, 64)
-	if err != nil {
-		return "", fmt.Errorf("--cpus %q must be a number such as 2 or 1.5", o.CPUs)
-	}
-	if c <= float64(n) {
+	if o.cpuLimit <= float64(n) {
 		return o.CPUs, nil
 	}
 	if o.CPUsSet {
-		return "", fmt.Errorf("--cpus %s is more than the %d CPUs the Docker host has, which docker run refuses; pass --cpus %d or less", o.CPUs, n, n)
+		return "", fmt.Errorf("--cpus %s is over the Docker host's CPU count of %d, which docker run refuses; pass --cpus %d or less", o.CPUs, n, n)
 	}
-	fmt.Fprintf(e.stdout, "the Docker host has %d CPUs; limiting the deployment to %d rather than the default %s\n", n, n, o.CPUs)
+	fmt.Fprintf(e.stdout, "the Docker host's CPU count is %d; limiting the deployment to %d rather than the default %s\n", n, n, o.CPUs)
 	return strconv.Itoa(n), nil
 }
 

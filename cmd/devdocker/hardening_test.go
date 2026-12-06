@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -165,7 +166,7 @@ func TestUpCPUsHostCount(t *testing.T) {
 		if code := run(context.Background(), upArgs(winRoot, "--cpus", "2"), e); code == 0 {
 			t.Fatal("up exit = 0, want an error")
 		}
-		if !strings.Contains(stderr.String(), "--cpus 2 is more than the 1 CPUs the Docker host has") {
+		if !strings.Contains(stderr.String(), "--cpus 2 is over the Docker host's CPU count of 1") {
 			t.Errorf("stderr = %q, want it to name the host's CPU count", stderr)
 		}
 		if got := f.mutating(); len(got) != 0 {
@@ -189,7 +190,7 @@ func TestUpCPUsHostCount(t *testing.T) {
 		if got := flagValue(f.lastCall("run"), "--cpus"); got != "1" {
 			t.Errorf("--cpus = %q, want 1", got)
 		}
-		if !strings.Contains(stdout.String(), "the Docker host has 1 CPUs; limiting the deployment to 1") {
+		if !strings.Contains(stdout.String(), "the Docker host's CPU count is 1; limiting the deployment to 1") {
 			t.Errorf("stdout = %q, want a note on the lowered limit", stdout)
 		}
 	})
@@ -204,6 +205,23 @@ func TestUpCPUsHostCount(t *testing.T) {
 			}
 			if got := flagValue(f.lastCall("run"), "--cpus"); got != cpus {
 				t.Errorf("--cpus = %q, want %s", got, cpus)
+			}
+		})
+	}
+
+	for _, out := range []string{"0\n", "\n", "many\n"} {
+		t.Run(fmt.Sprintf("docker info printing %q fails before anything changes", out), func(t *testing.T) {
+			f := newFakeDocker(t)
+			f.info = &out
+			e, _, stderr := testEnv(f, "windows")
+			if code := run(context.Background(), upArgs(winRoot), e); code == 0 {
+				t.Fatal("up exit = 0, want an error")
+			}
+			if !strings.Contains(stderr.String(), "not a positive integer") {
+				t.Errorf("stderr = %q, want the CPU count refused", stderr)
+			}
+			if f.lastCall("build") != nil || len(f.mutating()) != 0 {
+				t.Errorf("up issued %q, want no build or container change", f.commands())
 			}
 		})
 	}

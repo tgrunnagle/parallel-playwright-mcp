@@ -55,6 +55,8 @@ type fakeDocker struct {
 	failRun error
 	// ncpu is the CPU count docker info reports for the host.
 	ncpu int
+	// info, when set, is what docker info prints in place of ncpu.
+	info *string
 }
 
 func newFakeDocker(t *testing.T) *fakeDocker {
@@ -216,6 +218,9 @@ func (f *fakeDocker) Output(_ context.Context, args ...string) (string, error) {
 	case "logs":
 		return "server log line\n", nil
 	case "info":
+		if f.info != nil {
+			return *f.info, nil
+		}
 		return strconv.Itoa(f.ncpu) + "\n", nil
 	case "volume":
 		if args[1] == "ls" {
