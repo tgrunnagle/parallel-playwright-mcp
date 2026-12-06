@@ -123,7 +123,7 @@ The image runs the server and the browsers as `mcpuser` (uid and gid `10001`), a
 
 With them the only places the container can write are `/tmp`, `/home/mcpuser`, and `/dev/shm` (Docker's 64 MiB default; `config.yaml`'s `--disable-dev-shm-usage` keeps Chromium off it). Profiles go in a volume mounted at `/var/lib/playwright-mcp/profiles` with `-e MCP_PROFILE_DIR=/var/lib/playwright-mcp/profiles`, as `task docker:up MCP_PROFILES=true` does.
 
-**Seccomp profile.** Chromium's sandbox needs unprivileged user namespaces, which Docker's default seccomp profile denies: Chromium exits with `No usable sandbox!`. [docker/seccomp-chromium.json](docker/seccomp-chromium.json) is Docker's default profile (`seccomp/default.json` of [moby/profiles](https://github.com/moby/profiles) at commit `9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae`) with one rule first that allows `clone`, `unshare`, and `chroot` without conditions. It lets any process in the container create a user namespace, which widens the kernel surface it reaches; it ages with Docker's default, so take a newer copy of that file and put the rule back first when Docker's changes. On a Linux host that restricts user namespaces through AppArmor (Ubuntu 23.10 and later), also run `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` on the host. The image carries a copy; for a release image from `ghcr.io`, read it out rather than cloning the repository:
+**Seccomp profile.** Chromium's sandbox needs unprivileged user namespaces, which Docker's default seccomp profile denies: Chromium exits with `No usable sandbox!`. [docker/seccomp-chromium.json](docker/seccomp-chromium.json) is Docker's default profile (`seccomp/default.json` of [moby/profiles](https://github.com/moby/profiles) at commit `9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae`) with one rule first that allows `clone`, `unshare`, and `chroot` without conditions. It lets any process in the container create a user namespace, which widens the kernel surface it reaches; it ages with Docker's default, so take a newer copy of that file and put the rule back first when Docker's changes. On a Linux host that restricts user namespaces through AppArmor (Ubuntu 23.10 and later), Chromium in the container still exits with `No usable sandbox!`; there, and only there, run `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` on the host. That lifts the restriction for every unconfined process on the host, not only this container, so any local program can again create user namespaces, the kernel surface the restriction was added to close. The narrower alternative is an AppArmor profile for the container that allows `userns`, loaded on the host and named with `--security-opt apparmor=<profile>`; this repository does not ship one. The image carries a copy; for a release image from `ghcr.io`, read it out rather than cloning the repository:
 
 ```bash
 docker run --rm --entrypoint cat ghcr.io/tgrunnagle/parallel-playwright-mcp:<tag> /app/seccomp-chromium.json > seccomp-chromium.json
@@ -145,14 +145,16 @@ The limits bound the container, not each caller: every principal's sessions shar
 - pids = 20 + 95 P + 10 S
 - MiB = 160 + 100 P + 25 S + page content + tmpfs contents (up to 1,024)
 
+The server runs one shared browser process per engine. A layout with one browser process per principal, under a cap on processes, is planned (#218) and not yet available; its rows show what the defaults leave room for.
+
 | Layout at full load | Pids | MiB, tmpfs full |
 |---|---|---|
-| Today: one shared process, 50 sessions | 615 | 2,534 |
-| One process per principal (#218), auth on, `browser.maxProcesses` 10, 50 sessions | 1,470 | 3,434 |
-| One process per principal (#218), auth off, 10 processes and sessions | 1,070 | 2,434 |
-| One process per principal (#218), auth off, cap raised to 50 | 5,270 | 7,434 |
+| One shared browser process, 50 sessions | 615 | 2,534 |
+| One process per principal (planned), auth on, at most 10 processes, 50 sessions | 1,470 | 3,434 |
+| One process per principal (planned), auth off, 10 processes and sessions | 1,070 | 2,434 |
+| One process per principal (planned), auth off, 50 processes and sessions | 5,270 | 7,434 |
 
-The defaults hold for the larger layout at its default cap: 4 GiB leaves 662 MiB for page content with the tmpfs full, past which renderers are killed, and 4,096 pids leave 2,626 spare. At 25 MiB and 10 pids a page, 4 GiB is spent near 2,200 pids, so memory runs out first. When you raise `--memory` (or `browser.maxProcesses`), raise `--pids-limit` with it: keep it above 0.4 times the memory in MiB plus 55 P.
+The defaults hold for the per-principal layout at 10 processes: 4 GiB leaves 662 MiB for page content with the tmpfs full, past which renderers are killed, and 4,096 pids leave 2,626 spare. At 25 MiB and 10 pids a page, 4 GiB is spent near 2,200 pids, so memory runs out first. When you raise `--memory`, raise `--pids-limit` with it: keep it above 0.4 times the memory in MiB plus 55 P.
 
 #### Network egress
 
@@ -188,6 +190,8 @@ iptables -I INPUT -i br-mcp -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 ip6tables -I DOCKER-USER -i br-mcp -j REJECT
 ip6tables -I INPUT -i br-mcp -j REJECT
 ```
+
+These rules live only in the running kernel: a reboot or a firewall reload drops them, and the restart policy then brings the container back on `mcp-egress` with no filtering. Save them and have them restored before Docker starts the container, for example with `iptables-save > /etc/iptables/rules.v4` and `ip6tables-save > /etc/iptables/rules.v6` for `netfilter-persistent` (Debian and Ubuntu's `iptables-persistent` package), or with a systemd unit that applies them, ordered `Before=docker.service`.
 
 A Kubernetes `NetworkPolicy` (it needs a network plugin that enforces policies; a policy that selects the pod denies every egress it does not allow, IPv6 included):
 
