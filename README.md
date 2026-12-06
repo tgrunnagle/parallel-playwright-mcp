@@ -69,7 +69,7 @@ task docker:up MCP_PORT=3000
 
 #### Health and restarts
 
-`GET /health` answers `200` with `{"status":"ok","version":"..."}`. To a caller on the same host, one whose connection comes from a loopback address, it also names the engines: `{"status":"ok","version":"...","engines":{"chromium":"ok"}}`, one entry per browser engine launched so far (none before the first session). Any other caller gets no `engines` key, whatever headers it sends, so for a container read it from inside: `docker exec <container> curl -s http://127.0.0.1:$MCP_PORT/health`. When a session creation on an engine times out and is still unanswered after 5 seconds, the server probes the engine; if the probe fails, the engine is reported as `"unresponsive"` and `/health` answers `503` with `"status":"unhealthy"` to every caller. A short `timeout` alone cannot cause this: a creation that finishes within 5 seconds starts no probe. While the engine is unresponsive, `session_create` and the temporary-session tools on that browser type fail at once with `[-32003]` and `the <type> engine is not responding`. The mark clears unaided: the server probes the engine again every 10 seconds until it answers, with no session traffic needed. A session creation that times out keeps its slot under `session.maxTotal` and `session.maxPerPrincipal` until it has finished in the background; a refused caller is told how many such creations are still finishing.
+`GET /health` answers `200` with `{"status":"ok","version":"..."}`. To a caller on the same host, one whose connection comes from a loopback address, it also names the engines: `{"status":"ok","version":"...","engines":{"chromium":"ok"}}`, one entry per browser type with a browser process running (none before the first session). Any other caller gets no `engines` key, whatever headers it sends, so for a container read it from inside: `docker exec <container> curl -s http://127.0.0.1:$MCP_PORT/health`. When a session creation in a browser process times out and is still unanswered after 5 seconds, the server probes that process; if the probe fails, it is marked unresponsive. A short `timeout` alone cannot cause this: a creation that finishes within 5 seconds starts no probe. While it is marked, its owner's `session_create` and temporary-session tools on that browser type fail at once with `[-32003]` and `the <type> engine is not responding`, advising them to retry later or close their sessions on it, since a principal's process is replaced once it has none. Other owners' sessions are not affected: one owner's process never fails `/health`. While any process is unresponsive the server probes every running process every 10 seconds, and a type is reported as `"unresponsive"`, with `/health` answering `503` and `"status":"unhealthy"` to every caller, only when every process, a launch still unanswered included, is unresponsive and they belong to at least two owners, which points at the server rather than at one owner's pages. The mark clears unaided: the server probes the process again every 10 seconds until it answers, with no session traffic needed. A session creation that times out keeps its slot under `session.maxTotal` and `session.maxPerPrincipal` until it has finished in the background; a refused caller is told how many such creations are still finishing.
 
 The image's `HEALTHCHECK` requests `/health`, so `docker ps` shows the container as unhealthy, but a plain `docker run` restarts a container only when its process exits, never because it is unhealthy. A hung engine is not replaced while the server runs, so to recover from one without an orchestrator that acts on the health check, set `MCP_EXIT_WHEN_UNRESPONSIVE=true` (`browser.exitWhenUnresponsive`) and run with a restart policy. The image below is the one `task docker:build` tags; a release image from `ghcr.io` works the same way:
 
@@ -80,7 +80,7 @@ docker run -d --restart on-failure -p 127.0.0.1:3000:3000 -e MCP_ALLOW_UNAUTHENT
 
 The image binds `0.0.0.0` inside the container, and a connection through Docker's port mapping is not a loopback connection, so the [Host header check](#host-header-check) does not apply to it unless `MCP_ALLOWED_HOSTS` is set, as above. With auth off the server refuses to start on `0.0.0.0` until `MCP_ALLOW_UNAUTHENTICATED=true` says its callers are trusted, which holds only because the port is published on `127.0.0.1`. To publish on other interfaces, turn [auth](#authentication) on instead; see [Deployment](#deployment).
 
-A deployment from `task docker:up` already runs with `--restart unless-stopped`; set `browser.exitWhenUnresponsive: true` in the file you pass as `MCP_CONFIG_PATH`. That file replaces the image's `config.yaml` entirely, and any key it leaves out takes the built-in default, which lacks the Chromium `channel`, the `--disable-dev-shm-usage` argument, and the `chromiumSandbox: false` containers need (see [Browser engines and sandbox](#browser-engines-and-sandbox)), so start from a copy of [config.yaml](config.yaml). The server then shuts down and exits with status 1 once an engine has failed five probes in a row over at least 60 seconds (it checks every 5 seconds); a single failed probe never causes an exit, and a probe that answers starts the count over. The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
+A deployment from `task docker:up` already runs with `--restart unless-stopped`; set `browser.exitWhenUnresponsive: true` in the file you pass as `MCP_CONFIG_PATH`. That file replaces the image's `config.yaml` entirely, and any key it leaves out takes the built-in default, which lacks the Chromium `channel`, the `--disable-dev-shm-usage` argument, and the `chromiumSandbox: false` containers need (see [Browser engines and sandbox](#browser-engines-and-sandbox)), so start from a copy of [config.yaml](config.yaml). The server then shuts down and exits with status 1 once `/health` reports a browser type unresponsive and every process behind that has failed at least five probes in a row, the last of them to start failing having done so at least 60 seconds ago (it checks every 5 seconds); a single failed probe never causes an exit, a probe that answers starts the count over, and one owner's unresponsive process never causes it. The restart ends every session, including those on healthy engines. A browser that crashes outright needs no restart: the next session relaunches it (see [Session lifecycle](#session-lifecycle)).
 
 #### Deployment
 
@@ -144,7 +144,7 @@ A browser session lives until one of these closes it:
 - **`session_close`** — the agent closes it explicitly. The session is gone as soon as the call returns; if the browser takes longer than 10 seconds to clean up, the result says `browser cleanup is still finishing in the background` rather than reporting an error.
 - **Idle timeout** — a session with no tool call for `session.idleTimeout` (default `15m`) is closed by a background sweep, which runs every `min(idleTimeout/2, 1m)`. A later call with its ID returns a `[-32001]` session-not-found error.
 - **Server shutdown** — all sessions are closed after in-flight requests drain.
-- **Browser crash** — if a browser engine's process exits, every session on that engine ends with it; sessions on the other engines keep working. Their IDs then return a `[-32001]` session-not-found error, and the next `session_create` for that browser type starts a new engine. A creation caught in the crash returns `[-32603]` with `the browser engine was lost`. Pages and cookies are not restored; a saved [profile](#profiles) keeps a sign-in.
+- **Browser crash** — if a browser process exits, every session in it ends with it: with auth off that is the one session, and with auth on the sessions of one principal on that browser type. Everyone else's sessions keep working. The lost sessions' IDs then return a `[-32001]` session-not-found error, and the owner's next `session_create` for that browser type starts a new process. A creation caught in the crash returns `[-32603]` with `the browser engine was lost`. Pages and cookies are not restored; a saved [profile](#profiles) keeps a sign-in.
 
 Nothing else closes a session: a legacy client ending its MCP session with `DELETE /mcp` leaves its browser sessions open. A session an agent abandons, or whose ID it loses, holds a slot until the idle timeout, so close sessions when done.
 
@@ -175,6 +175,34 @@ The same two tiers bound `fetch` calls and tool calls in flight. Each limit has 
 - **Issuers with open sign-up.** A share limits one subject. An issuer that lets anyone mint a subject lets one person hold many shares, so on such a server lower the shares (and the totals) until the totals are what the host can afford, or trust only issuers that vet their subjects.
 
 Each refusal, and each fetch that times out waiting for a slot, is logged at `debug`. Each limit also logs at most one `warn` every 10 seconds, with `limit`, `value`, the count `refused` since its last warning, and with auth on the `ownerIssuer` and `ownerSubject` of the latest refused caller.
+
+##### Browser processes
+
+Each owner's sessions run in their own browser process, one per browser type: each principal's with auth on, and each session's with auth off, the temporary sessions of `navigate_and_extract_text` and of `fetch` reading a PDF included. So text one owner copies cannot be pasted by another, and a crash or a stalled browser stays with its owner. `browser.maxProcesses` (`MCP_MAX_BROWSER_PROCESSES`, default `10`, at least `1`) caps the browser processes running at once.
+
+| | Auth on | Auth off |
+|---|---|---|
+| A process starts | At a principal's first session of a browser type | For every session, temporary ones included |
+| It exits | 60 seconds after the principal's last session of that type closes | When the session closes |
+| Sessions at once | `session.maxTotal`; each principal `session.maxPerPrincipal` | The smaller of `session.maxTotal` and `browser.maxProcesses`: 10 at the defaults |
+| Owners at once | `browser.maxProcesses` principals, fewer when they use several browser types | The same as sessions |
+| `navigate_and_extract_text`, and `fetch` of a PDF, without `sessionId` | Use the principal's process | Start a process and hold a slot for the call |
+
+A process holds its slot from the start of its launch until it has exited; a launch that fails gives it back at once. A session that needs a new process while every slot is held is refused at once, after the session limits are checked, by `session_create`, `navigate_and_extract_text`, and a `fetch` of a PDF without `sessionId`:
+
+`[-32603] Browser limit reached: the server-wide limit of browser.maxProcesses (<n>) browser processes is in use. Close a session or retry shortly.`
+
+With auth off one caller can hold every slot. Each refusal is logged at `debug`, with at most one `warn` every 10 seconds. A process the server closed that has not exited 10 seconds later is logged once as an `error`, and keeps its slot until it does.
+
+> **Breaking on upgrade: with auth off, the default allows 10 sessions at once, not 50.** With auth off and `browser.maxProcesses` below `session.maxTotal`, the server logs a warning at startup naming both. To allow more, raise `browser.maxProcesses` together with the container's limits. Each process costs far more than a session in a shared one; measured in the image, headless, on blank pages:
+>
+> | Engine | Process alone | Each session | Launch and first page |
+> |---|---|---|---|
+> | Chromium | 95 pids, 100 MiB | 10 pids, 25 MiB | 0.13–0.2 s |
+> | Firefox | 130 pids, 235 MiB | 31 pids, 28 MiB | 0.8–1.1 s |
+> | WebKit | 11 pids, 28 MiB | 84 pids, 100 MiB | 0.15–0.8 s |
+>
+> The server and driver take 20 pids and 160 MiB. For P Chromium processes and S sessions, pids = 20 + 95 P + 10 S and MiB = 160 + 100 P + 25 S, plus page content and the files pages write under `/tmp`; with auth off P = S. Ten processes take about 1,070 pids and 2,434 MiB before page content; 50 take 5,270 pids and 7,434 MiB, past a 4096-pid, 4 GiB container, where reaching the pid limit crashes the server and passing the memory limit gets a process killed. Raise the container's `--pids-limit` and `--memory` with the cap.
 
 `session_list` returns the caller's own sessions, oldest first, with each one's ID, browser type, active tab URL and title, and creation and last-use times. Temporary sessions are never listed, and listing does not reset a session's idle timer. It is served only with auth on: without an owner to scope it to, it would hand out every ID. With auth off, `session_list` in `enabled_tools` or `MCP_ENABLED_TOOLS` logs a warning at startup and is skipped. If `session_list` was the only tool listed, the server enables no tools. An empty list would enable every tool, which is more than was asked for.
 
@@ -367,6 +395,7 @@ The server loads configuration from `config.yaml` (or the path in `MCP_CONFIG_PA
 | `MCP_ENABLED_BROWSER_TYPES` | Comma-separated browser engines callers may use (`browser.enabledTypes`); see [Browser engines and sandbox](#browser-engines-and-sandbox) | `chromium` |
 | `MCP_CHROMIUM_SANDBOX` | Chromium's sandbox (`browser.chromiumSandbox`; true/false, 1/0, yes/no, on/off); see [Browser engines and sandbox](#browser-engines-and-sandbox) | on, unless `browser.chromium.args` has `--no-sandbox`; the shipped `config.yaml` sets it off |
 | `MCP_EXIT_WHEN_UNRESPONSIVE` | Exit with status 1 once a browser engine has failed five probes in a row over at least 60 seconds, so a supervisor restarts the server (`browser.exitWhenUnresponsive`); see [Health and restarts](#health-and-restarts) | `false` |
+| `MCP_MAX_BROWSER_PROCESSES` | Most browser processes running at once (`browser.maxProcesses`; at least 1); with auth off, also the most sessions at once; see [Browser processes](#browser-processes) | `10` |
 | `MCP_LOG_LEVEL` | Log level (debug/info/warn/error) | `info` built in; the shipped `config.yaml`, which `task run` and the Docker image load, sets `debug` |
 | `MCP_TIMEOUT_DEFAULT` | Default timeout (ms) | `30000` |
 | `MCP_TIMEOUT_NAVIGATION` | Navigation timeout (ms) | `30000` |
@@ -386,9 +415,9 @@ See [config.yaml](config.yaml) for the full configuration reference. A config fi
 
 ### Browser engines and sandbox
 
-Every caller's sessions share one browser process per engine, so the engine's own isolation is what keeps a hostile page away from other sessions' cookies, the saved profiles, and the server.
+Each principal's sessions, and with auth off each session, run in their own browser process per engine (see [Browser processes](#browser-processes)), but every process runs as the same user on the same host, so the engine's own sandbox is what keeps a hostile page away from other processes, the saved profiles, and the server (see [Browser process isolation](#browser-process-isolation)).
 
-- **Engines.** Only Chromium is enabled unless `browser.enabledTypes` (or `MCP_ENABLED_BROWSER_TYPES=chromium,firefox,webkit`) lists more. Any other `browserType` on `session_create` or `navigate_and_extract_text` returns `[-32602] ... browserType firefox is not enabled on this server; enabled: chromium`. Firefox and WebKit isolate sessions less than Chromium does, and with auth on the server logs a warning at startup for each one enabled. A call without `browserType`, and the temporary session `fetch` reads a PDF in, use `browser.defaultType`, which must be enabled: a config that sets `defaultType: firefox` without listing Firefox no longer starts.
+- **Engines.** Only Chromium is enabled unless `browser.enabledTypes` (or `MCP_ENABLED_BROWSER_TYPES=chromium,firefox,webkit`) lists more. Any other `browserType` on `session_create` or `navigate_and_extract_text` returns `[-32602] ... browserType firefox is not enabled on this server; enabled: chromium`. Firefox and WebKit isolate the sessions in one process less than Chromium does, and with auth on, where one principal's sessions share a process, the server logs a warning at startup for each one enabled. A call without `browserType`, and the temporary session `fetch` reads a PDF in, use `browser.defaultType`, which must be enabled: a config that sets `defaultType: firefox` without listing Firefox no longer starts.
 - **Sandbox.** `browser.chromiumSandbox` (`MCP_CHROMIUM_SANDBOX`) turns Chromium's sandbox on or off. Unset, it is on, unless `browser.chromium.args` has `--no-sandbox`, which keeps an older copied config working as before. On Windows and macOS the sandbox needs nothing. On Linux it needs unprivileged user namespaces, which Docker's default seccomp profile denies and Ubuntu may restrict through AppArmor (`sysctl kernel.apparmor_restrict_unprivileged_userns=0` lifts that), so the shipped [config.yaml](config.yaml), which the image loads, sets it `false`. With the sandbox on where namespaces are denied, each Chromium launch fails with `[-32603] Failed to create session: ...` and the log line names the setting; the server never retries without the sandbox. With it off, the server logs at startup that a page exploiting the renderer could reach every session (an error with auth on). `chromiumSandbox: true` with `--no-sandbox`, or the sandbox on with a `--disable-*-sandbox` argument, fails to start.
 - **Launch arguments.** Arguments in any engine's `browser.<engine>.args` that weaken isolation are refused at startup, with one dash or two and with or without a value: `--remote-debugging-*`, `--remote-allow-origins`, `--start-debugger-server`, and `--marionette` (an unauthenticated control channel); `--disable-web-security`, `--disable-site-isolation-trials`, `--single-process`, `--allow-file-access-from-files`, and `--disable-features` naming `IsolateOrigins`, `site-per-process`, or `SitePerProcess` (isolation between sites or from local files); and `--user-data-dir`, `--load-extension`, and `--disable-extensions-except` (state or code shared across sessions). The error names the engine, the argument, and `browser.allowUnsafeArgs`; set that key `true` (config file only) to start anyway, with a warning listing them. It does not lift the proxy arguments refused under [URL policy](#url-policy) or the sandbox rule.
 
@@ -432,6 +461,25 @@ The server speaks MCP protocol versions 2026-07-28, 2025-11-25, 2025-06-18, 2025
 - **Earlier versions** use the `initialize` handshake and `Mcp-Session-Id`.
 
 Browser sessions work the same for both, since a session's ID is its only handle (see [Session lifecycle](#session-lifecycle)).
+
+### Browser process isolation
+
+Each owner gets its own browser process per engine (see [Browser processes](#browser-processes)): with auth on each principal, and with auth off each session. That keeps what stays inside one browser with its owner: the clipboard, a bug that lets one context read another's, a content process shared between contexts (Firefox and WebKit), a crash, and a stalled browser. Two exceptions remain:
+
+- **Headed browsers share the display's clipboard.** With `browser.headless: false`, every process draws on one display, and text copied in one session can be pasted in any other. The server logs a warning at startup.
+- **On Windows, WebKit writes the host's clipboard**, even headless, so WebKit sessions there share it. Chromium and Firefox keep it per process.
+
+It is not a boundary against code that runs outside the browser's sandbox. Every process is still shared with every other in these ways:
+
+| Shared between owners | Consequence |
+|---|---|
+| The user, and `/proc` | A renderer that escapes its sandbox, or any renderer with the Chromium sandbox off, can open another browser's control pipe and drive every context in it. |
+| The filesystem | The same renderer can read every saved profile and each browser's data directory under `/tmp`. |
+| The network namespace | It can connect anywhere, around the filtering proxy. |
+| The one Playwright driver | One owner's large results delay every other reply; a driver crash ends every session. |
+| The server process and the container's limits | Memory, CPU, and pids are one budget for everyone. |
+
+A user or container per owner would close these; it is not implemented.
 
 ### Browser origins
 
