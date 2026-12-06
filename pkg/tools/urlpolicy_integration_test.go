@@ -380,11 +380,15 @@ func TestURLPolicyIntegration(t *testing.T) {
 			before := redirected()
 			wantError(t, byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirect"}), "[-32004]", refusedNavigationReason)
 
-			// A subresource and a page fetch redirected there fail too.
-			if r := byPort.navigate(map[string]any{"sessionId": id, "url": public.URL + "/redirecting-page"}); r.IsError {
+			// A subresource and a page fetch redirected there fail too. A fresh
+			// session loads the page: the refused navigation above can still
+			// finish in the browser after navigate returns and interrupt the
+			// next navigation in its session (#252).
+			pageID := byPort.newSession(t, bt)
+			if r := byPort.navigate(map[string]any{"sessionId": pageID, "url": public.URL + "/redirecting-page"}); r.IsError {
 				t.Fatalf("navigate to the redirecting page failed: %s", extractTextContent(r.Content))
 			}
-			sess, ok := byPort.mgr.GetSession(context.Background(), id)
+			sess, ok := byPort.mgr.GetSession(context.Background(), pageID)
 			if !ok {
 				t.Fatal("session not found")
 			}

@@ -13,7 +13,7 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/e2e/helpers"
 )
 
-// listedTab is one entry of tab_list's JSON array.
+// listedTab is one entry of tab_list's "tabs" array.
 type listedTab struct {
 	TabID    string `json:"tabId"`
 	URL      string `json:"url"`
@@ -316,15 +316,20 @@ func parseJSONLine(t *testing.T, name, text string, v any) {
 	}
 }
 
-// listTabs calls tab_list and parses its bare JSON array.
+// listTabs calls tab_list and returns the tabs of its {"tabs": [...]} result.
 func listTabs(t *testing.T, ctx context.Context, client *helpers.MCPClient, sessionID string) []listedTab {
 	t.Helper()
 	text := callTool(t, ctx, client, "tab_list", map[string]any{"sessionId": sessionID})
-	var tabs []listedTab
-	if err := json.Unmarshal([]byte(text), &tabs); err != nil {
-		t.Fatalf("tab_list result %q is not a JSON array: %v", text, err)
+	var result struct {
+		Tabs []listedTab `json:"tabs"`
 	}
-	return tabs
+	if err := json.Unmarshal([]byte(text), &result); err != nil {
+		t.Fatalf("tab_list result %q is not a {\"tabs\": [...]} object: %v", text, err)
+	}
+	if result.Tabs == nil {
+		t.Fatalf("tab_list result %q has no tabs array", text)
+	}
+	return result.Tabs
 }
 
 // tabNew calls tab_new, loading url when it is not empty, and returns the new

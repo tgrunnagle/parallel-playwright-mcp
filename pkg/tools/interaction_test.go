@@ -2171,6 +2171,30 @@ func TestHandleInteractionError(t *testing.T) {
 			locator:      &mockLocator{},
 		},
 		{
+			name:         "timeout after the locator resolved is not an element state",
+			err:          errors.New("playwright: timeout: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#q')\n    - locator resolved to <input id=\"q\"/>\n  - elementHandle.press(\"Enter\")"),
+			operation:    "press_key",
+			selector:     "#q",
+			expectedCode: "[-32003]",
+			locator:      &mockLocator{},
+		},
+		{
+			name:         "call log echoing a state marker is not an element state",
+			err:          errors.New("playwright: timeout: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('text=element is not visible')\n    - locator resolved to <div>element is not visible</div>"),
+			operation:    "scroll",
+			selector:     "text=element is not visible",
+			expectedCode: "[-32003]",
+			locator:      &mockLocator{},
+		},
+		{
+			name:         "call log of an element that never became actionable",
+			err:          errors.New("playwright: timeout: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#feed')\n    - locator resolved to <div id=\"feed\"></div>\n    - element is not visible\n  - retrying scroll into view action"),
+			operation:    "scroll",
+			selector:     "#feed",
+			expectedCode: "[-32002]",
+			locator:      &mockLocator{},
+		},
+		{
 			name:         "page script error is not a malformed selector",
 			err:          errors.New("playwright: SyntaxError: Unexpected token '}'"),
 			operation:    "scroll",
@@ -2421,6 +2445,16 @@ func TestElementActionError(t *testing.T) {
 		{"missing element after the deadline", expired,
 			errors.New("Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#missing')"), "[-32003]"},
 		{"other failure before the deadline", context.Background(), errors.New("target crashed"), "[-32005]"},
+		// Playwright's own timeout can report before the call's deadline is
+		// seen to pass; the call log alone must then classify the failure.
+		{"disabled element before the deadline", context.Background(),
+			errors.New("playwright: timeout: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#off')\n    - locator resolved to <button disabled>Off</button>\n" +
+				"  - attempting click action\n    - waiting for element to be visible, enabled and stable\n    - element is not enabled\n  - retrying click action"), "[-32002]"},
+		{"slow type before the deadline", context.Background(),
+			errors.New("playwright: timeout: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#q')\n    - locator resolved to <input id=\"q\"/>\n" +
+				"  - elementHandle.type(\"the element is not saved\")"), "[-32003]"},
+		{"missing element before the deadline", context.Background(),
+			errors.New("playwright: timeout: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#missing')"), "[-32003]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := elementActionError(tc.ctx, tc.err, "click", "sess-123", "#off", &mockLocator{})
