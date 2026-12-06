@@ -424,6 +424,11 @@ func TestProxyTargets(t *testing.T) {
 		if resp, err := http.ReadResponse(br, nil); err != nil || resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("GET to port 0: %v, %v; want 400", resp, err)
 		}
+		conn, br = dialProxy(t, publicL)
+		fmt.Fprintf(conn, "GET wss://127.0.0.1:%d/ HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", port, port)
+		if resp, err := http.ReadResponse(br, nil); err != nil || resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET of an absolute wss: URI: %v, %v; want 400", resp, err)
+		}
 	})
 
 	t.Run("silent client dropped at the header timeout", func(t *testing.T) {
@@ -668,51 +673,64 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 
 func (f *upgradeFixture) port() int { return f.ln.Addr().(*net.TCPAddr).Port }
 
-// TestProxyOriginFormUpgrade checks WebKit's WebSocket handshake through a
-// proxy, an origin-form GET with Upgrade whose target is only in Host: it is
-// refused for a private Host, and tunnelled both ways for a public one.
-func TestProxyOriginFormUpgrade(t *testing.T) {
-	public := newUpgradeFixture(t)
-	private := newUpgradeFixture(t)
-	policy := tools.NewURLPolicy(false)
-	policy.PrivateAddr = loopbackPublic(private.port())
-	_, l, rec := startProxy(t, policy)
-
-	handshake := func(port int) (net.Conn, *bufio.Reader, *http.Response, error) {
-		conn, br := dialProxy(t, l)
-		fmt.Fprintf(conn, "GET /ws?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", port)
-		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
-		return conn, br, resp, err
+// TestProxyWebSocketUpgrade checks WebKit's WebSocket handshakes through a
+// proxy: on Windows an origin-form GET with Upgrade whose target is only in
+// Host, and on Linux an absolute-form GET of the ws: URL. Each is refused and
+// recorded for a private target, and tunnelled both ways for a public one,
+// with the target sent the origin-form request.
+func TestProxyWebSocketUpgrade(t *testing.T) {
+	forms := []struct {
+		name string
+		uri  func(port int) string
+	}{
+		{"origin form", func(int) string { return "/ws?x=1" }},
+		{"absolute ws URI", func(port int) string { return fmt.Sprintf("ws://127.0.0.1:%d/ws?x=1", port) }},
 	}
+	for _, form := range forms {
+		t.Run(form.name, func(t *testing.T) {
+			public := newUpgradeFixture(t)
+			private := newUpgradeFixture(t)
+			policy := tools.NewURLPolicy(false)
+			policy.PrivateAddr = loopbackPublic(private.port())
+			_, l, rec := startProxy(t, policy)
 
-	t.Run("private Host refused", func(t *testing.T) {
-		if _, _, resp, err := handshake(private.port()); err == nil {
-			t.Errorf("handshake answered %s, want the connection closed", resp.Status)
-		}
-		if n := private.upgrades.Load(); n != 0 {
-			t.Errorf("private fixture got %d upgrade requests, want 0", n)
-		}
-		if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonPrivate || got[0].port != private.port() {
-			t.Errorf("recorded %+v, want one private refusal", got)
-		}
-	})
+			handshake := func(port int) (net.Conn, *bufio.Reader, *http.Response, error) {
+				conn, br := dialProxy(t, l)
+				fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", form.uri(port), port)
+				resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+				return conn, br, resp, err
+			}
 
-	t.Run("public Host tunnelled", func(t *testing.T) {
-		conn, br, resp, err := handshake(public.port())
-		if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
-			t.Fatalf("handshake: %v, %v; want 101", resp, err)
-		}
-		fmt.Fprint(conn, "hello")
-		got := make([]byte, 5)
-		if _, err := io.ReadFull(br, got); err != nil || string(got) != "hello" {
-			t.Errorf("echo = %q, %v; want hello", got, err)
-		}
-		public.mu.Lock()
-		defer public.mu.Unlock()
-		if public.req.Host != "127.0.0.1:"+strconv.Itoa(public.port()) || public.req.URL.RequestURI() != "/ws?x=1" || public.req.Header.Get("Upgrade") != "websocket" {
-			t.Errorf("target got %s %s Host %s Upgrade %q, want the handshake as sent", public.req.Method, public.req.URL, public.req.Host, public.req.Header.Get("Upgrade"))
-		}
-	})
+			t.Run("private target refused", func(t *testing.T) {
+				if _, _, resp, err := handshake(private.port()); err == nil {
+					t.Errorf("handshake answered %s, want the connection closed", resp.Status)
+				}
+				if n := private.upgrades.Load(); n != 0 {
+					t.Errorf("private fixture got %d upgrade requests, want 0", n)
+				}
+				if got := rec.all(); len(got) != 1 || got[0].reason != egress.ReasonPrivate || got[0].port != private.port() {
+					t.Errorf("recorded %+v, want one private refusal", got)
+				}
+			})
+
+			t.Run("public target tunnelled", func(t *testing.T) {
+				conn, br, resp, err := handshake(public.port())
+				if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+					t.Fatalf("handshake: %v, %v; want 101", resp, err)
+				}
+				fmt.Fprint(conn, "hello")
+				got := make([]byte, 5)
+				if _, err := io.ReadFull(br, got); err != nil || string(got) != "hello" {
+					t.Errorf("echo = %q, %v; want hello", got, err)
+				}
+				public.mu.Lock()
+				defer public.mu.Unlock()
+				if public.req.Host != "127.0.0.1:"+strconv.Itoa(public.port()) || public.req.RequestURI != "/ws?x=1" || public.req.Header.Get("Upgrade") != "websocket" {
+					t.Errorf("target got %s %s Host %s Upgrade %q, want the handshake in origin form", public.req.Method, public.req.RequestURI, public.req.Host, public.req.Header.Get("Upgrade"))
+				}
+			})
+		})
+	}
 }
 
 // upstream is a stand-in for an operator's upstream proxy: it records what
