@@ -682,7 +682,7 @@ func TestEngineRelaunchIntegration(t *testing.T) {
 	}
 
 	p.mu.RLock()
-	lost := p.browsers[BrowserChromium]
+	lost := p.browsers[zeroKey(BrowserChromium)]
 	p.mu.RUnlock()
 	if err := lost.Close(); err != nil {
 		t.Fatalf("closing the pool's browser: %v", err)
@@ -707,7 +707,7 @@ func TestEngineRelaunchIntegration(t *testing.T) {
 	}
 	defer pool.CloseContext(ctx, second)
 	p.mu.RLock()
-	relaunched := p.browsers[BrowserChromium]
+	relaunched := p.browsers[zeroKey(BrowserChromium)]
 	p.mu.RUnlock()
 	if relaunched == lost {
 		t.Fatal("the pool kept the closed browser")
@@ -795,7 +795,7 @@ func chromiumCommandLine(t *testing.T, pool BrowserPool) []string {
 
 	p := pool.(*browserPool)
 	p.mu.RLock()
-	browser := p.browsers[BrowserChromium]
+	browser := p.browsers[zeroKey(BrowserChromium)]
 	p.mu.RUnlock()
 	cdp, err := browser.NewBrowserCDPSession()
 	if err != nil {
