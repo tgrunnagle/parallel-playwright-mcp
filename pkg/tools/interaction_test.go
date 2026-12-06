@@ -2530,7 +2530,7 @@ func TestHandleInteractionErrorMultipleMatch(t *testing.T) {
 	if len(blocks) != 2 {
 		t.Fatalf("got %d blocks, want the error line and the matches: %q", len(blocks), blocks)
 	}
-	if want := "[-32002] Selector matched 4 elements (selector: button). " + mcperrors.MultipleMatchSuggestion(); blocks[0] != want {
+	if want := "[-32002] Selector matched 4 elements (selector: button) (reason: the first 3 are described as JSON in the next content block). " + mcperrors.MultipleMatchSuggestion(); blocks[0] != want {
 		t.Errorf("error line = %q, want %q", blocks[0], want)
 	}
 	var matches []map[string]string
@@ -2554,6 +2554,35 @@ func TestHandleInteractionErrorMultipleMatch(t *testing.T) {
 		}
 		if !strings.Contains(text, "strict mode violation") {
 			t.Errorf("without descriptions the cause should stay: %q", text)
+		}
+		if strings.Contains(text, "next content block") {
+			t.Errorf("without descriptions the line should not point at a second block: %q", text)
+		}
+	})
+
+	t.Run("Go caps the matches and cuts the tag the page returns", func(t *testing.T) {
+		// The script runs in the page's world, where a replaced slice or
+		// toLowerCase can return any number of items and a tag of any length.
+		loc := &mockLocator{evaluateAllFunc: func(string, ...any) (any, error) {
+			items := make([]any, 10)
+			for i := range items {
+				items[i] = map[string]any{"tag": strings.Repeat("t", 500), "text": "x"}
+			}
+			return items, nil
+		}}
+		blocks := textBlocks(t, handleInteractionError(strictErr, "click", "button", loc))
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want 2: %q", len(blocks), blocks)
+		}
+		var matches []mcperrors.Match
+		if err := json.Unmarshal([]byte(blocks[1]), &matches); err != nil {
+			t.Fatalf("second block %q: %v", blocks[1], err)
+		}
+		if len(matches) != maxDescribedMatches {
+			t.Fatalf("got %d matches, want %d", len(matches), maxDescribedMatches)
+		}
+		if want := strings.Repeat("t", maxMatchTextChars-1) + "…"; matches[0].Tag != want {
+			t.Errorf("tag = %q, want it cut to %d characters", matches[0].Tag, maxMatchTextChars)
 		}
 	})
 }

@@ -31,22 +31,23 @@ func TestMultipleMatchError(t *testing.T) {
 	matches := []Match{{"button", "A"}, {"button", "B"}, {"button", "C"}}
 	err := NewMultipleMatchError("button", 3, matches, nil)
 
-	// The line ends at the count and the hint; the matches' text, which is
-	// page content, is not in it.
+	// The line ends at the count and the hint and points at the matches; their
+	// text, which is page content, is not in it.
 	got := FormatErrorForTool(err)
-	if want := "[-32002] Selector matched 3 elements (selector: button). " + MultipleMatchSuggestion(); got != want {
+	if want := "[-32002] Selector matched 3 elements (selector: button) (reason: the first 3 are described as JSON in the next content block). " + MultipleMatchSuggestion(); got != want {
 		t.Errorf("FormatErrorForTool() = %q, want %q", got, want)
 	}
 	if len(err.Matches) != 3 || err.Matches[1] != (Match{"button", "B"}) {
 		t.Errorf("Matches = %v, want the three matches", err.Matches)
 	}
-	if err.Reason != "" {
-		t.Errorf("Reason = %q, want empty", err.Reason)
-	}
 
+	// Without described matches there is no next block to point at.
 	withCause := NewMultipleMatchError("li", 2, nil, cause)
 	if !errors.Is(withCause, cause) {
 		t.Error("expected the multi-match error to wrap its cause")
+	}
+	if withCause.Reason != "" {
+		t.Errorf("Reason = %q, want empty without matches", withCause.Reason)
 	}
 }
 

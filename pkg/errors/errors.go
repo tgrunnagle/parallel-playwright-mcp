@@ -198,17 +198,21 @@ func NewStaleRefError(ref string) *ElementNotFoundError {
 }
 
 // NewMultipleMatchError creates the ElementNotFoundError returned when a selector
-// matches more than one element. matches describes the first matches; its
-// error text ends at the count and the suggestion, and the matches go in
-// Matches.
+// matches more than one element. matches describes the first matches; they go
+// in Matches, and the error text, which ends at the count and the suggestion,
+// says only that they follow as JSON in the next content block.
 func NewMultipleMatchError(selector string, count int, matches []Match, err error) *ElementNotFoundError {
-	return &ElementNotFoundError{
+	e := &ElementNotFoundError{
 		Selector:   selector,
 		Message:    fmt.Sprintf("Selector matched %d elements", count),
 		Suggestion: MultipleMatchSuggestion(),
 		Err:        err,
 		Matches:    matches,
 	}
+	if len(matches) > 0 {
+		e.Reason = fmt.Sprintf("the first %d are described as JSON in the next content block", len(matches))
+	}
+	return e
 }
 
 // NewElementNotFoundError creates a new ElementNotFoundError with the given selector and timeout.
