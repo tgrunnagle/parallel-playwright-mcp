@@ -10,31 +10,38 @@ import (
 // shownDocument records, for one tab, the HTTP status of the response that
 // produced the document the tab shows: the shown document. It differs from the
 // response page.Goto returned when the page later replaced itself, as when a
-// script redirects it.
+// script redirects it. It also records whether that response carried
+// Cloudflare's challenge header, cf-mitigated: challenge.
 //
 // A main-frame navigation response is held as pending until the main frame
-// commits a new document. The commit takes the pending status when the
-// response is for the committed URL, and clears the record when it is not, as
-// for about:blank or a data: URL, which have no response. A same-document
+// commits a new document. The commit takes the pending status and header when
+// the response is for the committed URL, and clears the record when it is not,
+// as for about:blank or a data: URL, which have no response. A same-document
 // navigation (a fragment change, pushState) and a navigation that commits
 // nothing (a download, a 204) leave the record as it was.
 type shownDocument struct {
 	mu sync.Mutex
-	// pendingURL and pendingStatus describe the latest main-frame navigation
-	// response no commit has taken yet; hasPending says there is one.
-	pendingURL    string
-	pendingStatus int
-	hasPending    bool
+	// pendingURL, pendingStatus, and pendingChallenged describe the latest
+	// main-frame navigation response no commit has taken yet; hasPending says
+	// there is one.
+	pendingURL        string
+	pendingStatus     int
+	pendingChallenged bool
+	hasPending        bool
 	// status is the shown document's response status; known says there is one.
 	status int
 	known  bool
+	// challenged says the shown document's response carried cf-mitigated:
+	// challenge.
+	challenged bool
 }
 
-// responded records a main-frame navigation response as pending.
-func (d *shownDocument) responded(url string, status int) {
+// responded records a main-frame navigation response as pending. challenged
+// says the response carried cf-mitigated: challenge.
+func (d *shownDocument) responded(url string, status int, challenged bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.pendingURL, d.pendingStatus, d.hasPending = url, status, true
+	d.pendingURL, d.pendingStatus, d.pendingChallenged, d.hasPending = url, status, challenged, true
 }
 
 // navigated applies the main frame's "navigated" event. The event carries
@@ -54,9 +61,9 @@ func (d *shownDocument) navigated(ev map[string]any) {
 	defer d.mu.Unlock()
 	fromResponse := newDocument["request"] != nil && d.hasPending && withoutFragment(d.pendingURL) == withoutFragment(url)
 	if fromResponse {
-		d.status, d.known = d.pendingStatus, true
+		d.status, d.known, d.challenged = d.pendingStatus, true, d.pendingChallenged
 	} else {
-		d.status, d.known = 0, false
+		d.status, d.known, d.challenged = 0, false, false
 	}
 	d.hasPending = false
 }
@@ -66,6 +73,24 @@ func (d *shownDocument) current() (int, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.status, d.known
+}
+
+// isChallenged reports whether the shown document's response carried
+// cf-mitigated: challenge.
+func (d *shownDocument) isChallenged() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.challenged
+}
+
+// cfMitigatedHeader is the response header Cloudflare sets to "challenge" on
+// a challenge page.
+const cfMitigatedHeader = "cf-mitigated"
+
+// challengeHeader reports whether headers, a response's headers with
+// lower-case names, hold cf-mitigated equal to challenge, ignoring case.
+func challengeHeader(headers map[string]string) bool {
+	return strings.EqualFold(strings.TrimSpace(headers[cfMitigatedHeader]), "challenge")
 }
 
 // withoutFragment returns url without its fragment. A navigation response's
@@ -84,7 +109,7 @@ type eventSource interface {
 // responseReceived is the context's response listener. It records each
 // main-frame navigation response against its page. playwright-go calls it on
 // its event dispatch goroutine, so it reads only what the response already
-// holds and never waits on the browser.
+// holds and never waits on the browser: Headers, not AllHeaders.
 func (s *BrowserSession) responseReceived(resp playwright.Response) {
 	req := resp.Request()
 	if req == nil || !req.IsNavigationRequest() {
@@ -97,7 +122,7 @@ func (s *BrowserSession) responseReceived(resp playwright.Response) {
 		return
 	}
 	if doc := s.shownDocumentFor(frame.Page()); doc != nil {
-		doc.responded(resp.URL(), resp.Status())
+		doc.responded(resp.URL(), resp.Status(), challengeHeader(resp.Headers()))
 	}
 }
 
@@ -152,4 +177,15 @@ func (s *BrowserSession) ShownDocumentStatus(page playwright.Page) (status int, 
 	}
 	status, known = doc.current()
 	return status, known, true
+}
+
+// ShownDocumentChallenged reports whether the response that produced the
+// document page now shows carried Cloudflare's challenge header, cf-mitigated:
+// challenge. It is false for a page the session keeps no record for, and for a
+// shown document with no response.
+func (s *BrowserSession) ShownDocumentChallenged(page playwright.Page) bool {
+	s.mu.RLock()
+	doc := s.shownDocs[page]
+	s.mu.RUnlock()
+	return doc != nil && doc.isChallenged()
 }
