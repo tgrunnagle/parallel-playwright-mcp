@@ -222,12 +222,15 @@ type mockMousePage struct {
 	mouse    *mockMouse
 	viewport *playwright.Size
 	onClose  []func(playwright.Page)
+	closed   bool
 }
 
 func (m *mockMousePage) Mouse() playwright.Mouse          { return m.mouse }
 func (m *mockMousePage) ViewportSize() *playwright.Size   { return m.viewport }
 func (m *mockMousePage) OnClose(fn func(playwright.Page)) { m.onClose = append(m.onClose, fn) }
+func (m *mockMousePage) IsClosed() bool                   { return m.closed }
 func (m *mockMousePage) close() {
+	m.closed = true
 	for _, fn := range m.onClose {
 		fn(m)
 	}
@@ -255,6 +258,37 @@ func TestPointerPositionDroppedOnClose(t *testing.T) {
 	if _, ok := pointers.get(page); ok {
 		t.Error("closed tab still has a pointer position")
 	}
+	if _, ok := pointers.watched[page]; ok {
+		t.Error("closed tab is still watched")
+	}
+
+	t.Run("a dropped position keeps the one close handler", func(t *testing.T) {
+		page := newMockMousePage()
+		t.Cleanup(page.close)
+		pointers.set(page, point{1, 1})
+		pointers.drop(page)
+		pointers.set(page, point{2, 2})
+		pointers.drop(page)
+		pointers.set(page, point{3, 3})
+		if len(page.onClose) != 1 {
+			t.Errorf("%d close handlers registered, want 1", len(page.onClose))
+		}
+		if got, ok := pointers.get(page); !ok || got != (point{3, 3}) {
+			t.Errorf("get = %v, %v; want {3 3}, true", got, ok)
+		}
+	})
+
+	t.Run("a page closed before set leaves no entry", func(t *testing.T) {
+		page := newMockMousePage()
+		page.closed = true
+		pointers.set(page, point{1, 1})
+		if _, ok := pointers.get(page); ok {
+			t.Error("a closed page has a pointer position")
+		}
+		if _, ok := pointers.watched[page]; ok {
+			t.Error("a closed page is watched")
+		}
+	})
 }
 
 // TestMovePointer checks where a path starts and how it ends near the

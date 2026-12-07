@@ -134,11 +134,14 @@ func bezier(p0, p1, p2, p3 point, t float64) point {
 type pointerTracker struct {
 	mu        sync.Mutex
 	positions map[playwright.Page]point
+	// watched holds the pages that have a close handler registered, so a
+	// page gets one however often its position is dropped and set again.
+	watched map[playwright.Page]struct{}
 }
 
 // pointers holds the pointer positions of every tab the server has moved a
 // mouse on.
-var pointers = &pointerTracker{positions: make(map[playwright.Page]point)}
+var pointers = &pointerTracker{positions: make(map[playwright.Page]point), watched: make(map[playwright.Page]struct{})}
 
 // get returns page's pointer position, and false when none is known.
 func (t *pointerTracker) get(page playwright.Page) (point, bool) {
@@ -149,23 +152,37 @@ func (t *pointerTracker) get(page playwright.Page) (point, bool) {
 }
 
 // set records p as page's pointer position. The first position recorded for
-// a page registers a close handler that drops its entry, so a closed tab
-// leaves the map.
+// a page registers a close handler that forgets the page, so a closed tab
+// leaves the map. A page that closed before the handler was registered, whose
+// close event has already fired, is forgotten at once.
 func (t *pointerTracker) set(page playwright.Page, p point) {
 	t.mu.Lock()
-	_, known := t.positions[page]
 	t.positions[page] = p
+	_, watched := t.watched[page]
+	t.watched[page] = struct{}{}
 	t.mu.Unlock()
-	if !known {
-		page.OnClose(func(playwright.Page) { t.drop(page) })
+	if watched {
+		return
+	}
+	page.OnClose(func(playwright.Page) { t.forget(page) })
+	if page.IsClosed() {
+		t.forget(page)
 	}
 }
 
-// drop forgets page's pointer position.
+// drop forgets page's pointer position; its close handler stays registered.
 func (t *pointerTracker) drop(page playwright.Page) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.positions, page)
+}
+
+// forget removes every entry for page, once it has closed.
+func (t *pointerTracker) forget(page playwright.Page) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.positions, page)
+	delete(t.watched, page)
 }
 
 // viewportSize is a viewport's size in CSS pixels.
