@@ -129,7 +129,8 @@ var linkFixtures = map[string]string{
 <a href="/dup">Different label</a> <a href="/dup"> Same </a>`,
 }
 
-// openSessionAt creates a browser session and navigates it to url.
+// openSessionAt creates a browser session and navigates it to url, reading a
+// bot challenge there as it is, without the wait for it to clear.
 func openSessionAt(t *testing.T, mgr session.BrowserSessionManager, url string) string {
 	t.Helper()
 	ctx := context.Background()
@@ -142,8 +143,9 @@ func openSessionAt(t *testing.T, mgr session.BrowserSessionManager, url string) 
 	t.Cleanup(func() { _ = mgr.CloseSession(ctx, sessionID) })
 
 	navResult := callIntegrationTool(t, NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil), "navigate", map[string]any{
-		"sessionId": sessionID,
-		"url":       url,
+		"sessionId":       sessionID,
+		"url":             url,
+		"challengeWaitMs": 0,
 	})
 	if navResult.IsError {
 		t.Fatalf("Navigate failed: %s", extractTextContent(navResult.Content))

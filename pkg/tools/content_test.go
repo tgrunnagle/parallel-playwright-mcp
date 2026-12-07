@@ -1911,11 +1911,16 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			closeSessionFunc: func(ctx context.Context, browserSessionID string) error { return nil },
 		}
 		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
-		blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/"}))
+		// challengeWaitMs 0 reads the challenge page as it is, without the
+		// wait for it to clear.
+		blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/", "challengeWaitMs": 0}))
 		if len(blocks) != 2 || blocks[0] != "Checking your browser" {
 			t.Fatalf("blocks = %q, want the text and the source block", blocks)
 		}
 		src := decodeSourceBlock(t, blocks[1])
+		if src.ChallengeWaitedMs != nil || src.ChallengeCleared {
+			t.Errorf("source block = %s, want no challenge wait fields when the wait is off", blocks[1])
+		}
 		if src.SuspectedBlock != `title "Just a moment..."` {
 			t.Errorf("suspectedBlock = %q", src.SuspectedBlock)
 		}

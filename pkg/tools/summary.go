@@ -80,6 +80,12 @@ type stateSummary struct {
 	// Challenge classifies the suspected block, set exactly when
 	// SuspectedBlock is.
 	Challenge *challenge `json:"challenge,omitempty"`
+	// ChallengeWaitedMs is how long the navigation tool waited for a
+	// challenge to clear, set only when a wait ran.
+	ChallengeWaitedMs *int64 `json:"challengeWaitedMs,omitempty"`
+	// ChallengeCleared is set when that wait ended with the challenge
+	// cleared.
+	ChallengeCleared bool `json:"challengeCleared,omitempty"`
 	// NewConsoleErrors lists console errors logged since the action started.
 	NewConsoleErrors []string `json:"newConsoleErrors"`
 	// FailedRequests lists requests since the action started that got status 400
@@ -110,6 +116,8 @@ type actionRecorder struct {
 	// navigation marks a navigation tool; response is its main document response.
 	navigation bool
 	response   playwright.Response
+	// challengeWait is what the navigation tool's challenge wait did.
+	challengeWait challengeWaitResult
 
 	// watch marks the action as running, so a tab it opens becomes active.
 	watch *session.TabWatch
@@ -214,7 +222,8 @@ func (r *actionRecorder) snapshotBlocks(ctx context.Context) []mcp.Content {
 // counts; the summary then waits for that tab's document and describes it. A
 // watch the deadline already ended still reports the tab it saw, so a tab that
 // became active is never left out of the summary. A navigation tool's summary
-// also checks the page for bot-challenge markers.
+// also checks the page for bot-challenge markers, falling back to the last
+// successful check of a challenge wait that ran when that check fails.
 func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 	waited := false
 	if r.page.URL() != r.urlBefore {
@@ -231,8 +240,9 @@ func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 	}
 	summary := buildStateSummary(r)
 	if r.navigation {
-		block := checkShownPage(ctx, r.sess, r.page, summary.HTTPStatus)
+		block := r.challengeWait.block(func() blockCheck { return checkShownPage(ctx, r.sess, r.page, summary.HTTPStatus) })
 		summary.SuspectedBlock, summary.Challenge = block.reason, block.challenge
+		summary.ChallengeWaitedMs, summary.ChallengeCleared = r.challengeWait.waitedMs(), r.challengeWait.cleared
 	}
 	return summary
 }

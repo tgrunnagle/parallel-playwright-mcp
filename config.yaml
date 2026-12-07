@@ -161,6 +161,11 @@ retry:
 # Tool Configuration
 tools:
   maxResponseChars: 40000  # Response budget: max characters a content tool returns per call (default: 40000)
+  # How long navigate, go_back, go_forward, reload, and navigate_and_extract_text
+  # wait, in milliseconds, for a bot challenge that looks like it clears on its
+  # own (such as Cloudflare's "Just a moment..." page) to give way to the page.
+  # 0 to 600000; 0 turns the wait off. A call's challengeWaitMs overrides it.
+  challengeWaitMs: 15000
   # Let tools and pages reach private network addresses: loopback (localhost),
   # RFC 1918, link-local (169.254.0.0/16, fe80::/10), carrier-grade NAT,
   # unique local, and other reserved addresses (see docs/design §5.4). Off by
@@ -243,6 +248,7 @@ tools:
 #   MCP_TIMEOUT_ELEMENT    - Override session.timeout.element (milliseconds)
 #   MCP_TIMEOUT_SCRIPT     - Override session.timeout.script (milliseconds)
 #   MCP_MAX_RESPONSE_CHARS - Override tools.maxResponseChars (positive integer, default 40000)
+#   MCP_CHALLENGE_WAIT_MS  - Override tools.challengeWaitMs (0 to 600000 milliseconds, default 15000)
 #   MCP_ALLOW_PRIVATE_NETWORK - Override tools.allowPrivateNetwork (true/false, 1/0, yes/no, on/off; default false)
 #   MCP_ALLOW_UPSTREAM_PROXY - Override tools.allowUpstreamProxy (true/false, 1/0, yes/no, on/off; default false)
 #   MCP_PROFILE_DIR        - Override session.profileDir (directory for saved sign-ins; empty disables profiles)

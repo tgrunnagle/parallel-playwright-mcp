@@ -29,16 +29,32 @@ const DefaultListLimit = 50
 // evaluateTruncatedNotice is the pagination block evaluate returns when its result is cut.
 const evaluateTruncatedNotice = "[truncated: result JSON is incomplete; narrow the expression]"
 
-// ResponseConfig holds the response budget applied to content tools.
+// ResponseConfig holds the response budget applied to content tools, and the
+// navigation tools' wait for a bot challenge that clears on its own.
 type ResponseConfig struct {
 	// MaxResponseChars is the maximum number of characters (runes) a content tool
 	// returns in its content block. Per-call maxChars values above it are clamped.
 	MaxResponseChars int
+	// ChallengeWait is how long navigate, go_back, go_forward, reload, and
+	// navigate_and_extract_text wait, unless a call's challengeWaitMs says
+	// otherwise, for a challenge that looks like it clears on its own; 0
+	// turns the wait off.
+	ChallengeWait time.Duration
 }
 
-// DefaultResponseConfig returns a ResponseConfig with the default budget.
+// DefaultResponseConfig returns a ResponseConfig with the default budget and
+// challenge wait.
 func DefaultResponseConfig() *ResponseConfig {
-	return &ResponseConfig{MaxResponseChars: DefaultMaxResponseChars}
+	return &ResponseConfig{MaxResponseChars: DefaultMaxResponseChars, ChallengeWait: DefaultChallengeWait}
+}
+
+// challengeWait returns the configured challenge wait, or DefaultChallengeWait
+// when the config is nil.
+func (c *ResponseConfig) challengeWait() time.Duration {
+	if c == nil {
+		return DefaultChallengeWait
+	}
+	return c.ChallengeWait
 }
 
 // budget returns the configured response budget, falling back to the default
@@ -250,6 +266,12 @@ type sourceBlock struct {
 	// Challenge classifies the suspected block, set exactly when
 	// SuspectedBlock is.
 	Challenge *challenge `json:"challenge,omitempty"`
+	// ChallengeWaitedMs is how long navigate_and_extract_text waited for a
+	// challenge to clear, set only when a wait ran.
+	ChallengeWaitedMs *int64 `json:"challengeWaitedMs,omitempty"`
+	// ChallengeCleared is set when that wait ended with the challenge
+	// cleared.
+	ChallengeCleared bool `json:"challengeCleared,omitempty"`
 	// MatchedElements is how many elements a caller-supplied selector matched,
 	// set by the browser text tools only when it matched more than one, since
 	// they read the first match only.

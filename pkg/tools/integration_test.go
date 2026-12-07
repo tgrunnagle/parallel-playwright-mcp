@@ -1243,7 +1243,7 @@ func TestNavigateToolIntegration(t *testing.T) {
 		// summaryJSON returns the raw state summary JSON navigate returns for path.
 		summaryJSON := func(t *testing.T, path string) string {
 			t.Helper()
-			result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + path})
+			result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + path, "challengeWaitMs": 0})
 			if result.IsError {
 				t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
 			}
@@ -4800,10 +4800,11 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 	}
 
 	// sourceOf calls navigate_and_extract_text and returns its first and last
-	// blocks: the markdown and the source block's raw JSON.
+	// blocks: the markdown and the source block's raw JSON. A challenge page
+	// is read as it is, without the wait for it to clear.
 	sourceOf := func(t *testing.T, url string) (string, string) {
 		t.Helper()
-		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url})
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url, "challengeWaitMs": 0})
 		if result.IsError {
 			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
 			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
@@ -5775,10 +5776,11 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 	ts := startTestHTTPServer(t)
 
 	// refused calls the tool on url and returns its error text, failing the
-	// test unless it is a [-32004] error and no session is left open.
+	// test unless it is a [-32004] error and no session is left open. A
+	// challenge page is refused as it is, without the wait for it to clear.
 	refused := func(t *testing.T, url string) string {
 		t.Helper()
-		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url})
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url, "challengeWaitMs": 0})
 		text := extractTextContent(result.Content)
 		if !result.IsError {
 			t.Fatalf("Expected an error result, got: %s", text)

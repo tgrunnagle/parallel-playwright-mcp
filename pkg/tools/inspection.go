@@ -421,7 +421,9 @@ func sourceBlockDescription() string {
 		"matchedElements, given only when a supplied selector matched more than one element, of which only the first is read",
 	}
 	if errors.ToolEnabled("navigate_and_extract_text") {
-		fields = append(fields, "loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing")
+		fields = append(fields,
+			"loadTimedOut, true only when navigate_and_extract_text read a page whose load had not finished within the timeout, so late content may be missing",
+			"challengeWaitedMs and challengeCleared, given only when navigate_and_extract_text waited for a challenge to clear (see its challengeWaitMs), the second only as true when it cleared")
 	}
 	fields = append(fields, "truncated, true only when the page's text was longer than the server reads, when totalChars and contentHash describe the text read")
 	return "The last content block is the source block, a JSON object saying where the text came from: " + joinList("and", fields) + "."
@@ -2665,6 +2667,7 @@ func NavigateAndExtractTextTool() mcp.Tool {
 		mcp.WithNumber("offset",
 			mcp.Description("Character offset to start from, for reading the next slice of truncated output (default: 0)"),
 		),
+		challengeWaitParam(),
 	)
 }
 
@@ -2705,6 +2708,10 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		waitSelector, given := args["waitForSelector"].(string)
 		if raw, present := args["waitForSelector"]; present && raw != nil && (!given || waitSelector == "") {
 			return paramErrorResult("waitForSelector", "must be a non-empty selector"), nil
+		}
+		challengeWait, err := challengeWaitArg(args, responseConfig)
+		if err != nil {
+			return errorResult(err), nil
 		}
 
 		// The server's default engine unless the call names one; an engine
@@ -2769,6 +2776,10 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			}
 		}
 
+		// A challenge that looks like it clears on its own is waited out
+		// within the time for navigation, before the wait for content.
+		wait := waitForChallengeToClear(navCtx, "navigate_and_extract_text", sess, page, resp, challengeWait)
+
 		// Wait for the content before the status is checked, so a challenge
 		// page that clears itself during the wait is read as the page it
 		// becomes.
@@ -2784,11 +2795,14 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// returned as content, so a block or error page is never read as the
 		// page asked for. The refusal says when the page is a bot challenge,
 		// and its hint is the status's, not the default one about the URL.
+		// A check that fails after a challenge wait falls back to the wait's
+		// last successful check.
 		status := shownStatus(sess, page, resp)
+		block := wait.block(func() blockCheck { return checkShownPage(ctx, sess, page, status) })
 		if status != nil && *status >= 400 {
 			finalURL := page.URL()
 			reason := fmt.Sprintf("HTTP %d", *status)
-			if block := checkShownPage(ctx, sess, page, status); block.reason != "" {
+			if block.reason != "" {
 				reason += "; the page looks like a bot challenge (" + block.reason + ")"
 			}
 			slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", *status, "reason", reason)
@@ -2796,9 +2810,6 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 			navErr.Hint = errors.HTTPStatusHint(*status)
 			return errorResult(navErr), nil
 		}
-
-		// Check the whole page for block-page markers before extracting
-		block := checkShownPage(ctx, sess, page, status)
 
 		if result, ok := nonHTMLBodyResult(ctx, page, args); ok {
 			return result, nil
@@ -2813,6 +2824,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// The source block goes last, after any pagination notice.
 		src := ext.sourceBlock(page, status, block)
 		src.LoadTimedOut = loadTimedOut
+		src.ChallengeWaitedMs, src.ChallengeCleared = wait.waitedMs(), wait.cleared
 		return withSourceBlock(textToolResult(ext, offset, maxChars), src), nil
 	}
 }

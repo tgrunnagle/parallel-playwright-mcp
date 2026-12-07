@@ -8,9 +8,13 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
@@ -42,6 +46,29 @@ func startChallengeServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/cf-header", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("cf-mitigated", "challenge")
 		page(w, http.StatusForbidden, "Welcome", "<p>Hello.</p>")
+	})
+	// /clears?run=<id>&n=<count> answers its first count requests for a run
+	// with a "Just a moment..." challenge that reloads itself after two
+	// seconds, and later ones with a page titled Real. A large count never
+	// clears. no-store keeps the challenge out of the back/forward cache, so
+	// go_back loads it again.
+	var mu sync.Mutex
+	served := map[string]int{}
+	mux.HandleFunc("/clears", func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+		mu.Lock()
+		served[r.URL.Query().Get("run")]++
+		count := served[r.URL.Query().Get("run")]
+		mu.Unlock()
+		w.Header().Set("Cache-Control", "no-store")
+		if count > n {
+			page(w, http.StatusOK, "Real", "<p>Real content</p>")
+			return
+		}
+		page(w, http.StatusOK, "Just a moment...", "<p>Checking your browser</p><script>setTimeout(() => location.reload(), 2000);</script>")
+	})
+	mux.HandleFunc("/plain", func(w http.ResponseWriter, r *http.Request) {
+		page(w, http.StatusOK, "Plain", "<p>Plain page</p>")
 	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
@@ -126,6 +153,106 @@ func TestChallengeDetectionIntegration(t *testing.T) {
 		}
 		if summary.HTTPStatus == nil || *summary.HTTPStatus != http.StatusForbidden {
 			t.Errorf("httpStatus = %v, want 403", summary.HTTPStatus)
+		}
+	})
+}
+
+// TestChallengeWaitIntegration checks that the navigation tools wait for a
+// challenge that clears itself, give up at their budget, and do not wait on
+// an interactive one.
+func TestChallengeWaitIntegration(t *testing.T) {
+	pool, mgr := setupPoolAndManager(t)
+	defer pool.Stop(context.Background())
+	ts := startChallengeServer(t)
+	timeouts := DefaultTimeoutConfig()
+	// A nil response config is the default 15-second challenge wait.
+	navigate := NavigateHandler(mgr, timeouts, nil, nil)
+	reload := ReloadHandler(mgr, timeouts, nil)
+	goBack := GoBackHandler(mgr, timeouts, nil)
+
+	// run calls a navigation tool and returns its summary and how long it took.
+	run := func(t *testing.T, handler server.ToolHandlerFunc, name string, args map[string]any) (stateSummary, string, time.Duration) {
+		t.Helper()
+		start := time.Now()
+		result := callIntegrationTool(t, handler, name, args)
+		elapsed := time.Since(start)
+		if result.IsError {
+			t.Fatalf("%s failed: %s", name, extractTextContent(result.Content))
+		}
+		summary, raw := actionSummary(t, result)
+		return summary, raw, elapsed
+	}
+	wantCleared := func(t *testing.T, name string, summary stateSummary, raw string) {
+		t.Helper()
+		if summary.Title == nil || *summary.Title != "Real" || summary.SuspectedBlock != "" || summary.Challenge != nil {
+			t.Errorf("%s summary = %s, want the page titled Real with no suspected block", name, raw)
+		}
+		if !summary.ChallengeCleared || summary.ChallengeWaitedMs == nil || *summary.ChallengeWaitedMs <= 0 {
+			t.Errorf("%s summary = %s, want challengeCleared true and challengeWaitedMs above 0", name, raw)
+		}
+	}
+	runID := 0
+	clearsURL := func(n int) string {
+		runID++
+		return fmt.Sprintf("%s/clears?run=%d&n=%d", ts.URL, runID, n)
+	}
+
+	t.Run("managed challenge clears", func(t *testing.T) {
+		sessionID := openSessionAt(t, mgr, "about:blank")
+
+		summary, raw, _ := run(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": clearsURL(1)})
+		wantCleared(t, "navigate", summary, raw)
+
+		// Through a second challenge page before the real one.
+		summary, raw, _ = run(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": clearsURL(2)})
+		wantCleared(t, "navigate through two challenges", summary, raw)
+
+		// reload of a challenge page shown without the wait.
+		url := clearsURL(2)
+		if s, raw, _ := run(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": url, "challengeWaitMs": 0}); s.Challenge == nil || s.ChallengeWaitedMs != nil {
+			t.Fatalf("navigate with challengeWaitMs 0 = %s, want the challenge and no wait", raw)
+		}
+		summary, raw, _ = run(t, reload, "reload", map[string]any{"sessionId": sessionID})
+		wantCleared(t, "reload", summary, raw)
+
+		// go_back to a challenge page.
+		url = clearsURL(2)
+		if s, raw, _ := run(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": url, "challengeWaitMs": 0}); s.Challenge == nil {
+			t.Fatalf("navigate with challengeWaitMs 0 = %s, want the challenge", raw)
+		}
+		if _, raw, _ := run(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + "/plain"}); strings.Contains(raw, "challenge") {
+			t.Fatalf("navigate to the plain page = %s, want no challenge", raw)
+		}
+		summary, raw, _ = run(t, goBack, "go_back", map[string]any{"sessionId": sessionID})
+		wantCleared(t, "go_back", summary, raw)
+	})
+
+	t.Run("wait runs out", func(t *testing.T) {
+		sessionID := openSessionAt(t, mgr, "about:blank")
+		summary, raw, elapsed := run(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": clearsURL(1000), "challengeWaitMs": 1500})
+		if elapsed < 1500*time.Millisecond || elapsed >= 3000*time.Millisecond {
+			t.Errorf("navigate took %v, want at least 1500ms and under 3000ms", elapsed)
+		}
+		if summary.Challenge == nil || *summary.Challenge != (challenge{Vendor: vendorCloudflare, Kind: kindManaged}) {
+			t.Errorf("summary = %s, want the managed challenge", raw)
+		}
+		if summary.ChallengeCleared || summary.ChallengeWaitedMs == nil || strings.Contains(raw, "challengeCleared") {
+			t.Errorf("summary = %s, want challengeWaitedMs and no challengeCleared", raw)
+		}
+	})
+
+	t.Run("interactive is not waited on", func(t *testing.T) {
+		sessionID := openSessionAt(t, mgr, "about:blank")
+		routeRecaptcha(t, mgr, sessionID)
+		summary, raw, elapsed := run(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + "/widget"})
+		if summary.Challenge == nil || summary.Challenge.Kind != kindInteractive {
+			t.Errorf("summary = %s, want an interactive challenge", raw)
+		}
+		if strings.Contains(raw, "challengeWaitedMs") || strings.Contains(raw, "challengeCleared") {
+			t.Errorf("summary = %s, want no challenge wait fields", raw)
+		}
+		if elapsed >= 1500*time.Millisecond {
+			t.Errorf("navigate took %v, want it to return at once", elapsed)
 		}
 	})
 }
