@@ -56,6 +56,8 @@ browser:
   # argument, fails to start.
   # chromiumSandbox: true
   # Hide navigator.webdriver from Chromium pages (MCP_HIDE_AUTOMATION_FLAG).
+  # Unset, it follows a --disable-blink-features=AutomationControlled argument
+  # in chromium.args; false with that argument fails to start.
   # hideAutomationFlag: false
   # Accept launch arguments that weaken isolation between sessions, such as
   # --remote-debugging-port, --disable-web-security, or --user-data-dir. Off,
