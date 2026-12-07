@@ -55,6 +55,8 @@ browser:
   # otherwise; true with --no-sandbox, or on with a --disable-*-sandbox
   # argument, fails to start.
   # chromiumSandbox: true
+  # Hide navigator.webdriver from Chromium pages (MCP_HIDE_AUTOMATION_FLAG).
+  # hideAutomationFlag: false
   # Accept launch arguments that weaken isolation between sessions, such as
   # --remote-debugging-port, --disable-web-security, or --user-data-dir. Off,
   # the server refuses to start with one in any engine's args; on, it starts

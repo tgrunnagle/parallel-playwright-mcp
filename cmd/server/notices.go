@@ -44,6 +44,10 @@ func logStartupNotices(logger *slog.Logger, cfg *config.Config, addr string) {
 //     share its process.
 //   - With browser.allowUnsafeArgs on and a launch argument that weakens
 //     isolation configured, one warn lists every such argument.
+//   - With browser.hideAutomationFlag in effect, one warn that Chromium
+//     sessions hide navigator.webdriver, which sites may treat as evasion,
+//     and one warn per enabled engine other than Chromium, where it stays
+//     visible.
 func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
 	if cfg.Browser.TypeEnabled(string(browser.BrowserChromium)) && !cfg.Browser.ChromiumSandboxEnabled() {
 		level := slog.LevelWarn
@@ -67,6 +71,17 @@ func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
 	if unsafe := cfg.UnsafeLaunchArgs(); cfg.Browser.AllowUnsafeArgs && len(unsafe) > 0 {
 		logger.Warn("starting with browser launch arguments that weaken isolation between sessions, as browser.allowUnsafeArgs allows",
 			"args", unsafe, "setting", "browser.allowUnsafeArgs")
+	}
+
+	if cfg.Browser.HideAutomationFlagEnabled() {
+		logger.Warn("navigator.webdriver is hidden from pages in Chromium sessions: sites may treat a hidden automation flag as evasion, and the browser's other automation traits stay visible",
+			"setting", "browser.hideAutomationFlag")
+		for _, engine := range cfg.Browser.ToBrowserTypes().Enabled {
+			if engine != browser.BrowserChromium {
+				logger.Warn("navigator.webdriver stays visible to pages in sessions of this engine: browser.hideAutomationFlag reaches only Chromium",
+					"browserType", engine, "setting", "browser.hideAutomationFlag")
+			}
+		}
 	}
 }
 
