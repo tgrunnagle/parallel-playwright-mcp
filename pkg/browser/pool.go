@@ -901,7 +901,8 @@ func (p *browserPool) leave(a *creation) {
 }
 
 // createContext does NewContext's work, waiting on each step: the launch,
-// browser.NewContext, and SetStorageState. It tracks the context only if a
+// browser.NewContext, WebKit's WebRTC init script while a proxy is in use,
+// and SetStorageState. It tracks the context only if a
 // has not been abandoned, and closes it otherwise.
 func (p *browserPool) createContext(key engineKey, opts ContextOptions, a *creation) (playwright.BrowserContext, error) {
 	browserType := key.browserType
@@ -922,6 +923,23 @@ func (p *browserPool) createContext(key engineKey, opts ContextOptions, a *creat
 		}
 		slog.Error("failed to create browser context", "browserType", browserType, "error", err)
 		return nil, fmt.Errorf("failed to create browser context: %w", err)
+	}
+
+	// Remove WebKit's WebRTC before any page opens, the profile load's
+	// included, when the context sends its connections through a proxy.
+	if browserType == BrowserWebKit && (opts.Proxy != "" || p.proxy != "") {
+		if err := browserContext.AddInitScript(playwright.Script{Content: playwright.String(webkitNoWebRTCScript)}); err != nil {
+			if closeErr := browserContext.Close(); closeErr != nil {
+				slog.Error("failed to close browser context after init script error", "browserType", browserType, "error", closeErr)
+			}
+			lostErr := p.lostSince(key, browser)
+			p.leave(a)
+			if lostErr != nil {
+				return nil, lostErr
+			}
+			slog.Error("failed to add the WebRTC init script", "browserType", browserType, "error", err)
+			return nil, fmt.Errorf("failed to create browser context: %w", err)
+		}
 	}
 
 	// Load saved storage state through SetStorageState rather than the
@@ -1509,12 +1527,25 @@ var chromiumProxyOnlyArgs = []string{
 // TURN over TCP goes through the proxy.
 const firefoxProxyOnlyPref = "media.peerconnection.ice.proxy_only"
 
+// webkitNoWebRTCScript is the init script every WebKit context gets while it
+// sends its connections through a proxy: it deletes RTCPeerConnection from
+// each frame's global before the frame's own scripts run, so a page has no
+// WebRTC. WebKit has no switch that keeps WebRTC behind a proxy, and on Linux
+// it sends STUN over UDP and makes TURN/TCP connections directly, around
+// the proxy (#256).
+const webkitNoWebRTCScript = `(() => {
+	for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection"]) {
+		delete globalThis[name];
+	}
+})();`
+
 // buildLaunchOptions builds the options a browserType launch gets: the
 // pool's headless default, the configured options, and proxy, the egress
 // proxy's sink listener, with no bypass. With a proxy, a Chromium launch
 // also gets chromiumProxyOnlyArgs after the configured args, and a Firefox
 // launch firefoxProxyOnlyPref, so no UDP leaves the browser around the
-// proxy; WebKit has no such switch. An empty proxy sets none of these. A
+// proxy; WebKit has no such switch, so createContext gives its contexts
+// webkitNoWebRTCScript instead. An empty proxy sets none of these. A
 // Chromium launch whose options set Sandbox gets ChromiumSandbox; no other
 // launch sets it.
 func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *BrowserLaunchOptions, proxy string) playwright.BrowserTypeLaunchOptions {

@@ -163,6 +163,25 @@ func turnTCPScript(addr netip.Addr, port int) string {
 	return peerConnectionScript(fmt.Sprintf(`{urls: "turn:%s:%d?transport=tcp", username: "user", credential: "secret"}`, addr, port))
 }
 
+// webRTCRealmsScript reports which globals a page can reach have
+// RTCPeerConnection: the page's own, a new same-origin iframe's read before
+// it loads anything, and a popup's read as window.open returns it. It
+// returns the realms that have it, comma-separated, or "none", and "popup
+// blocked" when window.open returns null.
+const webRTCRealmsScript = `(() => {
+	const has = w => typeof w.RTCPeerConnection !== "undefined" || typeof w.webkitRTCPeerConnection !== "undefined";
+	const found = [];
+	if (has(window)) found.push("page");
+	const frame = document.createElement("iframe");
+	document.body.appendChild(frame);
+	if (has(frame.contentWindow)) found.push("iframe");
+	const popup = window.open("about:blank");
+	if (popup === null) return "popup blocked";
+	if (has(popup)) found.push("popup");
+	popup.close();
+	return found.join(",") || "none";
+})()`
+
 // webTransportScript opens a WebTransport session to addr and port, waits 4
 // seconds, and reports "done", or "unsupported" when the engine has no
 // WebTransport.
@@ -218,9 +237,10 @@ func (h *policyHandlers) waitForEntry(t *testing.T, id, resourceType, url string
 // around the egress proxy while private network addresses are refused, that
 // WebRTC over TURN/TCP still goes through the proxy and is judged, and that
 // WebSockets and the proxy's refusals appear in get_network_logs. It pins
-// the known gaps: WebKit on Linux sends WebRTC UDP (#217) and TURN/TCP (#256)
-// around the proxy, and Firefox makes no TURN/TCP connection through
-// Playwright's proxy.
+// what each engine gives up: WebKit pages have no RTCPeerConnection while the
+// proxy runs, since WebKit on Linux sends WebRTC UDP and TURN/TCP around it
+// (#256), and Firefox makes no TURN/TCP connection through Playwright's
+// proxy.
 func TestBrowserUDPIntegration(t *testing.T) {
 	local := localAddress(t)
 	privateWS := newTCPFixture(t, false)
@@ -294,14 +314,7 @@ func TestBrowserUDPIntegration(t *testing.T) {
 			before := stun.n.Load()
 			got := run(t, h, id, stunScript(local, stun.port()))
 			t.Logf("RTCPeerConnection: %s", got)
-			n := stun.n.Load() - before
-			if n != 0 && bt == browser.BrowserWebKit && runtime.GOOS == "linux" {
-				// WebKit on Linux has RTCPeerConnection and no switch that
-				// keeps its UDP behind a proxy; container egress rules
-				// that deny UDP to private ranges are #217.
-				t.Skipf("WebKit on Linux sent %d STUN datagrams around the proxy; known gap, see #217", n)
-			}
-			if n != 0 {
+			if n := stun.n.Load() - before; n != 0 {
 				t.Errorf("STUN listener received %d datagrams, want 0 (script: %s)", n, got)
 			}
 		})
@@ -309,16 +322,21 @@ func TestBrowserUDPIntegration(t *testing.T) {
 		t.Run("turn over tcp is judged/"+string(bt), func(t *testing.T) {
 			id := sessionOn(t, h, bt, "/")
 			beforePrivate := turnPrivate.n.Load()
-			if got := run(t, h, id, turnTCPScript(local, turnPrivate.port())); strings.HasPrefix(got, "unsupported") {
-				t.Skipf("%s cannot make a TURN/TCP connection: %s", bt, got)
-			}
+			got := run(t, h, id, turnTCPScript(local, turnPrivate.port()))
 			if n := turnPrivate.n.Load() - beforePrivate; n != 0 {
-				if bt == browser.BrowserWebKit && runtime.GOOS == "linux" {
-					// WebKit 27.2 on Linux makes TURN/TCP connections
-					// directly, around the proxy (26.5 refused the URL).
-					t.Skipf("WebKit on Linux made %d TURN/TCP connections to a private port around the proxy; known gap, see #256", n)
+				t.Errorf("TURN listener on a private port accepted %d connections, want 0 (script: %s)", n, got)
+			}
+			if bt == browser.BrowserWebKit {
+				// WebKit pages have no RTCPeerConnection while the proxy
+				// runs, since WebKit 27.2 on Linux makes TURN/TCP
+				// connections around it (#256).
+				if got != "unsupported" {
+					t.Errorf("WebKit RTCPeerConnection: %s, want unsupported", got)
 				}
-				t.Errorf("TURN listener on a private port accepted %d connections, want 0", n)
+				return
+			}
+			if strings.HasPrefix(got, "unsupported") {
+				t.Skipf("%s cannot make a TURN/TCP connection: %s", bt, got)
 			}
 
 			beforePublic := turnPublic.n.Load()
@@ -387,6 +405,19 @@ func TestBrowserUDPIntegration(t *testing.T) {
 			}
 		})
 	}
+
+	// No realm of a WebKit page has WebRTC while the proxy runs, and on
+	// Linux, where WebKit has it, the same page has it without the proxy.
+	t.Run("webkit pages have no webrtc", func(t *testing.T) {
+		if got := run(t, h, sessionOn(t, h, browser.BrowserWebKit, "/"), webRTCRealmsScript); got != "none" {
+			t.Errorf("WebKit realms with RTCPeerConnection behind the proxy: %s, want none", got)
+		}
+		got := run(t, open, sessionOn(t, open, browser.BrowserWebKit, "/"), webRTCRealmsScript)
+		t.Logf("WebKit realms with RTCPeerConnection without a proxy: %s", got)
+		if runtime.GOOS == "linux" && got != "page,iframe,popup" {
+			t.Errorf("WebKit realms with RTCPeerConnection without a proxy: %s, want page,iframe,popup", got)
+		}
+	})
 
 	// The control: with no proxy, Chromium gets no UDP flag and its STUN
 	// request reaches the listener, so the listener is known to work.
