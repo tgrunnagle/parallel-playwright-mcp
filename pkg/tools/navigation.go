@@ -18,7 +18,8 @@ import (
 // summary navigate, go_back, go_forward, and reload return. It follows "a state
 // summary of the page ...".
 const navigationStatusDescription = "including the HTTP status of the document the tab shows as httpStatus and, " +
-	"when the page looks like a bot challenge or block page, a suspectedBlock reason"
+	"when the page looks like a bot challenge or block page, a suspectedBlock reason and a challenge object (" + challengeDescription + "), " +
+	"and, when the tool waited for a challenge to clear (see challengeWaitMs), challengeWaitedMs and, when it cleared, challengeCleared: true"
 
 // historyErrorsDescription lists the errors go_back, go_forward, and reload
 // return. It ends their third sentence, after a clause that leads into it.
@@ -80,6 +81,7 @@ func NavigateTool() mcp.Tool {
 		mcp.WithBoolean("includeSnapshot",
 			mcp.Description(includeSnapshotDescription()),
 		),
+		challengeWaitParam(),
 	)
 }
 
@@ -117,6 +119,10 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		// Build Playwright options from optional parameters. A bad waitUntil
 		// is rejected before the session is looked up.
 		opts, err := buildGotoOptions(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
+		challengeWait, err := challengeWaitArg(args, responseConfig)
 		if err != nil {
 			return errorResult(err), nil
 		}
@@ -163,6 +169,7 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
 			return result, nil
 		}
+		rec.challengeWait = navigationChallengeWait(ctx, "navigate", sess, page, resp, challengeWait)
 
 		slog.Info("navigation completed", "tool", "navigate", "sessionID", session.LogID(sessionID), "url", url)
 		return rec.finish(ctx, fmt.Sprintf("Navigated to %s", url)), nil
@@ -193,6 +200,7 @@ func GoBackTool() mcp.Tool {
 		mcp.WithBoolean("includeSnapshot",
 			mcp.Description(includeSnapshotDescription()),
 		),
+		challengeWaitParam(),
 	)
 }
 
@@ -216,6 +224,10 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		// Build Playwright options from optional parameters. A bad waitUntil
 		// is rejected before the session is looked up.
 		opts, err := buildGoBackOptions(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
+		challengeWait, err := challengeWaitArg(args, responseConfig)
 		if err != nil {
 			return errorResult(err), nil
 		}
@@ -260,6 +272,7 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
 			return result, nil
 		}
+		rec.challengeWait = navigationChallengeWait(ctx, "go_back", sess, page, resp, challengeWait)
 
 		slog.Debug("navigated back", "tool", "go_back", "sessionID", session.LogID(sessionID), "url", resp.URL())
 		return rec.finish(ctx, fmt.Sprintf("Navigated back to %s", resp.URL())), nil
@@ -290,6 +303,7 @@ func GoForwardTool() mcp.Tool {
 		mcp.WithBoolean("includeSnapshot",
 			mcp.Description(includeSnapshotDescription()),
 		),
+		challengeWaitParam(),
 	)
 }
 
@@ -313,6 +327,10 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 		// Build Playwright options from optional parameters. A bad waitUntil
 		// is rejected before the session is looked up.
 		opts, err := buildGoForwardOptions(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
+		challengeWait, err := challengeWaitArg(args, responseConfig)
 		if err != nil {
 			return errorResult(err), nil
 		}
@@ -357,6 +375,7 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 		if result, ok := nonHTMLDocumentResult(ctx, page, false); ok {
 			return result, nil
 		}
+		rec.challengeWait = navigationChallengeWait(ctx, "go_forward", sess, page, resp, challengeWait)
 
 		slog.Debug("navigated forward", "tool", "go_forward", "sessionID", session.LogID(sessionID), "url", resp.URL())
 		return rec.finish(ctx, fmt.Sprintf("Navigated forward to %s", resp.URL())), nil
@@ -385,6 +404,7 @@ func ReloadTool() mcp.Tool {
 		mcp.WithBoolean("includeSnapshot",
 			mcp.Description(includeSnapshotDescription()),
 		),
+		challengeWaitParam(),
 	)
 }
 
@@ -408,6 +428,10 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 		// Build Playwright options from optional parameters. A bad waitUntil
 		// is rejected before the session is looked up.
 		opts, err := buildReloadOptions(args)
+		if err != nil {
+			return errorResult(err), nil
+		}
+		challengeWait, err := challengeWaitArg(args, responseConfig)
 		if err != nil {
 			return errorResult(err), nil
 		}
@@ -452,6 +476,7 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 				return result, nil
 			}
 		}
+		rec.challengeWait = navigationChallengeWait(ctx, "reload", sess, page, resp, challengeWait)
 
 		slog.Debug("page reloaded", "tool", "reload", "sessionID", session.LogID(sessionID), "url", page.URL())
 		return rec.finish(ctx, fmt.Sprintf("Reloaded page: %s", page.URL())), nil

@@ -76,6 +76,9 @@ const (
 	SuggestHTTPNotFound    = "Check the URL"
 	SuggestHTTPRateLimited = "The server is rate limiting; wait before retrying"
 	SuggestHTTPServerError = "The server failed; retrying later may work"
+	// SuggestHTTPPaymentRequired is the hint for HTTP 402, which a site sends
+	// when it charges for automated access.
+	SuggestHTTPPaymentRequired = "The site charges for automated access; the page cannot be read without an arrangement with the site"
 )
 
 // MsgStaleRef is the message of the error returned for an element ref that is no

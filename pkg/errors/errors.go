@@ -385,6 +385,8 @@ func HTTPStatusHint(status int) string {
 	switch {
 	case status == 401, status == 403:
 		return SuggestHTTPRefused
+	case status == 402:
+		return SuggestHTTPPaymentRequired
 	case status == 404, status == 410:
 		return SuggestHTTPNotFound
 	case status == 429:

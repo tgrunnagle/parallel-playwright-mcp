@@ -361,7 +361,7 @@ func TestSizeCapsIntegration(t *testing.T) {
 				"maxBodyChars":       suspectedBlockMaxBodyChars,
 				"maxStatusBodyChars": suspectedBlockStatusMaxBodyChars,
 				"status":             nil,
-			}, map[string]any{"reason": ""}},
+			}, map[string]any{"reason": "", "failed": true}},
 		} {
 			var args []any
 			if tc.arg != nil {

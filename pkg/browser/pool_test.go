@@ -766,6 +766,124 @@ func TestNewContextStorageStateFailure(t *testing.T) {
 	})
 }
 
+// initScriptContext is a playwright.BrowserContext that records the init
+// scripts added to it, failing with what onAdd returns when set, and whether
+// any was added before SetStorageState.
+type initScriptContext struct {
+	fakeBrowserContext
+	onAdd         func() error
+	scripts       []string
+	scriptsAtLoad int
+}
+
+func (c *initScriptContext) AddInitScript(script playwright.Script) error {
+	if c.onAdd != nil {
+		if err := c.onAdd(); err != nil {
+			return err
+		}
+	}
+	c.scripts = append(c.scripts, *script.Content)
+	return nil
+}
+
+func (c *initScriptContext) SetStorageState(string) error {
+	c.scriptsAtLoad = len(c.scripts)
+	return nil
+}
+
+// TestNewContextWebKitWebRTCScript checks that a WebKit context gets
+// webkitNoWebRTCScript, before its profile loads, when the pool or the
+// context has a proxy, and that no other context gets it.
+func TestNewContextWebKitWebRTCScript(t *testing.T) {
+	newPool := func(bt BrowserType, poolProxy string, bc playwright.BrowserContext) *browserPool {
+		p := NewBrowserPoolWithOptions(PoolOptions{DefaultHeadless: true, Proxy: poolProxy}).(*browserPool)
+		p.running = true
+		p.browsers[zeroKey(bt)] = &readyBrowser{ctx: bc}
+		p.stats[bt] = &BrowserStats{Running: true}
+		return p
+	}
+	const proxy = "http://127.0.0.1:1"
+	tests := []struct {
+		name         string
+		bt           BrowserType
+		poolProxy    string
+		contextProxy string
+		want         bool
+	}{
+		{name: "webkit with pool proxy", bt: BrowserWebKit, poolProxy: proxy, want: true},
+		{name: "webkit with context proxy", bt: BrowserWebKit, contextProxy: proxy, want: true},
+		{name: "webkit with both", bt: BrowserWebKit, poolProxy: proxy, contextProxy: proxy, want: true},
+		{name: "webkit without proxy", bt: BrowserWebKit},
+		{name: "chromium with proxy", bt: BrowserChromium, poolProxy: proxy, contextProxy: proxy},
+		{name: "firefox with proxy", bt: BrowserFirefox, poolProxy: proxy, contextProxy: proxy},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bc := &initScriptContext{}
+			p := newPool(tt.bt, tt.poolProxy, bc)
+			c, err := p.NewContext(context.Background(), tt.bt, ContextOptions{Proxy: tt.contextProxy, StorageStatePath: "profile.json"})
+			if err != nil {
+				t.Fatalf("NewContext error = %v", err)
+			}
+			if c != bc {
+				t.Fatalf("NewContext returned %v, want the browser's context", c)
+			}
+			var want []string
+			if tt.want {
+				want = []string{webkitNoWebRTCScript}
+			}
+			if !slices.Equal(bc.scripts, want) {
+				t.Errorf("init scripts = %q, want %q", bc.scripts, want)
+			}
+			if bc.scriptsAtLoad != len(want) {
+				t.Errorf("%d init scripts added before the profile loaded, want %d", bc.scriptsAtLoad, len(want))
+			}
+		})
+	}
+
+	t.Run("failure closes the context", func(t *testing.T) {
+		bc := &initScriptContext{onAdd: func() error { return errors.New("target closed") }}
+		p := newPool(BrowserWebKit, proxy, bc)
+		c, err := p.NewContext(context.Background(), BrowserWebKit, ContextOptions{Proxy: proxy})
+		if err == nil || !strings.Contains(err.Error(), "target closed") {
+			t.Fatalf("NewContext error = %v, want the init script error", err)
+		}
+		if c != nil {
+			t.Errorf("NewContext returned context %v, want nil", c)
+		}
+		if !bc.isClosed() {
+			t.Error("context was left open after its init script failed")
+		}
+		if len(p.contextKeys) != 0 {
+			t.Errorf("contextKeys has %d entries, want 0", len(p.contextKeys))
+		}
+		if len(p.waiting) != 0 {
+			t.Errorf("waiting has %d entries, want 0: the creation still holds its slot", len(p.waiting))
+		}
+	})
+
+	t.Run("stop during init script", func(t *testing.T) {
+		bc := &initScriptContext{}
+		p := newPool(BrowserWebKit, proxy, bc)
+		bc.onAdd = func() error {
+			if err := p.Stop(context.Background()); err != nil {
+				t.Errorf("Stop() error = %v", err)
+			}
+			return errors.New("target closed")
+		}
+		_, err := p.NewContext(context.Background(), BrowserWebKit, ContextOptions{Proxy: proxy})
+		if !errors.Is(err, ErrPoolNotRunning) {
+			t.Errorf("NewContext error = %v, want %v", err, ErrPoolNotRunning)
+		}
+		if !bc.isClosed() {
+			t.Error("context was left open after Stop interrupted the init script")
+		}
+		if len(p.waiting) != 0 {
+			t.Errorf("waiting has %d entries, want 0: the creation still holds its slot", len(p.waiting))
+		}
+	})
+}
+
 // TestPrepareContextUserAgent checks the user agent priority: per-session,
 // then per-browser config, then the default built at launch.
 func TestPrepareContextUserAgent(t *testing.T) {

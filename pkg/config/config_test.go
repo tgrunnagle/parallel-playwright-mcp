@@ -39,6 +39,14 @@ func TestLoadWithDefaults(t *testing.T) {
 		t.Errorf("ToURLPolicy() = %+v, want a policy refusing private addresses", p)
 	}
 
+	// Navigation waits up to 15 seconds for a challenge that clears itself
+	if cfg.Tools.ChallengeWaitMs != 15000 {
+		t.Errorf("Tools.ChallengeWaitMs = %d, want 15000", cfg.Tools.ChallengeWaitMs)
+	}
+	if got := cfg.Tools.ToResponseConfig().ChallengeWait; got != 15*time.Second {
+		t.Errorf("ToResponseConfig().ChallengeWait = %v, want 15s", got)
+	}
+
 	// An upstream proxy is not used unless configured
 	if cfg.Tools.AllowUpstreamProxy {
 		t.Error("Tools.AllowUpstreamProxy = true, want false")
@@ -461,6 +469,20 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			checkFn:  func(c *Config) bool { return !c.Tools.AllowUpstreamProxy },
 			wantDesc: "Tools.AllowUpstreamProxy = false (from off)",
 		},
+		{
+			name:    "MCP_CHALLENGE_WAIT_MS=0 turns the challenge wait off",
+			envVars: map[string]string{"MCP_CHALLENGE_WAIT_MS": "0"},
+			checkFn: func(c *Config) bool {
+				return c.Tools.ChallengeWaitMs == 0 && c.Tools.ToResponseConfig().ChallengeWait == 0
+			},
+			wantDesc: "Tools.ChallengeWaitMs = 0",
+		},
+		{
+			name:     "MCP_CHALLENGE_WAIT_MS override",
+			envVars:  map[string]string{"MCP_CHALLENGE_WAIT_MS": "2500"},
+			checkFn:  func(c *Config) bool { return c.Tools.ToResponseConfig().ChallengeWait == 2500*time.Millisecond },
+			wantDesc: "Tools.ChallengeWaitMs = 2500",
+		},
 	}
 
 	for _, tt := range tests {
@@ -586,6 +608,46 @@ func TestValidate(t *testing.T) {
 			t.Errorf("allowedHosts %q: Validate() = %v, want one error naming allowedHosts", hosts, errs)
 		}
 	}
+
+	t.Run("challengeWaitMs range", func(t *testing.T) {
+		for _, ms := range []int{0, 1, 15000, 600000} {
+			cfg := LoadWithDefaults()
+			cfg.Tools.ChallengeWaitMs = ms
+			if errs := cfg.Validate(); len(errs) != 0 {
+				t.Errorf("challengeWaitMs %d: Validate() = %v, want no errors", ms, errs)
+			}
+		}
+		for _, ms := range []int{-1, 600001} {
+			cfg := LoadWithDefaults()
+			cfg.Tools.ChallengeWaitMs = ms
+			errs := cfg.Validate()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "challengeWaitMs") {
+				t.Errorf("challengeWaitMs %d: Validate() = %v, want one error naming challengeWaitMs", ms, errs)
+			}
+		}
+	})
+
+	t.Run("a non-numeric MCP_CHALLENGE_WAIT_MS fails Load", func(t *testing.T) {
+		t.Setenv("MCP_CHALLENGE_WAIT_MS", "soon")
+		_, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
+		if err == nil || !strings.Contains(err.Error(), "MCP_CHALLENGE_WAIT_MS") {
+			t.Errorf("Load() error = %v, want one naming MCP_CHALLENGE_WAIT_MS", err)
+		}
+	})
+
+	t.Run("yaml sets challengeWaitMs", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("tools:\n  challengeWaitMs: 0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Tools.ChallengeWaitMs != 0 {
+			t.Errorf("Tools.ChallengeWaitMs = %d, want 0 from yaml", cfg.Tools.ChallengeWaitMs)
+		}
+	})
 
 	t.Run("yaml sets allowedHosts", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.yaml")

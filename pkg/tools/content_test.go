@@ -583,6 +583,9 @@ type mockContentPage struct {
 
 func (m *mockContentPage) URL() string { return m.url }
 
+// Frames returns no frames, so the challenge widget scan finds none.
+func (m *mockContentPage) Frames() []playwright.Frame { return nil }
+
 func (m *mockContentPage) Title() (string, error) { return m.title, m.titleErr }
 
 func (m *mockContentPage) Evaluate(expression string, arg ...any) (any, error) {
@@ -798,7 +801,7 @@ func TestSourceBlock(t *testing.T) {
 		page := &mockContentPage{url: "https://example.com/final", title: "Quote page"}
 		status := 200
 		before := time.Now().UTC().Truncate(time.Second)
-		src := newSourceBlock(page, "héllo", &status, "")
+		src := newSourceBlock(page, "héllo", &status, blockCheck{})
 		if src.URL != "https://example.com/final" || src.Title == nil || *src.Title != "Quote page" {
 			t.Errorf("url/title = %q/%v", src.URL, src.Title)
 		}
@@ -826,7 +829,7 @@ func TestSourceBlock(t *testing.T) {
 
 	t.Run("unreadable title and missing status are omitted", func(t *testing.T) {
 		page := &mockContentPage{url: "data:text/html,x", titleErr: fmt.Errorf("page closed")}
-		result := withSourceBlock(mcp.NewToolResultText("x"), newSourceBlock(page, "x", nil, ""))
+		result := withSourceBlock(mcp.NewToolResultText("x"), newSourceBlock(page, "x", nil, blockCheck{}))
 		blocks := textBlocks(t, result)
 		if len(blocks) != 2 || blocks[0] != "x" {
 			t.Fatalf("blocks = %q", blocks)
@@ -848,7 +851,7 @@ func TestSourceBlock(t *testing.T) {
 	})
 
 	t.Run("empty title is kept", func(t *testing.T) {
-		src := newSourceBlock(&mockContentPage{}, "", nil, "")
+		src := newSourceBlock(&mockContentPage{}, "", nil, blockCheck{})
 		if src.Title == nil || *src.Title != "" {
 			t.Errorf("title = %v, want an empty title, not an omitted one", src.Title)
 		}
@@ -1048,7 +1051,7 @@ func pageInfoEvaluate(contentType string, hasBody bool, suspected string) func(s
 		case documentInfoJS:
 			return documentInfo(contentType, hasBody), nil
 		case detectSuspectedBlockJS:
-			return map[string]any{"reason": suspected}, nil
+			return blockResult(suspected), nil
 		}
 		return nil, fmt.Errorf("unexpected expression %q", expression)
 	}
@@ -1623,7 +1626,8 @@ func testQuerySelectorPagination(t *testing.T) {
 		if err := dec.Decode(&ref); err != nil {
 			t.Fatalf("page block is not JSON: %v\n%s", err, blocks[1])
 		}
-		want := map[string]any{"url": "http://host/list", "title": "List", "suspectedBlock": "element #px-captcha"}
+		want := map[string]any{"url": "http://host/list", "title": "List", "suspectedBlock": "element #px-captcha",
+			"challenge": map[string]any{"vendor": "perimeterx", "kind": "interactive"}}
 		if fmt.Sprint(ref) != fmt.Sprint(want) {
 			t.Errorf("page block = %v, want %v (no httpStatus: the session keeps no record)", ref, want)
 		}
@@ -1668,7 +1672,7 @@ func testQuerySelectorPagination(t *testing.T) {
 		if len(infos) != 10 || infos[0].Text != "Item 60" {
 			t.Errorf("got %d infos", len(infos))
 		}
-		want := `{"total":70,"offset":60,"returned":10,"hasMore":false,"url":"http://host/list","title":"List","suspectedBlock":"element #px-captcha"}`
+		want := `{"total":70,"offset":60,"returned":10,"hasMore":false,"url":"http://host/list","title":"List","suspectedBlock":"element #px-captcha","challenge":{"vendor":"perimeterx","kind":"interactive"}}`
 		if blocks[1] != want {
 			t.Errorf("meta = %s, want %s", blocks[1], want)
 		}
@@ -1688,7 +1692,7 @@ func testGetLinksPagination(t *testing.T) {
 		title: "Links",
 		evaluateFunc: func(expression string, _ ...any) (any, error) {
 			if expression == detectSuspectedBlockJS {
-				return map[string]any{"reason": "element #px-captcha"}, nil
+				return blockResult("element #px-captcha"), nil
 			}
 			return boundedLinks(t, links, truncated), nil
 		},
@@ -1702,7 +1706,7 @@ func testGetLinksPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The session has no shown-document record, so httpStatus is left out.
-	want := `{"total":120,"offset":0,"returned":50,"hasMore":true,"url":"http://host/links","title":"Links","suspectedBlock":"element #px-captcha"}`
+	want := `{"total":120,"offset":0,"returned":50,"hasMore":true,"url":"http://host/links","title":"Links","suspectedBlock":"element #px-captcha","challenge":{"vendor":"perimeterx","kind":"interactive"}}`
 	if len(got) != 50 || blocks[1] != want {
 		t.Errorf("got %d links, meta %s, want %s", len(got), blocks[1], want)
 	}
@@ -1718,7 +1722,7 @@ func testGetLinksPagination(t *testing.T) {
 
 	truncated = true
 	blocks = textBlocks(t, callTool(t, handler, "get_links", map[string]any{"sessionId": "sess-test"}))
-	want = `{"total":120,"offset":0,"returned":50,"hasMore":true,"truncated":true,"url":"http://host/links","title":"Links","suspectedBlock":"element #px-captcha"}`
+	want = `{"total":120,"offset":0,"returned":50,"hasMore":true,"truncated":true,"url":"http://host/links","title":"Links","suspectedBlock":"element #px-captcha","challenge":{"vendor":"perimeterx","kind":"interactive"}}`
 	if blocks[1] != want {
 		t.Errorf("meta of a cut listing = %s, want %s", blocks[1], want)
 	}
@@ -1765,11 +1769,18 @@ func TestDetectSuspectedBlock(t *testing.T) {
 				t.Fatalf("unexpected evaluate call: %q", expression)
 			}
 			gotArg, _ = arg[0].(map[string]any)
-			return map[string]any{"reason": `title "Just a moment..."`}, nil
+			return map[string]any{"reason": `title "Just a moment..."`, "classIndex": 1}, nil
 		}}
 		status := http.StatusAccepted
-		if got := detectSuspectedBlock(context.Background(), page, &status); got != `title "Just a moment..."` {
-			t.Errorf("reason = %q", got)
+		got := detectSuspectedBlock(context.Background(), page, &status, true)
+		if got.reason != `title "Just a moment..."` || got.failed {
+			t.Errorf("check = %+v", got)
+		}
+		if got.challenge == nil || *got.challenge != (challenge{Vendor: vendorCloudflare, Kind: kindManaged}) {
+			t.Errorf("challenge = %+v, want cloudflare managed", got.challenge)
+		}
+		if gotArg["challenged"] != true {
+			t.Errorf("evaluate arg challenged = %v, want true", gotArg["challenged"])
 		}
 		markers, _ := gotArg["markers"].([]any)
 		if len(markers) != len(suspectedBlockMarkers) || gotArg["maxBodyChars"] != suspectedBlockMaxBodyChars ||
@@ -1781,12 +1792,13 @@ func TestDetectSuspectedBlock(t *testing.T) {
 		}
 	})
 
-	t.Run("markers keep their order with new ones after the existing ones", func(t *testing.T) {
+	t.Run("markers keep their order, the header first and new ones after the existing ones", func(t *testing.T) {
 		var got []string
 		for _, m := range suspectedBlockMarkers {
 			got = append(got, string(m.kind)+" "+m.value)
 		}
 		want := []string{
+			"header cf-mitigated: challenge",
 			"title Just a moment...",
 			"titlePrefix Attention Required!",
 			"selector #challenge-form",
@@ -1808,14 +1820,65 @@ func TestDetectSuspectedBlock(t *testing.T) {
 		}
 	})
 
-	t.Run("no match, failure, or an unexpected result is no reason", func(t *testing.T) {
+	t.Run("no match is no reason and no challenge", func(t *testing.T) {
+		eval := func(string, ...any) (any, error) {
+			return map[string]any{"reason": "", "classIndex": -1}, nil
+		}
+		if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, false); got != (blockCheck{}) {
+			t.Errorf("check = %+v, want a clean check", got)
+		}
+	})
+
+	t.Run("a document still loading is reported as loading", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			result map[string]any
+			want   blockCheck
+		}{
+			"clean":        {map[string]any{"reason": "", "classIndex": -1, "ready": false}, blockCheck{loading: true}},
+			"loaded clean": {map[string]any{"reason": "", "classIndex": -1, "ready": true}, blockCheck{}},
+		} {
+			eval := func(string, ...any) (any, error) { return tc.result, nil }
+			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, false); got != tc.want {
+				t.Errorf("%s: check = %+v, want %+v", name, got, tc.want)
+			}
+		}
+		eval := func(string, ...any) (any, error) {
+			return map[string]any{"reason": `title "Just a moment..."`, "classIndex": 1, "ready": false}, nil
+		}
+		if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, false); !got.loading || got.reason == "" {
+			t.Errorf("check = %+v, want the reason with loading set", got)
+		}
+	})
+
+	t.Run("failure, a page that threw, or an unexpected result is a failed check", func(t *testing.T) {
 		for name, eval := range map[string]func(string, ...any) (any, error){
-			"no match":   func(string, ...any) (any, error) { return map[string]any{"reason": ""}, nil },
 			"failure":    func(string, ...any) (any, error) { return nil, fmt.Errorf("execution context was destroyed") },
+			"threw":      func(string, ...any) (any, error) { return map[string]any{"reason": "", "failed": true}, nil },
 			"unexpected": func(string, ...any) (any, error) { return "a string", nil },
 		} {
-			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil); got != "" {
-				t.Errorf("%s: reason = %q, want none", name, got)
+			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, false); got != (blockCheck{failed: true}) {
+				t.Errorf("%s: check = %+v, want a failed check with no reason", name, got)
+			}
+		}
+	})
+
+	t.Run("the header reason classifies by the marker below it", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			classIndex any
+			want       challenge
+		}{
+			"no marker below":      {-1, challenge{Vendor: vendorCloudflare, Kind: kindUnknown}},
+			"managed marker below": {1, challenge{Vendor: vendorCloudflare, Kind: kindManaged}},
+			"unknown marker below": {float64(7), challenge{Vendor: vendorCloudflare, Kind: kindBlock}},
+			"index out of range":   {len(suspectedBlockMarkers), challenge{Vendor: vendorCloudflare, Kind: kindUnknown}},
+			"index not a number":   {"1", challenge{Vendor: vendorCloudflare, Kind: kindUnknown}},
+		} {
+			eval := func(string, ...any) (any, error) {
+				return map[string]any{"reason": "response header " + cfMitigatedChallenge, "classIndex": tc.classIndex}, nil
+			}
+			got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, true)
+			if got.reason != "response header cf-mitigated: challenge" || got.challenge == nil || *got.challenge != tc.want {
+				t.Errorf("%s: check = %+v (challenge %+v), want the header reason and %+v", name, got, got.challenge, tc.want)
 			}
 		}
 	})
@@ -1824,10 +1887,10 @@ func TestDetectSuspectedBlock(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
-			return map[string]any{"reason": "element #px-captcha"}, nil
+			return blockResult("element #px-captcha"), nil
 		}}
-		if got := detectSuspectedBlock(ctx, page, nil); got != "" || page.evaluated != 0 {
-			t.Errorf("reason = %q after %d evaluations, want none and no evaluation", got, page.evaluated)
+		if got := detectSuspectedBlock(ctx, page, nil, false); got != (blockCheck{failed: true}) || page.evaluated != 0 {
+			t.Errorf("check = %+v after %d evaluations, want a failed check and no evaluation", got, page.evaluated)
 		}
 	})
 
@@ -1838,10 +1901,10 @@ func TestDetectSuspectedBlock(t *testing.T) {
 		defer close(release)
 		page := &mockContentPage{evaluateFunc: func(string, ...any) (any, error) {
 			<-release
-			return map[string]any{"reason": "element #px-captcha"}, nil
+			return blockResult("element #px-captcha"), nil
 		}}
-		if got := detectSuspectedBlock(ctx, page, nil); got != "" {
-			t.Errorf("reason = %q, want none once the context ends", got)
+		if got := detectSuspectedBlock(ctx, page, nil, false); got != (blockCheck{failed: true}) {
+			t.Errorf("check = %+v, want a failed check once the context ends", got)
 		}
 	})
 
@@ -1850,7 +1913,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			mockContentPage: mockContentPage{
 				evaluateFunc: func(expression string, arg ...any) (any, error) {
 					if expression == detectSuspectedBlockJS {
-						return map[string]any{"reason": `title "Just a moment..."`}, nil
+						return blockResult(`title "Just a moment..."`), nil
 					}
 					return boundedText("Checking your browser"), nil
 				},
@@ -1869,11 +1932,16 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			closeSessionFunc: func(ctx context.Context, browserSessionID string) error { return nil },
 		}
 		handler := NavigateAndExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
-		blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/"}))
+		// challengeWaitMs 0 reads the challenge page as it is, without the
+		// wait for it to clear.
+		blocks := textBlocks(t, callTool(t, handler, "navigate_and_extract_text", map[string]any{"url": "https://example.com/", "challengeWaitMs": 0}))
 		if len(blocks) != 2 || blocks[0] != "Checking your browser" {
 			t.Fatalf("blocks = %q, want the text and the source block", blocks)
 		}
 		src := decodeSourceBlock(t, blocks[1])
+		if src.ChallengeWaitedMs != nil || src.ChallengeCleared {
+			t.Errorf("source block = %s, want no challenge wait fields when the wait is off", blocks[1])
+		}
 		if src.SuspectedBlock != `title "Just a moment..."` {
 			t.Errorf("suspectedBlock = %q", src.SuspectedBlock)
 		}
@@ -1885,7 +1953,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 	t.Run("extract_text puts the reason in the source block", func(t *testing.T) {
 		page := &mockContentPage{evaluateFunc: func(expression string, arg ...any) (any, error) {
 			if expression == detectSuspectedBlockJS {
-				return map[string]any{"reason": "element #px-captcha"}, nil
+				return blockResult("element #px-captcha"), nil
 			}
 			return boundedText("Press and hold"), nil
 		}}

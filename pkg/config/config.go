@@ -40,6 +40,7 @@ const (
 	DefaultBackoffFactor    = 2.0
 	DefaultJitter           = 0.1
 	DefaultMaxResponseChars = tools.DefaultMaxResponseChars
+	DefaultChallengeWaitMs  = int(tools.DefaultChallengeWait / time.Millisecond)
 	DefaultMaxConnections   = 1024
 
 	DefaultMaxConcurrentCalls             = 100
@@ -356,12 +357,18 @@ func (c *Config) ToProfileConfig() *tools.ProfileConfig {
 //
 //	tools:
 //	  maxResponseChars: 40000  # Response budget for content tools, in characters
+//	  challengeWaitMs: 15000  # Wait for a bot challenge that clears itself, in ms; 0 turns it off
 //	  allowPrivateNetwork: false  # Let tools and pages reach private network addresses
 //	  allowUpstreamProxy: false  # Let URL-policy requests go through an upstream proxy
 //	  maxConcurrentCalls: 100  # Tool calls in flight at once, server-wide
 //	  maxConcurrentCallsPerPrincipal: 20  # With auth on only: tool calls one principal has in flight
 type ToolsConfig struct {
 	MaxResponseChars int `yaml:"maxResponseChars"`
+	// ChallengeWaitMs is how long navigate, go_back, go_forward, reload, and
+	// navigate_and_extract_text wait, unless a call's challengeWaitMs says
+	// otherwise, for a bot challenge that looks like it clears on its own,
+	// in milliseconds from 0 to tools.MaxTimeoutMs; 0 turns the wait off.
+	ChallengeWaitMs int `yaml:"challengeWaitMs"`
 	// MaxConcurrentCalls caps the tool calls in flight at once, across all
 	// clients; a call over it is refused at once. It must be at least 1.
 	MaxConcurrentCalls int `yaml:"maxConcurrentCalls"`
@@ -395,7 +402,10 @@ func (tc *ToolsConfig) ToURLPolicy() *tools.URLPolicy {
 
 // ToResponseConfig converts ToolsConfig to tools.ResponseConfig for use by content tools.
 func (tc *ToolsConfig) ToResponseConfig() *tools.ResponseConfig {
-	return &tools.ResponseConfig{MaxResponseChars: tc.MaxResponseChars}
+	return &tools.ResponseConfig{
+		MaxResponseChars: tc.MaxResponseChars,
+		ChallengeWait:    time.Duration(tc.ChallengeWaitMs) * time.Millisecond,
+	}
 }
 
 // LoggingConfig contains logging settings.
@@ -539,6 +549,7 @@ func LoadWithDefaults() *Config {
 		},
 		Tools: ToolsConfig{
 			MaxResponseChars:               DefaultMaxResponseChars,
+			ChallengeWaitMs:                DefaultChallengeWaitMs,
 			MaxConcurrentCalls:             DefaultMaxConcurrentCalls,
 			MaxConcurrentCallsPerPrincipal: DefaultMaxConcurrentCallsPerPrincipal,
 		},
@@ -817,6 +828,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if wait := os.Getenv("MCP_CHALLENGE_WAIT_MS"); wait != "" {
+		val, err := strconv.Atoi(wait)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid MCP_CHALLENGE_WAIT_MS %q: must be a whole number of milliseconds", wait))
+		} else {
+			c.Tools.ChallengeWaitMs = val
+		}
+	}
+
 	if allow := os.Getenv("MCP_ALLOW_PRIVATE_NETWORK"); allow != "" {
 		val, ok := parseBool(allow)
 		if !ok {
@@ -992,6 +1012,9 @@ func (c *Config) Validate() []error {
 	// Validate tools settings
 	if c.Tools.MaxResponseChars < 1 {
 		errs = append(errs, fmt.Errorf("invalid tools maxResponseChars %d: must be a positive integer", c.Tools.MaxResponseChars))
+	}
+	if c.Tools.ChallengeWaitMs < 0 || c.Tools.ChallengeWaitMs > tools.MaxTimeoutMs {
+		errs = append(errs, fmt.Errorf("invalid tools challengeWaitMs %d: must be from 0 to %d", c.Tools.ChallengeWaitMs, tools.MaxTimeoutMs))
 	}
 
 	// Validate enabled_tools

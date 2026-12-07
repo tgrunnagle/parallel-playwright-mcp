@@ -174,7 +174,7 @@ func TestShownDocumentStatusIntegration(t *testing.T) {
 		id := openSessionAt(t, mgr, ts.URL+"/challenge")
 		summary(t, callIntegrationTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/ok"}))
 
-		back := summary(t, callIntegrationTool(t, goBack, "go_back", map[string]any{"sessionId": id}))
+		back := summary(t, callIntegrationTool(t, goBack, "go_back", map[string]any{"sessionId": id, "challengeWaitMs": 0}))
 		wantStatus(t, back, http.StatusForbidden)
 		if back["suspectedBlock"] != `title "Just a moment..."` {
 			t.Errorf("go_back suspectedBlock = %v, want the challenge title", back["suspectedBlock"])

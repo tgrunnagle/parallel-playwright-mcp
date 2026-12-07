@@ -36,7 +36,7 @@ func withReadReserve(ctx context.Context) (context.Context, context.CancelFunc) 
 // ended, as after a load that timed out, it checks once. It returns nil once
 // the element is visible. Running out of time returns [-32003] naming the
 // selector, which adds that the page looks like a bot challenge when
-// detectSuspectedBlock, run within readCtx, says so; a malformed selector
+// checkShownPage, run within readCtx, says so; a malformed selector
 // returns [-32602].
 func waitForContent(waitCtx, readCtx context.Context, sess *session.BrowserSession, page playwright.Page, resp playwright.Response, selector string) *mcp.CallToolResult {
 	locator := page.Locator(selector).Filter(playwright.LocatorFilterOptions{Visible: playwright.Bool(true)}).First()
@@ -74,8 +74,8 @@ func waitForContent(waitCtx, readCtx context.Context, sess *session.BrowserSessi
 	}
 
 	operation := fmt.Sprintf("waiting for selector %s to be visible", selector)
-	if suspected := detectSuspectedBlock(readCtx, page, shownStatus(sess, page, resp)); suspected != "" {
-		operation += "; the page looks like a bot challenge (" + suspected + ")"
+	if block := checkShownPage(readCtx, sess, page, shownStatus(sess, page, resp)); block.reason != "" {
+		operation += "; the page looks like a bot challenge (" + block.reason + ")"
 	}
 	slog.Error("waiting for content timed out", "selector", selector, "error", err)
 	return errorResult(errors.WrapTimeoutError(operation, timeoutMs, err))
