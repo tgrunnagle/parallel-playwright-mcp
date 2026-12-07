@@ -12,11 +12,11 @@ func blockResult(reason string) map[string]any {
 	if reason != "" {
 		for i, m := range suspectedBlockMarkers {
 			if strings.Contains(reason, m.value) {
-				return map[string]any{"reason": reason, "index": i, "classIndex": i}
+				return map[string]any{"reason": reason, "classIndex": i}
 			}
 		}
 	}
-	return map[string]any{"reason": reason, "index": -1, "classIndex": -1}
+	return map[string]any{"reason": reason, "classIndex": -1}
 }
 
 // TestChallengeClassification checks the vendor and kind each suspected-block

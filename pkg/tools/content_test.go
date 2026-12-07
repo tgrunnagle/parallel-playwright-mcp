@@ -1769,7 +1769,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 				t.Fatalf("unexpected evaluate call: %q", expression)
 			}
 			gotArg, _ = arg[0].(map[string]any)
-			return map[string]any{"reason": `title "Just a moment..."`, "index": 1, "classIndex": 1}, nil
+			return map[string]any{"reason": `title "Just a moment..."`, "classIndex": 1}, nil
 		}}
 		status := http.StatusAccepted
 		got := detectSuspectedBlock(context.Background(), page, &status, true)
@@ -1822,7 +1822,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 
 	t.Run("no match is no reason and no challenge", func(t *testing.T) {
 		eval := func(string, ...any) (any, error) {
-			return map[string]any{"reason": "", "index": -1, "classIndex": -1}, nil
+			return map[string]any{"reason": "", "classIndex": -1}, nil
 		}
 		if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, false); got != (blockCheck{}) {
 			t.Errorf("check = %+v, want a clean check", got)
@@ -1834,8 +1834,8 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			result map[string]any
 			want   blockCheck
 		}{
-			"clean":        {map[string]any{"reason": "", "index": -1, "classIndex": -1, "ready": false}, blockCheck{loading: true}},
-			"loaded clean": {map[string]any{"reason": "", "index": -1, "classIndex": -1, "ready": true}, blockCheck{}},
+			"clean":        {map[string]any{"reason": "", "classIndex": -1, "ready": false}, blockCheck{loading: true}},
+			"loaded clean": {map[string]any{"reason": "", "classIndex": -1, "ready": true}, blockCheck{}},
 		} {
 			eval := func(string, ...any) (any, error) { return tc.result, nil }
 			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, false); got != tc.want {
@@ -1843,7 +1843,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			}
 		}
 		eval := func(string, ...any) (any, error) {
-			return map[string]any{"reason": `title "Just a moment..."`, "index": 1, "classIndex": 1, "ready": false}, nil
+			return map[string]any{"reason": `title "Just a moment..."`, "classIndex": 1, "ready": false}, nil
 		}
 		if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, false); !got.loading || got.reason == "" {
 			t.Errorf("check = %+v, want the reason with loading set", got)
@@ -1874,7 +1874,7 @@ func TestDetectSuspectedBlock(t *testing.T) {
 			"index not a number":   {"1", challenge{Vendor: vendorCloudflare, Kind: kindUnknown}},
 		} {
 			eval := func(string, ...any) (any, error) {
-				return map[string]any{"reason": "response header " + cfMitigatedChallenge, "index": 0, "classIndex": tc.classIndex}, nil
+				return map[string]any{"reason": "response header " + cfMitigatedChallenge, "classIndex": tc.classIndex}, nil
 			}
 			got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, true)
 			if got.reason != "response header cf-mitigated: challenge" || got.challenge == nil || *got.challenge != tc.want {

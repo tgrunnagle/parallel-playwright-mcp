@@ -86,6 +86,14 @@ func (w challengeWaitResult) block(check func() blockCheck) blockCheck {
 	return w.last
 }
 
+// clearedWith reports whether the result can say the challenge cleared: the
+// wait cleared it and reported, the check the result reports, found no
+// suspected block either, so challengeCleared never sits beside a challenge
+// that committed after the wait.
+func (w challengeWaitResult) clearedWith(reported blockCheck) bool {
+	return w.cleared && reported.reason == ""
+}
+
 // waitable reports whether b is a successful check that found a challenge
 // that may clear on its own: kind managed or unknown.
 func waitable(b blockCheck) bool {
@@ -220,6 +228,9 @@ func nextDocument(ctx context.Context, probe challengeProbe, tick <-chan time.Ti
 // page and, when the page is a managed or unknown challenge, waits as
 // awaitChallengeClear does. A wait that ran logs one Debug line at its end.
 func waitForChallengeToClear(ctx context.Context, tool string, sess *session.BrowserSession, page playwright.Page, resp playwright.Response, wait time.Duration) challengeWaitResult {
+	// navigate_and_extract_text calls this directly, so a wait that is off
+	// skips the page check here; awaitChallengeClear's own budget check
+	// guards callers that pass it a check of their own.
 	if wait <= 0 {
 		return challengeWaitResult{}
 	}
@@ -237,6 +248,7 @@ func waitForChallengeToClear(ctx context.Context, tool string, sess *session.Bro
 // go_forward, and reload: the wait ends before ctx does by the read reserve,
 // so the summary is read within the call's timeout.
 func navigationChallengeWait(ctx context.Context, tool string, sess *session.BrowserSession, page playwright.Page, resp playwright.Response, wait time.Duration) challengeWaitResult {
+	// A wait that is off needs no read-reserve context.
 	if wait <= 0 {
 		return challengeWaitResult{}
 	}

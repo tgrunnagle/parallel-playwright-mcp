@@ -203,6 +203,16 @@ func TestAwaitChallengeClear(t *testing.T) {
 		if got := (challengeWaitResult{}).block(func() blockCheck { return failedCheck }); got != failedCheck {
 			t.Errorf("block with no wait = %+v, want the check as it is", got)
 		}
+		cleared := challengeWaitResult{ran: true, cleared: true, last: cleanCheck}
+		if !cleared.clearedWith(cleanCheck) {
+			t.Error("clearedWith a clean reported check = false, want true")
+		}
+		if cleared.clearedWith(managedCheck) {
+			t.Error("clearedWith a reported challenge = true, want false: challengeCleared must not sit beside a challenge")
+		}
+		if ran.clearedWith(cleanCheck) {
+			t.Error("clearedWith after a wait that did not clear = true, want false")
+		}
 		if ms := (challengeWaitResult{ran: true}).waitedMs(); ms == nil || *ms != 1 {
 			t.Errorf("waitedMs of a wait under a millisecond = %v, want 1", ms)
 		}

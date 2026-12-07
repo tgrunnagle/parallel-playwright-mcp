@@ -243,7 +243,7 @@ func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 	if r.navigation {
 		block := r.challengeWait.block(func() blockCheck { return checkShownPage(ctx, r.sess, r.page, summary.HTTPStatus) })
 		summary.SuspectedBlock, summary.Challenge = block.reason, block.challenge
-		summary.ChallengeWaitedMs, summary.ChallengeCleared = r.challengeWait.waitedMs(), r.challengeWait.cleared
+		summary.ChallengeWaitedMs, summary.ChallengeCleared = r.challengeWait.waitedMs(), r.challengeWait.clearedWith(block)
 	}
 	return summary
 }

@@ -659,8 +659,8 @@ var suspectedBlockMarkers = []blockMarker{
 }
 
 // detectSuspectedBlockJS checks the page against the markers it receives and
-// returns {reason, index, classIndex, ready}: reason names the first marker
-// that matched, or is empty when none did, index is that marker's index,
+// returns {reason, classIndex, ready}: reason names the first marker that
+// matched, or is empty when none did,
 // classIndex is the index of the first matching marker other than the header
 // marker, or -1, and ready says the document has reached load (readyState
 // complete), so a document still loading, whose title may not be parsed yet,
@@ -705,17 +705,13 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, sta
 		};
 		const ready = document.readyState === 'complete';
 		let reason = '';
-		let index = -1;
 		for (let i = 0; i < markers.length; i++) {
 			const r = match(markers[i]);
 			if (!r) continue;
-			if (!reason) {
-				reason = r;
-				index = i;
-			}
-			if (markers[i].kind !== 'header') return {reason, index, classIndex: i, ready};
+			if (!reason) reason = r;
+			if (markers[i].kind !== 'header') return {reason, classIndex: i, ready};
 		}
-		return {reason, index, classIndex: -1, ready};
+		return {reason, classIndex: -1, ready};
 	} catch (e) {
 		return {reason: '', failed: true};
 	}
@@ -2833,7 +2829,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// The source block goes last, after any pagination notice.
 		src := ext.sourceBlock(page, status, block)
 		src.LoadTimedOut = loadTimedOut
-		src.ChallengeWaitedMs, src.ChallengeCleared = wait.waitedMs(), wait.cleared
+		src.ChallengeWaitedMs, src.ChallengeCleared = wait.waitedMs(), wait.clearedWith(block)
 		return withSourceBlock(textToolResult(ext, offset, maxChars), src), nil
 	}
 }
