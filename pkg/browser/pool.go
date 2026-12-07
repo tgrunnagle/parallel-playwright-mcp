@@ -902,8 +902,8 @@ func (p *browserPool) leave(a *creation) {
 
 // createContext does NewContext's work, waiting on each step: the launch,
 // browser.NewContext, WebKit's WebRTC init script while a proxy is in use,
-// and SetStorageState. It tracks the context only if a
-// has not been abandoned, and closes it otherwise.
+// and SetStorageState. It tracks the context only if a has not been
+// abandoned, and closes it otherwise.
 func (p *browserPool) createContext(key engineKey, opts ContextOptions, a *creation) (playwright.BrowserContext, error) {
 	browserType := key.browserType
 	browser, contextOpts, err := p.prepareContext(key, opts, a)
@@ -926,20 +926,10 @@ func (p *browserPool) createContext(key engineKey, opts ContextOptions, a *creat
 	}
 
 	// Remove WebKit's WebRTC before any page opens, the profile load's
-	// included, when the context sends its connections through a proxy.
-	if browserType == BrowserWebKit && (opts.Proxy != "" || p.proxy != "") {
-		if err := browserContext.AddInitScript(playwright.Script{Content: playwright.String(webkitNoWebRTCScript)}); err != nil {
-			if closeErr := browserContext.Close(); closeErr != nil {
-				slog.Error("failed to close browser context after init script error", "browserType", browserType, "error", closeErr)
-			}
-			lostErr := p.lostSince(key, browser)
-			p.leave(a)
-			if lostErr != nil {
-				return nil, lostErr
-			}
-			slog.Error("failed to add the WebRTC init script", "browserType", browserType, "error", err)
-			return nil, fmt.Errorf("failed to create browser context: %w", err)
-		}
+	// included.
+	if err := p.addWebRTCScript(browserType, opts, browserContext); err != nil {
+		return nil, p.failContext(key, browser, browserContext, a, "init script", "failed to add the WebRTC init script", err,
+			fmt.Errorf("failed to create browser context: %w", err))
 	}
 
 	// Load saved storage state through SetStorageState rather than the
@@ -948,18 +938,11 @@ func (p *browserPool) createContext(key engineKey, opts ContextOptions, a *creat
 	// the file's JSON to the driver as is.
 	if opts.StorageStatePath != "" {
 		if err := browserContext.SetStorageState(opts.StorageStatePath); err != nil {
-			if closeErr := browserContext.Close(); closeErr != nil {
-				slog.Error("failed to close browser context after storage state error", "browserType", browserType, "error", closeErr)
-			}
 			// Stop closing the browser mid-load, or the engine crashing,
-			// fails SetStorageState too; report that, not a bad profile.
-			lostErr := p.lostSince(key, browser)
-			p.leave(a)
-			if lostErr != nil {
-				return nil, lostErr
-			}
-			slog.Error("failed to load storage state", "browserType", browserType, "error", err)
-			return nil, fmt.Errorf("%w: %w", ErrStorageState, err)
+			// fails SetStorageState too; failContext reports that, not a
+			// bad profile.
+			return nil, p.failContext(key, browser, browserContext, a, "storage state", "failed to load storage state", err,
+				fmt.Errorf("%w: %w", ErrStorageState, err))
 		}
 	}
 
@@ -1045,6 +1028,35 @@ func (p *browserPool) lostSince(key engineKey, browser playwright.Browser) error
 		return ErrEngineLost
 	}
 	return nil
+}
+
+// addWebRTCScript gives browserContext webkitNoWebRTCScript when it is a
+// WebKit context and the pool or opts has a proxy, and does nothing
+// otherwise.
+func (p *browserPool) addWebRTCScript(browserType BrowserType, opts ContextOptions, browserContext playwright.BrowserContext) error {
+	if browserType != BrowserWebKit || (opts.Proxy == "" && p.proxy == "") {
+		return nil
+	}
+	return browserContext.AddInitScript(playwright.Script{Content: playwright.String(webkitNoWebRTCScript)})
+}
+
+// failContext ends a creation whose context was made but whose step (such
+// as "storage state") then failed with err: it closes the context and stops
+// counting a's caller as waiting. It returns the pool's stop or the engine's
+// loss when one happened meanwhile, since that can fail the step too, and
+// otherwise logs failMsg and returns result.
+func (p *browserPool) failContext(key engineKey, browser playwright.Browser, browserContext playwright.BrowserContext, a *creation, step, failMsg string, err, result error) error {
+	if closeErr := browserContext.Close(); closeErr != nil {
+		slog.Error("failed to close browser context after "+step+" error", "browserType", key.browserType, "error", closeErr)
+	}
+	// Check for a loss before leaving, which may close the engine.
+	lostErr := p.lostSince(key, browser)
+	p.leave(a)
+	if lostErr != nil {
+		return lostErr
+	}
+	slog.Error(failMsg, "browserType", key.browserType, "error", err)
+	return result
 }
 
 // errCreationAbandoned is returned, unread, by a creation whose caller gave up
@@ -1544,10 +1556,10 @@ const webkitNoWebRTCScript = `(() => {
 // proxy's sink listener, with no bypass. With a proxy, a Chromium launch
 // also gets chromiumProxyOnlyArgs after the configured args, and a Firefox
 // launch firefoxProxyOnlyPref, so no UDP leaves the browser around the
-// proxy; WebKit has no such switch, so createContext gives its contexts
-// webkitNoWebRTCScript instead. An empty proxy sets none of these. A
-// Chromium launch whose options set Sandbox gets ChromiumSandbox; no other
-// launch sets it.
+// proxy. WebKit has no such switch; createContext gives a WebKit context
+// webkitNoWebRTCScript while a proxy is in use. An empty proxy sets none of
+// these. A Chromium launch whose options set Sandbox gets ChromiumSandbox;
+// no other launch sets it.
 func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *BrowserLaunchOptions, proxy string) playwright.BrowserTypeLaunchOptions {
 	launchOpts := playwright.BrowserTypeLaunchOptions{
 		Headless: playwright.Bool(defaultHeadless),

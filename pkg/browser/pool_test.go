@@ -767,18 +767,20 @@ func TestNewContextStorageStateFailure(t *testing.T) {
 }
 
 // initScriptContext is a playwright.BrowserContext that records the init
-// scripts added to it, failing with addErr when set, and whether any was
-// added before SetStorageState.
+// scripts added to it, failing with what onAdd returns when set, and whether
+// any was added before SetStorageState.
 type initScriptContext struct {
 	fakeBrowserContext
-	addErr        error
+	onAdd         func() error
 	scripts       []string
 	scriptsAtLoad int
 }
 
 func (c *initScriptContext) AddInitScript(script playwright.Script) error {
-	if c.addErr != nil {
-		return c.addErr
+	if c.onAdd != nil {
+		if err := c.onAdd(); err != nil {
+			return err
+		}
 	}
 	c.scripts = append(c.scripts, *script.Content)
 	return nil
@@ -840,7 +842,7 @@ func TestNewContextWebKitWebRTCScript(t *testing.T) {
 	}
 
 	t.Run("failure closes the context", func(t *testing.T) {
-		bc := &initScriptContext{addErr: errors.New("target closed")}
+		bc := &initScriptContext{onAdd: func() error { return errors.New("target closed") }}
 		p := newPool(BrowserWebKit, proxy, bc)
 		c, err := p.NewContext(context.Background(), BrowserWebKit, ContextOptions{Proxy: proxy})
 		if err == nil || !strings.Contains(err.Error(), "target closed") {
@@ -854,6 +856,30 @@ func TestNewContextWebKitWebRTCScript(t *testing.T) {
 		}
 		if len(p.contextKeys) != 0 {
 			t.Errorf("contextKeys has %d entries, want 0", len(p.contextKeys))
+		}
+		if len(p.waiting) != 0 {
+			t.Errorf("waiting has %d entries, want 0: the creation still holds its slot", len(p.waiting))
+		}
+	})
+
+	t.Run("stop during init script", func(t *testing.T) {
+		bc := &initScriptContext{}
+		p := newPool(BrowserWebKit, proxy, bc)
+		bc.onAdd = func() error {
+			if err := p.Stop(context.Background()); err != nil {
+				t.Errorf("Stop() error = %v", err)
+			}
+			return errors.New("target closed")
+		}
+		_, err := p.NewContext(context.Background(), BrowserWebKit, ContextOptions{Proxy: proxy})
+		if !errors.Is(err, ErrPoolNotRunning) {
+			t.Errorf("NewContext error = %v, want %v", err, ErrPoolNotRunning)
+		}
+		if !bc.isClosed() {
+			t.Error("context was left open after Stop interrupted the init script")
+		}
+		if len(p.waiting) != 0 {
+			t.Errorf("waiting has %d entries, want 0: the creation still holds its slot", len(p.waiting))
 		}
 	})
 }
