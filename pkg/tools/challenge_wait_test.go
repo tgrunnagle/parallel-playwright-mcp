@@ -60,6 +60,9 @@ var (
 	blockedCheck     = blockCheck{reason: `title "Access Denied" with 20 characters of body text`, challenge: &challenge{Vendor: vendorUnknown, Kind: kindBlock}}
 	failedCheck      = blockCheck{failed: true}
 	cleanCheck       = blockCheck{}
+	// loadingCheck is a clean check of a document still loading, whose
+	// title may not be parsed yet.
+	loadingCheck = blockCheck{loading: true}
 )
 
 func TestAwaitChallengeClear(t *testing.T) {
@@ -94,6 +97,28 @@ func TestAwaitChallengeClear(t *testing.T) {
 		}
 		if page.checked != 3 || res.waited >= budget {
 			t.Errorf("checked %d documents in %v, want three before the budget ran out", page.checked, res.waited)
+		}
+	})
+
+	t.Run("a clean check of a document still loading does not clear it", func(t *testing.T) {
+		// After the mark, and after a claim whose document navigated again
+		// before its check.
+		for name, checks := range map[string][]blockCheck{
+			"after the mark":  {loadingCheck, managedCheck},
+			"after a claim":   {managedCheck, loadingCheck, managedCheck},
+			"loading forever": {loadingCheck},
+		} {
+			page := &fakeChallengePage{newDocuments: true, checks: checks}
+			res := awaitChallengeClear(context.Background(), page.probe(), managedCheck, budget)
+			if !res.ran || res.cleared || res.last.reason != managedCheck.reason || res.last.loading {
+				t.Errorf("%s: result = %+v, want a wait that did not clear and kept the managed challenge", name, res)
+			}
+		}
+
+		page := &fakeChallengePage{newDocuments: true, checks: []blockCheck{loadingCheck, cleanCheck}}
+		res := awaitChallengeClear(context.Background(), page.probe(), managedCheck, budget)
+		if !res.cleared || page.checked != 2 {
+			t.Errorf("result = %+v after %d checks, want cleared by the check of the loaded document", res, page.checked)
 		}
 	})
 

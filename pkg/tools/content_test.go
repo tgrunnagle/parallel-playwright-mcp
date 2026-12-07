@@ -1829,6 +1829,27 @@ func TestDetectSuspectedBlock(t *testing.T) {
 		}
 	})
 
+	t.Run("a document still loading is reported as loading", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			result map[string]any
+			want   blockCheck
+		}{
+			"clean":        {map[string]any{"reason": "", "index": -1, "classIndex": -1, "ready": false}, blockCheck{loading: true}},
+			"loaded clean": {map[string]any{"reason": "", "index": -1, "classIndex": -1, "ready": true}, blockCheck{}},
+		} {
+			eval := func(string, ...any) (any, error) { return tc.result, nil }
+			if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, false); got != tc.want {
+				t.Errorf("%s: check = %+v, want %+v", name, got, tc.want)
+			}
+		}
+		eval := func(string, ...any) (any, error) {
+			return map[string]any{"reason": `title "Just a moment..."`, "index": 1, "classIndex": 1, "ready": false}, nil
+		}
+		if got := detectSuspectedBlock(context.Background(), &mockContentPage{evaluateFunc: eval}, nil, false); !got.loading || got.reason == "" {
+			t.Errorf("check = %+v, want the reason with loading set", got)
+		}
+	})
+
 	t.Run("failure, a page that threw, or an unexpected result is a failed check", func(t *testing.T) {
 		for name, eval := range map[string]func(string, ...any) (any, error){
 			"failure":    func(string, ...any) (any, error) { return nil, fmt.Errorf("execution context was destroyed") },

@@ -659,10 +659,12 @@ var suspectedBlockMarkers = []blockMarker{
 }
 
 // detectSuspectedBlockJS checks the page against the markers it receives and
-// returns {reason, index, classIndex}: reason names the first marker that
-// matched, or is empty when none did, index is that marker's index, and
+// returns {reason, index, classIndex, ready}: reason names the first marker
+// that matched, or is empty when none did, index is that marker's index,
 // classIndex is the index of the first matching marker other than the header
-// marker, or -1. status is the shown document's HTTP status, or null;
+// marker, or -1, and ready says the document has reached load (readyState
+// complete), so a document still loading, whose title may not be parsed yet,
+// is not taken for a clean one. status is the shown document's HTTP status, or null;
 // challenged says its response carried cf-mitigated: challenge. The body text
 // is counted in code points, once, and only when a marker needs it. An error
 // the page makes it throw, such as from a redefined document.title, is caught
@@ -701,6 +703,7 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, sta
 			}
 			return '';
 		};
+		const ready = document.readyState === 'complete';
 		let reason = '';
 		let index = -1;
 		for (let i = 0; i < markers.length; i++) {
@@ -710,9 +713,9 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, sta
 				reason = r;
 				index = i;
 			}
-			if (markers[i].kind !== 'header') return {reason, index, classIndex: i};
+			if (markers[i].kind !== 'header') return {reason, index, classIndex: i, ready};
 		}
-		return {reason, index, classIndex: -1};
+		return {reason, index, classIndex: -1, ready};
 	} catch (e) {
 		return {reason: '', failed: true};
 	}
@@ -759,6 +762,10 @@ type blockCheck struct {
 	// failed says the check failed or was abandoned, so an empty reason says
 	// nothing about the page.
 	failed bool
+	// loading says the document had not reached load when it was checked, so
+	// the challenge wait does not take its result, clean or not, as the
+	// document's.
+	loading bool
 }
 
 // checkShownPage runs detectSuspectedBlock on page within ctx for the
@@ -816,9 +823,11 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int
 		slog.Debug("suspected-block check failed: the page threw")
 		return blockCheck{failed: true}
 	}
+	ready, known := obj["ready"].(bool)
+	loading := known && !ready
 	reason, _ := obj["reason"].(string)
 	if reason == "" {
-		return blockCheck{}
+		return blockCheck{loading: loading}
 	}
 	var marker *blockMarker
 	if i, ok := markerIndex(obj["classIndex"]); ok {
@@ -827,7 +836,7 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int
 	vendor, box := findChallengeWidget(ctx, page)
 	c := classifyChallenge(challenged, marker, vendor)
 	c.Widget = box
-	return blockCheck{reason: reason, challenge: c}
+	return blockCheck{reason: reason, challenge: c, loading: loading}
 }
 
 // markerIndex reads v, an index detectSuspectedBlockJS returned, and reports

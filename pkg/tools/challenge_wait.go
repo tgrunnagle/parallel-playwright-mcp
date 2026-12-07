@@ -56,8 +56,8 @@ type challengeWaitResult struct {
 	ran bool
 	// waited is how long the wait ran.
 	waited time.Duration
-	// cleared says a check after a new document succeeded and found no
-	// suspected block.
+	// cleared says a check of a new document that had loaded succeeded and
+	// found no suspected block.
 	cleared bool
 	// last is the last check that succeeded, which the result reports when a
 	// wait ran and the check after it fails.
@@ -91,8 +91,9 @@ func waitable(b blockCheck) bool {
 
 // challengeProbe is what the challenge wait asks of a page.
 type challengeProbe struct {
-	// mark marks the document the page shows, so a later one can be told
-	// from it.
+	// mark marks the document the page shows when it has reached load, so a
+	// later one can be told from it; a document still loading is left
+	// unmarked, for claim to take once it loads.
 	mark func(ctx context.Context)
 	// claim reports whether the page shows an unmarked document that has
 	// reached load, marking it when it does, so each document is claimed
@@ -119,30 +120,42 @@ const claimDocumentJS = `() => {
 }`
 
 // pageChallengeProbe is the challengeProbe for page, whose checks run check.
+// Marking and claiming run the same script: a document is marked only once it
+// has loaded.
 func pageChallengeProbe(page playwright.Page, check func(ctx context.Context) blockCheck) challengeProbe {
+	claim := func(ctx context.Context) bool {
+		v, err := evaluateWithContext(ctx, page, claimDocumentJS)
+		claimed, _ := v.(bool)
+		return err == nil && claimed
+	}
 	return challengeProbe{
-		mark: func(ctx context.Context) { markShownDocument(ctx, page) },
-		claim: func(ctx context.Context) bool {
-			v, err := evaluateWithContext(ctx, page, claimDocumentJS)
-			claimed, _ := v.(bool)
-			return err == nil && claimed
-		},
+		mark:   func(ctx context.Context) { claim(ctx) },
+		claim:  claim,
 		check:  check,
 		closed: page.IsClosed,
 	}
 }
 
+// conclusive reports whether b can end or carry the challenge wait: a check
+// that succeeded on a document that had loaded.
+func conclusive(b blockCheck) bool {
+	return !b.failed && !b.loading
+}
+
 // awaitChallengeClear waits, within ctx and for at most budget, for a
 // challenge that may clear on its own to clear. initial is the check of the
 // page after its load; a wait runs only when it found a managed or unknown
-// challenge. The wait marks the document, checks it again, and then waits for
-// the page to commit a new document and reach load, and checks that one. A
-// challenge has cleared when a check succeeds and finds no suspected block; a
-// check that fails or is abandoned is never read as cleared, and the wait goes
-// on to the next document. A new document that is still a managed or unknown
-// challenge waits for the next one. The wait ends when the challenge clears,
-// becomes interactive or block, the page closes, or the time runs out, which
-// is not an error: the result keeps the last successful check.
+// challenge. The wait marks the document once it has loaded, checks it again,
+// and then waits for the page to commit a new document and reach load, and
+// checks that one. A challenge has cleared when a check succeeds on a document
+// that has loaded and finds no suspected block; a check that fails or is
+// abandoned, or that reads a document still loading, as when the claimed
+// document navigated again before its check, is never read as cleared, and the
+// wait goes on to the next document. A new document that is still a managed
+// or unknown challenge waits for the next one. The wait ends when the
+// challenge clears, becomes interactive or block, the page closes, or the
+// time runs out, which is not an error: the result keeps the last successful
+// check.
 func awaitChallengeClear(ctx context.Context, probe challengeProbe, initial blockCheck, budget time.Duration) challengeWaitResult {
 	res := challengeWaitResult{last: initial}
 	if budget <= 0 || ctx.Err() != nil || !waitable(initial) {
@@ -160,7 +173,7 @@ func awaitChallengeClear(ctx context.Context, probe challengeProbe, initial bloc
 	probe.mark(waitCtx)
 	check := probe.check(waitCtx)
 	for {
-		if !check.failed {
+		if conclusive(check) {
 			res.last = check
 			if check.reason == "" {
 				res.cleared = true
