@@ -342,6 +342,7 @@ func (c *Config) ToProfileConfig() *tools.ProfileConfig {
 //	  allowUpstreamProxy: false  # Let URL-policy requests go through an upstream proxy
 //	  maxConcurrentCalls: 100  # Tool calls in flight at once, server-wide
 //	  maxConcurrentCallsPerPrincipal: 20  # With auth on only: tool calls one principal has in flight
+//	  humanizeInput: false  # click, hover, and fill act like a person: a curved pointer path, key-by-key typing
 type ToolsConfig struct {
 	MaxResponseChars int `yaml:"maxResponseChars"`
 	// ChallengeWaitMs is how long navigate, go_back, go_forward, reload, and
@@ -371,6 +372,12 @@ type ToolsConfig struct {
 	// connection the environment (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) would
 	// send through a proxy.
 	AllowUpstreamProxy bool `yaml:"allowUpstreamProxy"`
+	// HumanizeInput makes click and hover move the mouse along a pointer
+	// path to a random point in the element's central half before acting
+	// there, and fill clear the field and type its value one key at a time
+	// with random pauses. Off by default, which leaves the three as
+	// Playwright's locator actions; the mouse tools always follow a path.
+	HumanizeInput bool `yaml:"humanizeInput"`
 }
 
 // ToURLPolicy builds the URL policy the tools and the session manager share.
@@ -385,6 +392,7 @@ func (tc *ToolsConfig) ToResponseConfig() *tools.ResponseConfig {
 	return &tools.ResponseConfig{
 		MaxResponseChars: tc.MaxResponseChars,
 		ChallengeWait:    time.Duration(tc.ChallengeWaitMs) * time.Millisecond,
+		HumanizeInput:    tc.HumanizeInput,
 	}
 }
 
@@ -823,6 +831,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 			errs = append(errs, fmt.Errorf("invalid MCP_ALLOW_UPSTREAM_PROXY %q: must be true/false, 1/0, yes/no, or on/off", allow))
 		} else {
 			c.Tools.AllowUpstreamProxy = val
+		}
+	}
+
+	if humanize := os.Getenv("MCP_HUMANIZE_INPUT"); humanize != "" {
+		val, ok := parseBool(humanize)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_HUMANIZE_INPUT %q: must be true/false, 1/0, yes/no, or on/off", humanize))
+		} else {
+			c.Tools.HumanizeInput = val
 		}
 	}
 

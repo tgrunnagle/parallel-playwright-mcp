@@ -9,9 +9,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/mxschmitt/playwright-go"
 	mcperrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
@@ -302,6 +304,151 @@ func TestMouseToolDescriptions(t *testing.T) {
 			if namesTool(text, "mouse_click") {
 				t.Errorf("%s names mouse_click, which is disabled: %q", key, text)
 			}
+		}
+	})
+}
+
+// boxLocator is a mockLocator with a bounding box.
+type boxLocator struct {
+	*mockLocator
+	box *playwright.Rect
+}
+
+func (b *boxLocator) BoundingBox(...playwright.LocatorBoundingBoxOptions) (*playwright.Rect, error) {
+	return b.box, nil
+}
+
+// TestHumanizedClickAndHover checks that, with HumanizeInput on, click and
+// hover follow a pointer path to a point in the element's central half and
+// act there, and that the point becomes the tab's pointer position.
+func TestHumanizedClickAndHover(t *testing.T) {
+	box := &playwright.Rect{X: 100, Y: 200, Width: 80, Height: 40}
+	for _, tc := range []struct {
+		tool  string
+		build func(session.BrowserSessionManager, *TimeoutConfig, *ResponseConfig) server.ToolHandlerFunc
+	}{
+		{"click", ClickHandler},
+		{"hover", HoverHandler},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			var position *playwright.Position
+			loc := &boxLocator{box: box, mockLocator: &mockLocator{
+				clickFunc: func(opts playwright.LocatorClickOptions) error { position = opts.Position; return nil },
+				hoverFunc: func(opts playwright.LocatorHoverOptions) error { position = opts.Position; return nil },
+			}}
+			page := newMockMousePage()
+			t.Cleanup(page.close)
+			page.locatorFunc = func(string, ...playwright.PageLocatorOptions) playwright.Locator { return loc }
+			sess := createInteractionSessionWithMockPage(&page.mockInteractionPage)
+			sess.Pages["tab-1"] = page
+			mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) { return sess, true }}
+			result, err := tc.build(mgr, DefaultTimeoutConfig(), &ResponseConfig{HumanizeInput: true})(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Arguments: map[string]any{"sessionId": "sess-123", "selector": "#b"}},
+			})
+			if err != nil || result.IsError {
+				t.Fatalf("%s failed: %v %s", tc.tool, err, extractTextContent(result.Content))
+			}
+			if position == nil {
+				t.Fatal("the action got no Position")
+			}
+			if position.X < box.Width/4 || position.X > box.Width*3/4 || position.Y < box.Height/4 || position.Y > box.Height*3/4 {
+				t.Errorf("Position = %+v, want inside the central half of %vx%v", *position, box.Width, box.Height)
+			}
+			at := point{box.X + position.X, box.Y + position.Y}
+			moves := page.mouse.moves
+			if len(moves) < minPathSteps || moves[len(moves)-1] != at {
+				t.Errorf("moves = %v, want a path ending at %v", moves, at)
+			}
+			if got, _ := pointers.get(page); got != at {
+				t.Errorf("pointer position = %v, want %v", got, at)
+			}
+		})
+	}
+
+	t.Run("off records the box centre and sends no path", func(t *testing.T) {
+		loc := &boxLocator{box: box, mockLocator: &mockLocator{}}
+		page := newMockMousePage()
+		t.Cleanup(page.close)
+		page.locatorFunc = func(string, ...playwright.PageLocatorOptions) playwright.Locator { return loc }
+		sess := createInteractionSessionWithMockPage(&page.mockInteractionPage)
+		sess.Pages["tab-1"] = page
+		mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) { return sess, true }}
+		result, err := ClickHandler(mgr, DefaultTimeoutConfig(), nil)(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"sessionId": "sess-123", "selector": "#b"}},
+		})
+		if err != nil || result.IsError {
+			t.Fatalf("click failed: %v %s", err, extractTextContent(result.Content))
+		}
+		if len(page.mouse.moves) != 0 {
+			t.Errorf("moves = %v, want none", page.mouse.moves)
+		}
+		if got, _ := pointers.get(page); got != (point{140, 220}) {
+			t.Errorf("pointer position = %v, want the box centre {140 220}", got)
+		}
+	})
+}
+
+// TestTypeHumanly checks that a humanized fill types every key with pauses
+// of at least minKeyPause, and shrinks them to fit a near deadline.
+func TestTypeHumanly(t *testing.T) {
+	type key struct {
+		text string
+		at   time.Time
+	}
+	record := func(keys *[]key) *mockLocator {
+		return &mockLocator{pressSequentiallyFunc: func(text string, _ playwright.LocatorPressSequentiallyOptions) error {
+			*keys = append(*keys, key{text, time.Now()})
+			return nil
+		}}
+	}
+
+	t.Run("pauses between keys", func(t *testing.T) {
+		var keys []key
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := typeHumanly(ctx, record(&keys), "héllo", seededRand(1)); err != nil {
+			t.Fatal(err)
+		}
+		var typed string
+		for i, k := range keys {
+			typed += k.text
+			if i > 0 && k.at.Sub(keys[i-1].at) < minKeyPause {
+				t.Errorf("key %d came %v after the previous one, want at least %v", i, k.at.Sub(keys[i-1].at), minKeyPause)
+			}
+		}
+		if typed != "héllo" || len(keys) != 5 {
+			t.Errorf("typed %q in %d keys, want héllo in 5", typed, len(keys))
+		}
+	})
+
+	t.Run("pauses shrink to the deadline", func(t *testing.T) {
+		var keys []key
+		ctx, cancel := context.WithTimeout(context.Background(), keyReserve+300*time.Millisecond)
+		defer cancel()
+		value := strings.Repeat("a", 40)
+		start := time.Now()
+		if err := typeHumanly(ctx, record(&keys), value, seededRand(1)); err != nil {
+			t.Fatal(err)
+		}
+		if len(keys) != len(value) {
+			t.Errorf("typed %d keys, want %d", len(keys), len(value))
+		}
+		if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+			t.Errorf("typing took %v, want it to fit before the reserve", elapsed)
+		}
+	})
+
+	t.Run("a failed key stops typing", func(t *testing.T) {
+		calls := 0
+		loc := &mockLocator{pressSequentiallyFunc: func(string, playwright.LocatorPressSequentiallyOptions) error {
+			calls++
+			if calls == 2 {
+				return errors.New("element is not attached")
+			}
+			return nil
+		}}
+		if err := typeHumanly(context.Background(), loc, "abc", seededRand(1)); err == nil || calls != 2 {
+			t.Errorf("typeHumanly = %v after %d keys, want an error after 2", err, calls)
 		}
 	})
 }

@@ -47,6 +47,14 @@ func TestLoadWithDefaults(t *testing.T) {
 		t.Errorf("ToResponseConfig().ChallengeWait = %v, want 15s", got)
 	}
 
+	// Input is not humanized unless configured
+	if cfg.Tools.HumanizeInput {
+		t.Error("Tools.HumanizeInput = true, want false")
+	}
+	if cfg.Tools.ToResponseConfig().HumanizeInput {
+		t.Error("ToResponseConfig().HumanizeInput = true, want false")
+	}
+
 	// An upstream proxy is not used unless configured
 	if cfg.Tools.AllowUpstreamProxy {
 		t.Error("Tools.AllowUpstreamProxy = true, want false")
@@ -450,6 +458,18 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			wantDesc: "Tools.AllowUpstreamProxy = true",
 		},
 		{
+			name:     "MCP_HUMANIZE_INPUT=true",
+			envVars:  map[string]string{"MCP_HUMANIZE_INPUT": "true"},
+			checkFn:  func(c *Config) bool { return c.Tools.HumanizeInput && c.Tools.ToResponseConfig().HumanizeInput },
+			wantDesc: "Tools.HumanizeInput = true",
+		},
+		{
+			name:     "MCP_HUMANIZE_INPUT=off",
+			envVars:  map[string]string{"MCP_HUMANIZE_INPUT": "off"},
+			checkFn:  func(c *Config) bool { return !c.Tools.HumanizeInput },
+			wantDesc: "Tools.HumanizeInput = false (from off)",
+		},
+		{
 			name:     "MCP_ALLOW_UPSTREAM_PROXY=off",
 			envVars:  map[string]string{"MCP_ALLOW_UPSTREAM_PROXY": "off"},
 			checkFn:  func(c *Config) bool { return !c.Tools.AllowUpstreamProxy },
@@ -563,6 +583,14 @@ func TestInvalidEnvVarAllowUpstreamProxyReturnsError(t *testing.T) {
 	_, err := Load("/nonexistent/path/config.yaml")
 	if err == nil || !strings.Contains(err.Error(), "MCP_ALLOW_UPSTREAM_PROXY") {
 		t.Errorf("Load() error = %v, want one naming MCP_ALLOW_UPSTREAM_PROXY", err)
+	}
+}
+
+func TestInvalidEnvVarHumanizeInputReturnsError(t *testing.T) {
+	t.Setenv("MCP_HUMANIZE_INPUT", "maybe")
+	_, err := Load("/nonexistent/path/config.yaml")
+	if err == nil || !strings.Contains(err.Error(), "MCP_HUMANIZE_INPUT") {
+		t.Errorf("Load() error = %v, want one naming MCP_HUMANIZE_INPUT", err)
 	}
 }
 
@@ -1623,6 +1651,20 @@ func TestLoadConfig(t *testing.T) {
 		// A file without the allowUpstreamProxy key loads with it off.
 		if cfg.Tools.AllowUpstreamProxy {
 			t.Error("Tools.AllowUpstreamProxy = true, want false when the file leaves it out")
+		}
+	})
+
+	t.Run("yaml humanizes input", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("tools:\n  humanizeInput: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !cfg.Tools.HumanizeInput || !cfg.Tools.ToResponseConfig().HumanizeInput {
+			t.Errorf("Tools.HumanizeInput = %v, want true and copied to ResponseConfig", cfg.Tools.HumanizeInput)
 		}
 	})
 

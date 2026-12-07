@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"regexp"
 	"slices"
 	"strconv"
@@ -100,11 +101,25 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 		}
 
-		box := boxBeforeAction(ctx, locator)
-		if err := locator.Click(opts); err != nil {
-			return elementActionError(ctx, err, "click", sessionID, label, locator), nil
+		if responseConfig.humanize() {
+			approach, errResult := humanizedApproach(ctx, act.page, locator, "click", sessionID, label)
+			if errResult != nil {
+				return errResult, nil
+			}
+			if approach != nil {
+				opts.Position = approach.position()
+			}
+			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
+			if err := locator.Click(opts); err != nil {
+				return elementActionError(ctx, err, "click", sessionID, label, locator), nil
+			}
+		} else {
+			box := boxBeforeAction(ctx, locator)
+			if err := locator.Click(opts); err != nil {
+				return elementActionError(ctx, err, "click", sessionID, label, locator), nil
+			}
+			recordActionPoint(act.page, box)
 		}
-		recordActionPoint(act.page, box)
 
 		slog.Debug("element clicked", "tool", "click", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Clicked element: %s", label)), nil
@@ -262,7 +277,16 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 		locator, rec := act.locator, act.rec
 		opts := buildFillOptions(args)
 
-		if err := locator.Fill(value, opts); err != nil {
+		if responseConfig.humanize() {
+			// Clear the field, then type the value key by key. The value is
+			// never logged.
+			if err := locator.Fill("", opts); err != nil {
+				return elementActionError(ctx, err, "fill", sessionID, label, locator), nil
+			}
+			if err := typeHumanly(ctx, locator, value, newPathRand()); err != nil {
+				return elementActionError(ctx, err, "fill", sessionID, label, locator), nil
+			}
+		} else if err := locator.Fill(value, opts); err != nil {
 			return elementActionError(ctx, err, "fill", sessionID, label, locator), nil
 		}
 
@@ -434,11 +458,25 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		locator, rec := act.locator, act.rec
 		opts := buildHoverOptions(args)
 
-		box := boxBeforeAction(ctx, locator)
-		if err := locator.Hover(opts); err != nil {
-			return elementActionError(ctx, err, "hover", sessionID, label, locator), nil
+		if responseConfig.humanize() {
+			approach, errResult := humanizedApproach(ctx, act.page, locator, "hover", sessionID, label)
+			if errResult != nil {
+				return errResult, nil
+			}
+			if approach != nil {
+				opts.Position = approach.position()
+			}
+			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
+			if err := locator.Hover(opts); err != nil {
+				return elementActionError(ctx, err, "hover", sessionID, label, locator), nil
+			}
+		} else {
+			box := boxBeforeAction(ctx, locator)
+			if err := locator.Hover(opts); err != nil {
+				return elementActionError(ctx, err, "hover", sessionID, label, locator), nil
+			}
+			recordActionPoint(act.page, box)
 		}
-		recordActionPoint(act.page, box)
 
 		slog.Debug("hovered over element", "tool", "hover", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Hovered over element: %s", label)), nil
@@ -1342,4 +1380,117 @@ func strictModeCount(err error, locator playwright.Locator) int {
 		}
 	}
 	return 0
+}
+
+// humanApproach is where a humanized click or hover acts: a point inside the
+// element's box, reached along a pointer path.
+type humanApproach struct {
+	// at is the point in the viewport.
+	at point
+	// box is the element's box, read after it was scrolled into view.
+	box playwright.Rect
+}
+
+// position returns the point as Playwright's Position, relative to the
+// element's top-left.
+func (a *humanApproach) position() *playwright.Position {
+	return &playwright.Position{X: a.at.X - a.box.X, Y: a.at.Y - a.box.Y}
+}
+
+// humanizedApproach moves the mouse to the element locator finds the way a
+// person would, for click and hover under tools.humanizeInput: it scrolls the
+// element into view, reads its box, picks a random point in the box's central
+// half (clamped to the viewport), and follows a pointer path there. The
+// action then acts at that point through its Position, so there is no final
+// jump. An element with no box returns nil and no error, so the action runs
+// as it would without the setting and reports what Playwright finds. A
+// failure returns the action's error result.
+func humanizedApproach(ctx context.Context, page playwright.Page, locator playwright.Locator, tool, sessionID, label string) (*humanApproach, *mcp.CallToolResult) {
+	timeout := PlaywrightTimeoutFromContext(ctx)
+	if err := locator.ScrollIntoViewIfNeeded(playwright.LocatorScrollIntoViewIfNeededOptions{Timeout: timeout}); err != nil {
+		return nil, elementActionError(ctx, err, tool, sessionID, label, locator)
+	}
+	box, err := locator.BoundingBox(playwright.LocatorBoundingBoxOptions{Timeout: timeout})
+	if err != nil {
+		return nil, elementActionError(ctx, err, tool, sessionID, label, locator)
+	}
+	if box == nil {
+		return nil, nil
+	}
+	viewport, err := readViewportSize(ctx, page)
+	if err != nil {
+		if ctxErr := HandleContextError(ctx, fmt.Sprintf("%s on %s", tool, label)); ctxErr != nil {
+			return nil, errorResult(ctxErr)
+		}
+		slog.Error("failed to read the viewport size", "tool", tool, "sessionID", session.LogID(sessionID), "error", err)
+		return nil, internalErrorResult("failed to read the viewport size: %v", err)
+	}
+
+	rng := newPathRand()
+	at := viewport.clamp(point{
+		X: box.X + box.Width*(0.25+0.5*rng.Float64()),
+		Y: box.Y + box.Height*(0.25+0.5*rng.Float64()),
+	})
+	moves, err := movePointer(ctx, page, rng, at, viewport, pathBudget(ctx, 1))
+	if err != nil {
+		if ctxErr := HandleContextError(ctx, fmt.Sprintf("%s on %s", tool, label)); ctxErr != nil {
+			slog.Error("humanized approach context error", "tool", tool, "sessionID", session.LogID(sessionID), "target", label, "error", ctxErr)
+			return nil, errorResult(ctxErr)
+		}
+		slog.Error("humanized approach failed", "tool", tool, "sessionID", session.LogID(sessionID), "target", label, "error", err)
+		return nil, errorResult(errors.WrapInteractionError(tool, label, err))
+	}
+	slog.Debug("humanized approach", "tool", tool, "sessionID", session.LogID(sessionID), "target", label, "moves", moves)
+	return &humanApproach{at: at, box: *box}, nil
+}
+
+const (
+	// minKeyPause and maxKeyPause bound the random pause between the keys of
+	// a humanized fill.
+	minKeyPause = 30 * time.Millisecond
+	maxKeyPause = 120 * time.Millisecond
+	// keyReserve is the time a humanized fill keeps before the call's
+	// deadline for the state summary.
+	keyReserve = 500 * time.Millisecond
+)
+
+// typeHumanly types value into the element locator finds one character at a
+// time with PressSequentially, pausing a random minKeyPause to maxKeyPause
+// between keys. When the time left before the call's deadline, less
+// keyReserve and the time the remaining keys take to send (measured as the
+// keys go), cannot fit the remaining pauses, every remaining pause shrinks by
+// the same factor, down to 0, so the value is always typed in full. The factor
+// is checked again before each pause and never grows. Contenteditable
+// elements take the same keystrokes.
+func typeHumanly(ctx context.Context, locator playwright.Locator, value string, rng *rand.Rand) error {
+	keys := []rune(value)
+	pauses := make([]time.Duration, max(len(keys)-1, 0))
+	var pending time.Duration
+	for i := range pauses {
+		pauses[i] = minKeyPause + time.Duration(rng.Int64N(int64(maxKeyPause-minKeyPause)+1))
+		pending += pauses[i]
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	factor := 1.0
+	var sent time.Duration
+	for i, key := range keys {
+		if i > 0 {
+			pause := pauses[i-1]
+			if hasDeadline && pending > 0 {
+				perKey := sent / time.Duration(i)
+				room := time.Until(deadline) - keyReserve - perKey*time.Duration(len(keys)-i)
+				factor = min(factor, max(0, float64(room)/float64(pending)))
+			}
+			pending -= pause
+			if err := sleepContext(ctx, time.Duration(float64(pause)*factor)); err != nil {
+				return err
+			}
+		}
+		start := time.Now()
+		if err := locator.PressSequentially(string(key), playwright.LocatorPressSequentiallyOptions{Timeout: PlaywrightTimeoutFromContext(ctx)}); err != nil {
+			return err
+		}
+		sent += time.Since(start)
+	}
+	return nil
 }

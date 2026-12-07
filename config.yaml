@@ -193,6 +193,15 @@ tools:
   # proxy, set HTTPS_PROXY or HTTP_PROXY and turn this on, only for a proxy
   # that refuses private network addresses itself.
   allowUpstreamProxy: false
+  # Make click, hover, and fill act like a person. click and hover scroll the
+  # element into view, move the mouse along a curved, eased path (at most 1.5
+  # seconds, within the call's timeout) from where it last was to a random
+  # point in the element's central half, and act there; fill clears the field
+  # and types the value one key at a time with 30 to 120 ms pauses, shrunk to
+  # fit the call's timeout. Off by default: the three act as Playwright's
+  # locator actions do. mouse_click, mouse_move, and mouse_drag always follow
+  # a path. MCP_HUMANIZE_INPUT overrides it.
+  humanizeInput: false
   # Tool calls in flight at once, every tool counted, from when a call is
   # admitted until it returns. A call over a limit is refused at once with
   # [-32603] naming the setting. With auth off, every client shares
