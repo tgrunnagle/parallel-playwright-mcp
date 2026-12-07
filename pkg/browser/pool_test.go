@@ -934,6 +934,136 @@ func TestBuildLaunchOptions(t *testing.T) {
 			t.Errorf("the configured args' backing array was written: %q", spare)
 		}
 	})
+
+	const (
+		sink         = "http://127.0.0.1:41000"
+		hideArg      = "--disable-blink-features=AutomationControlled"
+		webrtcSwitch = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+	)
+	for _, tc := range []struct {
+		name  string
+		proxy string
+		want  []string
+	}{
+		{name: "no proxy", want: []string{"--disable-gpu", hideArg}},
+		{name: "sink", proxy: sink, want: []string{"--disable-gpu", hideArg, webrtcSwitch, "--disable-quic"}},
+	} {
+		t.Run("chromium/hide automation flag, "+tc.name, func(t *testing.T) {
+			args := make([]string, 1, 8)
+			args[0] = "--disable-gpu"
+			got := buildLaunchOptions(BrowserChromium, true, &BrowserLaunchOptions{Args: args, HideAutomationFlag: true}, tc.proxy)
+			if !slices.Equal(got.Args, tc.want) {
+				t.Errorf("Args = %q, want %q", got.Args, tc.want)
+			}
+			if spare := args[:2]; spare[0] != "--disable-gpu" || spare[1] != "" {
+				t.Errorf("the configured args or their backing array were written: %q", spare)
+			}
+		})
+	}
+
+	t.Run("chromium/hide automation flag, no configured args", func(t *testing.T) {
+		got := buildLaunchOptions(BrowserChromium, true, &BrowserLaunchOptions{HideAutomationFlag: true}, "")
+		if want := []string{hideArg}; !slices.Equal(got.Args, want) {
+			t.Errorf("Args = %q, want %q", got.Args, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "adds the feature in place",
+			args: []string{"--disable-gpu", "--disable-blink-features=Foo", "--mute-audio"},
+			want: []string{"--disable-gpu", "--disable-blink-features=Foo,AutomationControlled", "--mute-audio"},
+		},
+		{
+			name: "keeps the dash form",
+			args: []string{"-disable-blink-features=Foo,Bar"},
+			want: []string{"-disable-blink-features=Foo,Bar,AutomationControlled"},
+		},
+		{
+			name: "already names the feature in another case",
+			args: []string{"--disable-blink-features=Foo,automationcontrolled", "--disable-gpu"},
+			want: []string{"--disable-blink-features=Foo,automationcontrolled", "--disable-gpu"},
+		},
+		{
+			name: "switch with no value",
+			args: []string{"--disable-blink-features"},
+			want: []string{hideArg},
+		},
+		{
+			name: "switch with an empty value",
+			args: []string{"--disable-blink-features="},
+			want: []string{hideArg},
+		},
+		{
+			name: "only the last of repeated switches, the one Chromium reads",
+			args: []string{"--disable-blink-features=Foo", "--disable-blink-features=Bar"},
+			want: []string{"--disable-blink-features=Foo", "--disable-blink-features=Bar,AutomationControlled"},
+		},
+		{
+			name: "another switch naming blink features",
+			args: []string{"--enable-blink-features=Foo"},
+			want: []string{"--enable-blink-features=Foo", hideArg},
+		},
+	} {
+		t.Run("chromium/hide automation flag merges into an existing disable-blink-features switch, "+tc.name, func(t *testing.T) {
+			configured := slices.Clone(tc.args)
+			got := buildLaunchOptions(BrowserChromium, true, &BrowserLaunchOptions{Args: configured, HideAutomationFlag: true}, sink)
+			want := slices.Concat(tc.want, chromiumProxyOnlyArgs)
+			if !slices.Equal(got.Args, want) {
+				t.Errorf("Args = %q, want %q", got.Args, want)
+			}
+			if !slices.Equal(configured, tc.args) {
+				t.Errorf("configured Args = %q, want them unchanged %q", configured, tc.args)
+			}
+		})
+	}
+
+	// Firefox and WebKit have no switch for the automation flag: the setting
+	// leaves their launch as it is without it.
+	for _, bt := range []BrowserType{BrowserFirefox, BrowserWebKit} {
+		for _, proxy := range []string{"", sink} {
+			t.Run(string(bt)+"/hide automation flag changes nothing, proxy "+proxy, func(t *testing.T) {
+				hidden := *configured
+				hidden.HideAutomationFlag = true
+				got := buildLaunchOptions(bt, true, &hidden, proxy)
+				want := buildLaunchOptions(bt, true, configured, proxy)
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("options = %+v, want the same as without the setting, %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestHidesAutomationFlag checks which launch arguments hide the automation
+// flag: a --disable-blink-features switch in any dash form and any case whose
+// value names AutomationControlled in any case, alone or among other features.
+func TestHidesAutomationFlag(t *testing.T) {
+	for _, tc := range []struct {
+		arg  string
+		want bool
+	}{
+		{"--disable-blink-features=AutomationControlled", true},
+		{"-disable-blink-features=AutomationControlled", true},
+		{"/disable-blink-features=AutomationControlled", true},
+		{"--DISABLE-BLINK-FEATURES=automationcontrolled", true},
+		{" --disable-blink-features=Foo, AutomationControlled ,Bar ", true},
+		{"--disable-blink-features=Foo", false},
+		{"--disable-blink-features=AutomationControlledX", false},
+		{"--disable-blink-features", false},
+		{"--disable-features=AutomationControlled", false},
+		{"--enable-blink-features=AutomationControlled", false},
+		{"disable-blink-features=AutomationControlled", false},
+		{"AutomationControlled", false},
+	} {
+		if got := HidesAutomationFlag(tc.arg); got != tc.want {
+			t.Errorf("HidesAutomationFlag(%q) = %v, want %v", tc.arg, got, tc.want)
+		}
+	}
 }
 
 // TestContextOptionsProxy checks that a context's proxy reaches its

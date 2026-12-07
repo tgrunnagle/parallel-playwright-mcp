@@ -365,6 +365,10 @@ type BrowserLaunchOptions struct {
 	// --no-sandbox. Other engines ignore it. A launch that fails with it is
 	// not retried without it.
 	Sandbox bool
+	// HideAutomationFlag launches Chromium with the Blink feature
+	// AutomationControlled off, so pages read navigator.webdriver as false.
+	// Other engines ignore it: they have no switch for it.
+	HideAutomationFlag bool
 }
 
 // sandboxLaunchHint is added to the log line of a Chromium launch that fails
@@ -1549,6 +1553,38 @@ func HidesAutomationFlag(arg string) bool {
 	return ok && namesAutomationControlled(value)
 }
 
+// withAutomationFlagHidden returns a new slice of the Chromium launch
+// arguments args in which the one --disable-blink-features switch Chromium
+// reads names AutomationControlled. Chromium keeps only the last copy of a
+// repeated switch, so a second switch would drop the features the first
+// names: with no such switch in args, it appends
+// --disable-blink-features=AutomationControlled; otherwise it adds
+// AutomationControlled to the last one's comma-separated list in place,
+// keeping its dash form and position, or leaves it unchanged when it already
+// names the feature. args itself is never modified.
+func withAutomationFlagHidden(args []string) []string {
+	hidden := slices.Clone(args)
+	for i := len(hidden) - 1; i >= 0; i-- {
+		value, hasValue, ok := disableBlinkFeaturesValue(hidden[i])
+		if !ok {
+			continue
+		}
+		if namesAutomationControlled(value) {
+			return hidden
+		}
+		arg := strings.TrimSpace(hidden[i])
+		switch {
+		case !hasValue:
+			arg += "="
+		case strings.TrimSpace(value) != "" && !strings.HasSuffix(arg, ","):
+			arg += ","
+		}
+		hidden[i] = arg + automationControlledFeature
+		return hidden
+	}
+	return append(hidden, "--"+disableBlinkFeaturesSwitch+"="+automationControlledFeature)
+}
+
 // buildLaunchOptions builds the options a browserType launch gets: the
 // pool's headless default, the configured options, and proxy, the egress
 // proxy's sink listener, with no bypass. With a proxy, a Chromium launch
@@ -1556,7 +1592,9 @@ func HidesAutomationFlag(arg string) bool {
 // launch firefoxProxyOnlyPref, so no UDP leaves the browser around the
 // proxy; WebKit has no such switch. An empty proxy sets none of these. A
 // Chromium launch whose options set Sandbox gets ChromiumSandbox; no other
-// launch sets it.
+// launch sets it. A Chromium launch whose options set HideAutomationFlag gets
+// its args from withAutomationFlagHidden, before chromiumProxyOnlyArgs; no
+// other launch changes.
 func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *BrowserLaunchOptions, proxy string) playwright.BrowserTypeLaunchOptions {
 	launchOpts := playwright.BrowserTypeLaunchOptions{
 		Headless: playwright.Bool(defaultHeadless),
@@ -1567,6 +1605,9 @@ func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *Bro
 		if len(opts.Args) > 0 {
 			launchOpts.Args = opts.Args
 			slog.Info("applying browser launch args", "browserType", browserType, "args", opts.Args)
+		}
+		if opts.HideAutomationFlag && browserType == BrowserChromium {
+			launchOpts.Args = withAutomationFlagHidden(opts.Args)
 		}
 		if opts.Headless != nil {
 			launchOpts.Headless = opts.Headless
