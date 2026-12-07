@@ -137,6 +137,9 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 
 		rec := startAction(ctx, sess, page, "navigate", "", args, timeoutConfig, responseConfig)
 
+		// A refused navigation the browser has not finished would interrupt
+		// this one.
+		sess.AwaitRefusedNavigation(ctx, page)
 		marked := markBeforeNavigation(ctx, page)
 		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
@@ -144,6 +147,9 @@ func NavigateHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 		sess.TakeRefusedNavigation(page)
 		resp, err := page.Goto(url, opts)
 		if err != nil {
+			// Return once the browser has finished a refused navigation, so
+			// it does not interrupt the session's next one.
+			sess.AwaitRefusedNavigation(ctx, page)
 			if result, ok := navigationRefusedResult(sess, page, url); ok {
 				return result, nil
 			}
@@ -230,12 +236,16 @@ func GoBackHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "go_back", "", args, timeoutConfig, responseConfig)
 
+		// As in navigate, wait for a refused navigation to finish before this
+		// one and after it fails (see AwaitRefusedNavigation).
+		sess.AwaitRefusedNavigation(ctx, page)
 		marked := markBeforeNavigation(ctx, page)
 		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute back navigation
 		resp, err := page.GoBack(opts)
 		if err != nil {
+			sess.AwaitRefusedNavigation(ctx, page)
 			log := slog.With("tool", "go_back", "sessionID", session.LogID(sessionID))
 			return navigationErrorResult(ctx, log, page, marked, "go_back", "back", err), nil
 		}
@@ -323,12 +333,16 @@ func GoForwardHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 
 		rec := startAction(ctx, sess, page, "go_forward", "", args, timeoutConfig, responseConfig)
 
+		// As in navigate, wait for a refused navigation to finish before this
+		// one and after it fails (see AwaitRefusedNavigation).
+		sess.AwaitRefusedNavigation(ctx, page)
 		marked := markBeforeNavigation(ctx, page)
 		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute forward navigation
 		resp, err := page.GoForward(opts)
 		if err != nil {
+			sess.AwaitRefusedNavigation(ctx, page)
 			log := slog.With("tool", "go_forward", "sessionID", session.LogID(sessionID))
 			return navigationErrorResult(ctx, log, page, marked, "go_forward", "forward", err), nil
 		}
@@ -414,12 +428,16 @@ func ReloadHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 
 		rec := startAction(ctx, sess, page, "reload", "", args, timeoutConfig, responseConfig)
 
+		// As in navigate, wait for a refused navigation to finish before this
+		// one and after it fails (see AwaitRefusedNavigation).
+		sess.AwaitRefusedNavigation(ctx, page)
 		marked := markBeforeNavigation(ctx, page)
 		opts.Timeout = navigationTimeout(ctx, opts.Timeout)
 
 		// Execute reload
 		resp, err := page.Reload(opts)
 		if err != nil {
+			sess.AwaitRefusedNavigation(ctx, page)
 			log := slog.With("tool", "reload", "sessionID", session.LogID(sessionID))
 			return navigationErrorResult(ctx, log, page, marked, "reload", "reload", err), nil
 		}

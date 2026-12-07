@@ -62,7 +62,7 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 	setup := func(t *testing.T) (*refusalRecord, *time.Time, *NetworkLogBuffer, *mockNetworkPage, *BrowserSession) {
 		t.Helper()
 		now := t0
-		record := newRefusalRecord("sess-test", nil)
+		record := newRefusalRecord("sess-test", nil, true)
 		record.now = func() time.Time { return now }
 		buffer := NewNetworkLogBuffer(10)
 		buffer.refusals = record
@@ -159,6 +159,268 @@ func TestRequestFailedReadsRefusalRecord(t *testing.T) {
 			t.Errorf("TakeRefusedNavigation = %v, %q; want egress.ReasonNone", got, detail)
 		}
 	})
+}
+
+// TestAwaitRefusedNavigation checks the wait for the commit that ends a
+// refused main-frame navigation: it lasts until the page's main frame
+// commits the error page (Chromium's, or Firefox's at the failed URL), ctx
+// ends, the page leaves, the session closes, or the bound passes, and is
+// skipped when nothing awaits a commit, on an engine that commits no error
+// page, and for a session without a listener.
+//
+// Cases that must end before the bound use a bound of minutes, so a slow
+// runner cannot fail them; only the bound case uses a short one.
+func TestAwaitRefusedNavigation(t *testing.T) {
+	const (
+		long  = 5 * time.Minute
+		short = 50 * time.Millisecond
+		// settle is how long a wait must stay blocked to count as waiting.
+		// A slow runner can only make the check weaker, never fail it.
+		settle = 50 * time.Millisecond
+		// prompt bounds a wait that must not wait at all, or a wait's return
+		// once released: far below long, far above any scheduling stall.
+		prompt     = 10 * time.Second
+		refusedURL = "http://127.0.0.1:8080/"
+	)
+	setup := func(t *testing.T, commitsErrorPage bool, bound time.Duration) (*mockNetworkPage, *BrowserSession) {
+		t.Helper()
+		record := newRefusalRecord("sess-test", nil, commitsErrorPage)
+		record.commitWait = bound
+		buffer := NewNetworkLogBuffer(10)
+		buffer.refusals = record
+		page := &mockNetworkPage{}
+		t.Cleanup(SetupNetworkLogging(page, buffer))
+		record.Refused("GET", "127.0.0.1", 8080, egress.ReasonPrivate, errors.New("refused"))
+		return page, &BrowserSession{refusals: record}
+	}
+	failNavigation := func(page *mockNetworkPage, rawURL string, parent playwright.Frame) {
+		page.simulateRequestFailed(&navRequest{
+			mockRequest: &mockRequest{method: "GET", url: rawURL, resourceType: "document", frame: &subFrame{mockFrame: &mockFrame{page: page}, parent: parent}},
+			navigation:  true,
+		})
+	}
+	mainFrame := func(page playwright.Page) playwright.Frame {
+		return &subFrame{mockFrame: &mockFrame{page: page}}
+	}
+	// commit simulates page's main frame committing a navigation to url.
+	commit := func(page *mockNetworkPage, url string) {
+		page.simulateFrameNavigated(&subFrame{mockFrame: &mockFrame{page: page, url: url}})
+	}
+	// start runs AwaitRefusedNavigation in the background; the channel is
+	// closed when it returns.
+	start := func(ctx context.Context, sess *BrowserSession, page playwright.Page) chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.AwaitRefusedNavigation(ctx, page)
+		}()
+		return done
+	}
+	wantWaiting := func(t *testing.T, done chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-done:
+			t.Fatalf("the wait returned %s, want it still waiting", what)
+		case <-time.After(settle):
+		}
+	}
+	wantReturned := func(t *testing.T, done chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(prompt):
+			t.Fatalf("the wait did not return %s", what)
+		}
+	}
+	// wantNoWait fails unless AwaitRefusedNavigation returns at once.
+	wantNoWait := func(t *testing.T, sess *BrowserSession, page playwright.Page, what string) {
+		t.Helper()
+		wantReturned(t, start(context.Background(), sess, page), what)
+	}
+
+	t.Run("Chromium's error page ends the wait; other commits do not", func(t *testing.T) {
+		page, sess := setup(t, true, long)
+		failNavigation(page, refusedURL, nil)
+		done := start(context.Background(), sess, page)
+		wantWaiting(t, done, "before any commit")
+		page.simulateFrameNavigated(&subFrame{mockFrame: &mockFrame{page: page, url: chromiumErrorPageURL}, parent: mainFrame(page)})
+		wantWaiting(t, done, "on a subframe's commit")
+		commit(page, "http://127.0.0.1:7000/shown#section")
+		wantWaiting(t, done, "on a same-document navigation of the page still shown")
+		commit(page, chromiumErrorPageURL)
+		wantReturned(t, done, "on the error page's commit")
+		wantNoWait(t, sess, page, "after the commit")
+	})
+
+	t.Run("Firefox's error page at the failed URL ends the wait", func(t *testing.T) {
+		page, sess := setup(t, true, long)
+		failNavigation(page, refusedURL+"redirected", nil)
+		done := start(context.Background(), sess, page)
+		wantWaiting(t, done, "before any commit")
+		commit(page, refusedURL+"redirected")
+		wantReturned(t, done, "on the error page's commit")
+	})
+
+	t.Run("commit before the wait", func(t *testing.T) {
+		page, sess := setup(t, true, long)
+		failNavigation(page, refusedURL, nil)
+		commit(page, chromiumErrorPageURL)
+		wantNoWait(t, sess, page, "when the commit came first")
+	})
+
+	t.Run("two failures before one commit release both waits", func(t *testing.T) {
+		page, sess := setup(t, true, long)
+		failNavigation(page, refusedURL+"first", nil)
+		first := start(context.Background(), sess, page)
+		wantWaiting(t, first, "before any commit")
+		failNavigation(page, refusedURL+"second", nil)
+		second := start(context.Background(), sess, page)
+		// The later failure's error page is the one shown last.
+		commit(page, refusedURL+"first")
+		wantWaiting(t, second, "on the earlier failure's error page")
+		commit(page, refusedURL+"second")
+		wantReturned(t, first, "for the first failure")
+		wantReturned(t, second, "for the second failure")
+	})
+
+	t.Run("no commit: the bound, then no wait, and a late commit is ignored", func(t *testing.T) {
+		page, sess := setup(t, true, short)
+		failNavigation(page, refusedURL, nil)
+		began := time.Now()
+		sess.AwaitRefusedNavigation(context.Background(), page)
+		if took := time.Since(began); took < short {
+			t.Errorf("wait took %v, want at least the bound %v", took, short)
+		}
+		sess.refusals.mu.Lock()
+		marks := len(sess.refusals.uncommitted)
+		sess.refusals.mu.Unlock()
+		if marks != 0 {
+			t.Errorf("%d marks left after the bound, want 0", marks)
+		}
+		commit(page, chromiumErrorPageURL)
+		wantNoWait(t, sess, page, "after the bound and a late commit")
+	})
+
+	t.Run("a stale wait at its bound keeps a newer mark", func(t *testing.T) {
+		// A wait whose bound passes as its mark is released and replaced
+		// (the timer and the release ready at once) must drop only its own
+		// mark. The replacement is made directly, since the select picking
+		// the timer over the closed mark cannot be forced.
+		page, sess := setup(t, true, short)
+		failNavigation(page, refusedURL, nil)
+		r := sess.refusals
+		r.mu.Lock()
+		stale := r.uncommitted[page]
+		newer := &uncommittedNavigation{failedURL: refusedURL, done: make(chan struct{})}
+		r.mu.Unlock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.awaitRefusedNavigation(context.Background(), page)
+		}()
+		// Let the wait read the stale mark, then replace it without
+		// releasing the waits on it.
+		time.Sleep(short / 5)
+		r.mu.Lock()
+		if r.uncommitted[page] != stale {
+			r.mu.Unlock()
+			t.Fatal("the mark changed before the replacement")
+		}
+		r.uncommitted[page] = newer
+		r.mu.Unlock()
+		wantReturned(t, done, "at its bound")
+		r.mu.Lock()
+		kept := r.uncommitted[page] == newer
+		r.mu.Unlock()
+		if !kept {
+			t.Error("the stale wait dropped the newer mark")
+		}
+	})
+
+	t.Run("ctx ends the wait", func(t *testing.T) {
+		page, sess := setup(t, true, long)
+		failNavigation(page, refusedURL, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := start(ctx, sess, page)
+		wantWaiting(t, done, "before ctx ended")
+		cancel()
+		wantReturned(t, done, "when ctx ended")
+	})
+
+	t.Run("the page leaving the session ends the wait", func(t *testing.T) {
+		page, sess := setup(t, true, long)
+		failNavigation(page, refusedURL, nil)
+		done := start(context.Background(), sess, page)
+		wantWaiting(t, done, "before the page left")
+		sess.refusals.forgetPage(page)
+		wantReturned(t, done, "when the page left")
+	})
+
+	t.Run("the session closing ends the wait and marks nothing after", func(t *testing.T) {
+		page, sess := setup(t, true, long)
+		failNavigation(page, refusedURL, nil)
+		done := start(context.Background(), sess, page)
+		wantWaiting(t, done, "before the session closed")
+		sess.refusals.close()
+		wantReturned(t, done, "when the session closed")
+		failNavigation(page, refusedURL, nil)
+		wantNoWait(t, sess, page, "after close")
+	})
+
+	for _, tc := range []struct {
+		name             string
+		commitsErrorPage bool
+		url              string
+		parent           func(playwright.Page) playwright.Frame
+	}{
+		{name: "engine that commits no error page", url: refusedURL},
+		{name: "failure the proxy did not cause", commitsErrorPage: true, url: "http://127.0.0.1:8081/"},
+		{name: "subframe navigation", commitsErrorPage: true, url: refusedURL, parent: mainFrame},
+	} {
+		t.Run("no wait: "+tc.name, func(t *testing.T) {
+			page, sess := setup(t, tc.commitsErrorPage, long)
+			var parent playwright.Frame
+			if tc.parent != nil {
+				parent = tc.parent(page)
+			}
+			failNavigation(page, tc.url, parent)
+			wantNoWait(t, sess, page, "with nothing awaiting a commit")
+		})
+	}
+
+	t.Run("no wait: session without a listener", func(t *testing.T) {
+		wantNoWait(t, &BrowserSession{}, &mockNetworkPage{}, "without a listener")
+	})
+}
+
+// TestFrameNavigatedListener checks that SetupNetworkLogging listens for
+// main-frame commits only when the buffer has a refusal record, and that its
+// cleanup removes the listener.
+func TestFrameNavigatedListener(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal bool
+		want    int
+	}{
+		{name: "with a refusal record", refusal: true, want: 1},
+		{name: "without one", want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buffer := NewNetworkLogBuffer(10)
+			if tc.refusal {
+				buffer.refusals = newRefusalRecord("sess-test", nil, true)
+			}
+			page := &mockNetworkPage{}
+			cleanup := SetupNetworkLogging(page, buffer)
+			if got := len(page.frameNavigatedHandlers); got != tc.want {
+				t.Errorf("framenavigated listeners = %d, want %d", got, tc.want)
+			}
+			cleanup()
+			if got := len(page.frameNavigatedHandlers); got != 0 {
+				t.Errorf("framenavigated listeners after cleanup = %d, want 0", got)
+			}
+		})
+	}
 }
 
 // portPolicy is an egress.Policy for IP literals that treats the ports in
@@ -305,6 +567,28 @@ func TestSessionListenerLifecycle(t *testing.T) {
 		wantClosed(t, (*proxies)[0], tunnel)
 	})
 
+	t.Run("only Chromium and Firefox sessions wait for an error page", func(t *testing.T) {
+		mgr, _, _ := newManager(nil)
+		for _, tc := range []struct {
+			browserType browser.BrowserType
+			want        bool
+		}{
+			{"", true}, // the default, Chromium
+			{browser.BrowserChromium, true},
+			{browser.BrowserFirefox, true},
+			{browser.BrowserWebKit, false},
+		} {
+			sess, err := mgr.CreateSession(context.Background(), SessionOptions{BrowserType: tc.browserType})
+			if err != nil {
+				t.Fatalf("CreateSession(%q): %v", tc.browserType, err)
+			}
+			if got := sess.refusals.commitsErrorPage; got != tc.want {
+				t.Errorf("CreateSession(%q): commitsErrorPage = %v, want %v", tc.browserType, got, tc.want)
+			}
+			mgr.CloseSession(context.Background(), sess.ID)
+		}
+	})
+
 	t.Run("a failed context creation closes the listener", func(t *testing.T) {
 		mgr, _, proxies := newManager(func() (playwright.BrowserContext, error) { return nil, errors.New("launch failed") })
 		if _, err := mgr.CreateSession(context.Background(), SessionOptions{}); err == nil {
@@ -439,7 +723,7 @@ func TestConnectionEntriesCollapse(t *testing.T) {
 
 		const id = "sess-0123456789abcdef"
 		buffer := NewNetworkLogBuffer(0)
-		record := newRefusalRecord(id, buffer)
+		record := newRefusalRecord(id, buffer, true)
 		t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 		now := t0
 		record.now = func() time.Time { return now }

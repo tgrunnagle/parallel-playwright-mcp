@@ -359,12 +359,25 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		})
 	}
 
+	// A main-frame commit of its error page ends a failed navigation
+	// awaiting it in the refusal record. Like the requestfailed handler's
+	// record read, it runs on the event loop, so it follows the failure it
+	// ends; frame.URL reads the event's URL without a driver round-trip.
+	frameNavigatedHandler := func(frame playwright.Frame) {
+		if frame.ParentFrame() == nil {
+			buffer.refusals.navigationCommitted(page, frame.URL())
+		}
+	}
+
 	// Attach event listeners
 	buffer.watchPage(page)
 	page.On("request", requestHandler)
 	page.On("response", responseHandler)
 	page.On("requestfailed", requestFailedHandler)
 	page.On("websocket", webSocketHandler)
+	if buffer.refusals != nil {
+		page.On("framenavigated", frameNavigatedHandler)
+	}
 
 	// Return cleanup function
 	return func() {
@@ -372,6 +385,9 @@ func SetupNetworkLogging(page playwright.Page, buffer *NetworkLogBuffer) func() 
 		page.RemoveListener("response", responseHandler)
 		page.RemoveListener("requestfailed", requestFailedHandler)
 		page.RemoveListener("websocket", webSocketHandler)
+		if buffer.refusals != nil {
+			page.RemoveListener("framenavigated", frameNavigatedHandler)
+		}
 		closeMu.Lock()
 		closed = true
 		closeMu.Unlock()

@@ -492,7 +492,9 @@ func (m *manager) newSession(ctx context.Context, opts SessionOptions, owner aut
 	var refusals *refusalRecord
 	var listener *egress.Listener
 	if m.opts.Egress != nil {
-		refusals = newRefusalRecord(sessionID, networkLogs)
+		// WebKit commits no document after a failed navigation, so it has
+		// no commit to wait for.
+		refusals = newRefusalRecord(sessionID, networkLogs, browserType != browser.BrowserWebKit)
 		var err error
 		listener, err = m.opts.Egress.Listen(refusals)
 		if err != nil {
