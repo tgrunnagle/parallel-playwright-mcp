@@ -1,4 +1,5 @@
 {
+  "enabledMcpjsonServers": ["papercuts"],
   "permissions": {
     "allow": [
       "Bash(task:*)",
