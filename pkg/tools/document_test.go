@@ -390,7 +390,7 @@ func (p *waitPage) Locator(string, ...playwright.PageLocatorOptions) playwright.
 }
 
 func (p *waitPage) Evaluate(string, ...any) (any, error) {
-	return map[string]any{"reason": p.suspected}, nil
+	return blockResult(p.suspected), nil
 }
 
 func (p *waitPage) URL() string { return "https://example.com" }

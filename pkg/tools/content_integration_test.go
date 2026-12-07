@@ -623,7 +623,7 @@ func TestPageReadersSourceBlockIntegration(t *testing.T) {
 	}
 	navigateTo := func(t *testing.T, url string) {
 		t.Helper()
-		result := callIntegrationTool(t, NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil), "navigate", map[string]any{"sessionId": sessionID, "url": url})
+		result := callIntegrationTool(t, NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil), "navigate", map[string]any{"sessionId": sessionID, "url": url, "challengeWaitMs": 0})
 		if result.IsError {
 			t.Fatalf("navigate failed: %s", extractTextContent(result.Content))
 		}
@@ -754,6 +754,50 @@ func TestPageReadersSourceBlockIntegration(t *testing.T) {
 			}
 			if ref.SuspectedBlock == "" || ref.HTTPStatus == nil || *ref.HTTPStatus != http.StatusForbidden {
 				t.Errorf("%s %v last block = %s, want a suspectedBlock and httpStatus 403", tc.name, tc.args, blocks[len(blocks)-1])
+			}
+		}
+	})
+
+	t.Run("challenge in every reader", func(t *testing.T) {
+		challengeURL := ts.URL + "/challenge"
+		result := callIntegrationTool(t, NavigateHandler(mgr, DefaultTimeoutConfig(), nil, nil), "navigate",
+			map[string]any{"sessionId": sessionID, "url": challengeURL, "challengeWaitMs": 0})
+		if result.IsError {
+			t.Fatalf("navigate failed: %s", extractTextContent(result.Content))
+		}
+		t.Cleanup(func() { navigateTo(t, notFoundURL) })
+		summary, raw := actionSummary(t, result)
+		if summary.Challenge == nil {
+			t.Fatalf("navigate summary = %s, want a challenge", raw)
+		}
+		want, _ := json.Marshal(summary.Challenge)
+		if string(want) != `{"vendor":"cloudflare","kind":"managed"}` {
+			t.Errorf("navigate challenge = %s, want cloudflare managed", want)
+		}
+
+		// challengeOf returns the challenge object of a JSON block, or "".
+		challengeOf := func(t *testing.T, name, block string) string {
+			t.Helper()
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(block), &fields); err != nil {
+				t.Fatalf("%s block is not JSON: %v\n%s", name, err, block)
+			}
+			return string(fields["challenge"])
+		}
+		extracted := call(t, ExtractTextHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig()), "extract_text", map[string]any{})
+		links := call(t, GetLinksHandler(mgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil), "get_links", map[string]any{})
+		tab := callIntegrationTool(t, TabNewHandler(mgr, DefaultTimeoutConfig(), nil), "tab_new", map[string]any{"sessionId": sessionID, "url": challengeURL})
+		if tab.IsError {
+			t.Fatalf("tab_new failed: %s", extractTextContent(tab.Content))
+		}
+		_, tabJSON, _ := strings.Cut(extractTextContent(tab.Content), "\n")
+		for name, block := range map[string]string{
+			"extract_text": extracted[len(extracted)-1],
+			"get_links":    links[len(links)-1],
+			"tab_new":      tabJSON,
+		} {
+			if got := challengeOf(t, name, block); got != string(want) {
+				t.Errorf("%s challenge = %s, want navigate's %s", name, got, want)
 			}
 		}
 	})

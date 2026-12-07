@@ -247,6 +247,9 @@ type sourceBlock struct {
 	// SuspectedBlock is a short reason when the page looks like a bot challenge
 	// or block page rather than the content asked for; empty otherwise.
 	SuspectedBlock string `json:"suspectedBlock,omitempty"`
+	// Challenge classifies the suspected block, set exactly when
+	// SuspectedBlock is.
+	Challenge *challenge `json:"challenge,omitempty"`
 	// MatchedElements is how many elements a caller-supplied selector matched,
 	// set by the browser text tools only when it matched more than one, since
 	// they read the first match only.
@@ -289,10 +292,10 @@ func shownStatus(sess *session.BrowserSession, page playwright.Page, resp playwr
 
 // newSourceBlock describes the source of content, the full extraction read from
 // page. status is the shown document's response status, or nil when there is none;
-// suspected is the suspected-block reason, or empty. A title that cannot be read
-// is omitted; it never fails the read.
-func newSourceBlock(page playwright.Page, content string, status *int, suspected string) sourceBlock {
-	ref := newPageRef(page, status, suspected)
+// block is the suspected-block check. A title that cannot be read is omitted; it
+// never fails the read.
+func newSourceBlock(page playwright.Page, content string, status *int, block blockCheck) sourceBlock {
+	ref := newPageRef(page, status, block)
 	return sourceBlock{
 		URL:            ref.URL,
 		Title:          ref.Title,
@@ -301,6 +304,7 @@ func newSourceBlock(page playwright.Page, content string, status *int, suspected
 		TotalChars:     utf8.RuneCountInString(content),
 		ContentHash:    contentHash(content),
 		SuspectedBlock: ref.SuspectedBlock,
+		Challenge:      ref.Challenge,
 	}
 }
 
@@ -333,13 +337,16 @@ type pageRef struct {
 	// SuspectedBlock is a short reason when the page looks like a bot challenge
 	// or block page; empty otherwise.
 	SuspectedBlock string `json:"suspectedBlock,omitempty"`
+	// Challenge classifies the suspected block, set exactly when
+	// SuspectedBlock is.
+	Challenge *challenge `json:"challenge,omitempty"`
 }
 
 // newPageRef describes page. status is the shown document's response status,
-// or nil when there is none; suspected is the suspected-block reason, or
-// empty. A title that cannot be read is omitted; it never fails the read.
-func newPageRef(page playwright.Page, status *int, suspected string) pageRef {
-	ref := pageRef{URL: page.URL(), HTTPStatus: status, SuspectedBlock: suspected}
+// or nil when there is none; block is the suspected-block check. A title that
+// cannot be read is omitted; it never fails the read.
+func newPageRef(page playwright.Page, status *int, block blockCheck) pageRef {
+	ref := pageRef{URL: page.URL(), HTTPStatus: status, SuspectedBlock: block.reason, Challenge: block.challenge}
 	if title, err := page.Title(); err == nil {
 		ref.Title = &title
 	} else {

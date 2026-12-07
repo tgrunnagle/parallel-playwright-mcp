@@ -184,7 +184,8 @@ func TestCreateAndCloseSession(t *testing.T) {
 
 // TestNavigateToPage verifies that we can create a session,
 // navigate to a page, and the page loads successfully.
-// Uses a data URL to avoid network dependencies.
+// Uses a data URL to avoid network dependencies, then a local challenge
+// fixture whose summary carries the challenge object.
 func TestNavigateToPage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
@@ -222,6 +223,31 @@ func TestNavigateToPage(t *testing.T) {
 
 	if result.IsError {
 		t.Fatalf("navigation returned error: %v", result.Content)
+	}
+
+	// A Cloudflare-style interstitial that never clears: the summary
+	// classifies it. challengeWaitMs 0 leaves out the wait for it to clear.
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><p>Checking your browser</p></body></html>`)
+	}))
+	defer fixture.Close()
+	result, err = client.CallTool(ctx, "navigate", map[string]any{
+		"sessionId":       sessionID,
+		"url":             fixture.URL + "/challenge",
+		"challengeWaitMs": 0,
+	})
+	if err != nil {
+		t.Fatalf("failed to navigate to the challenge fixture: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("navigation to the challenge fixture returned error: %v", result.Content)
+	}
+	text := extractTextContent(result)
+	for _, want := range []string{`"suspectedBlock":"title`, `"challenge":{"vendor":"cloudflare","kind":"managed"}`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("navigate result = %s, want %s", text, want)
+		}
 	}
 }
 

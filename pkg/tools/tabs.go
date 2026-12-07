@@ -32,6 +32,9 @@ type TabNewResult struct {
 	// SuspectedBlock is a short reason when the loaded page looks like a bot
 	// challenge or block page; omitted otherwise.
 	SuspectedBlock string `json:"suspectedBlock,omitempty"`
+	// Challenge classifies the suspected block, set exactly when
+	// SuspectedBlock is.
+	Challenge *challenge `json:"challenge,omitempty"`
 }
 
 // TabNewTool returns the tab_new MCP tool definition.
@@ -39,7 +42,7 @@ func TabNewTool() mcp.Tool {
 	return mcp.NewTool("tab_new",
 		pageChangeHints.option(),
 		timeoutParam(TimeoutNavigation),
-		mcp.WithDescription("Open a new tab in an existing browser session, sharing its cookies and storage, optionally load a URL in it, and return the new tab's tabId and url, plus, when a url was loaded, the httpStatus of the document the tab shows and a suspectedBlock reason when the page looks like a bot challenge or block page. "+
+		mcp.WithDescription("Open a new tab in an existing browser session, sharing its cookies and storage, optionally load a URL in it, and return the new tab's tabId and url, plus, when a url was loaded, the httpStatus of the document the tab shows and, when the page looks like a bot challenge or block page, a suspectedBlock reason and a challenge object ("+challengeDescription+"). "+
 			"The new tab does not become the active tab: the session's other tools keep acting on the tab they acted on before"+
 			errors.ToolClause("tab_switch", " until tab_switch makes the new tab active")+". "+
 			fmt.Sprintf("Before any tab opens, an unknown sessionId returns [-32001], a url the server refuses or a bad waitUntil returns [-32602], and a session already holding %d tabs, the most it may, returns [-32603]. ", session.MaxTabs)+
@@ -115,7 +118,8 @@ func TabNewHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConf
 			// check, so a page busy running script leaves it out.
 			result.HTTPStatus = shownStatus(sess, page, resp)
 			checkCtx, cancelCheck := context.WithTimeout(ctx, documentCheckTimeout)
-			result.SuspectedBlock = detectSuspectedBlock(checkCtx, page, result.HTTPStatus)
+			block := checkShownPage(checkCtx, sess, page, result.HTTPStatus)
+			result.SuspectedBlock, result.Challenge = block.reason, block.challenge
 			cancelCheck()
 		}
 		result.URL = page.URL()

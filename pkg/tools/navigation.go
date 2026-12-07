@@ -18,7 +18,7 @@ import (
 // summary navigate, go_back, go_forward, and reload return. It follows "a state
 // summary of the page ...".
 const navigationStatusDescription = "including the HTTP status of the document the tab shows as httpStatus and, " +
-	"when the page looks like a bot challenge or block page, a suspectedBlock reason"
+	"when the page looks like a bot challenge or block page, a suspectedBlock reason and a challenge object (" + challengeDescription + ")"
 
 // historyErrorsDescription lists the errors go_back, go_forward, and reload
 // return. It ends their third sentence, after a clause that leads into it.

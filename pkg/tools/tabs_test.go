@@ -442,7 +442,7 @@ func TestTabNewHandlerSuspectedBlock(t *testing.T) {
 	page.gotoResp = &mockResponse{statusFunc: func() int { return 403 }}
 	page.evaluate = func(expression string) (any, error) {
 		if expression == detectSuspectedBlockJS {
-			return map[string]any{"reason": "challenge title"}, nil
+			return blockResult("challenge title"), nil
 		}
 		return map[string]any{}, nil
 	}

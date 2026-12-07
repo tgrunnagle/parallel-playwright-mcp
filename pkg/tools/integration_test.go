@@ -1261,6 +1261,25 @@ func TestNavigateToolIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("challenge object", func(t *testing.T) {
+		ts := startTestHTTPServer(t)
+		result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{
+			"sessionId": sessionID, "url": ts.URL + "/challenge", "challengeWaitMs": 0,
+		})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		_, raw, _ := strings.Cut(extractTextContent(result.Content), "\n")
+		for _, want := range []string{
+			`"suspectedBlock":"title \"Just a moment...\""`,
+			`"challenge":{"vendor":"cloudflare","kind":"managed"}`,
+		} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("summary = %s, want %s", raw, want)
+			}
+		}
+	})
+
 	t.Run("load timeout names the readable page", func(t *testing.T) {
 		ts := startNotReadyServer(t)
 		result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + "/never-loads", "timeout": float64(2000)})

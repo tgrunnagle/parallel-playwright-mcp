@@ -417,7 +417,7 @@ func sourceBlockDescription() string {
 		"fetchedAt (RFC 3339 UTC)",
 		"totalChars (length of the full text before slicing)",
 		"contentHash, which changes between paging calls when the page changed",
-		"suspectedBlock, a reason given only when the page looks like a bot challenge or block page",
+		"suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and challenge with it (" + challengeDescription + ")",
 		"matchedElements, given only when a supplied selector matched more than one element, of which only the first is read",
 	}
 	if errors.ToolEnabled("navigate_and_extract_text") {
@@ -503,7 +503,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 
 		// Check the whole page for block-page markers before extracting
 		status := shownStatus(sess, page, nil)
-		suspected := detectSuspectedBlock(ctx, page, status)
+		block := checkShownPage(ctx, sess, page, status)
 
 		if result, ok := nonHTMLBodyResult(ctx, page, args); ok {
 			return result, nil
@@ -516,7 +516,7 @@ func ExtractTextHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeou
 		}
 
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(textToolResult(ext, offset, maxChars), ext.sourceBlock(page, status, suspected)), nil
+		return withSourceBlock(textToolResult(ext, offset, maxChars), ext.sourceBlock(page, status, block)), nil
 	}
 }
 
@@ -572,8 +572,8 @@ func extractMarkdown(ctx context.Context, page playwright.Page, req mcp.CallTool
 
 // sourceBlock describes where ext came from on page. It names the match count
 // when a supplied selector matched more than one element.
-func (ext extraction) sourceBlock(page playwright.Page, status *int, suspected string) sourceBlock {
-	src := newSourceBlock(page, ext.text, status, suspected)
+func (ext extraction) sourceBlock(page playwright.Page, status *int, block blockCheck) sourceBlock {
+	src := newSourceBlock(page, ext.text, status, block)
 	src.Truncated = ext.cut
 	if ext.selectorGiven && ext.matched > 1 {
 		src.MatchedElements = ext.matched
@@ -589,6 +589,9 @@ func (ext extraction) sourceBlock(page playwright.Page, status *int, suspected s
 type blockMarkerKind string
 
 const (
+	// markerHeader matches a page whose shown document's response carried
+	// cf-mitigated: challenge; its value is cfMitigatedChallenge.
+	markerHeader blockMarkerKind = "header"
 	// markerTitle matches a page whose title equals the value.
 	markerTitle blockMarkerKind = "title"
 	// markerTitlePrefix matches a page whose title starts with the value.
@@ -618,15 +621,24 @@ const suspectedBlockMaxBodyChars = 2000
 // matches a markerStatus marker.
 const suspectedBlockStatusMaxBodyChars = 200
 
+// cfMitigatedChallenge is the header marker's value: Cloudflare's documented
+// signal of a challenge page.
+const cfMitigatedChallenge = "cf-mitigated: challenge"
+
+// blockMarker is one sign that a page is a bot challenge or block page.
+type blockMarker struct {
+	kind  blockMarkerKind
+	value string
+}
+
 // suspectedBlockMarkers are the signs that a page is a bot challenge or block
 // page rather than the content asked for. Such pages often answer 200, so the
 // HTTP status alone does not catch them. The first marker that matches gives the
-// suspectedBlock reason. Challenge pages change their titles, so a new marker
-// is one more line here.
-var suspectedBlockMarkers = []struct {
-	kind  blockMarkerKind
-	value string
-}{
+// suspectedBlock reason; the header marker is checked first. Challenge pages
+// change their titles, so a new marker is one more line here, and one more row
+// in markerChallenges.
+var suspectedBlockMarkers = []blockMarker{
+	{markerHeader, cfMitigatedChallenge},
 	{markerTitle, "Just a moment..."},
 	{markerTitlePrefix, "Attention Required!"},
 	{markerSelector, "#challenge-form"},
@@ -645,13 +657,15 @@ var suspectedBlockMarkers = []struct {
 }
 
 // detectSuspectedBlockJS checks the page against the markers it receives and
-// returns {reason}, where reason names the first marker that matched, or is
-// empty when none did. status is the shown document's HTTP status, or null.
-// The body text is counted in code points, once, and only when a marker needs it.
-// An error the page makes it throw, such as from a redefined document.title,
-// is caught and returns the empty reason, so the thrown value never leaves
-// the page.
-const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, status}) => {
+// returns {reason, index, classIndex}: reason names the first marker that
+// matched, or is empty when none did, index is that marker's index, and
+// classIndex is the index of the first matching marker other than the header
+// marker, or -1. status is the shown document's HTTP status, or null;
+// challenged says its response carried cf-mitigated: challenge. The body text
+// is counted in code points, once, and only when a marker needs it. An error
+// the page makes it throw, such as from a redefined document.title, is caught
+// and returns {failed: true}, so the thrown value never leaves the page.
+const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, status, challenged}) => {
 	try {
 		const title = document.title || '';
 		const path = location.pathname || '';
@@ -662,37 +676,43 @@ const detectSuspectedBlockJS = `({markers, maxBodyChars, maxStatusBodyChars, sta
 		};
 		const short = () => bodyChars() < maxBodyChars;
 		const withBody = (reason) => reason + ' with ' + bodyChars() + ' characters of body text';
-		for (const m of markers) {
+		const match = (m) => {
 			switch (m.kind) {
+			case 'header':
+				return challenged ? 'response header ' + m.value : '';
 			case 'title':
-				if (title === m.value) return {reason: 'title "' + m.value + '"'};
-				break;
+				return title === m.value ? 'title "' + m.value + '"' : '';
 			case 'titlePrefix':
-				if (title.startsWith(m.value)) return {reason: 'title starts with "' + m.value + '"'};
-				break;
+				return title.startsWith(m.value) ? 'title starts with "' + m.value + '"' : '';
 			case 'selector':
-				if (document.querySelector(m.value)) return {reason: 'element ' + m.value};
-				break;
+				return document.querySelector(m.value) ? 'element ' + m.value : '';
 			case 'shortPageSelector':
-				if (document.querySelector(m.value) && short()) return {reason: 'element ' + m.value};
-				break;
+				return document.querySelector(m.value) && short() ? 'element ' + m.value : '';
 			case 'shortPageTitle':
-				if (title === m.value && short()) return {reason: withBody('title "' + m.value + '"')};
-				break;
+				return title === m.value && short() ? withBody('title "' + m.value + '"') : '';
 			case 'shortPageTitleContains':
-				if (title.includes(m.value) && short()) return {reason: withBody('title contains "' + m.value + '"')};
-				break;
+				return title.includes(m.value) && short() ? withBody('title contains "' + m.value + '"') : '';
 			case 'shortPagePath':
-				if (path.startsWith(m.value) && short()) return {reason: withBody('path starts with "' + m.value + '"')};
-				break;
+				return path.startsWith(m.value) && short() ? withBody('path starts with "' + m.value + '"') : '';
 			case 'status':
-				if (status === Number(m.value) && bodyChars() < maxStatusBodyChars) return {reason: withBody('HTTP ' + m.value)};
-				break;
+				return status === Number(m.value) && bodyChars() < maxStatusBodyChars ? withBody('HTTP ' + m.value) : '';
 			}
+			return '';
+		};
+		let reason = '';
+		let index = -1;
+		for (let i = 0; i < markers.length; i++) {
+			const r = match(markers[i]);
+			if (!r) continue;
+			if (!reason) {
+				reason = r;
+				index = i;
+			}
+			if (markers[i].kind !== 'header') return {reason, index, classIndex: i};
 		}
-		return {reason: ''};
+		return {reason, index, classIndex: -1};
 	} catch (e) {
-		return {reason: ''};
+		return {reason: '', failed: true};
 	}
 }`
 
@@ -726,15 +746,39 @@ func callWithContext(ctx context.Context, call func() (any, error)) (any, error)
 	}
 }
 
-// detectSuspectedBlock returns a short reason when page looks like a bot
-// challenge or block page, and the empty string otherwise. status is the shown
-// document's HTTP status, or nil when it has none. A check that fails, or that
-// ctx ends before it finishes, is logged and treated as no match; it never
-// fails the read.
-func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int) string {
+// blockCheck is what detectSuspectedBlock read from a page.
+type blockCheck struct {
+	// reason is the suspected-block reason, empty when no marker matched or
+	// the check failed.
+	reason string
+	// challenge classifies the suspected block; it is set exactly when reason
+	// is.
+	challenge *challenge
+	// failed says the check failed or was abandoned, so an empty reason says
+	// nothing about the page.
+	failed bool
+}
+
+// checkShownPage runs detectSuspectedBlock on page within ctx for the
+// document it shows: status is that document's HTTP status, or nil, and
+// whether its response carried cf-mitigated: challenge comes from sess's
+// record.
+func checkShownPage(ctx context.Context, sess *session.BrowserSession, page playwright.Page, status *int) blockCheck {
+	return detectSuspectedBlock(ctx, page, status, sess.ShownDocumentChallenged(page))
+}
+
+// detectSuspectedBlock checks whether page looks like a bot challenge or
+// block page. The result's reason is short and set only when it does, with a
+// challenge classifying it. status is the shown document's HTTP status, or nil
+// when it has none; challenged says its response carried cf-mitigated:
+// challenge. The frame scan and box read for the challenge widget share ctx
+// with the marker check. A check that fails, or that ctx ends before it
+// finishes, is logged and returns failed with no reason; it never fails the
+// read.
+func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int, challenged bool) blockCheck {
 	if ctx.Err() != nil {
 		slog.Debug("suspected-block check skipped", "error", ctx.Err())
-		return ""
+		return blockCheck{failed: true}
 	}
 	markers := make([]any, 0, len(suspectedBlockMarkers))
 	for _, m := range suspectedBlockMarkers {
@@ -754,19 +798,52 @@ func detectSuspectedBlock(ctx context.Context, page playwright.Page, status *int
 			"maxBodyChars":       suspectedBlockMaxBodyChars,
 			"maxStatusBodyChars": suspectedBlockStatusMaxBodyChars,
 			"status":             statusArg,
+			"challenged":         challenged,
 		})
 	})
 	if err != nil {
 		slog.Debug("suspected-block check failed or was abandoned", "error", err)
-		return ""
+		return blockCheck{failed: true}
 	}
 	obj, ok := result.(map[string]any)
 	if !ok {
 		slog.Debug("suspected-block check returned an unexpected result", "type", fmt.Sprintf("%T", result))
-		return ""
+		return blockCheck{failed: true}
+	}
+	if failed, _ := obj["failed"].(bool); failed {
+		slog.Debug("suspected-block check failed: the page threw")
+		return blockCheck{failed: true}
 	}
 	reason, _ := obj["reason"].(string)
-	return reason
+	if reason == "" {
+		return blockCheck{}
+	}
+	var marker *blockMarker
+	if i, ok := markerIndex(obj["classIndex"]); ok {
+		marker = &suspectedBlockMarkers[i]
+	}
+	vendor, box := findChallengeWidget(ctx, page)
+	c := classifyChallenge(challenged, marker, vendor)
+	c.Widget = box
+	return blockCheck{reason: reason, challenge: c}
+}
+
+// markerIndex reads v, an index detectSuspectedBlockJS returned, and reports
+// whether it names a marker in suspectedBlockMarkers.
+func markerIndex(v any) (int, bool) {
+	var i int
+	switch n := v.(type) {
+	case int:
+		i = n
+	case float64:
+		if n != math.Trunc(n) {
+			return 0, false
+		}
+		i = int(n)
+	default:
+		return 0, false
+	}
+	return i, i >= 0 && i < len(suspectedBlockMarkers)
 }
 
 // textToolResult builds the paged result of a text tool from its full extraction.
@@ -1604,7 +1681,7 @@ func GetHTMLTool() mcp.Tool {
 			"Use it when markup or attributes matter"+errors.ToolClause("extract_text", "; extract_text is far shorter for reading content")+". "+
 			"Output over the response budget is cut, and the rest is read with offset; without a selector, a PDF shown in the browser's viewer returns [-32004]"+
 			errors.ToolClause("fetch", " pointing to fetch")+transitCapClause+". "+
-			"The last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full HTML read, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, matchedElements, given only when the selector matched more than one element, of which only the first is read, and truncated, true only when the HTML was longer than the server reads."),
+			"The last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full HTML read, suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and challenge with it ("+challengeDescription+"), matchedElements, given only when the selector matched more than one element, of which only the first is read, and truncated, true only when the HTML was longer than the server reads."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -1664,7 +1741,7 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 
 		// Check the whole page for block-page markers before reading it
 		status := shownStatus(sess, page, nil)
-		suspected := detectSuspectedBlock(ctx, page, status)
+		block := checkShownPage(ctx, sess, page, status)
 
 		// A PDF in the viewer has no markup worth reading. A document with
 		// no body, such as XML, still has its markup, so it is read.
@@ -1714,7 +1791,7 @@ func GetHTMLHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCon
 		}
 
 		// The source block goes last, after any pagination notice.
-		src := newSourceBlock(page, html, status, suspected)
+		src := newSourceBlock(page, html, status, block)
 		src.Truncated = cut
 		if matched > 1 {
 			src.MatchedElements = matched
@@ -1953,7 +2030,7 @@ func QuerySelectorTool() mcp.Tool {
 				errors.ToolClause("extract_text", "extract_text to read content"),
 			), "")+". "+
 			"Without all, a selector matching nothing fails at once with [-32002]. "+
-			"The second content block says which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; with all, it also holds the pagination fields."),
+			"The second content block says which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and challenge with it ("+challengeDescription+"); with all, it also holds the pagination fields."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -2097,7 +2174,7 @@ func QuerySelectorHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 // checking it for block-page markers within ctx.
 func readPageRef(ctx context.Context, sess *session.BrowserSession, page playwright.Page) pageRef {
 	status := shownStatus(sess, page, nil)
-	return newPageRef(page, status, detectSuspectedBlock(ctx, page, status))
+	return newPageRef(page, status, checkShownPage(ctx, sess, page, status))
 }
 
 // extractElementInfo extracts information from a DOM element.
@@ -2174,7 +2251,7 @@ func GetAccessibilityTreeTool() mcp.Tool {
 				errors.ToolClause("screenshot", "screenshot when visuals matter"),
 			), "")+". "+
 			snapshotRefsDescription()+" "+
-			"Output over the response budget is cut and read with offset, a PDF shown in the browser's viewer returns [-32004]"+errors.ToolClause("fetch", " pointing to fetch")+" when no selector is given, and the last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full snapshot, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page."),
+			"Output over the response budget is cut and read with offset, a PDF shown in the browser's viewer returns [-32004]"+errors.ToolClause("fetch", " pointing to fetch")+" when no selector is given, and the last content block is the source block, a JSON object saying which page was read: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), fetchedAt, totalChars and contentHash of the full snapshot, and suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and challenge with it ("+challengeDescription+")."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
 			mcp.Description("Browser session ID"),
@@ -2238,7 +2315,7 @@ func GetAccessibilityTreeHandler(mgr session.BrowserSessionManager, timeoutConfi
 
 		// Check the whole page for block-page markers before the snapshot
 		status := shownStatus(sess, page, nil)
-		suspected := detectSuspectedBlock(ctx, page, status)
+		block := checkShownPage(ctx, sess, page, status)
 
 		// A PDF in the viewer has no tree worth reading. An empty snapshot
 		// of any other document already says so below.
@@ -2262,7 +2339,7 @@ func GetAccessibilityTreeHandler(mgr session.BrowserSessionManager, timeoutConfi
 			result = textPageResult(snapshot, offset, maxChars)
 		}
 		// The source block goes last, after any pagination notice.
-		return withSourceBlock(result, newSourceBlock(page, snapshot, status, suspected)), nil
+		return withSourceBlock(result, newSourceBlock(page, snapshot, status, block)), nil
 	}
 }
 
@@ -2282,7 +2359,7 @@ func GetLinksTool() mcp.Tool {
 			toolClauseOr("navigate", "as navigate does and under the same URL rules", "under these URL rules")+": another scheme than http, https, or data:, or a private network address the server refuses, returns [-32602]. "+
 			"Links under display: none or visibility: hidden, javascript: links, links with an empty href or one that does not parse, and repeats of an earlier link's href and label are left out; selector keeps the links inside one part of the page and filter those whose address or label contains a string"+
 			errors.ToolClause("extract_text", ", and extract_text shows links in the context of their text")+". "+
-			"The second content block holds the pagination fields, which count the narrowed list, and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page; an error page is listed, not refused. "+
+			"The second content block holds the pagination fields, which count the narrowed list, and says which page the links came from: url, title, httpStatus (the response status of the document the page shows, omitted when it had none), and suspectedBlock, a reason given only when the page looks like a bot challenge or block page, and challenge with it ("+challengeDescription+"); an error page is listed, not refused. "+
 			"A page whose links pass 1048576 characters of JSON (twice the response budget when that is larger) is listed only up to there, and the second block then says truncated: true and counts the links read."),
 		mcp.WithString("sessionId",
 			mcp.Required(),
@@ -2396,7 +2473,7 @@ func GetLinksHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutCo
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}
 		status := shownStatus(sess, page, resp)
-		linksPage, err = withPageListMeta(linksPage, newPageRef(page, status, detectSuspectedBlock(ctx, page, status)), truncated)
+		linksPage, err = withPageListMeta(linksPage, newPageRef(page, status, checkShownPage(ctx, sess, page, status)), truncated)
 		if err != nil {
 			return internalErrorResult("Failed to serialize links: %v", err), nil
 		}
@@ -2711,8 +2788,8 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		if status != nil && *status >= 400 {
 			finalURL := page.URL()
 			reason := fmt.Sprintf("HTTP %d", *status)
-			if suspected := detectSuspectedBlock(ctx, page, status); suspected != "" {
-				reason += "; the page looks like a bot challenge (" + suspected + ")"
+			if block := checkShownPage(ctx, sess, page, status); block.reason != "" {
+				reason += "; the page looks like a bot challenge (" + block.reason + ")"
 			}
 			slog.Error("navigation returned HTTP error", "tool", "navigate_and_extract_text", "url", finalURL, "status", *status, "reason", reason)
 			navErr := errors.NewNavigationError(finalURL, reason)
@@ -2721,7 +2798,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		}
 
 		// Check the whole page for block-page markers before extracting
-		suspected := detectSuspectedBlock(ctx, page, status)
+		block := checkShownPage(ctx, sess, page, status)
 
 		if result, ok := nonHTMLBodyResult(ctx, page, args); ok {
 			return result, nil
@@ -2734,7 +2811,7 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		}
 
 		// The source block goes last, after any pagination notice.
-		src := ext.sourceBlock(page, status, suspected)
+		src := ext.sourceBlock(page, status, block)
 		src.LoadTimedOut = loadTimedOut
 		return withSourceBlock(textToolResult(ext, offset, maxChars), src), nil
 	}

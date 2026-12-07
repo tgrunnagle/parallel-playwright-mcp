@@ -77,6 +77,9 @@ type stateSummary struct {
 	// bot challenge or block page, for navigation tools only; omitted
 	// otherwise.
 	SuspectedBlock string `json:"suspectedBlock,omitempty"`
+	// Challenge classifies the suspected block, set exactly when
+	// SuspectedBlock is.
+	Challenge *challenge `json:"challenge,omitempty"`
 	// NewConsoleErrors lists console errors logged since the action started.
 	NewConsoleErrors []string `json:"newConsoleErrors"`
 	// FailedRequests lists requests since the action started that got status 400
@@ -228,7 +231,8 @@ func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 	}
 	summary := buildStateSummary(r)
 	if r.navigation {
-		summary.SuspectedBlock = detectSuspectedBlock(ctx, r.page, summary.HTTPStatus)
+		block := checkShownPage(ctx, r.sess, r.page, summary.HTTPStatus)
+		summary.SuspectedBlock, summary.Challenge = block.reason, block.challenge
 	}
 	return summary
 }
