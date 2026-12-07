@@ -159,6 +159,20 @@ func TestNavigateAndExtractTextWaitIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("challenge wait within the timeout", func(t *testing.T) {
+		before := openContexts(pool)
+		start := time.Now()
+		result, text := call(t, map[string]any{"url": ts.URL + "/challenge-stuck", "timeout": float64(4000)})
+		elapsed := time.Since(start)
+		if !result.IsError || !strings.HasPrefix(text, "[-32004]") || !strings.Contains(text, "HTTP 403") || !strings.Contains(text, "bot challenge") {
+			t.Errorf("result = %q (error %v), want [-32004] naming 403 and the bot challenge", text, result.IsError)
+		}
+		if elapsed >= 4000*time.Millisecond {
+			t.Errorf("call took %v, want it within its 4000ms timeout", elapsed)
+		}
+		waitForOpenContexts(t, pool, before)
+	})
+
 	t.Run("load never fires", func(t *testing.T) {
 		start := time.Now()
 		result, text := call(t, map[string]any{"url": ts.URL + "/never-loads", "timeout": float64(4000)})

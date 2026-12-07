@@ -24,6 +24,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
+	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -645,6 +646,11 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><h1>Checking your browser before accessing the site.</h1></body></html>`)
 	})
+	mux.HandleFunc("/payment-required", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusPaymentRequired)
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Payment Required</title></head><body><h1>Payment Required</h1><p>This site charges crawlers.</p></body></html>`)
+	})
 	mux.HandleFunc("/challenge-403", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusForbidden)
@@ -1237,7 +1243,7 @@ func TestNavigateToolIntegration(t *testing.T) {
 		// summaryJSON returns the raw state summary JSON navigate returns for path.
 		summaryJSON := func(t *testing.T, path string) string {
 			t.Helper()
-			result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + path})
+			result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{"sessionId": sessionID, "url": ts.URL + path, "challengeWaitMs": 0})
 			if result.IsError {
 				t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
 			}
@@ -1258,6 +1264,25 @@ func TestNavigateToolIntegration(t *testing.T) {
 		}
 		if !strings.Contains(raw, `"httpStatus":200`) {
 			t.Errorf("summary = %s, want httpStatus 200", raw)
+		}
+	})
+
+	t.Run("challenge object", func(t *testing.T) {
+		ts := startTestHTTPServer(t)
+		result := callIntegrationTool(t, navigateHandler, "navigate", map[string]any{
+			"sessionId": sessionID, "url": ts.URL + "/challenge", "challengeWaitMs": 0,
+		})
+		if result.IsError {
+			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
+		}
+		_, raw, _ := strings.Cut(extractTextContent(result.Content), "\n")
+		for _, want := range []string{
+			`"suspectedBlock":"title \"Just a moment...\""`,
+			`"challenge":{"vendor":"cloudflare","kind":"managed"}`,
+		} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("summary = %s, want %s", raw, want)
+			}
 		}
 	})
 
@@ -4775,10 +4800,11 @@ func TestNavigateAndExtractTextMarkdownIntegration(t *testing.T) {
 	}
 
 	// sourceOf calls navigate_and_extract_text and returns its first and last
-	// blocks: the markdown and the source block's raw JSON.
+	// blocks: the markdown and the source block's raw JSON. A challenge page
+	// is read as it is, without the wait for it to clear.
 	sourceOf := func(t *testing.T, url string) (string, string) {
 		t.Helper()
-		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url})
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url, "challengeWaitMs": 0})
 		if result.IsError {
 			skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
 			t.Fatalf("Expected success, got error: %s", extractTextContent(result.Content))
@@ -5750,10 +5776,11 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 	ts := startTestHTTPServer(t)
 
 	// refused calls the tool on url and returns its error text, failing the
-	// test unless it is a [-32004] error and no session is left open.
+	// test unless it is a [-32004] error and no session is left open. A
+	// challenge page is refused as it is, without the wait for it to clear.
 	refused := func(t *testing.T, url string) string {
 		t.Helper()
-		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url})
+		result := callIntegrationTool(t, handler, "navigate_and_extract_text", map[string]any{"url": url, "challengeWaitMs": 0})
 		text := extractTextContent(result.Content)
 		if !result.IsError {
 			t.Fatalf("Expected an error result, got: %s", text)
@@ -5788,6 +5815,13 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 		}
 		if strings.Contains(text, "correctly formatted") {
 			t.Errorf("error = %q, want the 403 hint, not the default one about the URL's format", text)
+		}
+	})
+
+	t.Run("402", func(t *testing.T) {
+		text := refused(t, ts.URL+"/payment-required")
+		if !strings.Contains(text, "HTTP 402") || !strings.Contains(text, pkgerrors.SuggestHTTPPaymentRequired) {
+			t.Errorf("error = %q, want it to name 402 with the payment hint", text)
 		}
 	})
 

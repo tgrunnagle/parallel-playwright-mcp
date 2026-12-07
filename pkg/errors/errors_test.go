@@ -585,6 +585,7 @@ func TestHTTPStatusHint(t *testing.T) {
 	}{
 		{400, ""},
 		{401, SuggestHTTPRefused},
+		{402, SuggestHTTPPaymentRequired},
 		{403, SuggestHTTPRefused},
 		{404, SuggestHTTPNotFound},
 		{405, ""},
