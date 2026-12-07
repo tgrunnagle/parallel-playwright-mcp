@@ -250,7 +250,8 @@ func (l *Listener) untrack(conns ...net.Conn) {
 // target is where a request asks to connect.
 type target struct {
 	// scheme chooses the upstream proxy: https for a CONNECT tunnel, the
-	// URI's scheme for an absolute URI, and http otherwise.
+	// URI's scheme for an absolute URI, with ws: read as http, and http
+	// otherwise.
 	scheme string
 	host   string
 	port   int
@@ -264,7 +265,9 @@ func (t target) hostPort() string {
 
 // targetOf reads where r asks to connect: a CONNECT's authority, an absolute
 // URI's host and port, or, for an origin-form request such as WebKit's
-// WebSocket upgrade, its Host.
+// WebSocket upgrade on Windows, its Host. An absolute ws: URI, which WebKit
+// sends for a WebSocket upgrade on Linux, is a plain http target; wss: is
+// not proxied, since a browser tunnels it with CONNECT.
 func targetOf(r *http.Request) (target, error) {
 	if r.Method == http.MethodConnect {
 		host, port, err := net.SplitHostPort(r.Host)
@@ -275,6 +278,9 @@ func targetOf(r *http.Request) (target, error) {
 	}
 	if r.URL.Host != "" {
 		scheme := r.URL.Scheme
+		if scheme == "ws" {
+			scheme = "http"
+		}
 		defaultPort := map[string]string{"http": "80", "https": "443"}[scheme]
 		if defaultPort == "" {
 			return target{}, fmt.Errorf("scheme %q is not proxied", scheme)

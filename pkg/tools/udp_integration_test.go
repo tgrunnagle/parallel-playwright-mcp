@@ -219,8 +219,8 @@ func (h *policyHandlers) waitForEntry(t *testing.T, id, resourceType, url string
 // WebRTC over TURN/TCP still goes through the proxy and is judged, and that
 // WebSockets and the proxy's refusals appear in get_network_logs. It pins
 // the known gaps: WebKit on Linux sends WebRTC UDP (#217) and TURN/TCP (#256)
-// around the proxy, its WebSockets miss the session listener (#245), and
-// Firefox makes no TURN/TCP connection through Playwright's proxy.
+// around the proxy, and Firefox makes no TURN/TCP connection through
+// Playwright's proxy.
 func TestBrowserUDPIntegration(t *testing.T) {
 	local := localAddress(t)
 	privateWS := newTCPFixture(t, false)
@@ -356,9 +356,6 @@ func TestBrowserUDPIntegration(t *testing.T) {
 				t.Error("WebSocket to a private address opened")
 			}
 			h.waitForEntry(t, id, "websocket", fmt.Sprintf("ws://127.0.0.1:%d/socket", privateWS.port()))
-			if bt == browser.BrowserWebKit && runtime.GOOS == "linux" {
-				t.Skip("WebKit's WebSockets on Linux fail without reaching the session listener, so no connection entry is recorded; see #245")
-			}
 			conn := h.waitForEntry(t, id, "connection", fmt.Sprintf("127.0.0.1:%d", privateWS.port()))
 			if conn["blocked"] != true || conn["status"] != float64(0) {
 				t.Errorf("connection entry = %v, want blocked: true and status 0", conn)

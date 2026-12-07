@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -153,9 +152,6 @@ func TestBrowserEgressIntegration(t *testing.T) {
 		})
 
 		t.Run("websocket to a public address/"+string(bt), func(t *testing.T) {
-			if bt == browser.BrowserWebKit && runtime.GOOS == "linux" {
-				t.Skip("WebKit's WebSockets on Linux never reach the session listener, so one to an allowed address fails; see #245")
-			}
 			id := h.newSession(t, bt)
 			if r := h.navigate(map[string]any{"sessionId": id, "url": public.URL + "/"}); r.IsError {
 				t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
