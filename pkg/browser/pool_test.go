@@ -979,14 +979,24 @@ func TestBuildLaunchOptions(t *testing.T) {
 			want: []string{"--disable-gpu", "--disable-blink-features=Foo,AutomationControlled", "--mute-audio"},
 		},
 		{
-			name: "keeps the dash form",
-			args: []string{"-disable-blink-features=Foo,Bar"},
-			want: []string{"-disable-blink-features=Foo,Bar,AutomationControlled"},
+			name: "keeps the name's case",
+			args: []string{"--Disable-Blink-Features=Foo,Bar"},
+			want: []string{"--Disable-Blink-Features=Foo,Bar,AutomationControlled"},
 		},
 		{
-			name: "already names the feature in another case",
-			args: []string{"--disable-blink-features=Foo,automationcontrolled", "--disable-gpu"},
-			want: []string{"--disable-blink-features=Foo,automationcontrolled", "--disable-gpu"},
+			name: "already names the feature",
+			args: []string{"--disable-blink-features=Foo,AutomationControlled", "--disable-gpu"},
+			want: []string{"--disable-blink-features=Foo,AutomationControlled", "--disable-gpu"},
+		},
+		{
+			name: "feature in another case, which Chromium ignores",
+			args: []string{"--disable-blink-features=Foo,automationcontrolled"},
+			want: []string{"--disable-blink-features=Foo,automationcontrolled,AutomationControlled"},
+		},
+		{
+			name: "one-dash switch, which Chromium ignores",
+			args: []string{"-disable-blink-features=Foo"},
+			want: []string{"-disable-blink-features=Foo", hideArg},
 		},
 		{
 			name: "switch with no value",
@@ -1040,17 +1050,19 @@ func TestBuildLaunchOptions(t *testing.T) {
 }
 
 // TestHidesAutomationFlag checks which launch arguments hide the automation
-// flag: a --disable-blink-features switch in any dash form and any case whose
-// value names AutomationControlled in any case, alone or among other features.
+// flag: a --disable-blink-features switch with two dashes, its name in any
+// case, whose value names AutomationControlled in exactly that case, alone or
+// among other features. Measured, Chromium ignores the other forms.
 func TestHidesAutomationFlag(t *testing.T) {
 	for _, tc := range []struct {
 		arg  string
 		want bool
 	}{
 		{"--disable-blink-features=AutomationControlled", true},
-		{"-disable-blink-features=AutomationControlled", true},
-		{"/disable-blink-features=AutomationControlled", true},
-		{"--DISABLE-BLINK-FEATURES=automationcontrolled", true},
+		{"--DISABLE-BLINK-FEATURES=AutomationControlled", true},
+		{"-disable-blink-features=AutomationControlled", false},
+		{"/disable-blink-features=AutomationControlled", false},
+		{"--disable-blink-features=automationcontrolled", false},
 		{" --disable-blink-features=Foo, AutomationControlled ,Bar ", true},
 		{"--disable-blink-features=Foo", false},
 		{"--disable-blink-features=AutomationControlledX", false},

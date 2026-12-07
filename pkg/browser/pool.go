@@ -1521,24 +1521,26 @@ const (
 )
 
 // disableBlinkFeaturesValue reports whether the launch argument arg is a
-// --disable-blink-features switch, with "--", "-", or, as Chromium also
-// reads on Windows, "/" before its name in any case, and returns its value,
-// the text after the first "=". It also reports whether arg has an "=".
+// --disable-blink-features switch, with "--" before its name in any case, and
+// returns its value, the text after the first "=". It also reports whether
+// arg has an "=". Only the "--" form counts: measured, a one-dash
+// -disable-blink-features leaves navigator.webdriver true, and Playwright
+// refuses a "/" argument at launch.
 func disableBlinkFeaturesValue(arg string) (value string, hasValue, ok bool) {
 	name, value, hasValue := strings.Cut(strings.TrimSpace(arg), "=")
-	for _, prefix := range []string{"--", "-", "/"} {
-		if rest, cut := strings.CutPrefix(name, prefix); cut {
-			return value, hasValue, strings.EqualFold(rest, disableBlinkFeaturesSwitch)
-		}
+	rest, cut := strings.CutPrefix(name, "--")
+	if !cut || !strings.EqualFold(rest, disableBlinkFeaturesSwitch) {
+		return "", false, false
 	}
-	return "", false, false
+	return value, hasValue, true
 }
 
 // namesAutomationControlled reports whether the comma-separated feature list
-// value names AutomationControlled, in any case.
+// value names AutomationControlled, in exactly that case: Chromium matches
+// Blink feature names case-sensitively, so automationcontrolled hides nothing.
 func namesAutomationControlled(value string) bool {
 	for _, feature := range strings.Split(value, ",") {
-		if strings.EqualFold(strings.TrimSpace(feature), automationControlledFeature) {
+		if strings.TrimSpace(feature) == automationControlledFeature {
 			return true
 		}
 	}
@@ -1547,7 +1549,8 @@ func namesAutomationControlled(value string) bool {
 
 // HidesAutomationFlag reports whether the Chromium launch argument arg is a
 // --disable-blink-features switch whose value names AutomationControlled, in
-// any case, which hides navigator.webdriver from pages.
+// the forms Chromium honors (see disableBlinkFeaturesValue and
+// namesAutomationControlled), which hides navigator.webdriver from pages.
 func HidesAutomationFlag(arg string) bool {
 	value, _, ok := disableBlinkFeaturesValue(arg)
 	return ok && namesAutomationControlled(value)
@@ -1560,8 +1563,8 @@ func HidesAutomationFlag(arg string) bool {
 // names: with no such switch in args, it appends
 // --disable-blink-features=AutomationControlled; otherwise it adds
 // AutomationControlled to the last one's comma-separated list in place,
-// keeping its dash form and position, or leaves it unchanged when it already
-// names the feature. args itself is never modified.
+// keeping its position, or leaves it unchanged when it already names the
+// feature. args itself is never modified.
 func withAutomationFlagHidden(args []string) []string {
 	hidden := slices.Clone(args)
 	for i := len(hidden) - 1; i >= 0; i-- {

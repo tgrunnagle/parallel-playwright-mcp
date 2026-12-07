@@ -284,8 +284,9 @@ func (bc *BrowserConfig) ChromiumSandboxEnabled() bool {
 // HideAutomationFlagEnabled reports whether Chromium launches with
 // navigator.webdriver hidden from pages: HideAutomationFlag when set;
 // otherwise on when an entry in chromium.args is a --disable-blink-features
-// argument naming AutomationControlled, in any case, so the argument alone
-// and the setting alone launch the same way; otherwise off.
+// argument naming AutomationControlled, in the forms Chromium honors
+// (browser.HidesAutomationFlag), so the argument alone and the setting alone
+// launch the same way; otherwise off.
 func (bc *BrowserConfig) HideAutomationFlagEnabled() bool {
 	if bc.HideAutomationFlag != nil {
 		return *bc.HideAutomationFlag

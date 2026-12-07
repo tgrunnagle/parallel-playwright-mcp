@@ -2592,9 +2592,9 @@ func TestValidateChromiumSandbox(t *testing.T) {
 // TestHideAutomationFlagSetting checks the value of browser.hideAutomationFlag
 // in effect: the setting when the file or MCP_HIDE_AUTOMATION_FLAG sets it;
 // unset, on with a --disable-blink-features argument naming
-// AutomationControlled in chromium.args (any dash form, any case of the value,
-// among other features) and off without one; off for the repository's
-// config.yaml.
+// AutomationControlled in chromium.args (two dashes, the name in any case, the
+// feature in exactly that case, among other features) and off without one, as
+// Chromium honors only those forms; off for the repository's config.yaml.
 func TestHideAutomationFlagSetting(t *testing.T) {
 	on, off := true, false
 	for _, tt := range []struct {
@@ -2606,9 +2606,9 @@ func TestHideAutomationFlagSetting(t *testing.T) {
 		{name: "unset, no args", want: false},
 		{name: "unset, other args", args: []string{"--disable-gpu", "--disable-blink-features=Foo"}, want: false},
 		{name: "unset, the argument", args: []string{"--disable-blink-features=AutomationControlled"}, want: true},
-		{name: "unset, one dash", args: []string{"-disable-blink-features=AutomationControlled"}, want: true},
-		{name: "unset, slash", args: []string{"/disable-blink-features=AutomationControlled"}, want: true},
-		{name: "unset, value in another case", args: []string{"--disable-blink-features=automationcontrolled"}, want: true},
+		{name: "unset, one dash hides nothing", args: []string{"-disable-blink-features=AutomationControlled"}, want: false},
+		{name: "unset, slash hides nothing", args: []string{"/disable-blink-features=AutomationControlled"}, want: false},
+		{name: "unset, value in another case hides nothing", args: []string{"--disable-blink-features=automationcontrolled"}, want: false},
 		{name: "unset, among other features", args: []string{"--disable-gpu", "--disable-blink-features=Foo, AutomationControlled ,Bar"}, want: true},
 		{name: "unset, name in another case", args: []string{"--Disable-Blink-Features=AutomationControlled"}, want: true},
 		{name: "unset, feature only as a prefix", args: []string{"--disable-blink-features=AutomationControlledX"}, want: false},
@@ -2687,7 +2687,8 @@ func TestValidateHideAutomationFlag(t *testing.T) {
 		wantArg string // the argument the one error names, or "" for none
 	}{
 		{name: "false with the argument", setting: &off, args: []string{"--disable-blink-features=AutomationControlled"}, wantArg: "--disable-blink-features=AutomationControlled"},
-		{name: "false with the argument among features", setting: &off, args: []string{"--disable-gpu", "-disable-blink-features=Foo,automationcontrolled"}, wantArg: "-disable-blink-features=Foo,automationcontrolled"},
+		{name: "false with the argument among features", setting: &off, args: []string{"--disable-gpu", "--Disable-Blink-Features=Foo,AutomationControlled"}, wantArg: "--Disable-Blink-Features=Foo,AutomationControlled"},
+		{name: "false with forms that hide nothing", setting: &off, args: []string{"--disable-blink-features=automationcontrolled", "-disable-blink-features=AutomationControlled"}},
 		{name: "false with the argument and allowUnsafeArgs", setting: &off, args: []string{"--disable-blink-features=AutomationControlled"}, allow: true, wantArg: "--disable-blink-features=AutomationControlled"},
 		{name: "false with other blink features", setting: &off, args: []string{"--disable-blink-features=Foo"}},
 		{name: "false, no args", setting: &off},
