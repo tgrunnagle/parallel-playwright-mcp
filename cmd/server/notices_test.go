@@ -182,7 +182,12 @@ func TestLaunchNotices(t *testing.T) {
 			{"WARN", visible, map[string]any{"browserType": "firefox", "setting": "browser.hideAutomationFlag"}},
 			{"WARN", visible, map[string]any{"browserType": "webkit", "setting": "browser.hideAutomationFlag"}},
 		}},
-		{"hideAutomationFlag true with the sandbox off, existing notice unchanged", func(c *config.Config) {
+		{"hideAutomationFlag true, Chromium not enabled", func(c *config.Config) {
+			c.Browser.HideAutomationFlag = new(true)
+			c.Browser.EnabledTypes = []string{"firefox"}
+			c.Browser.DefaultType = "firefox"
+		}, []notice{{"WARN", visible, map[string]any{"browserType": "firefox", "setting": "browser.hideAutomationFlag"}}}},
+		{"hideAutomationFlag true with the sandbox off, both notices", func(c *config.Config) {
 			sandboxOff(c)
 			c.Browser.HideAutomationFlag = new(true)
 		}, []notice{

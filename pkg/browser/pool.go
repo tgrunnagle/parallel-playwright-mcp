@@ -1525,9 +1525,11 @@ const (
 // returns its value, the text after the first "=". It also reports whether
 // arg has an "=". Only the "--" form counts: measured, a one-dash
 // -disable-blink-features leaves navigator.webdriver true, and Playwright
-// refuses a "/" argument at launch.
+// refuses a "/" argument at launch. arg is not trimmed: Chromium reads a
+// switch only when "--" begins the argument, so one with leading whitespace
+// hides nothing.
 func disableBlinkFeaturesValue(arg string) (value string, hasValue, ok bool) {
-	name, value, hasValue := strings.Cut(strings.TrimSpace(arg), "=")
+	name, value, hasValue := strings.Cut(arg, "=")
 	rest, cut := strings.CutPrefix(name, "--")
 	if !cut || !strings.EqualFold(rest, disableBlinkFeaturesSwitch) {
 		return "", false, false
@@ -1607,10 +1609,12 @@ func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *Bro
 	if opts != nil {
 		if len(opts.Args) > 0 {
 			launchOpts.Args = opts.Args
-			slog.Info("applying browser launch args", "browserType", browserType, "args", opts.Args)
 		}
 		if opts.HideAutomationFlag && browserType == BrowserChromium {
 			launchOpts.Args = withAutomationFlagHidden(opts.Args)
+		}
+		if len(launchOpts.Args) > 0 {
+			slog.Info("applying browser launch args", "browserType", browserType, "args", launchOpts.Args)
 		}
 		if opts.Headless != nil {
 			launchOpts.Headless = opts.Headless
