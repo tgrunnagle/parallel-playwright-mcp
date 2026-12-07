@@ -71,9 +71,11 @@ func TestMouseClickHandler(t *testing.T) {
 	}
 
 	t.Run("viewport reported in the error", func(t *testing.T) {
-		text, _ := callMouseTool(t, MouseClickHandler, newMockMousePage(), map[string]any{"x": float64(1280), "y": float64(10)})
-		if !strings.Contains(text, "1280x720") {
-			t.Errorf("result = %q, want the viewport size", text)
+		for _, x := range []any{float64(1280), "10", true} {
+			text, _ := callMouseTool(t, MouseClickHandler, newMockMousePage(), map[string]any{"x": x, "y": float64(10)})
+			if !strings.Contains(text, "1280x720") {
+				t.Errorf("x %v: result = %q, want the viewport size", x, text)
+			}
 		}
 	})
 
@@ -451,4 +453,27 @@ func TestTypeHumanly(t *testing.T) {
 			t.Errorf("typeHumanly = %v after %d keys, want an error after 2", err, calls)
 		}
 	})
+}
+
+// TestTypesKeys checks which elements a humanized fill types into.
+func TestTypesKeys(t *testing.T) {
+	for _, tc := range []struct {
+		kind  any
+		value string
+		want  bool
+	}{
+		{"input", "hello", true},
+		{"other", "hello", true},
+		{"other", "two\nlines", true},
+		{"input", "two\nlines", false},
+		{"input", "a\rb", false},
+		{"value", "2024-01-15", false},
+		{"unexpected", "hello", false},
+		{nil, "hello", false},
+		{42.0, "hello", false},
+	} {
+		if got := typesKeys(tc.kind, tc.value); got != tc.want {
+			t.Errorf("typesKeys(%v, %q) = %v, want %v", tc.kind, tc.value, got, tc.want)
+		}
+	}
 }

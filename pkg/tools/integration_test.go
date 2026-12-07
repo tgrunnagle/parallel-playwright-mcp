@@ -3704,6 +3704,36 @@ func TestFillToolIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("humanized fill sets the inputs Playwright sets", func(t *testing.T) {
+		for _, tc := range []struct{ html, value, want string }{
+			{`<input id="h" type="date">`, "2024-01-15", "2024-01-15"},
+			{`<input id="h" type="range" min="0" max="100">`, "30", "30"},
+			{`<input id="h" type="color">`, "#ff0000", "#ff0000"},
+			{`<form onsubmit="window.__submitted = true; return false"><input id="h"></form>`, "two\nlines", "two lines"}, // as Playwright's own fill leaves it in Chromium
+		} {
+			navResult, err := navigateHandler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{
+				"sessionId": sessionID, "url": "data:text/html,<html><body>" + tc.html + "</body></html>",
+			}}})
+			if err != nil || navResult.IsError {
+				t.Fatalf("Navigation failed: %v", extractTextContent(navResult.Content))
+			}
+			result, err := humanizedFill(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fill", Arguments: map[string]any{
+				"sessionId": sessionID, "selector": "#h", "value": tc.value,
+			}}})
+			if err != nil || result.IsError {
+				t.Fatalf("fill of %s failed: %v %s", tc.html, err, extractTextContent(result.Content))
+			}
+			sess, _ := mgr.GetSession(ctx, sessionID)
+			page := sess.ActivePage()
+			if got := inputValue(t, page); got != tc.want {
+				t.Errorf("%s value = %q, want %q", tc.html, got, tc.want)
+			}
+			if submitted, _ := page.Evaluate("window.__submitted === true"); submitted == true {
+				t.Errorf("%s: the form was submitted", tc.html)
+			}
+		}
+	})
+
 	t.Run("default fill unchanged", func(t *testing.T) {
 		page, keys, _ := fillWith(t, fillHandler, map[string]any{"value": "hello"})
 		if got := inputValue(t, page); got != "hello" {

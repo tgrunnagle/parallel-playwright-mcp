@@ -137,16 +137,18 @@ func (c coordinate) label() string {
 	return "x=" + strconv.FormatFloat(c.x, 'f', -1, 64) + ",y=" + strconv.FormatFloat(c.y, 'f', -1, 64)
 }
 
-// coordinateParam reads a required coordinate argument, which must be a
-// finite number.
+// coordinateParam reads a required coordinate argument. A missing one is an
+// error at once; a value that is not a finite number reads as NaN, which
+// mouseCall.points refuses once it knows the viewport size, so the error can
+// name it.
 func coordinateParam(args map[string]any, name string) (float64, error) {
 	raw, ok := args[name]
 	if !ok || raw == nil {
 		return 0, errors.NewInvalidParamsError(name, name+" is required")
 	}
 	v, ok := raw.(float64)
-	if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, errors.NewInvalidParamsError(name, name+" must be a finite number of CSS pixels")
+	if !ok || math.IsInf(v, 0) {
+		return math.NaN(), nil
 	}
 	return v, nil
 }
@@ -268,13 +270,36 @@ func beginMouseCall(ctx context.Context, mgr session.BrowserSessionManager, tool
 	return call, nil
 }
 
-// points resolves coords to viewport points. With an element target, it
+// points resolves coords to viewport points. It reads the viewport size
+// first, and a coordinate that is not a finite number returns [-32602] naming
+// its parameter and the viewport size. With an element target, it then
 // scrolls the element into view, reads its box, and treats each coordinate as
 // an offset from the box's top-left, refusing one outside the box with
 // [-32602]. Every resulting point must lie in the viewport, or it returns
 // [-32602] naming the coordinate's parameter and the viewport size. No mouse
 // event is sent.
 func (c *mouseCall) points(ctx context.Context, coords []coordinate) ([]point, viewportSize, *mcp.CallToolResult) {
+	viewport, err := readViewportSize(ctx, c.act.page)
+	if err != nil {
+		if ctxErr := HandleContextError(ctx, c.tool+" reading the viewport size"); ctxErr != nil {
+			return nil, viewportSize{}, errorResult(ctxErr)
+		}
+		slog.Error("failed to read the viewport size", "tool", c.tool, "sessionID", session.LogID(c.sessionID), "error", err)
+		return nil, viewportSize{}, internalErrorResult("failed to read the viewport size: %v", err)
+	}
+	for _, coord := range coords {
+		for _, axis := range []struct {
+			name  string
+			value float64
+		}{{coord.xName, coord.x}, {coord.yName, coord.y}} {
+			if math.IsNaN(axis.value) {
+				return nil, viewportSize{}, paramErrorResult(axis.name, fmt.Sprintf(
+					"%s must be a finite number of CSS pixels; the viewport is %sx%s CSS pixels",
+					axis.name, formatPixels(viewport.Width), formatPixels(viewport.Height)))
+			}
+		}
+	}
+
 	var origin point
 	if locator := c.act.locator; locator != nil {
 		timeout := PlaywrightTimeoutFromContext(ctx)
@@ -302,15 +327,6 @@ func (c *mouseCall) points(ctx context.Context, coords []coordinate) ([]point, v
 			}
 		}
 		origin = point{box.X, box.Y}
-	}
-
-	viewport, err := readViewportSize(ctx, c.act.page)
-	if err != nil {
-		if ctxErr := HandleContextError(ctx, c.tool+" reading the viewport size"); ctxErr != nil {
-			return nil, viewportSize{}, errorResult(ctxErr)
-		}
-		slog.Error("failed to read the viewport size", "tool", c.tool, "sessionID", session.LogID(c.sessionID), "error", err)
-		return nil, viewportSize{}, internalErrorResult("failed to read the viewport size: %v", err)
 	}
 
 	points := make([]point, len(coords))

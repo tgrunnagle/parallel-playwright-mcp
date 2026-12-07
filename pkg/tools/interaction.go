@@ -277,7 +277,15 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 		locator, rec := act.locator, act.rec
 		opts := buildFillOptions(args)
 
+		typeKeys := false
 		if responseConfig.humanize() {
+			kind, err := locator.Evaluate(fillKindJS, nil, playwright.LocatorEvaluateOptions{Timeout: PlaywrightTimeoutFromContext(ctx)})
+			if err != nil {
+				return elementActionError(ctx, err, "fill", sessionID, label, locator), nil
+			}
+			typeKeys = typesKeys(kind, value)
+		}
+		if typeKeys {
 			// Clear the field, then type the value key by key. The value is
 			// never logged.
 			if err := locator.Fill("", opts); err != nil {
@@ -1493,4 +1501,31 @@ func typeHumanly(ctx context.Context, locator playwright.Locator, value string, 
 		sent += time.Since(start)
 	}
 	return nil
+}
+
+// fillKindJS classifies the element a humanized fill targets: "value" for an
+// <input> whose value Playwright's fill sets directly rather than typing it
+// (color, date, datetime-local, month, range, time, week), "input" for any
+// other <input>, and "other" for anything else. It returns only these fixed
+// strings, so a page cannot make it return its own text.
+const fillKindJS = `(el) => {
+	if (!(el instanceof HTMLInputElement)) return 'other';
+	return ['color', 'date', 'datetime-local', 'month', 'range', 'time', 'week'].includes(el.type) ? 'value' : 'input';
+}`
+
+// typesKeys reports whether a humanized fill types value key by key into an
+// element fillKindJS classified as kind. An <input> Playwright sets the value
+// of, and an <input> given a value with a line break, which typing would turn
+// into Enter where Playwright's fill drops it, are filled as without the
+// setting; so is an element whose kind did not read as one of the three.
+func typesKeys(kind any, value string) bool {
+	k, _ := kind.(string)
+	switch k {
+	case "other":
+		return true
+	case "input":
+		return !strings.ContainsAny(value, "\r\n")
+	default:
+		return false
+	}
 }
