@@ -274,6 +274,8 @@ func (m *mockLocator) TextContent(options ...playwright.LocatorTextContentOption
 }
 func (m *mockLocator) Type(text string, options ...playwright.LocatorTypeOptions) error { return nil }
 func (m *mockLocator) Uncheck(options ...playwright.LocatorUncheckOptions) error        { return nil }
+func (m *mockLocator) Visible() playwright.Locator                                      { return m }
+func (m *mockLocator) Within(locator playwright.Locator) playwright.Locator             { return m }
 func (m *mockLocator) WaitFor(options ...playwright.LocatorWaitForOptions) error {
 	if m.waitForFunc != nil {
 		opt := playwright.LocatorWaitForOptions{}

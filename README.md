@@ -158,7 +158,7 @@ The defaults hold for the per-principal layout at 10 processes: 4 GiB leaves 662
 
 #### Network egress
 
-The [URL policy](#url-policy) is enforced inside the server, through a filtering proxy that carries the browsers' TCP. A channel an engine opens around it needs a rule in the network. Chromium and Firefox are kept from sending UDP around the proxy by their launch flags, but WebKit on Linux (Playwright WebKit 26.5) sends WebRTC STUN over UDP directly while private addresses are refused, and no launch flag stops it (measured in #210). So when the image is built with WebKit, these rules are the only guard for it. They deny UDP, not only TCP, to the policy's private ranges, and are worth applying with Chromium alone as a second layer.
+The [URL policy](#url-policy) is enforced inside the server, through a filtering proxy that carries the browsers' TCP. A channel an engine opens around it needs a rule in the network. Chromium and Firefox are kept from sending UDP around the proxy by their launch flags, but WebKit on Linux sends WebRTC STUN over UDP directly while private addresses are refused, and no launch flag stops it (measured in #210 with WebKit 26.5, still so with 27.2). Since WebKit 27.2 it also makes WebRTC TURN/TCP connections directly, around the proxy (#256). So when the image is built with WebKit, these rules are the only guard for it. They deny UDP, not only TCP, to the policy's private ranges, and are worth applying with Chromium alone as a second layer.
 
 The samples deny the policy's IPv4 ranges, including Azure's WireServer (`168.63.129.16`), and all IPv6, and allow the DNS resolver. They cannot be applied on Docker Desktop, whose containers run in a VM the host's firewall does not see; `task docker:up` does not apply them, since that needs root on the host. With `tools.allowPrivateNetwork` on, loosen them to allow the private hosts the browsers should reach.
 
@@ -251,7 +251,7 @@ Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `
 
 ### Updating browsers
 
-A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright driver downloads. One `playwright-go` version fixes all three, so the browser builds change only when the `playwright-go` version in `go.mod` changes, and then all at once. The current pin, `v0.6201.1` (Playwright 1.62.1), installs Chromium 151.0.7922.34, Firefox 153.0, and WebKit 26.5.
+A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright driver downloads. One `playwright-go` version fixes all three, so the browser builds change only when the `playwright-go` version in `go.mod` changes, and then all at once. The current pin, `v0.6401.0` (Playwright 1.64.1), installs Chromium 156.0.8078.4, Firefox 157.0, and WebKit 27.2.
 
 [Dependabot](.github/dependabot.yml) checks weekly for newer Go modules, Docker base images, and GitHub Actions, and opens one pull request per update, so a `playwright-go` bump never shares a pull request with another change. The Dockerfile pins its base images by digest, so a patched base image also arrives as a pull request. To take a browser update:
 

@@ -507,7 +507,8 @@ func textboxKeyRef(key string) (string, int, bool) {
 	}
 	i := 0
 	if strings.HasPrefix(rest, " /") {
-		// A name that starts and ends with "/" is printed without quotes.
+		// Playwright 1.62 printed a name that starts and ends with "/" without
+		// quotes; 1.64 quotes it. Both forms are parsed.
 		end, ok := regexNameEnd(rest)
 		if !ok {
 			return "", 0, false
@@ -615,7 +616,7 @@ func cutRunes(s string, n int) string {
 
 // refPattern is the form of an element ref in an AI-mode snapshot: e<n>, or
 // f<k>e<n> for an element in an iframe or a later document. This is the format of
-// the Playwright driver that go.mod pins through playwright-go (1.62.1). Older
+// the Playwright driver that go.mod pins through playwright-go (1.64.1). Older
 // drivers emitted refs such as s1e3, which this rejects, and redactPasswords then
 // treats every textbox as ref-less, so check the format when upgrading.
 var refPattern = regexp.MustCompile(`^(f[0-9]+)?e[0-9]+$`)
