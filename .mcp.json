@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "papercuts": {"type": "http", "url": "http://127.0.0.1:28080/mcp"}
+  }
+}
