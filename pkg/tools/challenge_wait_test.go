@@ -194,6 +194,12 @@ func TestAwaitChallengeClear(t *testing.T) {
 		if got := ran.block(func() blockCheck { return failedCheck }); got.reason != managedCheck.reason {
 			t.Errorf("block after a wait with a failed check = %+v, want the wait's last successful check", got)
 		}
+		if got := ran.block(func() blockCheck { return loadingCheck }); got.reason != managedCheck.reason || got.loading {
+			t.Errorf("block after a wait with a check of a loading document = %+v, want the wait's last conclusive check", got)
+		}
+		if got := (challengeWaitResult{}).block(func() blockCheck { return loadingCheck }); got != loadingCheck {
+			t.Errorf("block with no wait and a loading document = %+v, want the check as it is", got)
+		}
 		if got := (challengeWaitResult{}).block(func() blockCheck { return failedCheck }); got != failedCheck {
 			t.Errorf("block with no wait = %+v, want the check as it is", got)
 		}

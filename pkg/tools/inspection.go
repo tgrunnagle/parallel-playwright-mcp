@@ -2804,8 +2804,8 @@ func NavigateAndExtractTextHandler(mgr session.BrowserSessionManager, timeoutCon
 		// returned as content, so a block or error page is never read as the
 		// page asked for. The refusal says when the page is a bot challenge,
 		// and its hint is the status's, not the default one about the URL.
-		// A check that fails after a challenge wait falls back to the wait's
-		// last successful check.
+		// A check after a challenge wait that fails, or reads a document
+		// still loading, falls back to the wait's last conclusive check.
 		status := shownStatus(sess, page, resp)
 		block := wait.block(func() blockCheck { return checkShownPage(ctx, sess, page, status) })
 		if status != nil && *status >= 400 {

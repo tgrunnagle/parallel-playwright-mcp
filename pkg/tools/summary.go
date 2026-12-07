@@ -223,7 +223,8 @@ func (r *actionRecorder) snapshotBlocks(ctx context.Context) []mcp.Content {
 // watch the deadline already ended still reports the tab it saw, so a tab that
 // became active is never left out of the summary. A navigation tool's summary
 // also checks the page for bot-challenge markers, falling back to the last
-// successful check of a challenge wait that ran when that check fails.
+// conclusive check of a challenge wait that ran when that check fails or reads
+// a document still loading.
 func (r *actionRecorder) summarize(ctx context.Context) stateSummary {
 	waited := false
 	if r.page.URL() != r.urlBefore {

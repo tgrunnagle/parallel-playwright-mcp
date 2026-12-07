@@ -59,8 +59,8 @@ type challengeWaitResult struct {
 	// cleared says a check of a new document that had loaded succeeded and
 	// found no suspected block.
 	cleared bool
-	// last is the last check that succeeded, which the result reports when a
-	// wait ran and the check after it fails.
+	// last is the last conclusive check, which the result reports when a
+	// wait ran and the check after it is not conclusive.
 	last blockCheck
 }
 
@@ -75,9 +75,12 @@ func (w challengeWaitResult) waitedMs() *int64 {
 }
 
 // block returns the check a result reports: what check returns, run now, or,
-// when that check fails after a wait ran, the wait's last successful check.
+// when a wait ran and that check is not conclusive (it failed, or read a
+// document still loading), the wait's last conclusive check. With no wait the
+// check stands as it is, since a waitUntil short of load reports the page as
+// it is.
 func (w challengeWaitResult) block(check func() blockCheck) blockCheck {
-	if b := check(); !b.failed || !w.ran {
+	if b := check(); conclusive(b) || !w.ran {
 		return b
 	}
 	return w.last
