@@ -169,6 +169,7 @@ func TestChallengeWaitIntegration(t *testing.T) {
 	navigate := NavigateHandler(mgr, timeouts, nil, nil)
 	reload := ReloadHandler(mgr, timeouts, nil)
 	goBack := GoBackHandler(mgr, timeouts, nil)
+	goForward := GoForwardHandler(mgr, timeouts, nil)
 
 	// run calls a navigation tool and returns its summary and how long it took.
 	run := func(t *testing.T, handler server.ToolHandlerFunc, name string, args map[string]any) (stateSummary, string, time.Duration) {
@@ -225,6 +226,41 @@ func TestChallengeWaitIntegration(t *testing.T) {
 		}
 		summary, raw, _ = run(t, goBack, "go_back", map[string]any{"sessionId": sessionID})
 		wantCleared(t, "go_back", summary, raw)
+
+		// go_forward to a challenge page: go back from it without the wait,
+		// then forward with the default wait. no-store makes go_forward load
+		// it again, through a second challenge page before the real one.
+		sessionID = openSessionAt(t, mgr, ts.URL+"/plain")
+		if s, raw, _ := run(t, navigate, "navigate", map[string]any{"sessionId": sessionID, "url": clearsURL(3), "challengeWaitMs": 0}); s.Challenge == nil {
+			t.Fatalf("navigate with challengeWaitMs 0 = %s, want the challenge", raw)
+		}
+		if s, raw, _ := run(t, goBack, "go_back", map[string]any{"sessionId": sessionID, "challengeWaitMs": 0}); s.Title == nil || *s.Title != "Plain" {
+			t.Fatalf("go_back = %s, want the plain page", raw)
+		}
+		summary, raw, _ = run(t, goForward, "go_forward", map[string]any{"sessionId": sessionID})
+		wantCleared(t, "go_forward", summary, raw)
+	})
+
+	t.Run("wait stays within the call's timeout", func(t *testing.T) {
+		// The default 15-second wait on a challenge that never clears ends
+		// before the call's 3-second timeout, keeping the read reserve.
+		sessionID := openSessionAt(t, mgr, "about:blank")
+		for _, tc := range []struct {
+			name    string
+			handler server.ToolHandlerFunc
+			args    map[string]any
+		}{
+			{"navigate", navigate, map[string]any{"sessionId": sessionID, "url": clearsURL(1000), "timeout": float64(3000)}},
+			{"reload", reload, map[string]any{"sessionId": sessionID, "timeout": float64(3000)}},
+		} {
+			summary, raw, elapsed := run(t, tc.handler, tc.name, tc.args)
+			if elapsed >= 3000*time.Millisecond {
+				t.Errorf("%s took %v, want it within its 3000ms timeout", tc.name, elapsed)
+			}
+			if summary.Challenge == nil || summary.ChallengeWaitedMs == nil || summary.ChallengeCleared {
+				t.Errorf("%s summary = %s, want the challenge, challengeWaitedMs, and no challengeCleared", tc.name, raw)
+			}
+		}
 	})
 
 	t.Run("wait runs out", func(t *testing.T) {

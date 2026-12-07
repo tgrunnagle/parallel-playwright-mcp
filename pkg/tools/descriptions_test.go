@@ -74,7 +74,7 @@ func TestDescriptionHelpers(t *testing.T) {
 
 // solveWords matches the words that would tell the agent to get past a
 // challenge, as whole words.
-var solveWords = regexp.MustCompile(`(?i)(solve[sd]?|solving|solver|bypass(es|ing)?)`)
+var solveWords = regexp.MustCompile(`(?i)\b(solve[sd]?|solving|solver|bypass(es|ing)?)\b`)
 
 // TestNoDescriptionSolvesChallenges checks that no tool or parameter
 // description, and not the server instructions, tells the agent to solve a
