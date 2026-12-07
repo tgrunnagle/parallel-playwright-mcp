@@ -24,6 +24,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mxschmitt/playwright-go"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
+	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
@@ -644,6 +645,11 @@ func startTestHTTPServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/challenge", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><h1>Checking your browser before accessing the site.</h1></body></html>`)
+	})
+	mux.HandleFunc("/payment-required", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusPaymentRequired)
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Payment Required</title></head><body><h1>Payment Required</h1><p>This site charges crawlers.</p></body></html>`)
 	})
 	mux.HandleFunc("/challenge-403", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -5807,6 +5813,13 @@ func TestNavigateAndExtractTextHTTPErrorIntegration(t *testing.T) {
 		}
 		if strings.Contains(text, "correctly formatted") {
 			t.Errorf("error = %q, want the 403 hint, not the default one about the URL's format", text)
+		}
+	})
+
+	t.Run("402", func(t *testing.T) {
+		text := refused(t, ts.URL+"/payment-required")
+		if !strings.Contains(text, "HTTP 402") || !strings.Contains(text, pkgerrors.SuggestHTTPPaymentRequired) {
+			t.Errorf("error = %q, want it to name 402 with the payment hint", text)
 		}
 	})
 
