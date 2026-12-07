@@ -39,7 +39,7 @@ const (
 	maxStepPause = 15 * time.Millisecond
 	// pathStepCost is the time a path budget allows for sending one move,
 	// besides its pause.
-	pathStepCost = 4 * time.Millisecond
+	pathStepCost = 8 * time.Millisecond
 	// maxPathCurve bounds how far, in CSS pixels, a path's control points
 	// sit off the straight line.
 	maxPathCurve = 120
@@ -216,9 +216,10 @@ func pathBudget(ctx context.Context, paths int) time.Duration {
 // movePointer moves page's mouse along a pointer path to to, from the tab's
 // pointer position, or from the viewport edge point nearest to when it has
 // none, moving there first. Points are clamped to the viewport. budget bounds
-// the path's time as pointerPath describes; once the call's deadline is less
-// than half of pathReserve away, the remaining steps are skipped and the mouse
-// goes straight to to. Each move runs through callWithContext, and each that
+// the path's time as pointerPath describes; once budget has passed, as when
+// moves take longer than planned, or the call's deadline is less than half of
+// pathReserve away, the remaining steps are skipped and the mouse goes
+// straight to to. Each move runs through callWithContext, and each that
 // succeeds becomes the tab's pointer position, so a path that fails partway
 // leaves the position where the mouse last was. It returns the number of
 // moves sent.
@@ -245,11 +246,13 @@ func movePointer(ctx context.Context, page playwright.Page, rng *rand.Rand, to p
 	}
 
 	path := pointerPath(rng, from, to, budget)
+	pathEnd := time.Now().Add(budget)
 	deadline, hasDeadline := ctx.Deadline()
 	for i, step := range path {
 		last := i == len(path)-1
-		if !last && hasDeadline && time.Until(deadline) < pathReserve/2 {
-			// Out of time for the path: go straight to the target.
+		if !last && (time.Now().After(pathEnd) || hasDeadline && time.Until(deadline) < pathReserve/2) {
+			// Out of time for the path, as when moves take longer than
+			// planned: go straight to the target.
 			step = pathStep{point: to}
 			last = true
 		}
@@ -279,4 +282,46 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// boxReadWait bounds the box read before a click or hover, so an element that
+// is not there yet costs the action at most this long before Playwright's own
+// wait for it begins.
+const boxReadWait = 100 * time.Millisecond
+
+// boxBeforeAction reads the box of locator's element just before click or
+// hover acts on it, so the point Playwright acts at, the box's centre, can
+// become the tab's pointer position. The read waits at most boxReadWait, less
+// when the call's deadline is nearer, and a failed read returns nil: the
+// action then runs and reports its own errors as before.
+func boxBeforeAction(ctx context.Context, locator playwright.Locator) *playwright.Rect {
+	wait := boxReadWait
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline))
+	}
+	if wait < time.Millisecond {
+		return nil
+	}
+	box, err := locator.BoundingBox(playwright.LocatorBoundingBoxOptions{Timeout: playwright.Float(float64(wait.Milliseconds()))})
+	if err != nil {
+		return nil
+	}
+	return box
+}
+
+// recordActionPoint records the centre of box, read before a click or hover
+// that then succeeded, as page's pointer position. A centre outside the
+// viewport means Playwright scrolled the element before acting, so the point
+// it used is not known; the position is then dropped, and the next path
+// starts at the viewport's edge.
+func recordActionPoint(page playwright.Page, box *playwright.Rect) {
+	if box == nil {
+		return
+	}
+	centre := point{box.X + box.Width/2, box.Y + box.Height/2}
+	if size := page.ViewportSize(); size != nil && !(viewportSize{Width: float64(size.Width), Height: float64(size.Height)}).contains(centre) {
+		pointers.drop(page)
+		return
+	}
+	pointers.set(page, centre)
 }

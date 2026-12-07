@@ -100,9 +100,11 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 		}
 
+		box := boxBeforeAction(ctx, locator)
 		if err := locator.Click(opts); err != nil {
 			return elementActionError(ctx, err, "click", sessionID, label, locator), nil
 		}
+		recordActionPoint(act.page, box)
 
 		slog.Debug("element clicked", "tool", "click", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Clicked element: %s", label)), nil
@@ -432,9 +434,11 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		locator, rec := act.locator, act.rec
 		opts := buildHoverOptions(args)
 
+		box := boxBeforeAction(ctx, locator)
 		if err := locator.Hover(opts); err != nil {
 			return elementActionError(ctx, err, "hover", sessionID, label, locator), nil
 		}
+		recordActionPoint(act.page, box)
 
 		slog.Debug("hovered over element", "tool", "hover", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Hovered over element: %s", label)), nil
@@ -1020,10 +1024,12 @@ func scrollError(ctx context.Context, sessionID, label, step string, err error, 
 	return errorResult(errors.WrapInteractionError("scroll", label, err))
 }
 
-// clickButtons are the mouse buttons click accepts, left first as the default.
+// clickButtons are the mouse buttons click, mouse_click, and mouse_drag
+// accept, left first as the default.
 var clickButtons = []string{"left", "right", "middle"}
 
-// maxClickCount is the largest clickCount click accepts: a triple click.
+// maxClickCount is the largest clickCount click and mouse_click accept: a
+// triple click.
 const maxClickCount = 3
 
 // maxTypeDelayMs is the largest delay between keystrokes type accepts.
@@ -1037,14 +1043,11 @@ const maxTypeDelayMs = 1000
 func buildClickOptions(args map[string]any) (playwright.LocatorClickOptions, error) {
 	opts := playwright.LocatorClickOptions{}
 
-	if raw, ok := args["button"]; ok && raw != nil {
-		button, _ := raw.(string)
-		if !slices.Contains(clickButtons, button) {
-			return opts, errors.NewInvalidParamsError("button", "button must be one of "+strings.Join(clickButtons, ", "))
-		}
-		btn := playwright.MouseButton(button)
-		opts.Button = &btn
+	button, err := buttonFromArgs(args)
+	if err != nil {
+		return opts, err
 	}
+	opts.Button = button
 
 	clickCount, err := rangeIntParam(args, "clickCount", 1, maxClickCount)
 	if err != nil {

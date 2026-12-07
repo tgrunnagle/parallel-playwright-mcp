@@ -159,6 +159,11 @@ type mockMouse struct {
 	moves    []point
 	failMove func(n int) error
 	failDown error
+	// failMoveAfterDown, when above zero, fails that move after a press
+	// and every later one.
+	failMoveAfterDown int
+	sinceDown         int
+	pressed           bool
 }
 
 func (m *mockMouse) Move(x, y float64, _ ...playwright.MouseMoveOptions) error {
@@ -167,6 +172,12 @@ func (m *mockMouse) Move(x, y float64, _ ...playwright.MouseMoveOptions) error {
 	if m.failMove != nil {
 		if err := m.failMove(len(m.moves)); err != nil {
 			return err
+		}
+	}
+	if m.pressed && m.failMoveAfterDown > 0 {
+		m.sinceDown++
+		if m.sinceDown >= m.failMoveAfterDown {
+			return errors.New("target closed")
 		}
 	}
 	m.moves = append(m.moves, point{x, y})
@@ -178,6 +189,7 @@ func (m *mockMouse) Down(opts ...playwright.MouseDownOptions) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.events = append(m.events, "down")
+	m.pressed = true
 	return m.failDown
 }
 

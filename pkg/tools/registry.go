@@ -38,6 +38,9 @@ var AllToolNames = []string{
 	"press_key",
 	"wait_for",
 	"scroll",
+	"mouse_click",
+	"mouse_move",
+	"mouse_drag",
 
 	// Inspection
 	"get_console_logs",
@@ -120,6 +123,9 @@ func Registry(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig, r
 		{Tool: PressKeyTool(), Handler: PressKeyHandler(mgr, timeoutConfig, responseConfig)},
 		{Tool: WaitForTool(), Handler: WaitForHandler(mgr, timeoutConfig)},
 		{Tool: ScrollTool(), Handler: ScrollHandler(mgr, timeoutConfig)},
+		{Tool: MouseClickTool(), Handler: MouseClickHandler(mgr, timeoutConfig, responseConfig)},
+		{Tool: MouseMoveTool(), Handler: MouseMoveHandler(mgr, timeoutConfig, responseConfig)},
+		{Tool: MouseDragTool(), Handler: MouseDragHandler(mgr, timeoutConfig, responseConfig)},
 	}
 	calls := newCallLimiter(callLimits)
 	for i := range tools {

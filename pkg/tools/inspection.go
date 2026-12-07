@@ -113,7 +113,7 @@ func ScreenshotTool() mcp.Tool {
 	return mcp.NewTool("screenshot",
 		readOnlyPageHints.option(),
 		timeoutParam(TimeoutDefault),
-		mcp.WithDescription("Capture a PNG image of the viewport, the full page with fullPage, a clip region of the page with viewport, or one element with selector. "+
+		mcp.WithDescription("Capture a PNG image, one pixel per CSS pixel, of the viewport, the full page with fullPage, a clip region of the page with viewport, or one element with selector. "+
 			"Use it when layout or visuals matter"+screenshotAlternativesClause()+". "+
 			"selector cannot be combined with fullPage or viewport, and doing so, or giving a viewport without all four of x, y, width, and height or with a width or height not above zero, returns [-32602]. "+
 			"An unknown session returns [-32001], a selector matching nothing returns [-32002] at once, a selector whose element is not ready in time returns [-32003], and a capture that fails, such as a clip outside the page, returns [-32603]; a capture covers at most 16777216 pixels (4096x4096), so a clip region or element over that returns [-32602], and a full page over it is cut to its top-left part, at most 4096 pixels wide, with a [truncated: ...] text block giving the page's size and the part shown."),
@@ -214,7 +214,7 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 					formatPixels(box.Width), formatPixels(box.Height), maxScreenshotPixels)), nil
 			}
 
-			screenshotBytes, err := element.Screenshot(playwright.ElementHandleScreenshotOptions{Timeout: PlaywrightTimeoutFromContext(ctx)})
+			screenshotBytes, err := element.Screenshot(playwright.ElementHandleScreenshotOptions{Timeout: PlaywrightTimeoutFromContext(ctx), Scale: playwright.ScreenshotScaleCss})
 			if err != nil {
 				if ctx.Err() != nil || stderrors.Is(err, playwright.ErrTimeout) {
 					return errorResult(errors.WrapTimeoutError("screenshot of "+selector, 0, err)), nil
@@ -227,7 +227,9 @@ func ScreenshotHandler(mgr session.BrowserSessionManager, timeoutConfig *Timeout
 		}
 
 		// Page screenshot
-		opts := playwright.PageScreenshotOptions{Clip: clip}
+		// CSS scale keeps the image's pixels in CSS pixels whatever the device
+		// scale factor, the space the mouse tools' coordinates use.
+		opts := playwright.PageScreenshotOptions{Clip: clip, Scale: playwright.ScreenshotScaleCss}
 		if fullPage {
 			opts.FullPage = playwright.Bool(true)
 		}
@@ -2240,7 +2242,7 @@ func extractElementInfo(element playwright.ElementHandle) (*ElementInfo, error) 
 // descriptions that return or accept refs share it.
 func snapshotRefsDescription() string {
 	return "Each element carries a ref such as [ref=e3] ([ref=f1e2] inside an iframe or a document loaded after the first)" +
-		wrapClause(" to pass as the ref argument of ", toolList("or", "click", "type", "fill", "select_option", "hover", "press_key", "wait_for", "scroll"), "") +
+		wrapClause(" to pass as the ref argument of ", toolList("or", "click", "type", "fill", "select_option", "hover", "press_key", "wait_for", "scroll", "mouse_click", "mouse_move", "mouse_drag"), "") +
 		"; refs stay the same while the document is unchanged " +
 		"and go stale when the page navigates, failing at once with 'Stale element ref', so take a new snapshot."
 }
