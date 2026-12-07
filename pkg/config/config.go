@@ -232,6 +232,13 @@ type BrowserConfig struct {
 	// chromium.args: off with a --no-sandbox argument, on otherwise.
 	// ChromiumSandboxEnabled gives the value in effect.
 	ChromiumSandbox *bool `yaml:"chromiumSandbox"`
+	// HideAutomationFlag hides navigator.webdriver from pages in Chromium
+	// sessions by launching Chromium with the Blink feature
+	// AutomationControlled off; Firefox and WebKit have no switch for it. Nil
+	// leaves it to chromium.args: on with a --disable-blink-features argument
+	// naming AutomationControlled, off otherwise. HideAutomationFlagEnabled
+	// gives the value in effect.
+	HideAutomationFlag *bool `yaml:"hideAutomationFlag"`
 	// MaxProcesses caps the browser processes the server runs at once. Each
 	// principal (auth on) or session (auth off) gets its own process per
 	// browser type, which holds one slot from its launch until it exits; a
@@ -272,6 +279,18 @@ func (bc *BrowserConfig) ChromiumSandboxEnabled() bool {
 		}
 	}
 	return true
+}
+
+// HideAutomationFlagEnabled reports whether Chromium launches with
+// navigator.webdriver hidden from pages: HideAutomationFlag when set;
+// otherwise on when an entry in chromium.args is a --disable-blink-features
+// argument naming AutomationControlled, in any case, so the argument alone
+// and the setting alone launch the same way; otherwise off.
+func (bc *BrowserConfig) HideAutomationFlagEnabled() bool {
+	if bc.HideAutomationFlag != nil {
+		return *bc.HideAutomationFlag
+	}
+	return slices.ContainsFunc(bc.Chromium.Args, browser.HidesAutomationFlag)
 }
 
 // isNoSandboxArg reports whether arg's name starts "no-sandbox".
@@ -707,6 +726,15 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if hide := os.Getenv("MCP_HIDE_AUTOMATION_FLAG"); hide != "" {
+		val, ok := parseBool(hide)
+		if !ok {
+			errs = append(errs, fmt.Errorf("invalid MCP_HIDE_AUTOMATION_FLAG %q: must be true/false, 1/0, yes/no, or on/off", hide))
+		} else {
+			c.Browser.HideAutomationFlag = &val
+		}
+	}
+
 	if allow := os.Getenv("MCP_ALLOW_UNAUTHENTICATED"); allow != "" {
 		val, ok := parseBool(allow)
 		if !ok {
@@ -976,6 +1004,7 @@ func (c *Config) Validate() []error {
 
 	errs = append(errs, c.validateLaunchArgs()...)
 	errs = append(errs, c.validateChromiumSandbox()...)
+	errs = append(errs, c.validateHideAutomationFlag()...)
 
 	return errs
 }
@@ -1020,6 +1049,25 @@ func (c *Config) validateChromiumSandbox() []error {
 		case on && isDisableSandboxArg(arg):
 			errs = append(errs, fmt.Errorf("invalid browser.chromium.args entry %q: it turns off part of the sandbox, which browser.chromiumSandbox (MCP_CHROMIUM_SANDBOX) leaves on; "+
 				"remove it, or set browser.chromiumSandbox: false", arg))
+		}
+	}
+	return errs
+}
+
+// validateHideAutomationFlag refuses, while browser.hideAutomationFlag is set
+// false, a chromium.args entry that hides the automation flag (a
+// --disable-blink-features argument naming AutomationControlled), naming the
+// argument and browser.hideAutomationFlag; otherwise the argument would
+// silently override the setting. browser.allowUnsafeArgs does not lift it.
+func (c *Config) validateHideAutomationFlag() []error {
+	if c.Browser.HideAutomationFlag == nil || *c.Browser.HideAutomationFlag {
+		return nil
+	}
+	var errs []error
+	for _, arg := range c.Browser.Chromium.Args {
+		if browser.HidesAutomationFlag(arg) {
+			errs = append(errs, fmt.Errorf("invalid browser.chromium.args entry %q: it hides navigator.webdriver from pages, which browser.hideAutomationFlag (MCP_HIDE_AUTOMATION_FLAG) false keeps visible; "+
+				"remove AutomationControlled from it, or set browser.hideAutomationFlag: true", arg))
 		}
 	}
 	return errs

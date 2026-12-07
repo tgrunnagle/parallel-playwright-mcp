@@ -406,6 +406,20 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			wantDesc: "Browser.ExitWhenUnresponsive = true",
 		},
 		{
+			name:     "MCP_HIDE_AUTOMATION_FLAG=true",
+			envVars:  map[string]string{"MCP_HIDE_AUTOMATION_FLAG": "true"},
+			checkFn:  func(c *Config) bool { return c.Browser.HideAutomationFlagEnabled() },
+			wantDesc: "Browser.HideAutomationFlagEnabled() = true",
+		},
+		{
+			name:    "MCP_HIDE_AUTOMATION_FLAG=off",
+			envVars: map[string]string{"MCP_HIDE_AUTOMATION_FLAG": "off"},
+			checkFn: func(c *Config) bool {
+				return c.Browser.HideAutomationFlag != nil && !c.Browser.HideAutomationFlagEnabled()
+			},
+			wantDesc: "Browser.HideAutomationFlag set false (from off)",
+		},
+		{
 			name:     "MCP_MAX_BROWSER_PROCESSES override",
 			envVars:  map[string]string{"MCP_MAX_BROWSER_PROCESSES": "25"},
 			checkFn:  func(c *Config) bool { return c.Browser.MaxProcesses == 25 },
@@ -2567,6 +2581,135 @@ func TestValidateChromiumSandbox(t *testing.T) {
 				t.Fatalf("Validate() = %v, want one error", errs)
 			}
 			for _, want := range []string{strconv.Quote(tt.wantArg), "browser.chromiumSandbox"} {
+				if !strings.Contains(errs[0].Error(), want) {
+					t.Errorf("Validate() = %v, want it to name %s", errs[0], want)
+				}
+			}
+		})
+	}
+}
+
+// TestHideAutomationFlagSetting checks the value of browser.hideAutomationFlag
+// in effect: the setting when the file or MCP_HIDE_AUTOMATION_FLAG sets it;
+// unset, on with a --disable-blink-features argument naming
+// AutomationControlled in chromium.args (any dash form, any case of the value,
+// among other features) and off without one; off for the repository's
+// config.yaml.
+func TestHideAutomationFlagSetting(t *testing.T) {
+	on, off := true, false
+	for _, tt := range []struct {
+		name    string
+		setting *bool
+		args    []string
+		want    bool
+	}{
+		{name: "unset, no args", want: false},
+		{name: "unset, other args", args: []string{"--disable-gpu", "--disable-blink-features=Foo"}, want: false},
+		{name: "unset, the argument", args: []string{"--disable-blink-features=AutomationControlled"}, want: true},
+		{name: "unset, one dash", args: []string{"-disable-blink-features=AutomationControlled"}, want: true},
+		{name: "unset, slash", args: []string{"/disable-blink-features=AutomationControlled"}, want: true},
+		{name: "unset, value in another case", args: []string{"--disable-blink-features=automationcontrolled"}, want: true},
+		{name: "unset, among other features", args: []string{"--disable-gpu", "--disable-blink-features=Foo, AutomationControlled ,Bar"}, want: true},
+		{name: "unset, name in another case", args: []string{"--Disable-Blink-Features=AutomationControlled"}, want: true},
+		{name: "unset, feature only as a prefix", args: []string{"--disable-blink-features=AutomationControlledX"}, want: false},
+		{name: "unset, another switch naming the feature", args: []string{"--disable-features=AutomationControlled"}, want: false},
+		{name: "true, no args", setting: &on, want: true},
+		{name: "false, no args", setting: &off, want: false},
+		{name: "false wins over the argument", setting: &off, args: []string{"--disable-blink-features=AutomationControlled"}, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bc := BrowserConfig{HideAutomationFlag: tt.setting, Chromium: BrowserLaunchConfig{Args: tt.args}}
+			if got := bc.HideAutomationFlagEnabled(); got != tt.want {
+				t.Errorf("HideAutomationFlagEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("argument in firefox args leaves it off", func(t *testing.T) {
+		bc := BrowserConfig{Firefox: BrowserLaunchConfig{Args: []string{"--disable-blink-features=AutomationControlled"}}}
+		if bc.HideAutomationFlagEnabled() {
+			t.Error("HideAutomationFlagEnabled() = true, want false")
+		}
+	})
+
+	t.Run("override sets true over a file's false", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("browser:\n  hideAutomationFlag: false\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() = %v", err)
+		}
+		if cfg.Browser.HideAutomationFlagEnabled() {
+			t.Fatal("HideAutomationFlagEnabled() = true for the file alone, want false")
+		}
+		t.Setenv("MCP_HIDE_AUTOMATION_FLAG", "true")
+		if cfg, err = Load(path); err != nil {
+			t.Fatalf("Load() = %v", err)
+		}
+		if !cfg.Browser.HideAutomationFlagEnabled() {
+			t.Error("HideAutomationFlagEnabled() = false with MCP_HIDE_AUTOMATION_FLAG=true, want true")
+		}
+	})
+
+	t.Run("repository config.yaml", func(t *testing.T) {
+		cfg, err := Load(filepath.Join("..", "..", "config.yaml"))
+		if err != nil {
+			t.Fatalf("Load(config.yaml) = %v", err)
+		}
+		if cfg.Browser.HideAutomationFlagEnabled() {
+			t.Error("HideAutomationFlagEnabled() = true for config.yaml, want false")
+		}
+	})
+}
+
+func TestInvalidEnvVarHideAutomationFlagReturnsError(t *testing.T) {
+	t.Setenv("MCP_HIDE_AUTOMATION_FLAG", "maybe")
+
+	_, err := Load("/nonexistent/path/config.yaml")
+	if err == nil || !strings.Contains(err.Error(), "MCP_HIDE_AUTOMATION_FLAG") {
+		t.Errorf("Load() error = %v, want one naming MCP_HIDE_AUTOMATION_FLAG", err)
+	}
+}
+
+// TestValidateHideAutomationFlag checks that browser.hideAutomationFlag false
+// with a chromium.args entry hiding the automation flag fails Validate naming
+// the argument and the setting, with or without browser.allowUnsafeArgs, and
+// that the argument is accepted with the setting unset or true.
+func TestValidateHideAutomationFlag(t *testing.T) {
+	on, off := true, false
+	for _, tt := range []struct {
+		name    string
+		setting *bool
+		args    []string
+		allow   bool
+		wantArg string // the argument the one error names, or "" for none
+	}{
+		{name: "false with the argument", setting: &off, args: []string{"--disable-blink-features=AutomationControlled"}, wantArg: "--disable-blink-features=AutomationControlled"},
+		{name: "false with the argument among features", setting: &off, args: []string{"--disable-gpu", "-disable-blink-features=Foo,automationcontrolled"}, wantArg: "-disable-blink-features=Foo,automationcontrolled"},
+		{name: "false with the argument and allowUnsafeArgs", setting: &off, args: []string{"--disable-blink-features=AutomationControlled"}, allow: true, wantArg: "--disable-blink-features=AutomationControlled"},
+		{name: "false with other blink features", setting: &off, args: []string{"--disable-blink-features=Foo"}},
+		{name: "false, no args", setting: &off},
+		{name: "unset with the argument", args: []string{"--disable-blink-features=AutomationControlled"}},
+		{name: "true with the argument", setting: &on, args: []string{"--disable-blink-features=AutomationControlled"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Browser.HideAutomationFlag = tt.setting
+			cfg.Browser.Chromium.Args = tt.args
+			cfg.Browser.AllowUnsafeArgs = tt.allow
+			errs := cfg.Validate()
+			if tt.wantArg == "" {
+				if len(errs) != 0 {
+					t.Errorf("Validate() = %v, want none", errs)
+				}
+				return
+			}
+			if len(errs) != 1 {
+				t.Fatalf("Validate() = %v, want one error", errs)
+			}
+			for _, want := range []string{strconv.Quote(tt.wantArg), "browser.hideAutomationFlag"} {
 				if !strings.Contains(errs[0].Error(), want) {
 					t.Errorf("Validate() = %v, want it to name %s", errs[0], want)
 				}

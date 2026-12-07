@@ -1509,6 +1509,46 @@ var chromiumProxyOnlyArgs = []string{
 // TURN over TCP goes through the proxy.
 const firefoxProxyOnlyPref = "media.peerconnection.ice.proxy_only"
 
+// The Chromium switch that turns Blink runtime features off, and the feature
+// that sets navigator.webdriver to true: the automation flag.
+const (
+	disableBlinkFeaturesSwitch  = "disable-blink-features"
+	automationControlledFeature = "AutomationControlled"
+)
+
+// disableBlinkFeaturesValue reports whether the launch argument arg is a
+// --disable-blink-features switch, with "--", "-", or, as Chromium also
+// reads on Windows, "/" before its name in any case, and returns its value,
+// the text after the first "=". It also reports whether arg has an "=".
+func disableBlinkFeaturesValue(arg string) (value string, hasValue, ok bool) {
+	name, value, hasValue := strings.Cut(strings.TrimSpace(arg), "=")
+	for _, prefix := range []string{"--", "-", "/"} {
+		if rest, cut := strings.CutPrefix(name, prefix); cut {
+			return value, hasValue, strings.EqualFold(rest, disableBlinkFeaturesSwitch)
+		}
+	}
+	return "", false, false
+}
+
+// namesAutomationControlled reports whether the comma-separated feature list
+// value names AutomationControlled, in any case.
+func namesAutomationControlled(value string) bool {
+	for _, feature := range strings.Split(value, ",") {
+		if strings.EqualFold(strings.TrimSpace(feature), automationControlledFeature) {
+			return true
+		}
+	}
+	return false
+}
+
+// HidesAutomationFlag reports whether the Chromium launch argument arg is a
+// --disable-blink-features switch whose value names AutomationControlled, in
+// any case, which hides navigator.webdriver from pages.
+func HidesAutomationFlag(arg string) bool {
+	value, _, ok := disableBlinkFeaturesValue(arg)
+	return ok && namesAutomationControlled(value)
+}
+
 // buildLaunchOptions builds the options a browserType launch gets: the
 // pool's headless default, the configured options, and proxy, the egress
 // proxy's sink listener, with no bypass. With a proxy, a Chromium launch
