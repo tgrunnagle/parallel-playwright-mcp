@@ -226,7 +226,8 @@ func (p *browserPool) disconnected(key engineKey, browser playwright.Browser) {
 // removes the engine from the pool, so the next NewContext for key launches a
 // new one: it drops the engine's probe state and reprobes, its process slot,
 // and its contexts without closing them, and reports the contexts to the lost
-// handler. Other engines, and their contexts, stay as they are. A late event
+// handler. Either way it stops the engine's virtual display, if any, once the
+// pool lock is released. Other engines, and their contexts, stay as they are. A late event
 // from a browser the pool has already replaced, or one arriving while or
 // after Stop runs, changes nothing.
 func (p *browserPool) engineLost(key engineKey, browser playwright.Browser) {
@@ -236,8 +237,9 @@ func (p *browserPool) engineLost(key engineKey, browser playwright.Browser) {
 		slog.Debug("ignoring disconnect of a browser while the pool is stopped", "browserType", key.browserType)
 		return
 	}
-	if p.exitedLocked(browser) {
+	if exited, display := p.exitedLocked(browser); exited {
 		p.mu.Unlock()
+		display.stop()
 		slog.Debug("closed browser engine exited", key.logAttrs()...)
 		return
 	}
@@ -247,7 +249,7 @@ func (p *browserPool) engineLost(key engineKey, browser playwright.Browser) {
 		return
 	}
 	p.removeEngineLocked(key, browser)
-	p.processes--
+	display := p.releaseSlotLocked(browser)
 	var lost []playwright.BrowserContext
 	for browserContext, contextKey := range p.contextKeys {
 		if contextKey == key {
@@ -269,6 +271,7 @@ func (p *browserPool) engineLost(key engineKey, browser playwright.Browser) {
 	}
 	p.lostMu.Unlock()
 	p.mu.Unlock()
+	display.stop()
 
 	var dropped []playwright.BrowserContext
 	if handler != nil && len(lost) > 0 {
