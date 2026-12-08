@@ -1545,9 +1545,8 @@ func (p *browserPool) idleExpired(key engineKey, browser playwright.Browser, t *
 // closeEngineLocked removes key's idle engine from the pool and closes its
 // browser in the background. The engine keeps its process slot, and its
 // virtual display, until its browser disconnects; one that has not exitWait
-// after the close is logged
-// once. It returns a channel closed once the close has returned. The caller
-// holds p.mu.
+// after the close is logged once. It returns a channel closed once the close
+// has returned. The caller holds p.mu.
 func (p *browserPool) closeEngineLocked(key engineKey, browser playwright.Browser) <-chan struct{} {
 	p.removeEngineLocked(key, browser)
 	p.closing[browser] = key

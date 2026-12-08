@@ -172,7 +172,7 @@ The limits bound the container, not each caller: every principal's sessions shar
 | Measured | Headless | Headed | Difference |
 |---|---|---|---|
 | Container memory, one session on a blank page | 247 MiB | 270 MiB | +23 MiB, about 8 MiB of it Xvfb's framebuffer |
-| Container pids, the same | 154 | 164 | +10 |
+| Container pids, the same | 154 | 164 | +10, Xvfb's among them; the rest are the headed browser's |
 | Image size | 543,847,876 bytes, before `xvfb` and `xauth` were listed | 543,891,900 bytes | +43 KB: Playwright's browser dependencies already install both |
 
 So headed, add 23 P to the MiB and 10 P to the pids.

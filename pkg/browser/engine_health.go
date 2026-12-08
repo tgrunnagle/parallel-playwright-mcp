@@ -226,10 +226,11 @@ func (p *browserPool) disconnected(key engineKey, browser playwright.Browser) {
 // removes the engine from the pool, so the next NewContext for key launches a
 // new one: it drops the engine's probe state and reprobes, its process slot,
 // and its contexts without closing them, and reports the contexts to the lost
-// handler. Either way it stops the engine's virtual display, if any, once the
-// pool lock is released. Other engines, and their contexts, stay as they are. A late event
+// handler. Other engines, and their contexts, stay as they are. A late event
 // from a browser the pool has already replaced, or one arriving while or
-// after Stop runs, changes nothing.
+// after Stop runs, changes nothing. For a closed engine that exited and for a
+// lost one alike, it stops the engine's virtual display, if any, once the
+// pool lock is released.
 func (p *browserPool) engineLost(key engineKey, browser playwright.Browser) {
 	p.mu.Lock()
 	if !p.running {
