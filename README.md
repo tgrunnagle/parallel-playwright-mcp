@@ -133,6 +133,28 @@ docker run --rm --entrypoint cat ghcr.io/tgrunnagle/parallel-playwright-mcp:<tag
 
 **Engines in the image.** The image installs Chromium only, the one engine the server enables by default. To serve Firefox or WebKit, rebuild with the build argument `PLAYWRIGHT_BROWSERS` and enable them: `docker build --build-arg PLAYWRIGHT_BROWSERS="chromium firefox webkit" -t playwright-mcp .`, then run with `-e MCP_ENABLED_BROWSER_TYPES=chromium,firefox,webkit`. While private addresses are refused, WebKit pages have no WebRTC (see [Network egress](#network-egress)).
 
+#### Headed browsers
+
+The image runs browsers headless by default. Bot defenses challenge headless Chromium more often than headed, so to run them headed set `MCP_BROWSER_HEADLESS=false` (`browser.headless: false`), with the same [hardened run flags](#hardened-run-flags) and nothing else added:
+
+```bash
+docker run -d --restart on-failure \
+  --init --cap-drop ALL --security-opt no-new-privileges \
+  --security-opt seccomp=docker/seccomp-chromium.json \
+  --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=1g \
+  --tmpfs /home/mcpuser:rw,nosuid,nodev,noexec,size=64m,uid=10001,gid=10001,mode=0700 \
+  --memory 4g --memory-swap 4g --cpus 2 --pids-limit 4096 \
+  -p 127.0.0.1:3000:3000 -e MCP_ALLOW_UNAUTHENTICATED=true -e MCP_ALLOWED_HOSTS=localhost \
+  -e MCP_BROWSER_HEADLESS=false playwright-mcp
+```
+
+For `task docker:up`, pass a copy of [config.yaml](config.yaml) with `headless: false` as `MCP_CONFIG_PATH`.
+
+The container has no display, so before it launches each browser process the server starts an Xvfb display for that process alone, and stops it when the process exits. The image installs `xvfb` and `xauth`. Each display is reachable only with a cookie the server writes to a new `0700` directory under `/tmp`, so the clipboard stays with its process's owner, headed as headless (see [Browser process isolation](#browser-process-isolation)); every process runs as `mcpuser` all the same, so this keeps one owner's page script, not a compromised browser, from another owner's clipboard. Xvfb keeps its socket and the cookie on the `/tmp` tmpfs. The screen is a fixed 1920x1080; pages see the session's viewport as their screen. A display that does not start within 5 seconds fails that `session_create` with `[-32603]`.
+
+The same holds for the server outside a container on Linux with `DISPLAY` unset: it starts an Xvfb per browser process, and with `headless: false` and no `Xvfb` on the `PATH` it refuses to start, naming `browser.headless`. With `DISPLAY` set, and on Windows and macOS, headed browsers open on that display and share its clipboard, which the server warns of at startup.
+
 #### Limits
 
 The limits bound the container, not each caller: every principal's sessions share them. Measured on Docker 28.5 (WSL2 kernel 6.6, amd64):
@@ -144,6 +166,16 @@ The limits bound the container, not each caller: every principal's sessions shar
 
 - pids = 20 + 95 P + 10 S
 - MiB = 160 + 100 P + 25 S + page content + tmpfs contents (up to 1,024)
+
+[Headed](#headed-browsers), each browser process also has its Xvfb. Measured with one Chromium session on a blank page under the hardened run flags, against the same image run headless:
+
+| Measured | Headless | Headed | Difference |
+|---|---|---|---|
+| Container memory, one session on a blank page | 247 MiB | 270 MiB | +23 MiB, about 8 MiB of it Xvfb's framebuffer |
+| Container pids, the same | 154 | 164 | +10 |
+| Image size | 543,847,876 bytes, before `xvfb` and `xauth` were listed | 543,891,900 bytes | +43 KB: Playwright's browser dependencies already install both |
+
+So headed, add 23 P to the MiB and 10 P to the pids.
 
 Each principal (auth on), or each session (auth off), gets its own browser process per engine, at most `browser.maxProcesses` at once (10 by default; see [Browser processes](#browser-processes)). The rows show what the defaults leave room for, with the earlier single shared process for comparison.
 
@@ -657,7 +689,7 @@ Browser sessions work the same for both, since a session's ID is its only handle
 
 Each owner gets its own browser process per engine (see [Browser processes](#browser-processes)): with auth on each principal, and with auth off each session. That keeps what stays inside one browser with its owner: the clipboard, a bug that lets one context read another's, a content process shared between contexts (Firefox and WebKit), a crash, and a stalled browser. Two exceptions remain:
 
-- **Headed browsers share the display's clipboard.** With `browser.headless: false`, every process draws on one display, and text copied in one session can be pasted in any other. The server logs a warning at startup.
+- **Headed browsers on a shared display share its clipboard.** With `browser.headless: false` on Windows or macOS, or on Linux with `DISPLAY` set, every process draws on that one display, and text copied in one session can be pasted in any other. The server logs a warning at startup. On Linux with `DISPLAY` unset, as in the container, each process gets a virtual display of its own (see [Headed browsers](#headed-browsers)), so the clipboard stays with its owner.
 - **On Windows, WebKit writes the host's clipboard**, even headless, so WebKit sessions there share it. Chromium and Firefox keep it per process.
 
 It is not a boundary against code that runs outside the browser's sandbox. Every process is still shared with every other in these ways:
