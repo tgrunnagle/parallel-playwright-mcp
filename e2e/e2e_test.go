@@ -970,6 +970,65 @@ func TestSessionCreateWithUserAgent(t *testing.T) {
 	}
 }
 
+// TestHideAutomationFlag verifies that a Chromium session on a server started
+// with MCP_HIDE_AUTOMATION_FLAG=true reads navigator.webdriver as false, and
+// one on a server started without it reads true.
+func TestHideAutomationFlag(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		opts []helpers.TestServerOption
+		want bool
+	}{
+		{name: "with MCP_HIDE_AUTOMATION_FLAG=true", opts: []helpers.TestServerOption{helpers.WithEnv("MCP_HIDE_AUTOMATION_FLAG=true")}, want: false},
+		{name: "without it", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+			defer cancel()
+
+			server := helpers.NewTestServer(t, tc.opts...)
+			if err := server.Start(ctx); err != nil {
+				t.Fatalf("failed to start server: %v", err)
+			}
+			defer server.Stop()
+
+			client := helpers.NewMCPClient(server.MCPURL())
+			if _, err := client.Initialize(ctx); err != nil {
+				t.Fatalf("failed to initialize: %v", err)
+			}
+			defer client.Close(ctx)
+
+			sessionID, err := client.CreateSession(ctx, "chromium", true)
+			if err != nil {
+				t.Fatalf("failed to create session: %v", err)
+			}
+			defer client.CloseSession(ctx, sessionID)
+
+			result, err := client.CallTool(ctx, "evaluate", map[string]any{
+				"sessionId":  sessionID,
+				"expression": "navigator.webdriver",
+			})
+			if err != nil {
+				t.Fatalf("evaluate failed: %v", err)
+			}
+			if result.IsError || len(result.Content) == 0 {
+				t.Fatalf("evaluate returned error: %v", result.Content)
+			}
+			var got bool
+			if err := json.Unmarshal([]byte(result.Content[0].Text), &got); err != nil {
+				t.Fatalf("evaluate result %q is not a JSON boolean: %v", result.Content[0].Text, err)
+			}
+			if got != tc.want {
+				t.Errorf("navigator.webdriver = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestProfileSharedAcrossConnections verifies that a profile saved by one MCP
 // connection loads in a session created by a second connection, and that with
 // auth off the second connection can delete it.

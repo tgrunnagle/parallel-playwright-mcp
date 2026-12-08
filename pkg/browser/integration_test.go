@@ -963,3 +963,70 @@ func TestEnabledTypesIntegration(t *testing.T) {
 		}
 	})
 }
+
+// TestHideAutomationFlagIntegration checks that a Chromium page reads
+// navigator.webdriver as false with HideAutomationFlag set and true without
+// it, and that Firefox and WebKit pages read true either way. It also checks
+// that a configured argument with the feature in lower case, which Chromium
+// ignores, hides nothing alone and still lets the setting hide the flag.
+func TestHideAutomationFlagIntegration(t *testing.T) {
+	for _, bt := range []BrowserType{BrowserChromium, BrowserFirefox, BrowserWebKit} {
+		for _, hide := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/hide %v", bt, hide), func(t *testing.T) {
+				want := !(hide && bt == BrowserChromium)
+				if got := readWebdriver(t, bt, &BrowserLaunchOptions{HideAutomationFlag: hide}); got != want {
+					t.Errorf("navigator.webdriver = %v, want %v", got, want)
+				}
+			})
+		}
+	}
+	const lower = "--disable-blink-features=automationcontrolled"
+	for _, hide := range []bool{true, false} {
+		t.Run(fmt.Sprintf("chromium/%s, hide %v", lower, hide), func(t *testing.T) {
+			if got := readWebdriver(t, BrowserChromium, &BrowserLaunchOptions{Args: []string{lower}, HideAutomationFlag: hide}); got != !hide {
+				t.Errorf("navigator.webdriver = %v, want %v", got, !hide)
+			}
+		})
+	}
+}
+
+// readWebdriver launches browserType with opts in a pool of its own and
+// returns navigator.webdriver as a new page reads it.
+func readWebdriver(t *testing.T, browserType BrowserType, opts *BrowserLaunchOptions) bool {
+	t.Helper()
+	poolOpts := PoolOptions{DefaultHeadless: true}
+	switch browserType {
+	case BrowserChromium:
+		poolOpts.ChromiumOptions = opts
+	case BrowserFirefox:
+		poolOpts.FirefoxOptions = opts
+	case BrowserWebKit:
+		poolOpts.WebKitOptions = opts
+	}
+	pool := NewBrowserPoolWithOptions(poolOpts)
+	ctx := context.Background()
+	if err := pool.Start(ctx); err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer pool.Stop(ctx)
+
+	browserContext, err := pool.NewContext(ctx, browserType, ContextOptions{})
+	if err != nil {
+		t.Fatalf("NewContext failed: %v", err)
+	}
+	defer pool.CloseContext(ctx, browserContext)
+	page, err := browserContext.NewPage()
+	if err != nil {
+		t.Fatalf("NewPage failed: %v", err)
+	}
+	v, err := page.Evaluate("navigator.webdriver")
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	got, ok := v.(bool)
+	if !ok {
+		t.Fatalf("navigator.webdriver = %v (%T), want a boolean", v, v)
+	}
+	return got
+}

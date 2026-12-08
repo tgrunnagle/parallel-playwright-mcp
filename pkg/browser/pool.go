@@ -365,6 +365,10 @@ type BrowserLaunchOptions struct {
 	// --no-sandbox. Other engines ignore it. A launch that fails with it is
 	// not retried without it.
 	Sandbox bool
+	// HideAutomationFlag launches Chromium with the Blink feature
+	// AutomationControlled off, so pages read navigator.webdriver as false.
+	// Other engines ignore it: they have no switch for it.
+	HideAutomationFlag bool
 }
 
 // sandboxLaunchHint is added to the log line of a Chromium launch that fails
@@ -1539,6 +1543,83 @@ var chromiumProxyOnlyArgs = []string{
 // TURN over TCP goes through the proxy.
 const firefoxProxyOnlyPref = "media.peerconnection.ice.proxy_only"
 
+// The Chromium switch that turns Blink runtime features off, and the feature
+// that sets navigator.webdriver to true: the automation flag.
+const (
+	disableBlinkFeaturesSwitch  = "disable-blink-features"
+	automationControlledFeature = "AutomationControlled"
+)
+
+// disableBlinkFeaturesValue reports whether the launch argument arg is a
+// --disable-blink-features switch, with "--" before its name in any case, and
+// returns its value, the text after the first "=". It also reports whether
+// arg has an "=". Only the "--" form counts: measured, a one-dash
+// -disable-blink-features leaves navigator.webdriver true, and Playwright
+// refuses a "/" argument at launch. arg is not trimmed: Chromium reads a
+// switch only when "--" begins the argument, so one with leading whitespace
+// hides nothing.
+func disableBlinkFeaturesValue(arg string) (value string, hasValue, ok bool) {
+	name, value, hasValue := strings.Cut(arg, "=")
+	rest, cut := strings.CutPrefix(name, "--")
+	if !cut || !strings.EqualFold(rest, disableBlinkFeaturesSwitch) {
+		return "", false, false
+	}
+	return value, hasValue, true
+}
+
+// namesAutomationControlled reports whether the comma-separated feature list
+// value names AutomationControlled, in exactly that case: Chromium matches
+// Blink feature names case-sensitively, so automationcontrolled hides nothing.
+func namesAutomationControlled(value string) bool {
+	for _, feature := range strings.Split(value, ",") {
+		if strings.TrimSpace(feature) == automationControlledFeature {
+			return true
+		}
+	}
+	return false
+}
+
+// HidesAutomationFlag reports whether the Chromium launch argument arg is a
+// --disable-blink-features switch whose value names AutomationControlled, in
+// the forms Chromium honors (see disableBlinkFeaturesValue and
+// namesAutomationControlled), which hides navigator.webdriver from pages.
+func HidesAutomationFlag(arg string) bool {
+	value, _, ok := disableBlinkFeaturesValue(arg)
+	return ok && namesAutomationControlled(value)
+}
+
+// withAutomationFlagHidden returns a new slice of the Chromium launch
+// arguments args in which the one --disable-blink-features switch Chromium
+// reads names AutomationControlled. Chromium keeps only the last copy of a
+// repeated switch, so a second switch would drop the features the first
+// names: with no such switch in args, it appends
+// --disable-blink-features=AutomationControlled; otherwise it adds
+// AutomationControlled to the last one's comma-separated list in place,
+// keeping its position, or leaves it unchanged when it already names the
+// feature. args itself is never modified.
+func withAutomationFlagHidden(args []string) []string {
+	hidden := slices.Clone(args)
+	for i := len(hidden) - 1; i >= 0; i-- {
+		value, hasValue, ok := disableBlinkFeaturesValue(hidden[i])
+		if !ok {
+			continue
+		}
+		if namesAutomationControlled(value) {
+			return hidden
+		}
+		arg := strings.TrimSpace(hidden[i])
+		switch {
+		case !hasValue:
+			arg += "="
+		case strings.TrimSpace(value) != "" && !strings.HasSuffix(arg, ","):
+			arg += ","
+		}
+		hidden[i] = arg + automationControlledFeature
+		return hidden
+	}
+	return append(hidden, "--"+disableBlinkFeaturesSwitch+"="+automationControlledFeature)
+}
+
 // webkitNoWebRTCScript is the init script every WebKit context gets while it
 // sends its connections through a proxy: it deletes RTCPeerConnection from
 // each frame's global before the frame's own scripts run, so a page has no
@@ -1559,7 +1640,9 @@ const webkitNoWebRTCScript = `(() => {
 // proxy. WebKit has no such switch; createContext gives a WebKit context
 // webkitNoWebRTCScript while a proxy is in use. An empty proxy sets none of
 // these. A Chromium launch whose options set Sandbox gets ChromiumSandbox;
-// no other launch sets it.
+// no other launch sets it. A Chromium launch whose options set
+// HideAutomationFlag gets its args from withAutomationFlagHidden, before
+// chromiumProxyOnlyArgs; no other launch changes.
 func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *BrowserLaunchOptions, proxy string) playwright.BrowserTypeLaunchOptions {
 	launchOpts := playwright.BrowserTypeLaunchOptions{
 		Headless: playwright.Bool(defaultHeadless),
@@ -1569,7 +1652,12 @@ func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *Bro
 	if opts != nil {
 		if len(opts.Args) > 0 {
 			launchOpts.Args = opts.Args
-			slog.Info("applying browser launch args", "browserType", browserType, "args", opts.Args)
+		}
+		if opts.HideAutomationFlag && browserType == BrowserChromium {
+			launchOpts.Args = withAutomationFlagHidden(opts.Args)
+		}
+		if len(launchOpts.Args) > 0 {
+			slog.Info("applying browser launch args", "browserType", browserType, "args", launchOpts.Args)
 		}
 		if opts.Headless != nil {
 			launchOpts.Headless = opts.Headless

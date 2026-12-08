@@ -116,6 +116,8 @@ func TestLaunchNotices(t *testing.T) {
 		unsafeArgs = "launch arguments that weaken isolation"
 		noSandbox  = "Chromium runs without its sandbox"
 		weaker     = "a browser engine other than Chromium is enabled with auth on"
+		hidden     = "navigator.webdriver is hidden from pages in Chromium sessions: sites may treat a hidden automation flag as evasion"
+		visible    = "navigator.webdriver stays visible"
 	)
 	sandboxOff := func(c *config.Config) { c.Browser.ChromiumSandbox = new(false) }
 	authOn := func(c *config.Config) { c.Auth.Enabled = true }
@@ -162,6 +164,36 @@ func TestLaunchNotices(t *testing.T) {
 			c.Browser.AllowUnsafeArgs = true
 			c.Browser.Chromium.Args = []string{"--disable-gpu"}
 		}, nil},
+		{"hideAutomationFlag false", func(c *config.Config) {
+			c.Browser.HideAutomationFlag = new(false)
+			c.Browser.EnabledTypes = []string{"chromium", "firefox", "webkit"}
+		}, nil},
+		{"hideAutomationFlag true, Chromium only", func(c *config.Config) {
+			c.Browser.HideAutomationFlag = new(true)
+		}, []notice{{"WARN", hidden, map[string]any{"setting": "browser.hideAutomationFlag"}}}},
+		{"hideAutomationFlag from the argument", func(c *config.Config) {
+			c.Browser.Chromium.Args = []string{"--disable-blink-features=AutomationControlled"}
+		}, []notice{{"WARN", hidden, map[string]any{"setting": "browser.hideAutomationFlag"}}}},
+		{"hideAutomationFlag true, other engines, one warning each", func(c *config.Config) {
+			c.Browser.HideAutomationFlag = new(true)
+			c.Browser.EnabledTypes = []string{"firefox", "chromium", "webkit", "firefox"}
+		}, []notice{
+			{"WARN", hidden, map[string]any{"setting": "browser.hideAutomationFlag"}},
+			{"WARN", visible, map[string]any{"browserType": "firefox", "setting": "browser.hideAutomationFlag"}},
+			{"WARN", visible, map[string]any{"browserType": "webkit", "setting": "browser.hideAutomationFlag"}},
+		}},
+		{"hideAutomationFlag true, Chromium not enabled", func(c *config.Config) {
+			c.Browser.HideAutomationFlag = new(true)
+			c.Browser.EnabledTypes = []string{"firefox"}
+			c.Browser.DefaultType = "firefox"
+		}, []notice{{"WARN", visible, map[string]any{"browserType": "firefox", "setting": "browser.hideAutomationFlag"}}}},
+		{"hideAutomationFlag true with the sandbox off, both notices", func(c *config.Config) {
+			sandboxOff(c)
+			c.Browser.HideAutomationFlag = new(true)
+		}, []notice{
+			{"WARN", noSandbox, map[string]any{"setting": "browser.chromiumSandbox"}},
+			{"WARN", hidden, map[string]any{"setting": "browser.hideAutomationFlag"}},
+		}},
 		{"allowUnsafeArgs lists each argument once", func(c *config.Config) {
 			c.Browser.AllowUnsafeArgs = true
 			c.Browser.Chromium.Args = []string{"--disable-gpu", "--remote-debugging-port=0", "--single-process"}

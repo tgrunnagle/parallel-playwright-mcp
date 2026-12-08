@@ -61,8 +61,8 @@ func TestNewCallLimits(t *testing.T) {
 }
 
 // TestNewPoolOptions checks that the pool's Chromium options carry the
-// sandbox value in effect, and exist whenever the sandbox is on, and that the
-// pool gets browser.maxProcesses.
+// sandbox and hideAutomationFlag values in effect, and exist whenever either
+// is on, and that the pool gets browser.maxProcesses.
 func TestNewPoolOptions(t *testing.T) {
 	cfg := config.LoadWithDefaults()
 	opts := newPoolOptions(cfg, "http://127.0.0.1:41000")
@@ -97,4 +97,45 @@ func TestNewPoolOptions(t *testing.T) {
 	if opts.ChromiumOptions == nil || opts.ChromiumOptions.Sandbox || len(opts.ChromiumOptions.Args) != 2 {
 		t.Errorf("ChromiumOptions = %+v with --no-sandbox, want the args and Sandbox false", opts.ChromiumOptions)
 	}
+	if opts.ChromiumOptions != nil && opts.ChromiumOptions.HideAutomationFlag {
+		t.Errorf("ChromiumOptions.HideAutomationFlag = true with the setting unset and no argument, want false")
+	}
+
+	// ChromiumOptions carries the value of browser.hideAutomationFlag in
+	// effect, so the setting alone and the argument alone launch the same
+	// way, and the setting alone builds Chromium's options.
+	for _, tt := range []struct {
+		name    string
+		setting *bool
+		args    []string
+		want    bool
+	}{
+		{name: "unset, no argument", want: false},
+		{name: "setting true", setting: new(true), want: true},
+		{name: "setting false", setting: new(false), want: false},
+		{name: "unset, the argument", args: []string{"--disable-blink-features=AutomationControlled"}, want: true},
+	} {
+		t.Run("hideAutomationFlag "+tt.name, func(t *testing.T) {
+			cfg := config.LoadWithDefaults()
+			cfg.Browser.HideAutomationFlag = tt.setting
+			cfg.Browser.Chromium.Args = tt.args
+			opts := newPoolOptions(cfg, "")
+			if opts.ChromiumOptions == nil || opts.ChromiumOptions.HideAutomationFlag != tt.want {
+				t.Errorf("ChromiumOptions = %+v, want HideAutomationFlag %v", opts.ChromiumOptions, tt.want)
+			}
+			if opts.FirefoxOptions != nil || opts.WebKitOptions != nil {
+				t.Errorf("Firefox, WebKit options = %+v, %+v; want none", opts.FirefoxOptions, opts.WebKitOptions)
+			}
+		})
+	}
+
+	t.Run("hideAutomationFlag alone builds Chromium's options", func(t *testing.T) {
+		cfg := config.LoadWithDefaults()
+		cfg.Browser.ChromiumSandbox = new(false)
+		cfg.Browser.HideAutomationFlag = new(true)
+		opts := newPoolOptions(cfg, "")
+		if opts.ChromiumOptions == nil || !opts.ChromiumOptions.HideAutomationFlag || opts.ChromiumOptions.Sandbox {
+			t.Errorf("ChromiumOptions = %+v with only hideAutomationFlag set, want HideAutomationFlag true and Sandbox false", opts.ChromiumOptions)
+		}
+	})
 }

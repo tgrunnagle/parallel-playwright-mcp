@@ -300,12 +300,14 @@ func newPoolOptions(cfg *config.Config, sink string) browser.PoolOptions {
 
 	// Pass browser-specific launch options from config
 	sandbox := cfg.Browser.ChromiumSandboxEnabled()
-	if sandbox || len(cfg.Browser.Chromium.Args) > 0 || cfg.Browser.Chromium.Channel != "" || cfg.Browser.Chromium.UserAgent != "" {
+	hideAutomationFlag := cfg.Browser.HideAutomationFlagEnabled()
+	if sandbox || hideAutomationFlag || len(cfg.Browser.Chromium.Args) > 0 || cfg.Browser.Chromium.Channel != "" || cfg.Browser.Chromium.UserAgent != "" {
 		poolOpts.ChromiumOptions = &browser.BrowserLaunchOptions{
-			Args:      cfg.Browser.Chromium.Args,
-			Channel:   cfg.Browser.Chromium.Channel,
-			UserAgent: cfg.Browser.Chromium.UserAgent,
-			Sandbox:   sandbox,
+			Args:               cfg.Browser.Chromium.Args,
+			Channel:            cfg.Browser.Chromium.Channel,
+			UserAgent:          cfg.Browser.Chromium.UserAgent,
+			Sandbox:            sandbox,
+			HideAutomationFlag: hideAutomationFlag,
 		}
 	}
 	if len(cfg.Browser.Firefox.Args) > 0 || cfg.Browser.Firefox.Channel != "" || cfg.Browser.Firefox.UserAgent != "" {
