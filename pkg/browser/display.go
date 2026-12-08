@@ -37,8 +37,7 @@ const (
 	// display number; one that has not is stopped and fails the launch.
 	displayStartTimeout = 5 * time.Second
 	// displayStopWait is how long a stopping Xvfb is given to exit after
-	// SIGTERM, which lets it remove its socket and lock file, before it is
-	// killed.
+	// SIGTERM, which lets it remove its socket, before it is killed.
 	displayStopWait = 2 * time.Second
 	// displayScreen is the screen every virtual display has. It only bounds
 	// window placement: Playwright emulates screen from the context's

@@ -2690,6 +2690,56 @@ func TestVirtualDisplayLifetime(t *testing.T) {
 		}
 	})
 
+	t.Run("stop waits for a launch in flight", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			failing bool
+		}{
+			{"launch returns a browser", false},
+			{"launch fails", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, l, d, _ := newDisplayPool(t, false, true)
+				l.started = make(chan int, 1)
+				release := make(chan struct{})
+				l.gate = func(int) error {
+					<-release
+					if tc.failing {
+						return errors.New("playwright stopped")
+					}
+					return nil
+				}
+				go func() {
+					_, _ = p.NewContext(ctx, BrowserChromium, ContextOptions{Owner: alice})
+				}()
+				<-l.started
+
+				stopped := make(chan error, 1)
+				go func() { stopped <- p.Stop(ctx) }()
+				select {
+				case err := <-stopped:
+					t.Fatalf("Stop returned (%v) while a headed launch was in flight, before its display was stopped", err)
+				case <-time.After(100 * time.Millisecond):
+				}
+				close(release)
+				select {
+				case err := <-stopped:
+					if err != nil {
+						t.Fatalf("Stop = %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("Stop did not return after the launch did")
+				}
+				if n := d.stops(":1"); n != 1 {
+					t.Errorf("the in-flight launch's display stopped %d times by the time Stop returned, want 1", n)
+				}
+				if !tc.failing && !l.browser(1).isClosed() {
+					t.Error("the browser launched after Stop was not closed")
+				}
+			})
+		}
+	})
+
 	t.Run("stop", func(t *testing.T) {
 		p, _, d, _ := newDisplayPool(t, false, true)
 		mustContext(t, p, BrowserChromium, alice)

@@ -556,6 +556,10 @@ type browserPool struct {
 	// one, from its launch until its process slot is given back, when the
 	// display is stopped after p.mu is released.
 	displays map[playwright.Browser]*virtualDisplay
+	// displayLaunches counts the launches in flight that start a virtual
+	// display, until each has handed its display to the pool or stopped it,
+	// so Stop can wait for a display that is not yet in displays.
+	displayLaunches sync.WaitGroup
 
 	// launchBrowser launches a browser; tests replace it.
 	launchBrowser launchFunc
@@ -660,7 +664,8 @@ func (p *browserPool) Start(ctx context.Context) error {
 
 // Stop closes all browsers and the Playwright runtime, then stops every
 // engine's virtual display and waits for them. A launch still in flight
-// closes its browser, and stops its display, when it returns.
+// closes its browser, and stops its display, when it returns; Stop waits for
+// that too when the launch started a display.
 func (p *browserPool) Stop(ctx context.Context) error {
 	slog.Debug("browser pool stopping")
 
@@ -671,9 +676,13 @@ func (p *browserPool) Stop(ctx context.Context) error {
 	}
 
 	// Deferred first so it runs last, once the pool lock is released: the
-	// lock is never held across a display's stop.
+	// lock is never held across a display's stop. A headed launch still in
+	// flight needs the lock to finish, and then stops its own display.
 	var displays []*virtualDisplay
-	defer func() { stopDisplays(displays) }()
+	defer func() {
+		stopDisplays(displays)
+		p.displayLaunches.Wait()
+	}()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1231,9 +1240,13 @@ func (p *browserPool) startLaunchLocked(key engineKey) (*launch, error) {
 	var startDisplay displayStarter
 	if headed && p.virtualDisplays {
 		startDisplay = p.startDisplay
+		p.displayLaunches.Add(1)
 	}
 	slog.Info("lazy-launching browser engine", key.logAttrs()...)
 	go func() {
+		if startDisplay != nil {
+			defer p.displayLaunches.Done()
+		}
 		var display *virtualDisplay
 		var browser playwright.Browser
 		var err error
@@ -1248,34 +1261,35 @@ func (p *browserPool) startLaunchLocked(key engineKey) (*launch, error) {
 			browser, err = p.launchBrowser(pw, key.browserType, launchOpts)
 		}
 		p.mu.Lock()
-		unused := p.finishLaunchLocked(key, l, browser, display, err)
+		cleanup := p.finishLaunchLocked(key, l, browser, display, err)
 		close(l.done)
 		p.mu.Unlock()
-		unused.stop()
+		if cleanup != nil {
+			cleanup()
+		}
 	}()
 	return l, nil
 }
 
 // finishLaunchLocked records the result of l, key's launch, which ran on
 // display (nil for none): on success the engine joins the pool with its
-// display, on failure its process slot is given back and finishLaunchLocked
-// returns display for the caller to stop once p.mu is released. A launch that
-// returns after Stop closes its browser and then stops its display, in the
-// background. The caller holds p.mu.
-func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playwright.Browser, display *virtualDisplay, err error) (stop *virtualDisplay) {
+// display, and on failure its process slot is given back. It returns the
+// cleanup the caller runs once p.mu is released, or nil: a failed launch's
+// display is stopped, and a launch that returns after Stop closes its browser
+// and then stops its display. The caller holds p.mu.
+func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playwright.Browser, display *virtualDisplay, err error) (cleanup func()) {
 	browserType := key.browserType
 	if p.launches[key] != l {
 		// Stop ran during the launch and gave back every slot.
 		l.err = ErrPoolNotRunning
 		if err != nil {
-			return display
+			return display.stop
 		}
 		slog.Warn("pool stopped while launching browser engine; closing it", key.logAttrs()...)
-		go func() {
+		return func() {
 			_ = browser.Close()
 			display.stop()
-		}()
-		return nil
+		}
 	}
 	delete(p.launches, key)
 	defer p.publishEnginesLocked()
@@ -1294,7 +1308,7 @@ func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playw
 		}
 		slog.Error("failed to launch browser engine", attrs...)
 		l.err = fmt.Errorf("failed to launch %s: %w", browserType, err)
-		return display
+		return display.stop
 	}
 	p.browsers[key] = browser
 	if display != nil {

@@ -39,7 +39,7 @@ ENV PLAYWRIGHT_DRIVER_PATH=/opt/playwright/driver \
 # Install ca-certificates, Xvfb and xauth, the Playwright driver and
 # browsers, and the browsers' system dependencies. With browser.headless
 # false (MCP_BROWSER_HEADLESS=false) the server starts an Xvfb display for
-# each browser process, whose socket and lock file it keeps on the /tmp
+# each browser process, whose socket and cookie it keeps on the /tmp
 # tmpfs; the image's default stays headless. The playwright-cli binary
 # (built from the project's pinned playwright-go version) ensures browser
 # versions match the library expectations. The driver installs node
