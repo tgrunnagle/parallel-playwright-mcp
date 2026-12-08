@@ -987,6 +987,47 @@ func TestSessionCreateWithUserAgent(t *testing.T) {
 	if got != ua {
 		t.Errorf("navigator.userAgent = %q, want %q", got, ua)
 	}
+
+	// A session with no options gets the default user agent, whose platform
+	// Chromium's Client Hints name too.
+	defaultID, err := client.CreateSessionWithArgs(ctx, map[string]any{})
+	if err != nil {
+		t.Fatalf("failed to create the default session: %v", err)
+	}
+	defer client.CloseSession(ctx, defaultID)
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body>Hints</body></html>")
+	}))
+	defer fixture.Close()
+	if r, err := client.CallTool(ctx, "navigate", map[string]any{"sessionId": defaultID, "url": fixture.URL + "/hints"}); err != nil || r.IsError {
+		t.Fatalf("navigate failed: %v %v", err, r)
+	}
+	result, err = client.CallTool(ctx, "evaluate", map[string]any{
+		"sessionId":  defaultID,
+		"expression": `JSON.stringify({ua: navigator.userAgent, platform: navigator.userAgentData ? navigator.userAgentData.platform : ""})`,
+	})
+	if err != nil || result.IsError || len(result.Content) == 0 {
+		t.Fatalf("evaluate failed: %v %v", err, result)
+	}
+	var encoded string
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &encoded); err != nil {
+		t.Fatalf("evaluate result %q is not a JSON string: %v", result.Content[0].Text, err)
+	}
+	var hints struct {
+		UA       string `json:"ua"`
+		Platform string `json:"platform"`
+	}
+	if err := json.Unmarshal([]byte(encoded), &hints); err != nil {
+		t.Fatalf("evaluate result %q does not decode: %v", encoded, err)
+	}
+	tokens := map[string]string{"Windows": "Windows NT", "macOS": "Macintosh", "Linux": "Linux"}
+	if token, ok := tokens[hints.Platform]; !ok || !strings.Contains(hints.UA, token) {
+		t.Errorf("navigator.userAgentData.platform = %q, navigator.userAgent = %q; want the same platform", hints.Platform, hints.UA)
+	}
+	if strings.Contains(hints.UA, "HeadlessChrome") {
+		t.Errorf("navigator.userAgent = %q, want no HeadlessChrome", hints.UA)
+	}
 }
 
 // TestHideAutomationFlag verifies that a Chromium session on a server started
