@@ -112,6 +112,19 @@ func TestSessionCreateTool(t *testing.T) {
 			t.Errorf("viewport %s schema = %v, want an integer from %d to %d", name, dim, minViewportSize, maxViewportSize)
 		}
 	}
+
+	// The userAgent description says what Chromium's Client Hints report.
+	ua, _ := props["userAgent"].(map[string]any)
+	desc, _ := ua["description"].(string)
+	for _, want := range []string{
+		"naming the server's platform",
+		"Client Hints (the Sec-CH-UA headers and navigator.userAgentData) keep the browser's own brands and version and name the platform this user agent names, Windows when it names none",
+		"a user agent naming another browser version, or no platform, disagrees with them",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("userAgent description = %q, want it to contain %q", desc, want)
+		}
+	}
 }
 
 // TestSessionCloseTool tests the session_close tool definition.

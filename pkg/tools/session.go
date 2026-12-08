@@ -67,7 +67,9 @@ func SessionCreateTool() mcp.Tool {
 			}),
 		),
 		mcp.WithString("userAgent",
-			mcp.Description("User-Agent header and navigator.userAgent for this session. Some sites, SEC EDGAR among them, require it to name the requester with contact details. Default: a user agent matching the bundled browser"),
+			mcp.Description("User-Agent header and navigator.userAgent for this session. Some sites, SEC EDGAR among them, require it to name the requester with contact details. Default: a user agent matching the bundled browser and naming the server's platform. "+
+				"In Chromium, Client Hints (the Sec-CH-UA headers and navigator.userAgentData) keep the browser's own brands and version and name the platform this user agent names, Windows when it names none, "+
+				"so a user agent naming another browser version, or no platform, disagrees with them"),
 		),
 		mcp.WithObject("extraHeaders",
 			mcp.Description("Extra HTTP headers, as header name to string value, sent with every request the session makes. "+

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -220,21 +221,125 @@ func (k engineKey) logAttrs() []any {
 	return append([]any{"browserType", k.browserType}, k.owner.logAttrs()...)
 }
 
-// defaultUserAgents provides realistic user agent strings per browser type
-// so that automated sessions appear as normal browser traffic. For Chromium
-// and Firefox they are the fallback when the launched browser's version cannot
-// be parsed; buildUserAgent builds the default from that version otherwise.
-var defaultUserAgents = map[BrowserType]string{
-	BrowserChromium: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-	BrowserFirefox:  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-	BrowserWebKit:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+// hostPlatform is the host platform, the server's OS and CPU, as each browser
+// writes it in a user agent, so a session's default user agent names the
+// machine it runs on.
+type hostPlatform struct {
+	// chromium and firefox are the platform part inside the parentheses of
+	// those browsers' user agents, such as "X11; Linux x86_64".
+	chromium string
+	firefox  string
+	// webkit is WebKit's whole default user agent, which carries no browser
+	// version of its own.
+	webkit string
 }
 
-// BuiltinUserAgent returns the fixed default user agent for browserType, the
-// one a browser gets when its version cannot be parsed, or "" for an unknown
-// type.
+// webkitMacUserAgent is Safari on macOS, WebKit's default on macOS and, since
+// no WebKit browser ships for Windows, on Windows too.
+const webkitMacUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+
+// webkitLinuxUserAgent is WebKitGTK's (GNOME Web's) default desktop user
+// agent for the CPU name machine, as uname reports it. It follows
+// buildUserAgentString and platformVersionForUAString in WebKit's
+// Source/WebCore/platform/glib/UserAgentGLib.cpp (WebKit main at 0dea5ba):
+// the platform is "X11", the OS part is uname's sysname and machine (not
+// frozen to one CPU), and the version is a fixed Version/60.5, higher than
+// any real Safari on purpose.
+func webkitLinuxUserAgent(machine string) string {
+	return "Mozilla/5.0 (X11; Linux " + machine + ") AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15"
+}
+
+// linuxAMD64 is the linux/amd64 host platform, also used for any host not
+// listed in platformFor.
+var linuxAMD64 = hostPlatform{
+	chromium: "X11; Linux x86_64",
+	firefox:  "X11; Linux x86_64",
+	webkit:   webkitLinuxUserAgent("x86_64"),
+}
+
+// unlistedPlatformWarned is set once platformFor has warned about a host it
+// does not list, so the warning is logged once per process.
+var unlistedPlatformWarned atomic.Bool
+
+// platformFor returns the host platform for the Go OS and architecture goos
+// and goarch (runtime.GOOS, runtime.GOARCH). Chrome's reduced user agent
+// writes x86_64 on every Linux CPU; Firefox and WebKitGTK write the real one.
+// A host not listed gets the linux/amd64 platform, and the first such call
+// logs a warning.
+func platformFor(goos, goarch string) hostPlatform {
+	switch {
+	case goos == "linux" && goarch == "amd64":
+		return linuxAMD64
+	case goos == "linux" && goarch == "arm64":
+		return hostPlatform{
+			chromium: "X11; Linux x86_64",
+			firefox:  "X11; Linux aarch64",
+			webkit:   webkitLinuxUserAgent("aarch64"),
+		}
+	case goos == "windows":
+		return hostPlatform{
+			chromium: "Windows NT 10.0; Win64; x64",
+			firefox:  "Windows NT 10.0; Win64; x64",
+			webkit:   webkitMacUserAgent,
+		}
+	case goos == "darwin":
+		return hostPlatform{
+			chromium: "Macintosh; Intel Mac OS X 10_15_7",
+			firefox:  "Macintosh; Intel Mac OS X 10.15",
+			webkit:   webkitMacUserAgent,
+		}
+	}
+	if unlistedPlatformWarned.CompareAndSwap(false, true) {
+		slog.Warn("no user agent platform for this host; default user agents name Linux on x86_64", "goos", goos, "goarch", goarch)
+	}
+	return linuxAMD64
+}
+
+// currentPlatform is the platform of the host the server runs on.
+var currentPlatform = sync.OnceValue(func() hostPlatform {
+	return platformFor(runtime.GOOS, runtime.GOARCH)
+})
+
+// Fallback major versions, for a browser whose version cannot be parsed and
+// for BuiltinUserAgent.
+const (
+	fallbackChromiumMajor = 131
+	fallbackFirefoxMajor  = 133
+)
+
+// chromiumUserAgent is Chrome's reduced user agent for the major version on
+// platform.
+func chromiumUserAgent(platform hostPlatform, major int) string {
+	return fmt.Sprintf("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36", platform.chromium, major)
+}
+
+// firefoxUserAgent is Firefox's user agent for the major version on platform.
+func firefoxUserAgent(platform hostPlatform, major int) string {
+	return fmt.Sprintf("Mozilla/5.0 (%s; rv:%d.0) Gecko/20100101 Firefox/%d.0", platform.firefox, major, major)
+}
+
+// fixedUserAgent returns the fixed default user agent for browserType on
+// platform, with the fallback version for Chromium and Firefox, or "" for an
+// unknown type. It is realistic, so automated sessions appear as normal
+// browser traffic.
+func fixedUserAgent(browserType BrowserType, platform hostPlatform) string {
+	switch browserType {
+	case BrowserChromium:
+		return chromiumUserAgent(platform, fallbackChromiumMajor)
+	case BrowserFirefox:
+		return firefoxUserAgent(platform, fallbackFirefoxMajor)
+	case BrowserWebKit:
+		return platform.webkit
+	default:
+		return ""
+	}
+}
+
+// BuiltinUserAgent returns the fixed default user agent for browserType on
+// the host platform, the one a browser gets when its version cannot be
+// parsed, or "" for an unknown type. It needs no launch.
 func BuiltinUserAgent(browserType BrowserType) string {
-	return defaultUserAgents[browserType]
+	return fixedUserAgent(browserType, currentPlatform())
 }
 
 // launchedUserAgenter is the part of the concrete pool that UserAgentFunc
@@ -266,24 +371,23 @@ func UserAgentFunc(pool BrowserPool, browserType BrowserType, configured string)
 }
 
 // buildUserAgent returns the default user agent for a browser of the given
-// type and version, as browser.Version() reports it. Chromium and Firefox get
-// their major version in the user agent, so it agrees with the browser's own
-// client hint headers. WebKit keeps its fixed default. When the version cannot
-// be parsed, it returns the fixed default and false.
-func buildUserAgent(browserType BrowserType, version string) (string, bool) {
-	fallback := defaultUserAgents[browserType]
+// type and version, as browser.Version() reports it, on platform. Chromium and
+// Firefox get their major version in the user agent, so it agrees with the
+// browser's own Client Hints brands. WebKit keeps its fixed default. When the
+// version cannot be parsed, it returns the fixed default and false.
+func buildUserAgent(browserType BrowserType, version string, platform hostPlatform) (string, bool) {
 	if browserType != BrowserChromium && browserType != BrowserFirefox {
-		return fallback, true
+		return fixedUserAgent(browserType, platform), true
 	}
 	majorStr, _, _ := strings.Cut(version, ".")
 	major, err := strconv.Atoi(majorStr)
 	if err != nil || major <= 0 {
-		return fallback, false
+		return fixedUserAgent(browserType, platform), false
 	}
 	if browserType == BrowserChromium {
-		return fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36", major), true
+		return chromiumUserAgent(platform, major), true
 	}
-	return fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:%d.0) Gecko/20100101 Firefox/%d.0", major, major), true
+	return firefoxUserAgent(platform, major), true
 }
 
 // Viewport defines browser viewport dimensions.
@@ -1246,7 +1350,7 @@ func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playw
 	p.watchDisconnect(key, browser)
 
 	version := browser.Version()
-	ua, ok := buildUserAgent(browserType, version)
+	ua, ok := buildUserAgent(browserType, version, currentPlatform())
 	if !ok {
 		slog.Warn("cannot parse browser version; using the fixed default user agent", "browserType", browserType, "version", version)
 	}

@@ -23,6 +23,8 @@ import (
 
 // headerRecorder is an HTTP fixture that records the headers of each request
 // it serves, by path, and echoes the User-Agent and X-Test headers in the page.
+// A path ending ".js" is a dedicated worker script that posts its
+// navigator.userAgentData.platform to the page.
 type headerRecorder struct {
 	mu      sync.Mutex
 	headers map[string]http.Header
@@ -41,11 +43,69 @@ func startHeaderEchoServer(t *testing.T) (*httptest.Server, *headerRecorder) {
 		rec.mu.Lock()
 		rec.headers[r.URL.Path] = r.Header.Clone()
 		rec.mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, ".js") {
+			w.Header().Set("Content-Type", "text/javascript")
+			fmt.Fprint(w, "postMessage(navigator.userAgentData ? navigator.userAgentData.platform : null)")
+			return
+		}
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprintf(w, "<html><body><p id=ua>%s</p><p id=x>%s</p></body></html>", r.UserAgent(), r.Header.Get("X-Test"))
 	}))
 	t.Cleanup(ts.Close)
 	return ts, rec
+}
+
+// waitForHeaders returns the headers rec recorded for path, waiting up to five
+// seconds for the request, or nil.
+func waitForHeaders(rec *headerRecorder, path string) http.Header {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if h := rec.get(path); h != nil || time.Now().After(deadline) {
+			return h
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// evaluateJSON runs expression, which must return a JSON.stringify string,
+// through evaluate in session id and decodes it into v.
+func evaluateJSON(t *testing.T, evaluate server.ToolHandlerFunc, id, expression string, v any) {
+	t.Helper()
+	result := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": id, "expression": expression})
+	if result.IsError {
+		t.Fatalf("evaluate %s failed: %s", expression, extractTextContent(result.Content))
+	}
+	var encoded string
+	if err := json.Unmarshal([]byte(extractTextContent(result.Content)), &encoded); err != nil {
+		t.Fatalf("evaluate result %q is not a JSON string: %v", extractTextContent(result.Content), err)
+	}
+	if err := json.Unmarshal([]byte(encoded), v); err != nil {
+		t.Fatalf("evaluate result %q does not decode: %v", encoded, err)
+	}
+}
+
+// pageHints is what a page reports of its user agent and Client Hints.
+type pageHints struct {
+	UA       string `json:"ua"`
+	Platform string `json:"platform"`
+}
+
+// pageHintsJS reports navigator.userAgent and navigator.userAgentData.platform.
+const pageHintsJS = `JSON.stringify({ua: navigator.userAgent, platform: navigator.userAgentData ? navigator.userAgentData.platform : ""})`
+
+// uaPlatformTokens maps a Client Hints platform to the token a user agent
+// naming that platform carries.
+var uaPlatformTokens = map[string]string{"Windows": "Windows NT", "macOS": "Macintosh", "Linux": "Linux"}
+
+// chromeMajor returns the major version in a Chrome user agent's Chrome/<v>,
+// or "".
+func chromeMajor(ua string) string {
+	_, rest, ok := strings.Cut(ua, "Chrome/")
+	if !ok {
+		return ""
+	}
+	major, _, _ := strings.Cut(rest, ".")
+	return major
 }
 
 // createSessionWith calls session_create with args and returns the session ID,
@@ -90,6 +150,77 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 		}
 		if got := h.Get("X-Test"); got != "1" {
 			t.Errorf("X-Test = %q, want 1", got)
+		}
+
+		// Client Hints keep the browser's own brands and version, and name
+		// the platform Playwright reads from the user agent: Windows for one
+		// naming none.
+		sess, ok := mgr.GetSession(context.Background(), id)
+		if !ok {
+			t.Fatal("session not found")
+		}
+		major, _, _ := strings.Cut(sess.Context.Browser().Version(), ".")
+		if got, want := h.Get("Sec-CH-UA"), `"Chromium";v="`+major+`"`; !strings.Contains(got, want) {
+			t.Errorf("Sec-CH-UA = %q, want it to contain %s", got, want)
+		}
+		if got := h.Get("Sec-CH-UA-Platform"); got != `"Windows"` {
+			t.Errorf("Sec-CH-UA-Platform = %q, want \"Windows\", Playwright's platform for a user agent naming none", got)
+		}
+	})
+
+	t.Run("client hints match the default user agent", func(t *testing.T) {
+		id := createSessionWith(t, create, map[string]any{})
+		defer mgr.CloseSession(context.Background(), id)
+		if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/hints"}); r.IsError {
+			t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
+		}
+		var page pageHints
+		evaluateJSON(t, evaluate, id, pageHintsJS, &page)
+		token, ok := uaPlatformTokens[page.Platform]
+		if !ok || !strings.Contains(page.UA, token) {
+			t.Errorf("navigator.userAgentData.platform = %q, navigator.userAgent = %q; want the same platform", page.Platform, page.UA)
+		}
+		if strings.Contains(page.UA, "HeadlessChrome") {
+			t.Errorf("navigator.userAgent = %q, want no HeadlessChrome", page.UA)
+		}
+		h := rec.get("/hints")
+		if h == nil {
+			t.Fatal("fixture saw no request for /hints")
+		}
+		if got, want := h.Get("Sec-CH-UA-Platform"), `"`+page.Platform+`"`; got != want {
+			t.Errorf("Sec-CH-UA-Platform = %q, want %q", got, want)
+		}
+		major := chromeMajor(page.UA)
+		if got := h.Get("Sec-CH-UA"); major == "" || !strings.Contains(got, `"Chromium";v="`+major+`"`) {
+			t.Errorf("Sec-CH-UA = %q, want the Chromium brand at the user agent's major version %q", got, major)
+		}
+	})
+
+	t.Run("client hints in popups and workers", func(t *testing.T) {
+		id := createSessionWith(t, create, map[string]any{})
+		defer mgr.CloseSession(context.Background(), id)
+		if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/opener"}); r.IsError {
+			t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
+		}
+		var page pageHints
+		evaluateJSON(t, evaluate, id, pageHintsJS, &page)
+		want := `"` + page.Platform + `"`
+
+		if r := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": id, "expression": `(window.open("/popup-hints"), "opened")`}); r.IsError {
+			t.Fatalf("window.open failed: %s", extractTextContent(r.Content))
+		}
+		h := waitForHeaders(rec, "/popup-hints")
+		if h == nil {
+			t.Fatal("fixture saw no request for the popup")
+		}
+		if got := h.Get("Sec-CH-UA-Platform"); got != want {
+			t.Errorf("popup's first request Sec-CH-UA-Platform = %q, want %q", got, want)
+		}
+
+		var worker string
+		evaluateJSON(t, evaluate, id, `new Promise(resolve => { const w = new Worker("/worker.js"); w.onmessage = e => resolve(JSON.stringify(e.data)); })`, &worker)
+		if worker != page.Platform {
+			t.Errorf("worker's navigator.userAgentData.platform = %q, want the page's %q", worker, page.Platform)
 		}
 	})
 

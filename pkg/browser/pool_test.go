@@ -573,33 +573,48 @@ func TestNewContextRacingStop(t *testing.T) {
 	}
 }
 
-// TestBuildUserAgent checks the default user agent built from a browser version.
+// TestBuildUserAgent checks the default user agent built from a browser
+// version on a given host platform.
 func TestBuildUserAgent(t *testing.T) {
+	linuxARM64 := platformFor("linux", "arm64")
+	windows := platformFor("windows", "amd64")
 	tests := []struct {
 		name        string
 		browserType BrowserType
 		version     string
+		platform    hostPlatform
 		want        string
 		wantOK      bool
 	}{
 		{
-			name:        "chromium",
+			name:        "chromium on linux/arm64",
 			browserType: BrowserChromium,
 			version:     "145.0.7632.6",
-			want:        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+			platform:    linuxARM64,
+			want:        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
 			wantOK:      true,
 		},
 		{
-			name:        "firefox",
+			name:        "firefox on linux/arm64",
 			browserType: BrowserFirefox,
 			version:     "146.0.1",
-			want:        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0",
+			platform:    linuxARM64,
+			want:        "Mozilla/5.0 (X11; Linux aarch64; rv:146.0) Gecko/20100101 Firefox/146.0",
+			wantOK:      true,
+		},
+		{
+			name:        "chromium on windows",
+			browserType: BrowserChromium,
+			version:     "145.0.7632.6",
+			platform:    windows,
+			want:        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
 			wantOK:      true,
 		},
 		{
 			name:        "firefox major only",
 			browserType: BrowserFirefox,
 			version:     "146",
+			platform:    windows,
 			want:        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0",
 			wantOK:      true,
 		},
@@ -607,39 +622,99 @@ func TestBuildUserAgent(t *testing.T) {
 			name:        "webkit keeps its fixed default",
 			browserType: BrowserWebKit,
 			version:     "26.0",
-			want:        defaultUserAgents[BrowserWebKit],
+			platform:    linuxARM64,
+			want:        "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15",
 			wantOK:      true,
 		},
 		{
 			name:        "garbage falls back",
 			browserType: BrowserChromium,
 			version:     "garbage",
-			want:        defaultUserAgents[BrowserChromium],
+			platform:    linuxARM64,
+			want:        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 			wantOK:      false,
 		},
 		{
 			name:        "empty falls back",
 			browserType: BrowserFirefox,
 			version:     "",
-			want:        defaultUserAgents[BrowserFirefox],
+			platform:    linuxARM64,
+			want:        "Mozilla/5.0 (X11; Linux aarch64; rv:133.0) Gecko/20100101 Firefox/133.0",
 			wantOK:      false,
 		},
 		{
 			name:        "zero major falls back",
 			browserType: BrowserChromium,
 			version:     "0.1",
-			want:        defaultUserAgents[BrowserChromium],
+			platform:    windows,
+			want:        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 			wantOK:      false,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := buildUserAgent(tt.browserType, tt.version)
+			got, ok := buildUserAgent(tt.browserType, tt.version, tt.platform)
 			if got != tt.want || ok != tt.wantOK {
 				t.Errorf("buildUserAgent(%s, %q) = %q, %v; want %q, %v", tt.browserType, tt.version, got, ok, tt.want, tt.wantOK)
 			}
 		})
 	}
+}
+
+// TestHostPlatform checks the platform each browser's default user agent
+// names for every listed host, and that a host not listed gets linux/amd64's
+// with one warning per process.
+func TestHostPlatform(t *testing.T) {
+	const (
+		linux    = "X11; Linux x86_64"
+		linuxARM = "X11; Linux aarch64"
+		win      = "Windows NT 10.0; Win64; x64"
+		webkitX  = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15"
+		webkitA  = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15"
+		safari   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+	)
+	for _, tt := range []struct {
+		goos, goarch              string
+		chromium, firefox, webkit string
+	}{
+		{"linux", "amd64", linux, linux, webkitX},
+		{"linux", "arm64", linux, linuxARM, webkitA},
+		{"windows", "amd64", win, win, safari},
+		{"windows", "arm64", win, win, safari},
+		{"darwin", "amd64", "Macintosh; Intel Mac OS X 10_15_7", "Macintosh; Intel Mac OS X 10.15", safari},
+		{"darwin", "arm64", "Macintosh; Intel Mac OS X 10_15_7", "Macintosh; Intel Mac OS X 10.15", safari},
+	} {
+		t.Run(tt.goos+"/"+tt.goarch, func(t *testing.T) {
+			p := platformFor(tt.goos, tt.goarch)
+			if p.chromium != tt.chromium || p.firefox != tt.firefox || p.webkit != tt.webkit {
+				t.Errorf("platformFor = %+v, want chromium %q, firefox %q, webkit %q", p, tt.chromium, tt.firefox, tt.webkit)
+			}
+			if got := fixedUserAgent(BrowserChromium, p); !strings.Contains(got, "("+tt.chromium+")") {
+				t.Errorf("Chromium user agent = %q, want the platform %q", got, tt.chromium)
+			}
+			if got := fixedUserAgent(BrowserFirefox, p); !strings.Contains(got, "("+tt.firefox+"; rv:") {
+				t.Errorf("Firefox user agent = %q, want the platform %q", got, tt.firefox)
+			}
+			if got := fixedUserAgent(BrowserWebKit, p); got != tt.webkit {
+				t.Errorf("WebKit user agent = %q, want %q", got, tt.webkit)
+			}
+		})
+	}
+
+	t.Run("unlisted hosts use linux/amd64 and warn once", func(t *testing.T) {
+		logs := captureLogs(t)
+		unlistedPlatformWarned.Store(false)
+		t.Cleanup(func() { unlistedPlatformWarned.Store(false) })
+		want := platformFor("linux", "amd64")
+		for _, host := range [][2]string{{"freebsd", "amd64"}, {"linux", "riscv64"}} {
+			if got := platformFor(host[0], host[1]); got != want {
+				t.Errorf("platformFor(%s/%s) = %+v, want linux/amd64's %+v", host[0], host[1], got, want)
+			}
+		}
+		if n := len(logs.records(t, "no user agent platform for this host")); n != 1 {
+			t.Errorf("logged the unlisted-host warning %d times, want once", n)
+		}
+	})
 }
 
 // otherPool is a BrowserPool that is not the concrete pool.
