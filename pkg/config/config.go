@@ -1095,20 +1095,19 @@ func (c *Config) validateBrowserTypes() []error {
 }
 
 // validateIdentityDefaults checks browser.locale and browser.timezoneId. A
-// locale becomes the Accept-Language header, so it must pass the header value
-// check, without the error repeating it, and parse as a BCP 47 language tag. A
-// time zone is checked for its form only (validTimezoneID), since the binary
-// embeds no zone database.
+// locale becomes the Accept-Language header as written, so it must pass the
+// header value check, without the error repeating it, and be a BCP 47
+// language tag in canonical form naming a language (validLocale). A time zone
+// is checked for its form only (validTimezoneID), since the binary embeds no
+// zone database.
 func (c *Config) validateIdentityDefaults() []error {
 	var errs []error
 	switch locale := c.Browser.Locale; {
 	case locale == "":
 	case !httpguts.ValidHeaderFieldValue(locale):
 		errs = append(errs, errors.New("invalid browser.locale: it contains a control character (MCP_BROWSER_LOCALE)"))
-	default:
-		if _, err := language.Parse(locale); err != nil {
-			errs = append(errs, fmt.Errorf("invalid browser.locale %q: must be a language tag such as en-US or de-DE (MCP_BROWSER_LOCALE)", locale))
-		}
+	case !validLocale(locale):
+		errs = append(errs, fmt.Errorf("invalid browser.locale %q: must be a language tag such as en-US or de-DE, written as browsers write it (MCP_BROWSER_LOCALE)", locale))
 	}
 	if zone := c.Browser.TimezoneID; zone != "" && !validTimezoneID(zone) {
 		if httpguts.ValidHeaderFieldValue(zone) {
@@ -1118,6 +1117,19 @@ func (c *Config) validateIdentityDefaults() []error {
 		}
 	}
 	return errs
+}
+
+// validLocale reports whether locale is a language tag a browser would send:
+// it parses, names a language (not und, root, or a private-use tag alone),
+// and is already in canonical form, so en_US and EN-us, which
+// golang.org/x/text/language accepts, are refused rather than sent as is.
+func validLocale(locale string) bool {
+	tag, err := language.Parse(locale)
+	if err != nil || tag.String() != locale {
+		return false
+	}
+	base, _, _ := tag.Raw()
+	return base != language.MustParseBase("und")
 }
 
 // validTimezoneID reports whether zone has the form of a time zone Playwright

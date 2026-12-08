@@ -96,10 +96,10 @@ browser:
   # (MCP_BROWSER_TIMEZONE_ID), such as Europe/Berlin, of every session that
   # sets none on session_create, temporary sessions included; match them to
   # where the server's traffic leaves from. Empty leaves the host's own
-  # (usually en-US and UTC in a container). The locale must be a language tag
-  # and the time zone UTC or an Area/Location name; Local is refused. A
-  # well-formed zone the browser does not know fails each session that relies
-  # on it with [-32602].
+  # (usually en-US and UTC in a container). The locale must be a language
+  # tag written as browsers write it (en-US, not en_US), and the time zone UTC
+  # or an Area/Location name; Local is refused. A well-formed zone the browser
+  # does not know fails each session that relies on it with [-32602].
   locale: ""
   timezoneId: ""
 

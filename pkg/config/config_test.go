@@ -612,6 +612,13 @@ func TestValidateBrowserIdentityDefaults(t *testing.T) {
 		{name: "zone with no location", zone: "Europe/", wantKey: "browser.timezoneId"},
 		{name: "zone with a line break", zone: "Europe/Berlin\nX", wantKey: "browser.timezoneId"},
 		{name: "locale with a space", locale: "en US", wantKey: "browser.locale"},
+		{name: "locale with an underscore", locale: "en_US", wantKey: "browser.locale"},
+		{name: "locale not in canonical case", locale: "EN-us", wantKey: "browser.locale"},
+		{name: "undetermined locale", locale: "und", wantKey: "browser.locale"},
+		{name: "root locale", locale: "root", wantKey: "browser.locale"},
+		{name: "private-use locale", locale: "x-foo", wantKey: "browser.locale"},
+		{name: "locale with a script", locale: "zh-Hant-TW"},
+		{name: "language-only locale", locale: "fr"},
 		{name: "locale with a line break", locale: "en-US\r\nX-Evil: 1", wantKey: "browser.locale"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
