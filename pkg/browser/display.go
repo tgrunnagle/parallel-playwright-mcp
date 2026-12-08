@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -63,10 +64,12 @@ type virtualDisplay struct {
 	// name is the display's name, such as ":99", which DISPLAY carries.
 	name string
 	// authFile is the path of the display's cookie file, which XAUTHORITY
-	// carries, in the directory dir.
+	// carries.
 	authFile string
-	dir      string
-	// pid is the display server's process ID.
+	// dir is the cookie file's directory, and pid the display server's
+	// process ID. The pool does not read them; tests do, to check that a
+	// stopped display's server and directory are gone.
+	dir string
 	pid int
 	// stopFunc stops the display's server and removes its cookie directory.
 	stopFunc func()
@@ -113,37 +116,30 @@ func stopDisplays(displays []*virtualDisplay) {
 // displayStarter starts a virtual display.
 type displayStarter func() (*virtualDisplay, error)
 
-// startXvfb starts an Xvfb server for one engine. It writes a fresh
-// MIT-MAGIC-COOKIE-1 to a cookie file in a new 0700 directory under
-// os.TempDir() and starts Xvfb with that file as its -auth, so only a client
-// presenting the cookie may connect: the server's abstract socket is
-// reachable from any process on the host. Xvfb listens on no TCP port, picks
-// a free display number itself, and reports it through -displayfd. A server
-// that has not reported within displayStartTimeout is stopped and fails the
-// start.
+// startXvfb starts an Xvfb server for one engine, allowing it
+// displayStartTimeout to report its display.
 func startXvfb() (*virtualDisplay, error) {
-	dir, err := os.MkdirTemp("", displayDirPrefix)
+	return startXvfbWithin(displayStartTimeout)
+}
+
+// startXvfbWithin starts an Xvfb server for one engine. It writes a fresh
+// MIT-MAGIC-COOKIE-1 to a cookie file in a new 0700 directory under
+// os.TempDir() (newCookieDir) and starts Xvfb with that file as its -auth, so
+// only a client presenting the cookie may connect: the server's abstract
+// socket is reachable from any process on the host. Xvfb listens on no TCP
+// port, picks a free display number itself, and reports it through
+// -displayfd (readDisplayNumber). A server that fails to start, exits, or
+// reports no number within timeout is stopped, and its cookie directory
+// removed, before the error returns.
+func startXvfbWithin(timeout time.Duration) (*virtualDisplay, error) {
+	dir, authFile, err := newCookieDir()
 	if err != nil {
-		return nil, fmt.Errorf("creating the display's cookie directory: %w", err)
+		return nil, err
 	}
 	removeDir := func() {
 		if err := os.RemoveAll(dir); err != nil {
 			slog.Warn("failed to remove a virtual display's cookie directory", "dir", dir, "error", err)
 		}
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		removeDir()
-		return nil, fmt.Errorf("restricting the display's cookie directory: %w", err)
-	}
-	cookie := make([]byte, 16)
-	if _, err := rand.Read(cookie); err != nil {
-		removeDir()
-		return nil, fmt.Errorf("generating the display's cookie: %w", err)
-	}
-	authFile := filepath.Join(dir, displayAuthFile)
-	if err := os.WriteFile(authFile, xauthorityEntry(cookie), 0o600); err != nil {
-		removeDir()
-		return nil, fmt.Errorf("writing the display's cookie file: %w", err)
 	}
 
 	r, w, err := os.Pipe()
@@ -160,6 +156,7 @@ func startXvfb() (*virtualDisplay, error) {
 		"-auth", authFile,
 	)
 	cmd.ExtraFiles = []*os.File{w}
+	cmd.SysProcAttr = displaySysProcAttr()
 	var stderr boundedBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
@@ -186,6 +183,62 @@ func startXvfb() (*virtualDisplay, error) {
 		removeDir()
 	}
 
+	n, err := readDisplayNumber(r, timeout)
+	_ = r.Close()
+	if err != nil {
+		stopServer()
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		return nil, err
+	}
+	name := ":" + strconv.Itoa(n)
+	slog.Debug("virtual display started", "display", name, "pid", cmd.Process.Pid)
+	return &virtualDisplay{
+		name:     name,
+		authFile: authFile,
+		dir:      dir,
+		pid:      cmd.Process.Pid,
+		stopFunc: func() {
+			stopServer()
+			slog.Debug("virtual display stopped", "display", name)
+		},
+	}, nil
+}
+
+// newCookieDir creates a new 0700 directory under os.TempDir() holding a
+// cookie file with a fresh random MIT-MAGIC-COOKIE-1 (xauthorityEntry), and
+// returns both paths. On an error it leaves no directory behind.
+func newCookieDir() (dir, authFile string, err error) {
+	dir, err = os.MkdirTemp("", displayDirPrefix)
+	if err != nil {
+		return "", "", fmt.Errorf("creating the display's cookie directory: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", "", fmt.Errorf("restricting the display's cookie directory: %w", err)
+	}
+	cookie := make([]byte, 16)
+	if _, err := rand.Read(cookie); err != nil {
+		return "", "", fmt.Errorf("generating the display's cookie: %w", err)
+	}
+	authFile = filepath.Join(dir, displayAuthFile)
+	if err := os.WriteFile(authFile, xauthorityEntry(cookie), 0o600); err != nil {
+		return "", "", fmt.Errorf("writing the display's cookie file: %w", err)
+	}
+	return dir, authFile, nil
+}
+
+// readDisplayNumber reads the display number an Xvfb started with
+// -displayfd writes to r, followed by a newline, waiting up to timeout. It
+// fails when r ends first (the server exited), when the line is not a
+// display number, or at the timeout; the caller closes r, which ends the
+// read.
+func readDisplayNumber(r io.Reader, timeout time.Duration) (int, error) {
 	type number struct {
 		n   int
 		err error
@@ -204,34 +257,14 @@ func startXvfb() (*virtualDisplay, error) {
 		}
 		reported <- number{n: n}
 	}()
-	timer := time.NewTimer(displayStartTimeout)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	var got number
 	select {
-	case got = <-reported:
+	case got := <-reported:
+		return got.n, got.err
 	case <-timer.C:
-		got.err = fmt.Errorf("%s did not report its display within %v", XvfbCommand, displayStartTimeout)
+		return 0, fmt.Errorf("%s did not report its display within %v", XvfbCommand, timeout)
 	}
-	_ = r.Close()
-	if got.err != nil {
-		stopServer()
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return nil, fmt.Errorf("%w: %s", got.err, msg)
-		}
-		return nil, got.err
-	}
-	name := ":" + strconv.Itoa(got.n)
-	slog.Debug("virtual display started", "display", name, "pid", cmd.Process.Pid)
-	return &virtualDisplay{
-		name:     name,
-		authFile: authFile,
-		dir:      dir,
-		pid:      cmd.Process.Pid,
-		stopFunc: func() {
-			stopServer()
-			slog.Debug("virtual display stopped", "display", name)
-		},
-	}, nil
 }
 
 // xauthorityEntry returns an Xauthority file holding one MIT-MAGIC-COOKIE-1

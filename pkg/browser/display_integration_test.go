@@ -30,8 +30,11 @@ func TestVirtualDisplayPerEngine(t *testing.T) {
 		t.Skip("virtual displays are started only on Linux")
 	}
 	if _, err := exec.LookPath(XvfbCommand); err != nil {
-		t.Skipf("%s is not on the PATH: %v", XvfbCommand, err)
+		skipUnlessCI(t, "%s is not on the PATH: %v", XvfbCommand, err)
 	}
+	// Cookie directories go to a temp directory of this test's own, so the
+	// stop subtest's check sees no other process's.
+	t.Setenv("TMPDIR", t.TempDir())
 	ctx := context.Background()
 
 	// A secure context, which the clipboard API needs: 127.0.0.1 is one.
@@ -232,7 +235,7 @@ func TestVirtualDisplayPerEngine(t *testing.T) {
 	t.Run("no cookie", func(t *testing.T) {
 		xdpyinfo, err := exec.LookPath("xdpyinfo")
 		if err != nil {
-			t.Skipf("xdpyinfo is not on the PATH: %v", err)
+			skipUnlessCI(t, "xdpyinfo is not on the PATH: %v", err)
 		}
 		pool := newPool(t)
 		owner := sessionOwnerFor("cookie")
@@ -255,6 +258,17 @@ func TestVirtualDisplayPerEngine(t *testing.T) {
 		}
 		t.Logf("xdpyinfo without the cookie: %v: %s", err, strings.TrimSpace(string(out)))
 	})
+}
+
+// skipUnlessCI skips the test with the message, or fails it when the CI
+// environment variable is set: the integration workflow installs Xvfb and
+// xdpyinfo, so their absence there is a broken workflow, not a reason to skip.
+func skipUnlessCI(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatalf(format+" (CI is set: the integration workflow installs it)", args...)
+	}
+	t.Skipf(format, args...)
 }
 
 // sessionOwnerFor returns the owner for a session named id, as the session
