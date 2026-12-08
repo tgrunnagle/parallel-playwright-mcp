@@ -67,7 +67,9 @@ func SessionCreateTool() mcp.Tool {
 			}),
 		),
 		mcp.WithString("userAgent",
-			mcp.Description("User-Agent header and navigator.userAgent for this session. Some sites, SEC EDGAR among them, require it to name the requester with contact details. Default: a user agent matching the bundled browser"),
+			mcp.Description("User-Agent header and navigator.userAgent for this session. Some sites, SEC EDGAR among them, require it to name the requester with contact details. Default: a user agent matching the bundled browser and naming the server's platform. "+
+				"In Chromium, Client Hints (the Sec-CH-UA headers and navigator.userAgentData) keep the browser's own brands and version and name the platform this user agent names, Windows when it names none, "+
+				"so a user agent naming another browser version, or no platform, disagrees with them"),
 		),
 		mcp.WithObject("extraHeaders",
 			mcp.Description("Extra HTTP headers, as header name to string value, sent with every request the session makes. "+
@@ -77,10 +79,10 @@ func SessionCreateTool() mcp.Tool {
 			mcp.AdditionalProperties(map[string]any{"type": "string"}),
 		),
 		mcp.WithString("locale",
-			mcp.Description("Browser locale, such as en-US; sets navigator.language and the Accept-Language header"),
+			mcp.Description("Browser locale, such as en-US; sets navigator.language and the Accept-Language header. Default: the server's browser.locale setting, or the host's locale when that is empty"),
 		),
 		mcp.WithString("timezoneId",
-			mcp.Description("IANA time zone for the page, such as America/New_York"),
+			mcp.Description("IANA time zone for the page, such as America/New_York. Default: the server's browser.timezoneId setting, or the host's time zone when that is empty; a server default the browser rejects returns [-32602] on this parameter, and passing a valid timezoneId avoids it"),
 		),
 		mcp.WithString("profile",
 			mcp.Description("Saved sign-in to start from: loads the cookies and storage"+errors.ToolClause("session_save_profile", " session_save_profile")+" saved under this name. "+
@@ -172,8 +174,14 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 				slog.Debug("session creation timed out", "tool", "session_create", "error", err)
 				return result, nil
 			}
-			if opts.TimezoneID != "" && isInvalidTimezoneError(err) {
-				return paramErrorResult("timezoneId", fmt.Sprintf("Invalid timezoneId %q: %v", opts.TimezoneID, err)), nil
+			if isInvalidTimezoneError(err) {
+				if opts.TimezoneID != "" {
+					return paramErrorResult("timezoneId", fmt.Sprintf("Invalid timezoneId %q: %v", opts.TimezoneID, err)), nil
+				}
+				// With no timezoneId, the zone is the server's
+				// browser.timezoneId, which passed only a form check.
+				slog.Error("the browser refused the server's default time zone; set browser.timezoneId to a zone it knows", "tool", "session_create", "error", err)
+				return paramErrorResult("timezoneId", fmt.Sprintf("The server's default time zone (browser.timezoneId) is not one the browser accepts (%v); pass a timezoneId such as America/New_York", err)), nil
 			}
 			slog.Error("failed to create session", "tool", "session_create", "error", err)
 			return internalErrorResult("Failed to create session: %v", err), nil

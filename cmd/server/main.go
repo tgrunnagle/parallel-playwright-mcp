@@ -304,6 +304,8 @@ func newPoolOptions(cfg *config.Config, sink string) browser.PoolOptions {
 		Proxy:           sink,
 		EnabledTypes:    cfg.Browser.ToBrowserTypes().Enabled,
 		MaxProcesses:    cfg.Browser.MaxProcesses,
+		Locale:          cfg.Browser.Locale,
+		TimezoneID:      cfg.Browser.TimezoneID,
 	}
 
 	// Pass browser-specific launch options from config

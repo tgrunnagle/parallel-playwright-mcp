@@ -498,6 +498,18 @@ func TestEnvironmentVariableOverrides(t *testing.T) {
 			wantDesc: "Tools.ChallengeWaitMs = 0",
 		},
 		{
+			name:     "MCP_BROWSER_LOCALE override",
+			envVars:  map[string]string{"MCP_BROWSER_LOCALE": "de-DE"},
+			checkFn:  func(c *Config) bool { return c.Browser.Locale == "de-DE" },
+			wantDesc: "Browser.Locale = de-DE",
+		},
+		{
+			name:     "MCP_BROWSER_TIMEZONE_ID override",
+			envVars:  map[string]string{"MCP_BROWSER_TIMEZONE_ID": "Europe/Berlin"},
+			checkFn:  func(c *Config) bool { return c.Browser.TimezoneID == "Europe/Berlin" },
+			wantDesc: "Browser.TimezoneID = Europe/Berlin",
+		},
+		{
 			name:     "MCP_CHALLENGE_WAIT_MS override",
 			envVars:  map[string]string{"MCP_CHALLENGE_WAIT_MS": "2500"},
 			checkFn:  func(c *Config) bool { return c.Tools.ToResponseConfig().ChallengeWait == 2500*time.Millisecond },
@@ -532,6 +544,7 @@ browser:
   enabledTypes: ["chromium", "firefox"]
   defaultType: "webkit"
   headless: false
+  timezoneId: "America/New_York"
 logging:
   level: "warn"
 `
@@ -548,6 +561,7 @@ logging:
 	t.Setenv("MCP_PORT", "6000")
 	t.Setenv("MCP_BROWSER_HEADLESS", "true")
 	t.Setenv("MCP_LOG_LEVEL", "error")
+	t.Setenv("MCP_BROWSER_TIMEZONE_ID", "Europe/Berlin")
 
 	cfg, err := Load(configPath)
 	if err != nil {
@@ -567,9 +581,84 @@ logging:
 	if cfg.Logging.Level != "error" {
 		t.Errorf("Logging.Level = %q, want %q (env override)", cfg.Logging.Level, "error")
 	}
+	if cfg.Browser.TimezoneID != "Europe/Berlin" {
+		t.Errorf("Browser.TimezoneID = %q, want %q (env override)", cfg.Browser.TimezoneID, "Europe/Berlin")
+	}
 	// The override replaces the file's list rather than adding to it.
 	if !reflect.DeepEqual(cfg.Browser.EnabledTypes, []string{"webkit"}) {
 		t.Errorf("Browser.EnabledTypes = %q, want [webkit] (env override)", cfg.Browser.EnabledTypes)
+	}
+}
+
+// TestValidateBrowserIdentityDefaults checks browser.locale and
+// browser.timezoneId: a locale must parse as a language tag and hold no
+// control character, which the error never repeats; a time zone must be UTC
+// or an Area/Location name, and Local is refused. Each error names its key.
+func TestValidateBrowserIdentityDefaults(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		locale  string
+		zone    string
+		wantKey string // "" for valid
+	}{
+		{name: "neither set"},
+		{name: "de-DE and Europe/Berlin", locale: "de-DE", zone: "Europe/Berlin"},
+		{name: "UTC", zone: "UTC"},
+		{name: "Etc/GMT+5", zone: "Etc/GMT+5"},
+		{name: "three-part zone", zone: "America/Argentina/Buenos_Aires"},
+		{name: "well-formed unknown zone", zone: "Mars/Olympus"},
+		{name: "Local", zone: "Local", wantKey: "browser.timezoneId"},
+		{name: "zone with a semicolon", zone: "Europe/Berlin; x", wantKey: "browser.timezoneId"},
+		{name: "zone with no location", zone: "Europe/", wantKey: "browser.timezoneId"},
+		{name: "zone with a line break", zone: "Europe/Berlin\nX", wantKey: "browser.timezoneId"},
+		{name: "locale with a space", locale: "en US", wantKey: "browser.locale"},
+		{name: "locale with an underscore", locale: "en_US", wantKey: "browser.locale"},
+		{name: "locale not in canonical case", locale: "EN-us", wantKey: "browser.locale"},
+		{name: "undetermined locale", locale: "und", wantKey: "browser.locale"},
+		{name: "root locale", locale: "root", wantKey: "browser.locale"},
+		{name: "private-use locale", locale: "x-foo", wantKey: "browser.locale"},
+		{name: "locale with a script", locale: "zh-Hant-TW"},
+		{name: "language-only locale", locale: "fr"},
+		{name: "locale with a line break", locale: "en-US\r\nX-Evil: 1", wantKey: "browser.locale"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Browser.Locale = tt.locale
+			cfg.Browser.TimezoneID = tt.zone
+			errs := cfg.Validate()
+			if tt.wantKey == "" {
+				if len(errs) != 0 {
+					t.Errorf("Validate() = %v, want no errors", errs)
+				}
+				return
+			}
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), tt.wantKey) {
+				t.Fatalf("Validate() = %v, want one error naming %s", errs, tt.wantKey)
+			}
+			if strings.ContainsAny(errs[0].Error(), "\r\n") {
+				t.Errorf("Validate() error %q repeats a control character", errs[0])
+			}
+		})
+	}
+}
+
+// TestInvalidEnvVarIdentityDefaultsReturnError checks that Load validates
+// MCP_BROWSER_LOCALE and MCP_BROWSER_TIMEZONE_ID after applying them, with an
+// error naming the key and the variable.
+func TestInvalidEnvVarIdentityDefaultsReturnError(t *testing.T) {
+	for _, tt := range []struct {
+		env, value, key string
+	}{
+		{"MCP_BROWSER_LOCALE", "en_US", "browser.locale"},
+		{"MCP_BROWSER_TIMEZONE_ID", "Local", "browser.timezoneId"},
+	} {
+		t.Run(tt.env, func(t *testing.T) {
+			t.Setenv(tt.env, tt.value)
+			_, err := Load("/nonexistent/path/config.yaml")
+			if err == nil || !strings.Contains(err.Error(), tt.key) || !strings.Contains(err.Error(), tt.env) {
+				t.Errorf("Load() error = %v, want one naming %s and %s", err, tt.key, tt.env)
+			}
+		})
 	}
 }
 

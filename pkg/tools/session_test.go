@@ -112,6 +112,19 @@ func TestSessionCreateTool(t *testing.T) {
 			t.Errorf("viewport %s schema = %v, want an integer from %d to %d", name, dim, minViewportSize, maxViewportSize)
 		}
 	}
+
+	// The userAgent description says what Chromium's Client Hints report.
+	ua, _ := props["userAgent"].(map[string]any)
+	desc, _ := ua["description"].(string)
+	for _, want := range []string{
+		"naming the server's platform",
+		"Client Hints (the Sec-CH-UA headers and navigator.userAgentData) keep the browser's own brands and version and name the platform this user agent names, Windows when it names none",
+		"a user agent naming another browser version, or no platform, disagrees with them",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("userAgent description = %q, want it to contain %q", desc, want)
+		}
+	}
 }
 
 // TestSessionCloseTool tests the session_close tool definition.
@@ -377,6 +390,15 @@ func TestSessionCreateHandler(t *testing.T) {
 				return nil, errors.New("failed to create browser context: browser.newContext: Invalid timezone ID: Not/AZone")
 			},
 			expectedResult: "[-32602] Invalid parameters (parameter: timezoneId)",
+			expectError:    true,
+		},
+		{
+			name:      "server default timezone refused",
+			arguments: map[string]any{},
+			createFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return nil, errors.New("failed to create initial page: playwright: Invalid timezone ID: Mars/Olympus")
+			},
+			expectedResult: `[-32602] Invalid parameters (parameter: timezoneId) (reason: The server's default time zone (browser.timezoneId) is not one the browser accepts (failed to create initial page: playwright: Invalid timezone ID: Mars/Olympus); pass a timezoneId such as America/New_York)`,
 			expectError:    true,
 		},
 		{

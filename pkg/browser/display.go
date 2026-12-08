@@ -41,8 +41,8 @@ const (
 	// SIGTERM, which lets it remove its socket, before it is killed.
 	displayStopWait = 2 * time.Second
 	// displayScreen is the screen every virtual display has. It only bounds
-	// window placement: Playwright emulates screen from the context's
-	// viewport.
+	// window placement: every context reports the emulated screen the pool
+	// sets from its viewport (screenForViewport).
 	displayScreen = "1920x1080x24"
 	// displayDirPrefix begins the name of each display's cookie directory
 	// under os.TempDir().

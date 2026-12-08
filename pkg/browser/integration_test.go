@@ -604,6 +604,12 @@ func TestDefaultUserAgentMatchesVersion(t *testing.T) {
 		if want := "Chrome/" + major + "."; !strings.Contains(ua, want) {
 			t.Errorf("navigator.userAgent = %q, want it to contain %q (browser version %s)", ua, want, version)
 		}
+		if want := "(" + currentPlatform().chromium + ")"; !strings.Contains(ua, want) {
+			t.Errorf("navigator.userAgent = %q, want it to name the host platform %q", ua, want)
+		}
+		if strings.Contains(ua, "HeadlessChrome") {
+			t.Errorf("navigator.userAgent = %q, want no HeadlessChrome", ua)
+		}
 	})
 
 	t.Run("config wins", func(t *testing.T) {

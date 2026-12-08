@@ -3,9 +3,12 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,11 +21,14 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/session"
 )
 
 // headerRecorder is an HTTP fixture that records the headers of each request
 // it serves, by path, and echoes the User-Agent and X-Test headers in the page.
+// A path ending ".js" is a dedicated worker script that posts its
+// navigator.userAgentData.platform to the page.
 type headerRecorder struct {
 	mu      sync.Mutex
 	headers map[string]http.Header
@@ -41,11 +47,88 @@ func startHeaderEchoServer(t *testing.T) (*httptest.Server, *headerRecorder) {
 		rec.mu.Lock()
 		rec.headers[r.URL.Path] = r.Header.Clone()
 		rec.mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, ".js") {
+			w.Header().Set("Content-Type", "text/javascript")
+			fmt.Fprint(w, "postMessage(navigator.userAgentData ? navigator.userAgentData.platform : null)")
+			return
+		}
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprintf(w, "<html><body><p id=ua>%s</p><p id=x>%s</p></body></html>", r.UserAgent(), r.Header.Get("X-Test"))
 	}))
 	t.Cleanup(ts.Close)
 	return ts, rec
+}
+
+// waitForHeaders returns the headers rec recorded for path, waiting up to five
+// seconds for the request, or nil.
+func waitForHeaders(rec *headerRecorder, path string) http.Header {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if h := rec.get(path); h != nil || time.Now().After(deadline) {
+			return h
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// evaluateJSON runs expression, which must return a JSON.stringify string,
+// through evaluate in session id and decodes it into v.
+func evaluateJSON(t *testing.T, evaluate server.ToolHandlerFunc, id, expression string, v any) {
+	t.Helper()
+	result := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": id, "expression": expression})
+	if result.IsError {
+		t.Fatalf("evaluate %s failed: %s", expression, extractTextContent(result.Content))
+	}
+	var encoded string
+	if err := json.Unmarshal([]byte(extractTextContent(result.Content)), &encoded); err != nil {
+		t.Fatalf("evaluate result %q is not a JSON string: %v", extractTextContent(result.Content), err)
+	}
+	if err := json.Unmarshal([]byte(encoded), v); err != nil {
+		t.Fatalf("evaluate result %q does not decode: %v", encoded, err)
+	}
+}
+
+// pageHints is what a page reports of its user agent and Client Hints.
+type pageHints struct {
+	UA       string `json:"ua"`
+	Platform string `json:"platform"`
+}
+
+// pageHintsJS reports navigator.userAgent and navigator.userAgentData.platform.
+const pageHintsJS = `JSON.stringify({ua: navigator.userAgent, platform: navigator.userAgentData ? navigator.userAgentData.platform : ""})`
+
+// uaPlatformTokens maps a Client Hints platform to the token a user agent
+// naming that platform carries.
+var uaPlatformTokens = map[string]string{"Windows": "Windows NT", "macOS": "Macintosh", "Linux": "Linux"}
+
+// chromeMajor returns the major version in a Chrome user agent's Chrome/<v>,
+// or "".
+func chromeMajor(ua string) string {
+	_, rest, ok := strings.Cut(ua, "Chrome/")
+	if !ok {
+		return ""
+	}
+	major, _, _ := strings.Cut(rest, ".")
+	return major
+}
+
+// startPoolWithOptions starts a pool with opts and a manager on it, both
+// closed when the test ends, skipping the test when Playwright is not
+// installed.
+func startPoolWithOptions(t *testing.T, opts browser.PoolOptions) (browser.BrowserPool, session.BrowserSessionManager) {
+	t.Helper()
+	opts.DefaultHeadless = true
+	pool := browser.NewBrowserPoolWithOptions(opts)
+	if err := pool.Start(context.Background()); err != nil {
+		skipIfPlaywrightNotInstalled(t, err)
+		t.Fatalf("Failed to start pool: %v", err)
+	}
+	mgr := session.NewManager(pool)
+	t.Cleanup(func() {
+		mgr.CloseAll(context.Background())
+		pool.Stop(context.Background())
+	})
+	return pool, mgr
 }
 
 // createSessionWith calls session_create with args and returns the session ID,
@@ -91,6 +174,77 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 		if got := h.Get("X-Test"); got != "1" {
 			t.Errorf("X-Test = %q, want 1", got)
 		}
+
+		// Client Hints keep the browser's own brands and version, and name
+		// the platform Playwright reads from the user agent: Windows for one
+		// naming none.
+		sess, ok := mgr.GetSession(context.Background(), id)
+		if !ok {
+			t.Fatal("session not found")
+		}
+		major, _, _ := strings.Cut(sess.Context.Browser().Version(), ".")
+		if got, want := h.Get("Sec-CH-UA"), `"Chromium";v="`+major+`"`; !strings.Contains(got, want) {
+			t.Errorf("Sec-CH-UA = %q, want it to contain %s", got, want)
+		}
+		if got := h.Get("Sec-CH-UA-Platform"); got != `"Windows"` {
+			t.Errorf("Sec-CH-UA-Platform = %q, want \"Windows\", Playwright's platform for a user agent naming none", got)
+		}
+	})
+
+	t.Run("client hints match the default user agent", func(t *testing.T) {
+		id := createSessionWith(t, create, map[string]any{})
+		defer mgr.CloseSession(context.Background(), id)
+		if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/hints"}); r.IsError {
+			t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
+		}
+		var page pageHints
+		evaluateJSON(t, evaluate, id, pageHintsJS, &page)
+		token, ok := uaPlatformTokens[page.Platform]
+		if !ok || !strings.Contains(page.UA, token) {
+			t.Errorf("navigator.userAgentData.platform = %q, navigator.userAgent = %q; want the same platform", page.Platform, page.UA)
+		}
+		if strings.Contains(page.UA, "HeadlessChrome") {
+			t.Errorf("navigator.userAgent = %q, want no HeadlessChrome", page.UA)
+		}
+		h := rec.get("/hints")
+		if h == nil {
+			t.Fatal("fixture saw no request for /hints")
+		}
+		if got, want := h.Get("Sec-CH-UA-Platform"), `"`+page.Platform+`"`; got != want {
+			t.Errorf("Sec-CH-UA-Platform = %q, want %q", got, want)
+		}
+		major := chromeMajor(page.UA)
+		if got := h.Get("Sec-CH-UA"); major == "" || !strings.Contains(got, `"Chromium";v="`+major+`"`) {
+			t.Errorf("Sec-CH-UA = %q, want the Chromium brand at the user agent's major version %q", got, major)
+		}
+	})
+
+	t.Run("client hints in popups and workers", func(t *testing.T) {
+		id := createSessionWith(t, create, map[string]any{})
+		defer mgr.CloseSession(context.Background(), id)
+		if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/opener"}); r.IsError {
+			t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
+		}
+		var page pageHints
+		evaluateJSON(t, evaluate, id, pageHintsJS, &page)
+		want := `"` + page.Platform + `"`
+
+		if r := callTool(t, evaluate, "evaluate", map[string]any{"sessionId": id, "expression": `(window.open("/popup-hints"), "opened")`}); r.IsError {
+			t.Fatalf("window.open failed: %s", extractTextContent(r.Content))
+		}
+		h := waitForHeaders(rec, "/popup-hints")
+		if h == nil {
+			t.Fatal("fixture saw no request for the popup")
+		}
+		if got := h.Get("Sec-CH-UA-Platform"); got != want {
+			t.Errorf("popup's first request Sec-CH-UA-Platform = %q, want %q", got, want)
+		}
+
+		var worker string
+		evaluateJSON(t, evaluate, id, `new Promise(resolve => { const w = new Worker("/worker.js"); w.onmessage = e => resolve(JSON.stringify(e.data)); })`, &worker)
+		if worker != page.Platform {
+			t.Errorf("worker's navigator.userAgentData.platform = %q, want the page's %q", worker, page.Platform)
+		}
 	})
 
 	t.Run("locale", func(t *testing.T) {
@@ -126,6 +280,69 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 			t.Fatalf("result = %q (error %v), want a [-32602] error naming timezoneId", text, result.IsError)
 		}
 		if n := openContexts(pool); n != 0 {
+			t.Errorf("%d sessions left open after a failed create", n)
+		}
+	})
+
+	t.Run("server defaults for locale and time zone", func(t *testing.T) {
+		_, dmgr := startPoolWithOptions(t, browser.PoolOptions{Locale: "de-DE", TimezoneID: "Europe/Berlin"})
+		dcreate := SessionCreateHandler(dmgr, DefaultTimeoutConfig(), nil, true, nil)
+		dnavigate := NavigateHandler(dmgr, DefaultTimeoutConfig(), nil, nil)
+		devaluate := EvaluateHandler(dmgr, DefaultTimeoutConfig(), DefaultResponseConfig())
+		const identityJS = `JSON.stringify({zone: Intl.DateTimeFormat().resolvedOptions().timeZone, language: navigator.language})`
+		type identity struct {
+			Zone     string `json:"zone"`
+			Language string `json:"language"`
+		}
+
+		id := createSessionWith(t, dcreate, map[string]any{})
+		if r := callTool(t, dnavigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/server-defaults"}); r.IsError {
+			t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
+		}
+		var got identity
+		evaluateJSON(t, devaluate, id, identityJS, &got)
+		if got.Zone != "Europe/Berlin" || got.Language != "de-DE" {
+			t.Errorf("time zone, navigator.language = %q, %q; want Europe/Berlin, de-DE", got.Zone, got.Language)
+		}
+		if h := rec.get("/server-defaults"); h == nil || !strings.HasPrefix(h.Get("Accept-Language"), "de-DE") {
+			t.Errorf("Accept-Language = %q, want it to start de-DE", h.Get("Accept-Language"))
+		}
+
+		// A session's own values win.
+		own := createSessionWith(t, dcreate, map[string]any{"timezoneId": "America/New_York", "locale": "fr-FR"})
+		evaluateJSON(t, devaluate, own, identityJS, &got)
+		if got.Zone != "America/New_York" || got.Language != "fr-FR" {
+			t.Errorf("time zone, navigator.language = %q, %q; want the session's America/New_York, fr-FR", got.Zone, got.Language)
+		}
+	})
+
+	t.Run("temporary sessions use the server defaults", func(t *testing.T) {
+		_, dmgr := startPoolWithOptions(t, browser.PoolOptions{TimezoneID: "Europe/Berlin"})
+		read := NavigateAndExtractTextHandler(dmgr, DefaultTimeoutConfig(), DefaultResponseConfig(), nil, nil)
+		page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<html><body><p id=tz>pending</p><script>document.getElementById("tz").textContent = "Zone: " + Intl.DateTimeFormat().resolvedOptions().timeZone</script></body></html>`)
+		}))
+		defer page.Close()
+		r := callTool(t, read, "navigate_and_extract_text", map[string]any{"url": page.URL + "/zone"})
+		if text := extractTextContent(r.Content); r.IsError || !strings.Contains(text, "Zone: Europe/Berlin") {
+			t.Errorf("navigate_and_extract_text = %q (error %v), want it to print Zone: Europe/Berlin", text, r.IsError)
+		}
+	})
+
+	t.Run("server default zone the browser rejects", func(t *testing.T) {
+		dpool, dmgr := startPoolWithOptions(t, browser.PoolOptions{TimezoneID: "Mars/Olympus"})
+		dcreate := SessionCreateHandler(dmgr, DefaultTimeoutConfig(), nil, true, nil)
+		result := callTool(t, dcreate, "session_create", map[string]any{})
+		text := extractTextContent(result.Content)
+		if !result.IsError {
+			t.Fatalf("session_create = %q, want an error", text)
+		}
+		skipIfPlaywrightNotInstalled(t, extractErrorFromResult(result))
+		if !strings.HasPrefix(text, "[-32602]") || !strings.Contains(text, "timezoneId") || !strings.Contains(text, "Mars/Olympus") {
+			t.Errorf("session_create = %q, want a [-32602] error on timezoneId naming Mars/Olympus", text)
+		}
+		if n := openContexts(dpool); n != 0 {
 			t.Errorf("%d sessions left open after a failed create", n)
 		}
 	})
@@ -199,6 +416,53 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 			}
 			if got := h.Get("X-Test"); got != engine {
 				t.Errorf("X-Test = %q, want %q", got, engine)
+			}
+		})
+	}
+
+	// Every engine reports a screen larger than the default viewport, and a
+	// viewport screenshot keeps the viewport's size.
+	screenshot := ScreenshotHandler(mgr, DefaultTimeoutConfig())
+	for _, engine := range []string{"chromium", "firefox"} {
+		t.Run("screen is larger than the viewport/"+engine, func(t *testing.T) {
+			id := createSessionWith(t, create, map[string]any{"browserType": engine})
+			defer mgr.CloseSession(context.Background(), id)
+			if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/screen-" + engine}); r.IsError {
+				t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
+			}
+			var got struct {
+				Width, Height, InnerWidth, InnerHeight int
+				Ratio                                  float64
+			}
+			evaluateJSON(t, evaluate, id, `JSON.stringify({Width: screen.width, Height: screen.height, InnerWidth: innerWidth, InnerHeight: innerHeight, Ratio: devicePixelRatio})`, &got)
+			if got.Width != 1536 || got.Height != 864 || got.InnerWidth != 1280 || got.InnerHeight != 720 || got.Ratio != 1 {
+				t.Errorf("screen %dx%d, inner %dx%d, devicePixelRatio %v; want screen 1536x864, inner 1280x720, ratio 1",
+					got.Width, got.Height, got.InnerWidth, got.InnerHeight, got.Ratio)
+			}
+
+			r := callTool(t, screenshot, "screenshot", map[string]any{"sessionId": id})
+			if r.IsError {
+				t.Fatalf("screenshot failed: %s", extractTextContent(r.Content))
+			}
+			var img *mcp.ImageContent
+			for _, c := range r.Content {
+				if ic, ok := mcp.AsImageContent(c); ok {
+					img = ic
+				}
+			}
+			if img == nil {
+				t.Fatalf("screenshot holds no image: %+v", r.Content)
+			}
+			raw, err := base64.StdEncoding.DecodeString(img.Data)
+			if err != nil {
+				t.Fatalf("image data is not base64: %v", err)
+			}
+			cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatalf("image is not a PNG: %v", err)
+			}
+			if cfg.Width != 1280 || cfg.Height != 720 {
+				t.Errorf("viewport screenshot is %dx%d, want the 1280x720 viewport", cfg.Width, cfg.Height)
 			}
 		})
 	}
