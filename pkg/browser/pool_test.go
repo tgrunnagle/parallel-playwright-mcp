@@ -2572,3 +2572,55 @@ func TestContextIdentityDefaults(t *testing.T) {
 		})
 	}
 }
+
+// TestScreenForViewport checks the screen size a viewport gets: the smallest
+// listed screen at least as wide and at least 80 pixels taller, or, past every
+// listed screen, the viewport's width and its height plus 80.
+func TestScreenForViewport(t *testing.T) {
+	for _, tt := range []struct {
+		viewport, want Viewport
+	}{
+		{Viewport{1280, 720}, Viewport{1536, 864}},
+		{Viewport{1600, 900}, Viewport{1920, 1080}},
+		{Viewport{4096, 4096}, Viewport{4096, 4176}},
+		{Viewport{390, 844}, Viewport{1920, 1080}},
+		{Viewport{1366, 688}, Viewport{1366, 768}},
+		{Viewport{1366, 689}, Viewport{1536, 864}},
+		{Viewport{1920, 1080}, Viewport{2560, 1440}},
+		{Viewport{3840, 2080}, Viewport{3840, 2160}},
+		{Viewport{3841, 100}, Viewport{3841, 180}},
+	} {
+		if got := screenForViewport(tt.viewport); got != tt.want {
+			t.Errorf("screenForViewport(%v) = %v, want %v", tt.viewport, got, tt.want)
+		}
+	}
+}
+
+// TestContextScreen checks that every context gets an explicit viewport, the
+// default 1280x720 when its options set none, and the screen for it.
+func TestContextScreen(t *testing.T) {
+	p := NewBrowserPool().(*browserPool)
+	p.running = true
+	p.browsers[zeroKey(BrowserChromium)] = &readyBrowser{}
+	for _, tt := range []struct {
+		name                     string
+		viewport                 *Viewport
+		wantViewport, wantScreen playwright.Size
+	}{
+		{"no viewport", nil, playwright.Size{Width: 1280, Height: 720}, playwright.Size{Width: 1536, Height: 864}},
+		{"1600x900", &Viewport{1600, 900}, playwright.Size{Width: 1600, Height: 900}, playwright.Size{Width: 1920, Height: 1080}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, opts, err := p.prepareContext(zeroKey(BrowserChromium), ContextOptions{Viewport: tt.viewport}, nil)
+			if err != nil {
+				t.Fatalf("prepareContext error = %v", err)
+			}
+			if opts.Viewport == nil || *opts.Viewport != tt.wantViewport {
+				t.Errorf("Viewport = %v, want %v", opts.Viewport, tt.wantViewport)
+			}
+			if opts.Screen == nil || *opts.Screen != tt.wantScreen {
+				t.Errorf("Screen = %v, want %v", opts.Screen, tt.wantScreen)
+			}
+		})
+	}
+}

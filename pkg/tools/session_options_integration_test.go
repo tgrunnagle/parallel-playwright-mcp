@@ -3,9 +3,12 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -413,6 +416,53 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 			}
 			if got := h.Get("X-Test"); got != engine {
 				t.Errorf("X-Test = %q, want %q", got, engine)
+			}
+		})
+	}
+
+	// Every engine reports a screen larger than the default viewport, and a
+	// viewport screenshot keeps the viewport's size.
+	screenshot := ScreenshotHandler(mgr, DefaultTimeoutConfig())
+	for _, engine := range []string{"chromium", "firefox"} {
+		t.Run("screen is larger than the viewport/"+engine, func(t *testing.T) {
+			id := createSessionWith(t, create, map[string]any{"browserType": engine})
+			defer mgr.CloseSession(context.Background(), id)
+			if r := callTool(t, navigate, "navigate", map[string]any{"sessionId": id, "url": ts.URL + "/screen-" + engine}); r.IsError {
+				t.Fatalf("navigate failed: %s", extractTextContent(r.Content))
+			}
+			var got struct {
+				Width, Height, InnerWidth, InnerHeight int
+				Ratio                                  float64
+			}
+			evaluateJSON(t, evaluate, id, `JSON.stringify({Width: screen.width, Height: screen.height, InnerWidth: innerWidth, InnerHeight: innerHeight, Ratio: devicePixelRatio})`, &got)
+			if got.Width != 1536 || got.Height != 864 || got.InnerWidth != 1280 || got.InnerHeight != 720 || got.Ratio != 1 {
+				t.Errorf("screen %dx%d, inner %dx%d, devicePixelRatio %v; want screen 1536x864, inner 1280x720, ratio 1",
+					got.Width, got.Height, got.InnerWidth, got.InnerHeight, got.Ratio)
+			}
+
+			r := callTool(t, screenshot, "screenshot", map[string]any{"sessionId": id})
+			if r.IsError {
+				t.Fatalf("screenshot failed: %s", extractTextContent(r.Content))
+			}
+			var img *mcp.ImageContent
+			for _, c := range r.Content {
+				if ic, ok := mcp.AsImageContent(c); ok {
+					img = ic
+				}
+			}
+			if img == nil {
+				t.Fatalf("screenshot holds no image: %+v", r.Content)
+			}
+			raw, err := base64.StdEncoding.DecodeString(img.Data)
+			if err != nil {
+				t.Fatalf("image data is not base64: %v", err)
+			}
+			cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatalf("image is not a PNG: %v", err)
+			}
+			if cfg.Width != 1280 || cfg.Height != 720 {
+				t.Errorf("viewport screenshot is %dx%d, want the 1280x720 viewport", cfg.Width, cfg.Height)
 			}
 		})
 	}

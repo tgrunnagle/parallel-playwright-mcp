@@ -399,13 +399,47 @@ type Viewport struct {
 	Height int
 }
 
+// defaultContextViewport is the viewport of a context whose options set none,
+// Playwright's own default, which prepareContext sets explicitly since
+// Playwright applies a screen size only with a viewport.
+var defaultContextViewport = Viewport{Width: 1280, Height: 720}
+
+// screenSizes are common desktop screen sizes, smallest first, that
+// screenForViewport picks from.
+var screenSizes = []Viewport{
+	{Width: 1366, Height: 768},
+	{Width: 1536, Height: 864},
+	{Width: 1920, Height: 1080},
+	{Width: 2560, Height: 1440},
+	{Width: 3840, Height: 2160},
+}
+
+// screenToolbarHeight is the room a screen leaves above the viewport for the
+// browser's toolbars.
+const screenToolbarHeight = 80
+
+// screenForViewport returns the screen size a context with viewport v
+// reports, so that screen is larger than the viewport, as on any desktop
+// browser: the smallest of screenSizes at least as wide as v and at least
+// screenToolbarHeight taller, or, when none is, v's width and its height plus
+// screenToolbarHeight.
+func screenForViewport(v Viewport) Viewport {
+	for _, s := range screenSizes {
+		if s.Width >= v.Width && s.Height >= v.Height+screenToolbarHeight {
+			return s
+		}
+	}
+	return Viewport{Width: v.Width, Height: v.Height + screenToolbarHeight}
+}
+
 // ContextOptions configures a new browser context.
 type ContextOptions struct {
 	// Headless is reserved for future use. In Playwright, headless mode is a
 	// browser-level setting configured via BrowserLaunchOptions, not per-context.
 	// This field is currently ignored.
 	Headless bool
-	// Viewport sets the browser viewport size. If nil, uses browser default.
+	// Viewport sets the browser viewport size. If nil, the context gets
+	// 1280x720. The screen size is set from it (screenForViewport).
 	Viewport *Viewport
 	// UserAgent overrides the default user agent string.
 	UserAgent string
@@ -1260,13 +1294,15 @@ func (p *browserPool) prepareContext(key engineKey, opts ContextOptions, a *crea
 		return nil, contextOpts, &EngineUnresponsiveError{BrowserType: browserType, Owned: !key.owner.IsZero()}
 	}
 
-	// Build context options
+	// Build context options. The viewport is always explicit, since
+	// Playwright applies Screen only with one.
+	viewport := defaultContextViewport
 	if opts.Viewport != nil {
-		contextOpts.Viewport = &playwright.Size{
-			Width:  opts.Viewport.Width,
-			Height: opts.Viewport.Height,
-		}
+		viewport = *opts.Viewport
 	}
+	screen := screenForViewport(viewport)
+	contextOpts.Viewport = &playwright.Size{Width: viewport.Width, Height: viewport.Height}
+	contextOpts.Screen = &playwright.Size{Width: screen.Width, Height: screen.Height}
 	// User agent priority: per-session opts > per-browser config > default
 	// built from the browser version at launch
 	switch {
