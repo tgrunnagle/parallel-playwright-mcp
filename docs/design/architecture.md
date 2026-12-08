@@ -26,7 +26,7 @@ A Model Context Protocol (MCP) server written in Go that provides browser automa
 | **FR-1.5** | Execute JavaScript in page context and return results |
 | **FR-1.6** | Extract page content (text, HTML, accessibility tree) |
 | **FR-1.7** | Handle form interactions (select dropdowns, checkboxes, file uploads). *File uploads are not built.* |
-| **FR-1.8** | Support keyboard and mouse events (hover, drag, key combinations). *Drag is not built.* |
+| **FR-1.8** | Support keyboard and mouse events (hover, drag, key combinations). Drag is available by coordinates through `mouse_drag` (§5.3). |
 
 ### 1.2 Session Management (Session Handles)
 
@@ -462,7 +462,7 @@ Every tool takes an optional `timeout` in milliseconds. Its default is the serve
 
 **Panics.** A panic on a tool call's handler goroutine, or on a goroutine in `pkg/tools`, ends that one call, not the request or the process. `withRecovery` (§ 4.2) recovers the handler goroutine, and `callWithContext`, through which every goroutine in `pkg/tools` that calls Playwright runs (`safeCall` for one that is not waited on, such as `tab_new`'s background close), recovers its goroutine and returns the panic as an error. The goroutines `pkg/session` starts for the tab tools (`NewTab`, `CloseTab`, the title read, and the close past the tab cap) are not recovered; they handle only Playwright protocol values, not values a page script returns.
 
-**Selectors.** Every `selector` parameter goes through `page.Locator`, so all tools accept the same syntax: `role=button[name="Save"]` (recommended), `text=Sign in`, CSS, and XPath. The inspection tools that take a selector (`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `get_links`, and `query_selector` without `all`) and `scroll` count matches first and return `[-32002]` at once when there are none, then act on the first match. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` require a single match. A selector Playwright cannot parse (a CSS syntax error such as `div[[`, an unknown engine such as `nope=foo`, or an XPath expression that does not compile) is an invalid parameter, not a missing element: every tool that takes a `selector` returns `[-32602]` naming `selector`, with the first line of Playwright's parser message as the reason. A well-formed selector that matches nothing still returns `[-32002]`.
+**Selectors.** Every `selector` parameter goes through `page.Locator`, so all tools accept the same syntax: `role=button[name="Save"]` (recommended), `text=Sign in`, CSS, and XPath. The inspection tools that take a selector (`screenshot`, `extract_text`, `get_html`, `navigate_and_extract_text`, `get_links`, and `query_selector` without `all`) and `scroll` count matches first and return `[-32002]` at once when there are none, then act on the first match. `click`, `type`, `fill`, `select_option`, `hover`, and `press_key` require a single match, as do `mouse_click`, `mouse_move`, and `mouse_drag` given a `selector`. A selector Playwright cannot parse (a CSS syntax error such as `div[[`, an unknown engine such as `nope=foo`, or an XPath expression that does not compile) is an invalid parameter, not a missing element: every tool that takes a `selector` returns `[-32602]` naming `selector`, with the first line of Playwright's parser message as the reason. A well-formed selector that matches nothing still returns `[-32002]`.
 
 ### 5.1 Session Management Tools
 

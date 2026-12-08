@@ -198,7 +198,9 @@ tools:
   # seconds, within the call's timeout) from where it last was to a random
   # point in the element's central half, and act there; fill clears the field
   # and types the value one key at a time with 30 to 120 ms pauses, shrunk to
-  # fit the call's timeout. Off by default: the three act as Playwright's
+  # fit the call's timeout, except an input Playwright sets directly (date,
+  # time, color, range, and similar) and a value with a tab, or with a line
+  # break in a one-line input, which it fills as usual. Off by default: the three act as Playwright's
   # locator actions do. mouse_click, mouse_move, and mouse_drag always follow
   # a path. MCP_HUMANIZE_INPUT overrides it.
   humanizeInput: false
@@ -260,6 +262,7 @@ tools:
 #   MCP_CHALLENGE_WAIT_MS  - Override tools.challengeWaitMs (0 to 600000 milliseconds, default 15000)
 #   MCP_ALLOW_PRIVATE_NETWORK - Override tools.allowPrivateNetwork (true/false, 1/0, yes/no, on/off; default false)
 #   MCP_ALLOW_UPSTREAM_PROXY - Override tools.allowUpstreamProxy (true/false, 1/0, yes/no, on/off; default false)
+#   MCP_HUMANIZE_INPUT - Override tools.humanizeInput (true/false, 1/0, yes/no, on/off; default false)
 #   MCP_PROFILE_DIR        - Override session.profileDir (directory for saved sign-ins; empty disables profiles)
 #
 # Example: Enable debug logging
