@@ -108,6 +108,9 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 		"press_key",
 		"wait_for",
 		"scroll",
+		"mouse_click",
+		"mouse_move",
+		"mouse_drag",
 		"get_console_logs",
 		"get_network_logs",
 		"screenshot",
@@ -138,6 +141,22 @@ func TestListToolsReturnsRegisteredTools(t *testing.T) {
 	}
 	if len(tools) != len(expectedTools) {
 		t.Errorf("tools/list returned %d tools, want %d", len(tools), len(expectedTools))
+	}
+
+	// The mouse tools set all four annotation hints and declare timeout.
+	for _, tool := range tools {
+		if !strings.HasPrefix(tool.Name, "mouse_") {
+			continue
+		}
+		for _, hint := range []string{"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"} {
+			if _, ok := tool.Annotations[hint].(bool); !ok {
+				t.Errorf("%s annotation %s = %v, want a boolean", tool.Name, hint, tool.Annotations[hint])
+			}
+		}
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		if _, ok := props["timeout"]; !ok {
+			t.Errorf("%s does not declare timeout", tool.Name)
+		}
 	}
 }
 

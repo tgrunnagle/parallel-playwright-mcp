@@ -3208,6 +3208,140 @@ func TestClickToolIntegration(t *testing.T) {
 			t.Errorf("Expected session not found error code, got: %s", text)
 		}
 	})
+
+	sess, ok := mgr.GetSession(ctx, sessionID)
+	if !ok {
+		t.Fatal("session not found")
+	}
+	navigateTo := func(t *testing.T, body string) playwright.Page {
+		t.Helper()
+		result, err := navigateHandler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{
+			"sessionId": sessionID,
+			"url":       "data:text/html,<html><body style='margin:0'>" + body + allMouseEventRecorderJS + "</body></html>",
+		}}})
+		if err != nil || result.IsError {
+			t.Fatalf("Navigation failed: %v", extractTextContent(result.Content))
+		}
+		return sess.ActivePage()
+	}
+	humanized := &ResponseConfig{HumanizeInput: true}
+
+	t.Run("humanized approach", func(t *testing.T) {
+		page := navigateTo(t, `<div style="height:1500px"></div><button id="low" style="width:200px;height:60px">Low</button>`)
+		result, err := ClickHandler(mgr, DefaultTimeoutConfig(), humanized)(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "click", Arguments: map[string]any{"sessionId": sessionID, "selector": "#low"}},
+		})
+		if err != nil || result.IsError {
+			t.Fatalf("humanized click failed: %v %s", err, extractTextContent(result.Content))
+		}
+		events := recordedEvents(t, page)
+		moves, down := 0, recordedMouseEvent{}
+		var last recordedMouseEvent
+		for _, e := range events {
+			if e.Type == "mousedown" {
+				down = e
+				break
+			}
+			if e.Type == "mousemove" {
+				moves++
+				last = e
+			}
+		}
+		if down.Type == "" || moves < 5 {
+			t.Fatalf("%d mousemove events before mousedown (%v), want at least 5 and a mousedown", moves, events)
+		}
+		if last.X != down.X || last.Y != down.Y {
+			t.Errorf("last mousemove at (%v, %v), mousedown at (%v, %v); want the same point", last.X, last.Y, down.X, down.Y)
+		}
+		raw, err := page.Evaluate(`() => { const r = document.getElementById('low').getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, _ := raw.([]any)
+		x, y, w, h := toFloat(r[0]), toFloat(r[1]), toFloat(r[2]), toFloat(r[3])
+		if y < 0 || y+h > 720 {
+			t.Errorf("button at y=%v, height %v, want it scrolled into view", y, h)
+		}
+		if down.X < x+w/4-1 || down.X > x+3*w/4+1 || down.Y < y+h/4-1 || down.Y > y+3*h/4+1 {
+			t.Errorf("mousedown at (%v, %v), want inside the central half of the button at (%v, %v) %vx%v", down.X, down.Y, x, y, w, h)
+		}
+	})
+
+	t.Run("default dispatch unchanged", func(t *testing.T) {
+		page := navigateTo(t, `<button id="b" style="position:absolute;left:200px;top:150px;width:120px;height:40px">B</button>`)
+		types := func() []string {
+			var out []string
+			for _, e := range recordedEvents(t, page) {
+				out = append(out, e.Type)
+			}
+			return out
+		}
+		reset := func() {
+			t.Helper()
+			if err := page.Mouse().Move(0, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := page.Evaluate("window.__ev = []"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tc := range []struct {
+			tool   string
+			viaMCP func() *mcp.CallToolResult
+			direct func() error
+		}{
+			{"click", func() *mcp.CallToolResult {
+				r, _ := clickHandler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "click", Arguments: map[string]any{"sessionId": sessionID, "selector": "#b"}}})
+				return r
+			}, func() error { return page.Locator("#b").Click() }},
+			{"hover", func() *mcp.CallToolResult {
+				r, _ := HoverHandler(mgr, DefaultTimeoutConfig(), nil)(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "hover", Arguments: map[string]any{"sessionId": sessionID, "selector": "#b"}}})
+				return r
+			}, func() error { return page.Locator("#b").Hover() }},
+		} {
+			reset()
+			if result := tc.viaMCP(); result == nil || result.IsError {
+				t.Fatalf("%s failed", tc.tool)
+			}
+			viaTool := types()
+			reset()
+			if err := tc.direct(); err != nil {
+				t.Fatal(err)
+			}
+			direct := types()
+			if strings.Join(viaTool, ",") != strings.Join(direct, ",") || len(viaTool) == 0 {
+				t.Errorf("%s dispatched %v, locator.%s dispatched %v; want the same", tc.tool, viaTool, tc.tool, direct)
+			}
+		}
+	})
+}
+
+// allMouseEventRecorderJS records every mouse and pointer event the document
+// sees, with viewport coordinates, in window.__ev.
+const allMouseEventRecorderJS = `<script>
+window.__ev = [];
+for (const type of ['mousemove', 'mousedown', 'mouseup', 'click', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave',
+	'pointermove', 'pointerdown', 'pointerup', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave']) {
+	document.addEventListener(type, (e) => window.__ev.push({type, x: e.clientX, y: e.clientY, t: performance.now()}), true);
+}
+</script>`
+
+// recordedEvents returns the events page recorded in window.__ev.
+func recordedEvents(t *testing.T, page playwright.Page) []recordedMouseEvent {
+	t.Helper()
+	v, err := page.Evaluate("window.__ev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []recordedMouseEvent
+	if err := json.Unmarshal(raw, &events); err != nil {
+		t.Fatal(err)
+	}
+	return events
 }
 
 // TestInteractionErrorCodesIntegration checks that the element actions return
@@ -3224,6 +3358,7 @@ func TestInteractionErrorCodesIntegration(t *testing.T) {
 	clickHandler := ClickHandler(mgr, DefaultTimeoutConfig(), nil)
 	fillHandler := FillHandler(mgr, DefaultTimeoutConfig(), nil)
 	typeHandler := TypeHandler(mgr, DefaultTimeoutConfig(), nil)
+	humanizedClickHandler := ClickHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{HumanizeInput: true})
 	ctx := context.Background()
 
 	createResult, err := createHandler(ctx, mcp.CallToolRequest{
@@ -3267,6 +3402,7 @@ func TestInteractionErrorCodesIntegration(t *testing.T) {
 		{"missing element", clickHandler, "click", map[string]any{"selector": "#missing"}, "[-32003]"},
 		{"disabled element", clickHandler, "click", map[string]any{"selector": "#off"}, "[-32002]"},
 		{"covered element", clickHandler, "click", map[string]any{"selector": "#covered"}, "[-32002]"},
+		{"covered element, humanized", humanizedClickHandler, "click", map[string]any{"selector": "#covered"}, "[-32002]"},
 		{"hidden element", clickHandler, "click", map[string]any{"selector": "#hidden"}, "[-32002]"},
 		{"fill on a disabled input", fillHandler, "fill", map[string]any{"selector": "#locked", "value": "x"}, "[-32002]"},
 		// The typed text holds a not-actionable phrase, which Playwright echoes
@@ -3474,6 +3610,158 @@ func TestFillToolIntegration(t *testing.T) {
 
 		if !result.IsError {
 			t.Error("Expected error for invalid session")
+		}
+	})
+
+	// keyEvent is one key event the fixture recorded.
+	type keyEvent struct {
+		Type string  `json:"type"`
+		Key  string  `json:"key"`
+		T    float64 `json:"t"`
+	}
+	keyPage := `data:text/html,<html><body><input id="h" value="old"><script>
+		window.__keys = [];
+		for (const type of ['keydown', 'keyup']) document.addEventListener(type, (e) => window.__keys.push({type, key: e.key, t: performance.now()}), true);
+		</script></body></html>`
+	fillWith := func(t *testing.T, handler server.ToolHandlerFunc, args map[string]any) (playwright.Page, []keyEvent, time.Duration) {
+		t.Helper()
+		navResult, err := navigateHandler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{
+			"sessionId": sessionID, "url": keyPage,
+		}}})
+		if err != nil || navResult.IsError {
+			t.Fatalf("Navigation failed: %v", extractTextContent(navResult.Content))
+		}
+		full := map[string]any{"sessionId": sessionID, "selector": "#h"}
+		maps.Copy(full, args)
+		start := time.Now()
+		result, err := handler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fill", Arguments: full}})
+		elapsed := time.Since(start)
+		if err != nil || result.IsError {
+			t.Fatalf("fill failed: %v %s", err, extractTextContent(result.Content))
+		}
+		sess, _ := mgr.GetSession(ctx, sessionID)
+		page := sess.ActivePage()
+		v, err := page.Evaluate("window.__keys")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(v)
+		var keys []keyEvent
+		if err := json.Unmarshal(raw, &keys); err != nil {
+			t.Fatal(err)
+		}
+		return page, keys, elapsed
+	}
+	inputValue := func(t *testing.T, page playwright.Page) string {
+		t.Helper()
+		v, err := page.Locator("#h").InputValue()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	humanizedFill := FillHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{HumanizeInput: true})
+
+	t.Run("humanized keys", func(t *testing.T) {
+		page, keys, _ := fillWith(t, humanizedFill, map[string]any{"value": "hello"})
+		if got := inputValue(t, page); got != "hello" {
+			t.Errorf("value = %q, want hello", got)
+		}
+		// Clearing the field with locator.Fill("") presses Delete once,
+		// as Playwright clears a text field; the typed value is the five
+		// keys after it.
+		var downs []float64
+		ups, clears := 0, 0
+		for _, k := range keys {
+			switch {
+			case k.Key == "Delete":
+				clears++
+			case k.Type == "keydown":
+				downs = append(downs, k.T)
+			case k.Type == "keyup":
+				ups++
+			}
+		}
+		if len(downs) != 5 || ups != 5 || clears > 2 {
+			t.Fatalf("%d keydown and %d keyup events for the value and %d for the clear (%v), want 5, 5, and at most 2", len(downs), ups, clears, keys)
+		}
+		for i := 1; i < len(downs); i++ {
+			if gap := downs[i] - downs[i-1]; gap < 30 {
+				t.Errorf("keydown %d came %.1fms after the previous one, want at least 30ms", i, gap)
+			}
+		}
+	})
+
+	t.Run("pauses shrink to the deadline", func(t *testing.T) {
+		value := strings.Repeat("abcdefghij", 20)
+		page, _, elapsed := fillWith(t, humanizedFill, map[string]any{"value": value, "timeout": float64(3000)})
+		t.Logf("fill of %d characters took %v", len(value), elapsed)
+		if elapsed >= 3*time.Second {
+			t.Errorf("fill took %v, over its 3000ms timeout", elapsed)
+		}
+		if got := inputValue(t, page); got != value {
+			t.Errorf("value has %d characters, want all %d", len(got), len(value))
+		}
+	})
+
+	t.Run("humanized fill sets the inputs Playwright sets", func(t *testing.T) {
+		for _, tc := range []struct{ html, value, want string }{
+			{`<input id="h" type="date">`, "2024-01-15", "2024-01-15"},
+			{`<input id="h" type="range" min="0" max="100">`, "30", "30"},
+			{`<input id="h" type="color">`, "#ff0000", "#ff0000"},
+			{`<form onsubmit="window.__submitted = true; return false"><input id="h"></form>`, "two\nlines", "two lines"}, // as Playwright's own fill leaves it in Chromium
+		} {
+			navResult, err := navigateHandler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{
+				"sessionId": sessionID, "url": "data:text/html,<html><body>" + tc.html + "</body></html>",
+			}}})
+			if err != nil || navResult.IsError {
+				t.Fatalf("Navigation failed: %v", extractTextContent(navResult.Content))
+			}
+			result, err := humanizedFill(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fill", Arguments: map[string]any{
+				"sessionId": sessionID, "selector": "#h", "value": tc.value,
+			}}})
+			if err != nil || result.IsError {
+				t.Fatalf("fill of %s failed: %v %s", tc.html, err, extractTextContent(result.Content))
+			}
+			sess, _ := mgr.GetSession(ctx, sessionID)
+			page := sess.ActivePage()
+			if got := inputValue(t, page); got != tc.want {
+				t.Errorf("%s value = %q, want %q", tc.html, got, tc.want)
+			}
+			if submitted, _ := page.Evaluate("window.__submitted === true"); submitted == true {
+				t.Errorf("%s: the form was submitted", tc.html)
+			}
+		}
+	})
+
+	t.Run("humanized fill types one line break per CRLF", func(t *testing.T) {
+		navResult, err := navigateHandler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{
+			"sessionId": sessionID, "url": "data:text/html,<html><body><textarea id=\"h\"></textarea></body></html>",
+		}}})
+		if err != nil || navResult.IsError {
+			t.Fatalf("Navigation failed: %v", extractTextContent(navResult.Content))
+		}
+		result, err := humanizedFill(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fill", Arguments: map[string]any{
+			"sessionId": sessionID, "selector": "#h", "value": "a\r\nb",
+		}}})
+		if err != nil || result.IsError {
+			t.Fatalf("fill failed: %v %s", err, extractTextContent(result.Content))
+		}
+		sess, _ := mgr.GetSession(ctx, sessionID)
+		if got := inputValue(t, sess.ActivePage()); got != "a\nb" {
+			t.Errorf("value = %q, want one line break", got)
+		}
+	})
+
+	t.Run("default fill unchanged", func(t *testing.T) {
+		page, keys, _ := fillWith(t, fillHandler, map[string]any{"value": "hello"})
+		if got := inputValue(t, page); got != "hello" {
+			t.Errorf("value = %q, want hello", got)
+		}
+		for _, k := range keys {
+			if k.Type == "keydown" {
+				t.Fatalf("default fill fired %v", keys)
+			}
 		}
 	})
 }

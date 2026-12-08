@@ -282,6 +282,8 @@ type Tool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	InputSchema map[string]any `json:"inputSchema,omitempty"`
+	// Annotations holds the tool's annotation hints, such as readOnlyHint.
+	Annotations map[string]any `json:"annotations,omitempty"`
 }
 
 // Close terminates the MCP session. A modern client has no session, so it is

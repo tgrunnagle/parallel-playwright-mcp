@@ -40,6 +40,11 @@ type ResponseConfig struct {
 	// otherwise, for a challenge that looks like it clears on its own; 0
 	// turns the wait off.
 	ChallengeWait time.Duration
+	// HumanizeInput makes click and hover approach their element along a
+	// pointer path and act at a random point in its central half, and fill
+	// type its value key by key with random pauses. Off, they act as
+	// Playwright's locator actions do.
+	HumanizeInput bool
 }
 
 // DefaultResponseConfig returns a ResponseConfig with the default budget and
@@ -55,6 +60,12 @@ func (c *ResponseConfig) challengeWait() time.Duration {
 		return DefaultChallengeWait
 	}
 	return c.ChallengeWait
+}
+
+// humanize reports whether click, hover, and fill act like a person; false
+// when the config is nil.
+func (c *ResponseConfig) humanize() bool {
+	return c != nil && c.HumanizeInput
 }
 
 // budget returns the configured response budget, falling back to the default
