@@ -147,7 +147,7 @@ func framePages(t *testing.T) *httptest.Server {
 		const root = document.getElementById('host').attachShadow({mode: 'closed'});
 		root.innerHTML = '<input type="checkbox" id="cb" style="width:30px;height:30px;margin:40px">';
 		window.__cb = root.querySelector('#cb');
-		</script></body></html>`)
+		</script>`+mouseEventRecorderJS+`</body></html>`)
 	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
@@ -204,9 +204,26 @@ func TestMouseToolsIntegration(t *testing.T) {
 		if !strings.Contains(extractTextContent(result.Content), `"action":"mouse_click"`) {
 			t.Errorf("result text lacks the action: %s", extractTextContent(result.Content))
 		}
-		// The pointer crossed the host page before entering the frame.
-		if events := h.mouseEvents(); len(events) == 0 || events[0].Type != "mousemove" {
-			t.Errorf("host page events = %v, want the path's mousemove events", events)
+		// The pointer crossed the host page and then the frame: count the
+		// mousemove events both saw before the press, which the frame saw.
+		moves := 0
+		for _, e := range h.mouseEvents() {
+			if e.Type == "mousemove" {
+				moves++
+			}
+		}
+		frameEvents, err := frame.Evaluate("window.__ev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		frameJSON, _ := json.Marshal(frameEvents)
+		var inFrame []recordedMouseEvent
+		if err := json.Unmarshal(frameJSON, &inFrame); err != nil {
+			t.Fatal(err)
+		}
+		framed, _ := movesBeforeDown(t, inFrame)
+		if moves+len(framed) < minPathSteps {
+			t.Errorf("%d mousemove events before the press (%d on the host page, %d in the frame), want at least %d", moves+len(framed), moves, len(framed), minPathSteps)
 		}
 
 		// A target="_blank" link opens a tab, which the summary reports.
@@ -358,12 +375,12 @@ func TestMouseToolsIntegration(t *testing.T) {
 	t.Run("screenshot is in CSS pixels", func(t *testing.T) {
 		pw, err := playwright.Run()
 		if err != nil {
-			t.Skipf("playwright driver not available: %v", err)
+			t.Fatalf("starting a second Playwright driver failed: %v", err)
 		}
 		t.Cleanup(func() { pw.Stop() })
 		b, err := pw.Chromium.Launch(playwright.BrowserTypeLaunchOptions{Headless: playwright.Bool(true)})
 		if err != nil {
-			t.Skipf("chromium not available: %v", err)
+			t.Fatalf("launching Chromium failed: %v", err)
 		}
 		t.Cleanup(func() { b.Close() })
 		bctx, err := b.NewContext(playwright.BrowserNewContextOptions{

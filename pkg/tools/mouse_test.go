@@ -162,8 +162,31 @@ func newMockMouseViewportPage(page *mockMousePage) *mockMousePage {
 	return fresh
 }
 
-// TestMouseMoveHandler checks mouse_move's line and that it presses nothing.
+// TestMouseMoveHandler checks mouse_move's argument checks, its line, and
+// that it presses nothing.
 func TestMouseMoveHandler(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		args  map[string]any
+		param string
+	}{
+		{"x of -1", map[string]any{"x": float64(-1), "y": float64(10)}, "x"},
+		{"x at the viewport width", map[string]any{"x": float64(1280), "y": float64(10)}, "x"},
+		{"y not a number", map[string]any{"x": float64(10), "y": "10"}, "y"},
+		{"x missing", map[string]any{"y": float64(10)}, "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := newMockMousePage()
+			text, isErr := callMouseTool(t, MouseMoveHandler, page, tc.args)
+			if !isErr || !strings.HasPrefix(text, "[-32602] Invalid parameters (parameter: "+tc.param+")") {
+				t.Errorf("result = %q, want [-32602] naming %s", text, tc.param)
+			}
+			if events := page.mouse.eventList(); len(events) != 0 {
+				t.Errorf("mouse events sent: %v", events)
+			}
+		})
+	}
+
 	page := newMockMousePage()
 	text, isErr := callMouseTool(t, MouseMoveHandler, page, map[string]any{"x": float64(10), "y": float64(20)})
 	if isErr {
@@ -390,6 +413,34 @@ func TestHumanizedClickAndHover(t *testing.T) {
 		})
 	}
 
+	t.Run("a failed move fails the click", func(t *testing.T) {
+		clicked := false
+		loc := &boxLocator{box: box, mockLocator: &mockLocator{
+			clickFunc: func(playwright.LocatorClickOptions) error { clicked = true; return nil },
+		}}
+		page := newMockMousePage()
+		t.Cleanup(page.close)
+		page.mouse.failMove = func(n int) error {
+			if n == 2 {
+				return errors.New("target closed")
+			}
+			return nil
+		}
+		page.locatorFunc = func(string, ...playwright.PageLocatorOptions) playwright.Locator { return loc }
+		sess := createInteractionSessionWithMockPage(&page.mockInteractionPage)
+		sess.Pages["tab-1"] = page
+		mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) { return sess, true }}
+		result, err := ClickHandler(mgr, DefaultTimeoutConfig(), &ResponseConfig{HumanizeInput: true})(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"sessionId": "sess-123", "selector": "#b"}},
+		})
+		if err != nil || !result.IsError || !strings.HasPrefix(extractTextContent(result.Content), "[-32005]") {
+			t.Errorf("result = %v %v, want [-32005]", extractTextContent(result.Content), err)
+		}
+		if clicked {
+			t.Error("the element was clicked after the approach failed")
+		}
+	})
+
 	t.Run("off records the box centre and sends no path", func(t *testing.T) {
 		loc := &boxLocator{box: box, mockLocator: &mockLocator{}}
 		page := newMockMousePage()
@@ -458,8 +509,8 @@ func TestTypeHumanly(t *testing.T) {
 		if len(keys) != len(value) {
 			t.Errorf("typed %d keys, want %d", len(keys), len(value))
 		}
-		if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
-			t.Errorf("typing took %v, want it to fit before the reserve", elapsed)
+		if elapsed := time.Since(start); elapsed >= keyReserve+300*time.Millisecond {
+			t.Errorf("typing took %v, want it done before the deadline", elapsed)
 		}
 	})
 

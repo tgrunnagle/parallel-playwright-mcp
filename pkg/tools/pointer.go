@@ -27,8 +27,9 @@ const (
 	// maxPathDuration bounds the time a pointer path takes, pauses and
 	// moves together.
 	maxPathDuration = 1500 * time.Millisecond
-	// minPathSteps is the number of steps a path of any length above zero
-	// has, unless its time budget leaves room for fewer only.
+	// minPathSteps is the base number of steps of a path with any distance,
+	// before one step per pathPixelsPerStep pixels is added; a small time
+	// budget can lower the total below it.
 	minPathSteps = 5
 	// maxPathSteps caps the steps of a long path.
 	maxPathSteps = 60
@@ -343,7 +344,7 @@ func recordActionPoint(page playwright.Page, box *playwright.Rect) {
 		return
 	}
 	centre := point{box.X + box.Width/2, box.Y + box.Height/2}
-	if size := page.ViewportSize(); size != nil && !(viewportSize{Width: float64(size.Width), Height: float64(size.Height)}).contains(centre) {
+	if size := page.ViewportSize(); size != nil && !viewportSizeOf(size).contains(centre) {
 		pointers.drop(page)
 		return
 	}

@@ -101,25 +101,21 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 		}
 
+		var box *playwright.Rect
 		if responseConfig.humanize() {
 			approach, errResult := humanizedApproach(ctx, act.page, locator, "click", sessionID, label)
 			if errResult != nil {
 				return errResult, nil
 			}
-			if approach != nil {
-				opts.Position = approach.position()
-			}
+			opts.Position = approach.position()
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-			if err := locator.Click(opts); err != nil {
-				return elementActionError(ctx, err, "click", sessionID, label, locator), nil
-			}
 		} else {
-			box := boxBeforeAction(ctx, locator)
-			if err := locator.Click(opts); err != nil {
-				return elementActionError(ctx, err, "click", sessionID, label, locator), nil
-			}
-			recordActionPoint(act.page, box)
+			box = boxBeforeAction(ctx, locator)
 		}
+		if err := locator.Click(opts); err != nil {
+			return elementActionError(ctx, err, "click", sessionID, label, locator), nil
+		}
+		recordActionPoint(act.page, box)
 
 		slog.Debug("element clicked", "tool", "click", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Clicked element: %s", label)), nil
@@ -466,25 +462,21 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		locator, rec := act.locator, act.rec
 		opts := buildHoverOptions(args)
 
+		var box *playwright.Rect
 		if responseConfig.humanize() {
 			approach, errResult := humanizedApproach(ctx, act.page, locator, "hover", sessionID, label)
 			if errResult != nil {
 				return errResult, nil
 			}
-			if approach != nil {
-				opts.Position = approach.position()
-			}
+			opts.Position = approach.position()
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
-			if err := locator.Hover(opts); err != nil {
-				return elementActionError(ctx, err, "hover", sessionID, label, locator), nil
-			}
 		} else {
-			box := boxBeforeAction(ctx, locator)
-			if err := locator.Hover(opts); err != nil {
-				return elementActionError(ctx, err, "hover", sessionID, label, locator), nil
-			}
-			recordActionPoint(act.page, box)
+			box = boxBeforeAction(ctx, locator)
 		}
+		if err := locator.Hover(opts); err != nil {
+			return elementActionError(ctx, err, "hover", sessionID, label, locator), nil
+		}
+		recordActionPoint(act.page, box)
 
 		slog.Debug("hovered over element", "tool", "hover", "sessionID", session.LogID(sessionID), "target", label)
 		return rec.finish(ctx, fmt.Sprintf("Hovered over element: %s", label)), nil
@@ -1400,8 +1392,12 @@ type humanApproach struct {
 }
 
 // position returns the point as Playwright's Position, relative to the
-// element's top-left.
+// element's top-left, or nil for a nil approach, so Playwright picks the
+// point.
 func (a *humanApproach) position() *playwright.Position {
+	if a == nil {
+		return nil
+	}
 	return &playwright.Position{X: a.at.X - a.box.X, Y: a.at.Y - a.box.Y}
 }
 
@@ -1425,13 +1421,9 @@ func humanizedApproach(ctx context.Context, page playwright.Page, locator playwr
 	if box == nil {
 		return nil, nil
 	}
-	viewport, err := readViewportSize(ctx, page)
-	if err != nil {
-		if ctxErr := HandleContextError(ctx, fmt.Sprintf("%s on %s", tool, label)); ctxErr != nil {
-			return nil, errorResult(ctxErr)
-		}
-		slog.Error("failed to read the viewport size", "tool", tool, "sessionID", session.LogID(sessionID), "error", err)
-		return nil, internalErrorResult("failed to read the viewport size: %v", err)
+	viewport, errResult := viewportOrResult(ctx, page, tool, sessionID, fmt.Sprintf("%s on %s", tool, label))
+	if errResult != nil {
+		return nil, errResult
 	}
 
 	rng := newPathRand()

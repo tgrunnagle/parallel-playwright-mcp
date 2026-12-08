@@ -35,8 +35,8 @@ func mouseTargetDescription() string {
 		", and with one of them, offsets from the element's top-left once it is scrolled into view; " +
 		"a point outside the viewport, an offset outside the element's box, an invalid argument, or both selector and ref returns [-32602]; " +
 		"a stale ref fails at once with [-32002], as does a selector matching several elements or an element with no box; " +
-		"a selector that matches nothing waits for the timeout and returns [-32003]; " +
-		"any other failed action returns [-32005], and an unknown sessionId [-32001]."
+		"a selector that matches nothing waits for the timeout and returns [-32003], as does a call that runs out of time; " +
+		"a viewport size that cannot be read returns [-32603], any other failed action [-32005], and an unknown sessionId [-32001]."
 }
 
 // mouseSelectorDescription and mouseRefDescription describe the optional
@@ -197,7 +197,7 @@ const viewportSizeJS = `() => ({width: +window.innerWidth, height: +window.inner
 // from 1 to maxViewportSize.
 func readViewportSize(ctx context.Context, page playwright.Page) (viewportSize, error) {
 	if size := page.ViewportSize(); size != nil {
-		return viewportSize{Width: float64(size.Width), Height: float64(size.Height)}, nil
+		return viewportSizeOf(size), nil
 	}
 	raw, err := evaluateWithContext(ctx, page, viewportSizeJS)
 	if err != nil {
@@ -217,6 +217,26 @@ func readViewportSize(ctx context.Context, page playwright.Page) (viewportSize, 
 		}
 	}
 	return size, nil
+}
+
+// viewportSizeOf converts Playwright's viewport size.
+func viewportSizeOf(size *playwright.Size) viewportSize {
+	return viewportSize{Width: float64(size.Width), Height: float64(size.Height)}
+}
+
+// viewportOrResult is readViewportSize returning, in place of its error, the
+// logged error result: a timeout when the call ran out of time, described as
+// operation, and otherwise [-32603].
+func viewportOrResult(ctx context.Context, page playwright.Page, tool, sessionID, operation string) (viewportSize, *mcp.CallToolResult) {
+	viewport, err := readViewportSize(ctx, page)
+	if err == nil {
+		return viewport, nil
+	}
+	if ctxErr := HandleContextError(ctx, operation); ctxErr != nil {
+		return viewportSize{}, errorResult(ctxErr)
+	}
+	slog.Error("failed to read the viewport size", "tool", tool, "sessionID", session.LogID(sessionID), "error", err)
+	return viewportSize{}, internalErrorResult("failed to read the viewport size: %v", err)
 }
 
 // mouseCall is a mouse tool call that has found its page and recorder.
@@ -279,13 +299,9 @@ func beginMouseCall(ctx context.Context, mgr session.BrowserSessionManager, tool
 // [-32602] naming the coordinate's parameter and the viewport size. No mouse
 // event is sent.
 func (c *mouseCall) points(ctx context.Context, coords []coordinate) ([]point, viewportSize, *mcp.CallToolResult) {
-	viewport, err := readViewportSize(ctx, c.act.page)
-	if err != nil {
-		if ctxErr := HandleContextError(ctx, c.tool+" reading the viewport size"); ctxErr != nil {
-			return nil, viewportSize{}, errorResult(ctxErr)
-		}
-		slog.Error("failed to read the viewport size", "tool", c.tool, "sessionID", session.LogID(c.sessionID), "error", err)
-		return nil, viewportSize{}, internalErrorResult("failed to read the viewport size: %v", err)
+	viewport, errResult := viewportOrResult(ctx, c.act.page, c.tool, c.sessionID, c.tool+" reading the viewport size")
+	if errResult != nil {
+		return nil, viewportSize{}, errResult
 	}
 	for _, coord := range coords {
 		for _, axis := range []struct {
