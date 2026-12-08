@@ -200,9 +200,9 @@ tools:
   # and types the value one key at a time with 30 to 120 ms pauses, shrunk to
   # fit the call's timeout, except an input Playwright sets directly (date,
   # time, color, range, and similar) and a value with a tab, or with a line
-  # break in a one-line input, which it fills as usual. Off by default: the three act as Playwright's
-  # locator actions do. mouse_click, mouse_move, and mouse_drag always follow
-  # a path. MCP_HUMANIZE_INPUT overrides it.
+  # break in a one-line input, which it fills as usual. Off by default: the
+  # three act as Playwright's locator actions do. mouse_click, mouse_move, and
+  # mouse_drag always follow a path. MCP_HUMANIZE_INPUT overrides it.
   humanizeInput: false
   # Tool calls in flight at once, every tool counted, from when a call is
   # admitted until it returns. A call over a limit is refused at once with

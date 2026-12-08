@@ -110,6 +110,22 @@ func TestMouseClickHandler(t *testing.T) {
 		})
 	}
 
+	t.Run("viewport read past the deadline", func(t *testing.T) {
+		page := newMockMousePage()
+		page.viewport = nil
+		page.evaluateFunc = func(string, ...any) (any, error) {
+			time.Sleep(300 * time.Millisecond)
+			return map[string]any{"width": float64(800), "height": float64(600)}, nil
+		}
+		text, isErr := callMouseTool(t, MouseClickHandler, page, map[string]any{"x": float64(10), "y": float64(10), "timeout": float64(50)})
+		if !isErr || !strings.HasPrefix(text, "[-32003]") {
+			t.Errorf("result = %q, want a [-32003] timeout", text)
+		}
+		if events := page.mouse.eventList(); len(events) != 0 {
+			t.Errorf("mouse events sent: %v", events)
+		}
+	})
+
 	t.Run("viewport size from the page", func(t *testing.T) {
 		page := newMockMousePage()
 		page.viewport = nil
@@ -539,6 +555,7 @@ func TestTypesKeys(t *testing.T) {
 		{"input", "hello", true},
 		{"other", "hello", true},
 		{"other", "two\nlines", true},
+		{"other", "a\r\nb", true},
 		{"other", "a\tb", false},
 		{"input", "a\tb", false},
 		{"input", "two\nlines", false},

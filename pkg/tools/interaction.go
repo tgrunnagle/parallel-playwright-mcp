@@ -101,6 +101,10 @@ func ClickHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 			opts.Timeout = PlaywrightTimeoutFromContext(ctx)
 		}
 
+		// box is read only without the setting; the humanized approach records
+		// the pointer position itself as it moves, so box stays nil there and
+		// recordActionPoint does nothing. The approach used part of the
+		// deadline, so the action's timeout is taken again after it.
 		var box *playwright.Rect
 		if responseConfig.humanize() {
 			approach, errResult := humanizedApproach(ctx, act.page, locator, "click", sessionID, label)
@@ -462,6 +466,10 @@ func HoverHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfi
 		locator, rec := act.locator, act.rec
 		opts := buildHoverOptions(args)
 
+		// box is read only without the setting; the humanized approach records
+		// the pointer position itself as it moves, so box stays nil there and
+		// recordActionPoint does nothing. The approach used part of the
+		// deadline, so the action's timeout is taken again after it.
 		var box *playwright.Rect
 		if responseConfig.humanize() {
 			approach, errResult := humanizedApproach(ctx, act.page, locator, "hover", sessionID, label)
