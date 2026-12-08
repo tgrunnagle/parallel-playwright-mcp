@@ -174,8 +174,14 @@ func SessionCreateHandler(mgr session.BrowserSessionManager, timeoutConfig *Time
 				slog.Debug("session creation timed out", "tool", "session_create", "error", err)
 				return result, nil
 			}
-			if opts.TimezoneID != "" && isInvalidTimezoneError(err) {
-				return paramErrorResult("timezoneId", fmt.Sprintf("Invalid timezoneId %q: %v", opts.TimezoneID, err)), nil
+			if isInvalidTimezoneError(err) {
+				if opts.TimezoneID != "" {
+					return paramErrorResult("timezoneId", fmt.Sprintf("Invalid timezoneId %q: %v", opts.TimezoneID, err)), nil
+				}
+				// With no timezoneId, the zone is the server's
+				// browser.timezoneId, which passed only a form check.
+				slog.Error("the browser refused the server's default time zone; set browser.timezoneId to a zone it knows", "tool", "session_create", "error", err)
+				return paramErrorResult("timezoneId", fmt.Sprintf("The server's default time zone (browser.timezoneId) is not one the browser accepts (%v); pass a timezoneId such as America/New_York", err)), nil
 			}
 			slog.Error("failed to create session", "tool", "session_create", "error", err)
 			return internalErrorResult("Failed to create session: %v", err), nil

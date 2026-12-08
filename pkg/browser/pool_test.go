@@ -2528,3 +2528,47 @@ func TestBuildLaunchOptionsSandbox(t *testing.T) {
 func zeroKey(browserType BrowserType) engineKey {
 	return engineKey{browserType: browserType}
 }
+
+// TestContextIdentityDefaults checks that a context with no locale or time
+// zone of its own gets PoolOptions.Locale and TimezoneID, and that its own
+// values win.
+func TestContextIdentityDefaults(t *testing.T) {
+	newPool := func(opts PoolOptions) *browserPool {
+		p := NewBrowserPoolWithOptions(opts).(*browserPool)
+		p.running = true
+		p.browsers[zeroKey(BrowserChromium)] = &readyBrowser{}
+		return p
+	}
+	str := func(s *string) string {
+		if s == nil {
+			return "<unset>"
+		}
+		return *s
+	}
+	for _, tt := range []struct {
+		name               string
+		pool               PoolOptions
+		ctx                ContextOptions
+		wantLocale, wantTZ string
+	}{
+		{name: "no defaults", wantLocale: "<unset>", wantTZ: "<unset>"},
+		{name: "defaults", pool: PoolOptions{Locale: "de-DE", TimezoneID: "Europe/Berlin"}, wantLocale: "de-DE", wantTZ: "Europe/Berlin"},
+		{name: "the context's own win", pool: PoolOptions{Locale: "de-DE", TimezoneID: "Europe/Berlin"},
+			ctx: ContextOptions{Locale: "fr-FR", TimezoneID: "America/New_York"}, wantLocale: "fr-FR", wantTZ: "America/New_York"},
+		{name: "context's own with no defaults", ctx: ContextOptions{Locale: "fr-FR", TimezoneID: "UTC"}, wantLocale: "fr-FR", wantTZ: "UTC"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newPool(tt.pool)
+			_, opts, err := p.prepareContext(zeroKey(BrowserChromium), tt.ctx, nil)
+			if err != nil {
+				t.Fatalf("prepareContext error = %v", err)
+			}
+			if got := str(opts.Locale); got != tt.wantLocale {
+				t.Errorf("Locale = %s, want %s", got, tt.wantLocale)
+			}
+			if got := str(opts.TimezoneId); got != tt.wantTZ {
+				t.Errorf("TimezoneId = %s, want %s", got, tt.wantTZ)
+			}
+		})
+	}
+}

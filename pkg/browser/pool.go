@@ -2,6 +2,7 @@
 package browser
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -503,6 +504,14 @@ type PoolOptions struct {
 	// needs a launch while every slot is held returns a *ProcessLimitError
 	// at once. Zero means no cap.
 	MaxProcesses int
+	// Locale is the locale, such as de-DE, of every context whose
+	// ContextOptions.Locale is empty. Empty leaves the browser's own.
+	Locale string
+	// TimezoneID is the time zone, such as Europe/Berlin, of every context
+	// whose ContextOptions.TimezoneID is empty. Empty leaves the browser's
+	// own. A zone the browser refuses fails those contexts, or their first
+	// page, as a zone in ContextOptions would.
+	TimezoneID string
 }
 
 // DefaultPoolOptions returns sensible default options.
@@ -632,7 +641,11 @@ type browserPool struct {
 	// enabledTypes are the browser types NewContext serves; empty serves
 	// every type. It never changes, so it is read without mu.
 	enabledTypes []BrowserType
-	running      bool
+	// locale and timezoneID are the defaults for contexts that set none
+	// (PoolOptions). They never change, so they are read without mu.
+	locale     string
+	timezoneID string
+	running    bool
 	// lostHandler is told of the contexts a lost engine took with it.
 	lostHandler ContextsLostHandler
 
@@ -706,6 +719,8 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		defaultHeadless: opts.DefaultHeadless,
 		proxy:           opts.Proxy,
 		enabledTypes:    slices.Clone(opts.EnabledTypes),
+		locale:          opts.Locale,
+		timezoneID:      opts.TimezoneID,
 		launchBrowser:   playwrightLaunch,
 		now:             time.Now,
 		afterFunc: func(d time.Duration, f func()) func() bool {
@@ -1264,11 +1279,12 @@ func (p *browserPool) prepareContext(key engineKey, opts ContextOptions, a *crea
 			contextOpts.UserAgent = playwright.String(ua)
 		}
 	}
-	if opts.Locale != "" {
-		contextOpts.Locale = playwright.String(opts.Locale)
+	// A context's own locale and time zone win over the pool's defaults.
+	if locale := cmp.Or(opts.Locale, p.locale); locale != "" {
+		contextOpts.Locale = playwright.String(locale)
 	}
-	if opts.TimezoneID != "" {
-		contextOpts.TimezoneId = playwright.String(opts.TimezoneID)
+	if zone := cmp.Or(opts.TimezoneID, p.timezoneID); zone != "" {
+		contextOpts.TimezoneId = playwright.String(zone)
 	}
 	if len(opts.Permissions) > 0 {
 		contextOpts.Permissions = opts.Permissions

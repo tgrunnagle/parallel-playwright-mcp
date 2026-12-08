@@ -393,6 +393,15 @@ func TestSessionCreateHandler(t *testing.T) {
 			expectError:    true,
 		},
 		{
+			name:      "server default timezone refused",
+			arguments: map[string]any{},
+			createFunc: func(ctx context.Context, opts session.SessionOptions) (*session.BrowserSession, error) {
+				return nil, errors.New("failed to create initial page: playwright: Invalid timezone ID: Mars/Olympus")
+			},
+			expectedResult: `[-32602] Invalid parameters (parameter: timezoneId) (reason: The server's default time zone (browser.timezoneId) is not one the browser accepts (failed to create initial page: playwright: Invalid timezone ID: Mars/Olympus); pass a timezoneId such as America/New_York)`,
+			expectError:    true,
+		},
+		{
 			name:      "block resources",
 			arguments: map[string]any{"blockResources": []any{"image", "font", "image"}},
 			checkOpts: func(t *testing.T, opts session.SessionOptions) {

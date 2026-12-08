@@ -18,6 +18,8 @@ import (
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/browser"
 	pkgerrors "github.com/tgrunnagle/parallel-playwright-mcp/pkg/errors"
 	"github.com/tgrunnagle/parallel-playwright-mcp/pkg/tools"
+	"golang.org/x/net/http/httpguts"
+	"golang.org/x/text/language"
 	"gopkg.in/yaml.v3"
 )
 
@@ -246,6 +248,15 @@ type BrowserConfig struct {
 	// session that needs a launch while every slot is held is refused. It
 	// must be at least 1.
 	MaxProcesses int `yaml:"maxProcesses"`
+	// Locale is the browser locale, such as de-DE, of every session that sets
+	// none, temporary sessions included: navigator.language and the
+	// Accept-Language header. Empty leaves the host's.
+	Locale string `yaml:"locale"`
+	// TimezoneID is the IANA time zone, such as Europe/Berlin, of every
+	// session that sets none, temporary sessions included. Empty leaves the
+	// host's. Validate checks its form only; a zone the browser does not know
+	// fails each session that relies on it.
+	TimezoneID string `yaml:"timezoneId"`
 }
 
 // TypeEnabled reports whether browserType is in EnabledTypes.
@@ -755,6 +766,14 @@ func (c *Config) applyEnvironmentOverrides() []error {
 		}
 	}
 
+	if locale := os.Getenv("MCP_BROWSER_LOCALE"); locale != "" {
+		c.Browser.Locale = locale
+	}
+
+	if zone := os.Getenv("MCP_BROWSER_TIMEZONE_ID"); zone != "" {
+		c.Browser.TimezoneID = zone
+	}
+
 	if allow := os.Getenv("MCP_ALLOW_UNAUTHENTICATED"); allow != "" {
 		val, ok := parseBool(allow)
 		if !ok {
@@ -935,6 +954,7 @@ func (c *Config) Validate() []error {
 	}
 
 	errs = append(errs, c.validateBrowserTypes()...)
+	errs = append(errs, c.validateIdentityDefaults()...)
 
 	// Validate slowMo is non-negative
 	if c.Browser.SlowMo < 0 {
@@ -1072,6 +1092,59 @@ func (c *Config) validateBrowserTypes() []error {
 			c.Browser.DefaultType, c.Browser.EnabledTypes))
 	}
 	return errs
+}
+
+// validateIdentityDefaults checks browser.locale and browser.timezoneId. A
+// locale becomes the Accept-Language header, so it must pass the header value
+// check, without the error repeating it, and parse as a BCP 47 language tag. A
+// time zone is checked for its form only (validTimezoneID), since the binary
+// embeds no zone database.
+func (c *Config) validateIdentityDefaults() []error {
+	var errs []error
+	switch locale := c.Browser.Locale; {
+	case locale == "":
+	case !httpguts.ValidHeaderFieldValue(locale):
+		errs = append(errs, errors.New("invalid browser.locale: it contains a control character (MCP_BROWSER_LOCALE)"))
+	default:
+		if _, err := language.Parse(locale); err != nil {
+			errs = append(errs, fmt.Errorf("invalid browser.locale %q: must be a language tag such as en-US or de-DE (MCP_BROWSER_LOCALE)", locale))
+		}
+	}
+	if zone := c.Browser.TimezoneID; zone != "" && !validTimezoneID(zone) {
+		if httpguts.ValidHeaderFieldValue(zone) {
+			errs = append(errs, fmt.Errorf("invalid browser.timezoneId %q: must be UTC or an IANA zone name such as Europe/Berlin or Etc/GMT+5 (MCP_BROWSER_TIMEZONE_ID)", zone))
+		} else {
+			errs = append(errs, errors.New("invalid browser.timezoneId: it contains a control character (MCP_BROWSER_TIMEZONE_ID)"))
+		}
+	}
+	return errs
+}
+
+// validTimezoneID reports whether zone has the form of a time zone Playwright
+// may accept: UTC, or an Area/Location name (Etc/GMT+5 among them) of ASCII
+// letters, digits, _, -, and +, with / between non-empty parts. Local, which
+// names the host's own zone, has no slash and is refused.
+func validTimezoneID(zone string) bool {
+	if zone == "UTC" {
+		return true
+	}
+	parts := strings.Split(zone, "/")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for _, r := range part {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-', r == '+':
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // validateChromiumSandbox refuses chromium.args that contradict the sandbox

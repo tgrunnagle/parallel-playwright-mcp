@@ -62,7 +62,8 @@ func TestNewCallLimits(t *testing.T) {
 
 // TestNewPoolOptions checks that the pool's Chromium options carry the
 // sandbox and hideAutomationFlag values in effect, and exist whenever either
-// is on, and that the pool gets browser.maxProcesses.
+// is on, and that the pool gets browser.maxProcesses, browser.locale, and
+// browser.timezoneId.
 func TestNewPoolOptions(t *testing.T) {
 	cfg := config.LoadWithDefaults()
 	opts := newPoolOptions(cfg, "http://127.0.0.1:41000")
@@ -80,6 +81,13 @@ func TestNewPoolOptions(t *testing.T) {
 	}
 	if opts.MaxProcesses != config.DefaultMaxProcesses {
 		t.Errorf("MaxProcesses = %d, want %d", opts.MaxProcesses, config.DefaultMaxProcesses)
+	}
+	if opts.Locale != "" || opts.TimezoneID != "" {
+		t.Errorf("Locale, TimezoneID = %q, %q with no config, want empty", opts.Locale, opts.TimezoneID)
+	}
+	cfg.Browser.Locale, cfg.Browser.TimezoneID = "de-DE", "Europe/Berlin"
+	if opts := newPoolOptions(cfg, ""); opts.Locale != "de-DE" || opts.TimezoneID != "Europe/Berlin" {
+		t.Errorf("Locale, TimezoneID = %q, %q; want browser.locale and browser.timezoneId", opts.Locale, opts.TimezoneID)
 	}
 	cfg.Browser.EnabledTypes = []string{"webkit", "chromium"}
 	if want := []browser.BrowserType{browser.BrowserWebKit, browser.BrowserChromium}; !slices.Equal(newPoolOptions(cfg, "").EnabledTypes, want) {
