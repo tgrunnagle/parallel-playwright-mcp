@@ -2964,3 +2964,57 @@ func TestValidateMaxProcesses(t *testing.T) {
 		}
 	})
 }
+
+// TestValidateHeadedDisplay checks that headless off is refused, naming
+// browser.headless, only on Linux with DISPLAY empty and no Xvfb on the
+// PATH, and that the lookup is not consulted where no virtual display is
+// started.
+func TestValidateHeadedDisplay(t *testing.T) {
+	found := func(string) (string, error) { return "/usr/bin/Xvfb", nil }
+	missing := func(name string) (string, error) {
+		return "", fmt.Errorf("exec: %q: executable file not found in $PATH", name)
+	}
+	unused := func(string) (string, error) {
+		t.Error("lookPath consulted where no virtual display is started")
+		return "", nil
+	}
+	tests := []struct {
+		name     string
+		headless bool
+		goos     string
+		display  string
+		lookPath func(string) (string, error)
+		wantErr  bool
+	}{
+		{"headed, linux, no DISPLAY, no Xvfb", false, "linux", "", missing, true},
+		{"headed, linux, no DISPLAY, Xvfb", false, "linux", "", found, false},
+		{"headed, linux, DISPLAY set", false, "linux", ":0", unused, false},
+		{"headed, windows", false, "windows", "", unused, false},
+		{"headed, darwin", false, "darwin", "", unused, false},
+		{"headless, linux, no DISPLAY, no Xvfb", true, "linux", "", unused, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LoadWithDefaults()
+			cfg.Browser.Headless = tt.headless
+			var looked []string
+			lookPath := func(name string) (string, error) {
+				looked = append(looked, name)
+				return tt.lookPath(name)
+			}
+			err := cfg.ValidateHeadedDisplay(tt.goos, tt.display, lookPath)
+			if !tt.wantErr {
+				if err != nil {
+					t.Errorf("ValidateHeadedDisplay = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "browser.headless") || !strings.Contains(err.Error(), "Xvfb") || !strings.Contains(err.Error(), "DISPLAY") {
+				t.Errorf("ValidateHeadedDisplay = %v, want an error naming browser.headless, Xvfb, and DISPLAY", err)
+			}
+			if !slices.Equal(looked, []string{browser.XvfbCommand}) {
+				t.Errorf("looked up %q, want [%s]", looked, browser.XvfbCommand)
+			}
+		})
+	}
+}

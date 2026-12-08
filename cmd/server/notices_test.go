@@ -231,13 +231,23 @@ func TestLaunchNotices(t *testing.T) {
 // processNotices returns the records logProcessNotices logs for cfg.
 func processNotices(t *testing.T, cfg *config.Config) []map[string]any {
 	t.Helper()
+	return hostProcessNotices(t, cfg, "windows", "")
+}
+
+// hostProcessNotices is processNotices on a host whose operating system is
+// goos and whose DISPLAY is display.
+func hostProcessNotices(t *testing.T, cfg *config.Config, goos, display string) []map[string]any {
+	t.Helper()
 	var buf bytes.Buffer
-	logProcessNotices(slog.New(slog.NewJSONHandler(&buf, nil)), cfg)
+	logProcessNotices(slog.New(slog.NewJSONHandler(&buf, nil)), cfg, goos, display)
 	return logRecords(t, &buf)
 }
 
-// TestHeadedNotice checks that headed browsers log one warning that the
-// display's clipboard is shared, and headless ones none.
+// TestHeadedNotice checks that headed browsers sharing a display log one
+// warning that its clipboard is shared, on Windows and macOS and on Linux
+// with DISPLAY set; that on Linux with DISPLAY empty, where each engine gets
+// a virtual display of its own, they log none; and that headless ones never
+// do.
 func TestHeadedNotice(t *testing.T) {
 	const headed = "every browser process shares the display's clipboard"
 	count := func(records []map[string]any) int {
@@ -252,15 +262,31 @@ func TestHeadedNotice(t *testing.T) {
 		}
 		return n
 	}
-	for _, authOn := range []bool{false, true} {
-		cfg := config.LoadWithDefaults()
-		cfg.Auth.Enabled = authOn
-		if got := count(processNotices(t, cfg)); got != 0 {
-			t.Errorf("auth %v, headless: logged %d clipboard warnings, want none", authOn, got)
-		}
-		cfg.Browser.Headless = false
-		if got := count(processNotices(t, cfg)); got != 1 {
-			t.Errorf("auth %v, headed: logged %d clipboard warnings, want one", authOn, got)
+	hosts := []struct {
+		goos, display string
+		// shared is whether headed engines share a display there.
+		shared bool
+	}{
+		{"windows", "", true},
+		{"darwin", "", true},
+		{"linux", ":0", true},
+		{"linux", "", false},
+	}
+	for _, host := range hosts {
+		for _, authOn := range []bool{false, true} {
+			cfg := config.LoadWithDefaults()
+			cfg.Auth.Enabled = authOn
+			if got := count(hostProcessNotices(t, cfg, host.goos, host.display)); got != 0 {
+				t.Errorf("%s, DISPLAY %q, auth %v, headless: logged %d clipboard warnings, want none", host.goos, host.display, authOn, got)
+			}
+			cfg.Browser.Headless = false
+			want := 0
+			if host.shared {
+				want = 1
+			}
+			if got := count(hostProcessNotices(t, cfg, host.goos, host.display)); got != want {
+				t.Errorf("%s, DISPLAY %q, auth %v, headed: logged %d clipboard warnings, want %d", host.goos, host.display, authOn, got, want)
+			}
 		}
 	}
 }

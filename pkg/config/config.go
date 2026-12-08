@@ -1320,6 +1320,23 @@ func (c *Config) CheckLaunchEnvironment(lookupEnv func(string) (string, bool)) e
 	return errors.Join(errs...)
 }
 
+// ValidateHeadedDisplay refuses browser.headless false on a host where every
+// headed launch would fail: Linux with DISPLAY empty, where the pool gives
+// each headed engine its own Xvfb display, and no Xvfb on the PATH. goos is
+// the host's operating system (runtime.GOOS), display its DISPLAY, and
+// lookPath finds a command as exec.LookPath does. The server calls it at
+// startup; Load does not, so a config loads the same on every host.
+func (c *Config) ValidateHeadedDisplay(goos, display string, lookPath func(string) (string, error)) error {
+	if c.Browser.Headless || !browser.UsesVirtualDisplays(goos, display) {
+		return nil
+	}
+	if _, err := lookPath(browser.XvfbCommand); err == nil {
+		return nil
+	}
+	return fmt.Errorf("invalid browser.headless false: with DISPLAY unset, each headed browser runs on a virtual display of its own, and %s is not on the PATH; "+
+		"install Xvfb (the xvfb package), set DISPLAY to a display the browsers may share, or set browser.headless: true (MCP_BROWSER_HEADLESS=true)", browser.XvfbCommand)
+}
+
 // validateUnauthenticatedBind refuses auth off on a non-loopback bind unless
 // server.allowUnauthenticated says every caller that can reach it is trusted.
 // With auth off, any caller that can reach the server can use every tool, and
