@@ -162,8 +162,10 @@ type mockMouse struct {
 	// failMoveAfterDown, when above zero, fails that move after a press
 	// and every later one.
 	failMoveAfterDown int
-	sinceDown         int
-	pressed           bool
+	// downDelay, when above zero, makes a press take that long.
+	downDelay time.Duration
+	sinceDown int
+	pressed   bool
 }
 
 func (m *mockMouse) Move(x, y float64, _ ...playwright.MouseMoveOptions) error {
@@ -186,6 +188,7 @@ func (m *mockMouse) Move(x, y float64, _ ...playwright.MouseMoveOptions) error {
 }
 
 func (m *mockMouse) Down(opts ...playwright.MouseDownOptions) error {
+	time.Sleep(m.downDelay)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.events = append(m.events, "down")

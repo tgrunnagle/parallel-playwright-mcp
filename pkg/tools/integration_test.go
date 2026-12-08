@@ -3734,6 +3734,25 @@ func TestFillToolIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("humanized fill types one line break per CRLF", func(t *testing.T) {
+		navResult, err := navigateHandler(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "navigate", Arguments: map[string]any{
+			"sessionId": sessionID, "url": "data:text/html,<html><body><textarea id=\"h\"></textarea></body></html>",
+		}}})
+		if err != nil || navResult.IsError {
+			t.Fatalf("Navigation failed: %v", extractTextContent(navResult.Content))
+		}
+		result, err := humanizedFill(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "fill", Arguments: map[string]any{
+			"sessionId": sessionID, "selector": "#h", "value": "a\r\nb",
+		}}})
+		if err != nil || result.IsError {
+			t.Fatalf("fill failed: %v %s", err, extractTextContent(result.Content))
+		}
+		sess, _ := mgr.GetSession(ctx, sessionID)
+		if got := inputValue(t, sess.ActivePage()); got != "a\nb" {
+			t.Errorf("value = %q, want one line break", got)
+		}
+	})
+
 	t.Run("default fill unchanged", func(t *testing.T) {
 		page, keys, _ := fillWith(t, fillHandler, map[string]any{"value": "hello"})
 		if got := inputValue(t, page); got != "hello" {

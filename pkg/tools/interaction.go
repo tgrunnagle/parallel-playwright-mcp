@@ -291,7 +291,7 @@ func FillHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutConfig
 			if err := locator.Fill("", opts); err != nil {
 				return elementActionError(ctx, err, "fill", sessionID, label, locator), nil
 			}
-			if err := typeHumanly(ctx, locator, value, newPathRand()); err != nil {
+			if err := typeHumanly(ctx, locator, typedValue(value), newPathRand()); err != nil {
 				return elementActionError(ctx, err, "fill", sessionID, label, locator), nil
 			}
 		} else if err := locator.Fill(value, opts); err != nil {
@@ -1515,10 +1515,14 @@ const fillKindJS = `(el) => {
 
 // typesKeys reports whether a humanized fill types value key by key into an
 // element fillKindJS classified as kind. An <input> Playwright sets the value
-// of, and an <input> given a value with a line break, which typing would turn
-// into Enter where Playwright's fill drops it, are filled as without the
-// setting; so is an element whose kind did not read as one of the three.
+// of, an <input> given a value with a line break, which typing would turn
+// into Enter where Playwright's fill drops it, and any element given a value
+// with a tab, which typing would turn into a focus move, are filled as without
+// the setting; so is an element whose kind did not read as one of the three.
 func typesKeys(kind any, value string) bool {
+	if strings.Contains(value, "\t") {
+		return false
+	}
 	k, _ := kind.(string)
 	switch k {
 	case "other":
@@ -1528,4 +1532,14 @@ func typesKeys(kind any, value string) bool {
 	default:
 		return false
 	}
+}
+
+// crlfReplacer turns each \r\n or lone \r line break into \n.
+var crlfReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+// typedValue returns value as a humanized fill types it: every line break as
+// one \n, so a \r\n break is one Enter press, as Playwright's fill gives one
+// newline for it.
+func typedValue(value string) string {
+	return crlfReplacer.Replace(value)
 }

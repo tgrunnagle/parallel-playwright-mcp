@@ -241,10 +241,17 @@ func pathBudget(ctx context.Context, paths int) time.Duration {
 // leaves the position where the mouse last was. It returns the number of
 // moves sent.
 func movePointer(ctx context.Context, page playwright.Page, rng *rand.Rand, to point, viewport viewportSize, budget time.Duration) (int, error) {
+	return movePointerWith(ctx, page, nil, rng, to, viewport, budget)
+}
+
+// movePointerWith is movePointer sending its moves through calls, so a caller
+// can wait for one the deadline abandoned. A nil calls sends them through
+// callWithContext alone.
+func movePointerWith(ctx context.Context, page playwright.Page, calls *mouseCalls, rng *rand.Rand, to point, viewport viewportSize, budget time.Duration) (int, error) {
 	mouse := page.Mouse()
 	moves := 0
 	move := func(p point) error {
-		if _, err := callWithContext(ctx, func() (any, error) { return nil, mouse.Move(p.X, p.Y) }); err != nil {
+		if err := calls.send(ctx, func() error { return mouse.Move(p.X, p.Y) }); err != nil {
 			return err
 		}
 		moves++
@@ -341,4 +348,39 @@ func recordActionPoint(page playwright.Page, box *playwright.Rect) {
 		return
 	}
 	pointers.set(page, centre)
+}
+
+// mouseCalls sends a sequence of mouse calls through callWithContext and
+// remembers the last one, so a later call can wait until one the deadline
+// abandoned has reached Playwright before it is sent, keeping the calls in
+// order.
+type mouseCalls struct {
+	// last is closed when the last call sent has returned.
+	last chan struct{}
+}
+
+// send runs call through callWithContext. A nil receiver only runs it.
+func (c *mouseCalls) send(ctx context.Context, call func() error) error {
+	if c == nil {
+		_, err := callWithContext(ctx, func() (any, error) { return nil, call() })
+		return err
+	}
+	done := make(chan struct{})
+	c.last = done
+	_, err := callWithContext(ctx, func() (any, error) {
+		defer close(done)
+		return nil, call()
+	})
+	return err
+}
+
+// wait waits until the last call sent has returned, or ctx ends.
+func (c *mouseCalls) wait(ctx context.Context) {
+	if c == nil || c.last == nil {
+		return
+	}
+	select {
+	case <-c.last:
+	case <-ctx.Done():
+	}
 }

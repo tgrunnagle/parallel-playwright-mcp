@@ -248,7 +248,7 @@ func TestMouseDragHandler(t *testing.T) {
 		}
 	})
 
-	t.Run("release after a failed press", func(t *testing.T) {
+	t.Run("no release after a failed press", func(t *testing.T) {
 		page := newMockMousePage()
 		page.mouse.failDown = errors.New("target closed")
 		text, isErr := callMouseTool(t, MouseDragHandler, page, valid)
@@ -256,8 +256,31 @@ func TestMouseDragHandler(t *testing.T) {
 			t.Errorf("result = %q, want [-32005]", text)
 		}
 		events := page.mouse.eventList()
-		if events[len(events)-1] != "up" || slices.Index(events, "down") != len(events)-2 {
-			t.Errorf("events = %v, want down then up last", events)
+		if events[len(events)-1] != "down" || slices.Contains(events, "up") {
+			t.Errorf("events = %v, want the failed press last and no release", events)
+		}
+	})
+
+	t.Run("release waits for a press the deadline abandoned", func(t *testing.T) {
+		page := newMockMousePage()
+		t.Cleanup(page.close)
+		page.mouse.downDelay = 300 * time.Millisecond
+		sess := createInteractionSessionWithMockPage(&page.mockInteractionPage)
+		sess.Pages["tab-1"] = page
+		mgr := &mockSessionManager{getSessionFunc: func(string) (*session.BrowserSession, bool) { return sess, true }}
+		args := map[string]any{"sessionId": "sess-123", "timeout": float64(150)}
+		for k, v := range valid {
+			args[k] = v
+		}
+		result, err := MouseDragHandler(mgr, DefaultTimeoutConfig(), nil)(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: args},
+		})
+		if err != nil || !result.IsError || !strings.HasPrefix(extractTextContent(result.Content), "[-32003]") {
+			t.Fatalf("result = %v %v, want a [-32003] timeout", extractTextContent(result.Content), err)
+		}
+		events := page.mouse.eventList()
+		if len(events) < 2 || events[len(events)-2] != "down" || events[len(events)-1] != "up" {
+			t.Errorf("events = %v, want the abandoned press, then the release", events)
 		}
 	})
 }
@@ -465,6 +488,8 @@ func TestTypesKeys(t *testing.T) {
 		{"input", "hello", true},
 		{"other", "hello", true},
 		{"other", "two\nlines", true},
+		{"other", "a\tb", false},
+		{"input", "a\tb", false},
 		{"input", "two\nlines", false},
 		{"input", "a\rb", false},
 		{"value", "2024-01-15", false},
@@ -474,6 +499,21 @@ func TestTypesKeys(t *testing.T) {
 	} {
 		if got := typesKeys(tc.kind, tc.value); got != tc.want {
 			t.Errorf("typesKeys(%v, %q) = %v, want %v", tc.kind, tc.value, got, tc.want)
+		}
+	}
+}
+
+// TestTypedValue checks that a humanized fill types each line break once.
+func TestTypedValue(t *testing.T) {
+	for in, want := range map[string]string{
+		"a\r\nb":     "a\nb",
+		"a\rb":       "a\nb",
+		"a\nb":       "a\nb",
+		"a\r\n\r\nb": "a\n\nb",
+		"plain":      "plain",
+	} {
+		if got := typedValue(in); got != want {
+			t.Errorf("typedValue(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

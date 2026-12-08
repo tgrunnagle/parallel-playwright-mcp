@@ -483,22 +483,29 @@ func MouseDragHandler(mgr session.BrowserSessionManager, timeoutConfig *TimeoutC
 
 		page, rng := call.act.page, newPathRand()
 		mouse := page.Mouse()
-		toStart, err := movePointer(ctx, page, rng, points[0], viewport, pathBudget(ctx, 2))
+		calls := &mouseCalls{}
+		toStart, err := movePointerWith(ctx, page, calls, rng, points[0], viewport, pathBudget(ctx, 2))
 		if err != nil {
 			return call.failed(ctx, "move to the start", err), nil
 		}
-		_, downErr := callWithContext(ctx, func() (any, error) { return nil, mouse.Down(playwright.MouseDownOptions{Button: button}) })
+		downErr := calls.send(ctx, func() error { return mouse.Down(playwright.MouseDownOptions{Button: button}) })
 		var toEnd int
-		var moveErr error
+		var moveErr, upErr error
 		if downErr == nil {
-			toEnd, moveErr = movePointer(ctx, page, rng, points[1], viewport, pathBudget(ctx, 1))
+			toEnd, moveErr = movePointerWith(ctx, page, calls, rng, points[1], viewport, pathBudget(ctx, 1))
 		}
-		// Release even when the press or a move failed, so the button is not
-		// left down; the call's deadline may have passed, so the release gets
-		// its own.
-		releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
-		_, upErr := callWithContext(releaseCtx, func() (any, error) { return nil, mouse.Up(playwright.MouseUpOptions{Button: button}) })
-		cancelRelease()
+		// Release after a move failed, or after the deadline abandoned the
+		// press or a move, so the button is not left down. A press that
+		// failed on its own pressed nothing, so there is nothing to release.
+		// The deadline may have passed, so the release gets its own, and it
+		// first waits for an abandoned call to reach Playwright, so the
+		// release cannot overtake it.
+		if downErr == nil || ctx.Err() != nil {
+			releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+			calls.wait(releaseCtx)
+			upErr = calls.send(releaseCtx, func() error { return mouse.Up(playwright.MouseUpOptions{Button: button}) })
+			cancelRelease()
+		}
 		switch {
 		case downErr != nil:
 			return call.failed(ctx, "press", downErr), nil
