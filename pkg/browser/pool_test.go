@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2527,6 +2528,385 @@ func TestBuildLaunchOptionsSandbox(t *testing.T) {
 // zeroKey is the key of the zero owner's engine of browserType.
 func zeroKey(browserType BrowserType) engineKey {
 	return engineKey{browserType: browserType}
+}
+
+// fakeDisplays is a display starter for a pool's tests: it hands out displays
+// named :1, :2, and so on, or fails while fail is set, and counts the starts
+// and the stops of each display.
+type fakeDisplays struct {
+	mu      sync.Mutex
+	fail    error
+	starts  int
+	stopped map[string]int
+}
+
+func (f *fakeDisplays) start() (*virtualDisplay, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.starts++
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	name := ":" + strconv.Itoa(f.starts)
+	return &virtualDisplay{
+		name:     name,
+		authFile: "/tmp/" + displayDirPrefix + name[1:] + "/" + displayAuthFile,
+		stopFunc: func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.stopped == nil {
+				f.stopped = make(map[string]int)
+			}
+			f.stopped[name]++
+		},
+	}, nil
+}
+
+func (f *fakeDisplays) startCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.starts
+}
+
+func (f *fakeDisplays) stops(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopped[name]
+}
+
+// launchRecorder wraps a fakeLauncher's launch and keeps the options of each
+// launch.
+type launchRecorder struct {
+	mu   sync.Mutex
+	opts []playwright.BrowserTypeLaunchOptions
+}
+
+func (r *launchRecorder) wrap(launch launchFunc) launchFunc {
+	return func(pw *playwright.Playwright, browserType BrowserType, opts playwright.BrowserTypeLaunchOptions) (playwright.Browser, error) {
+		r.mu.Lock()
+		r.opts = append(r.opts, opts)
+		r.mu.Unlock()
+		return launch(pw, browserType, opts)
+	}
+}
+
+func (r *launchRecorder) launches() []playwright.BrowserTypeLaunchOptions {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.opts)
+}
+
+// newDisplayPool returns a newOwnerPool with the given headless default and
+// virtualDisplays, starting displays through a fakeDisplays and recording
+// each launch's options.
+func newDisplayPool(t *testing.T, headless, virtualDisplays bool) (*browserPool, *fakeLauncher, *fakeDisplays, *launchRecorder) {
+	t.Helper()
+	p, l, _ := newOwnerPool(t)
+	d := &fakeDisplays{}
+	r := &launchRecorder{}
+	p.defaultHeadless = headless
+	p.virtualDisplays = virtualDisplays
+	p.startDisplay = d.start
+	p.launchBrowser = r.wrap(l.launch)
+	return p, l, d, r
+}
+
+// TestBuildLaunchOptionsVirtualDisplay checks that a headed Chromium launch
+// on a pool with virtual displays (Linux with DISPLAY empty) starts one
+// display and passes a DISPLAY and an XAUTHORITY naming it to the launch,
+// with the server's own environment, and that with DISPLAY set or headless
+// on no display is started and the launch environment is left unset, so the
+// browser inherits the server's.
+func TestBuildLaunchOptionsVirtualDisplay(t *testing.T) {
+	t.Setenv("PPMCP_DISPLAY_TEST", "kept")
+	for _, tc := range []struct {
+		name            string
+		headless        bool
+		virtualDisplays bool
+		wantDisplay     bool
+	}{
+		{"headed, DISPLAY empty", false, true, true},
+		{"display set", false, false, false},
+		{"headless", true, true, false},
+		{"headless, display set", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, d, r := newDisplayPool(t, tc.headless, tc.virtualDisplays)
+			mustContext(t, p, BrowserChromium, sessionOwner(tc.name))
+			launches := r.launches()
+			if len(launches) != 1 {
+				t.Fatalf("%d launches, want 1", len(launches))
+			}
+			env := launches[0].Env
+			if !tc.wantDisplay {
+				if n := d.startCount(); n != 0 {
+					t.Errorf("%d displays started, want none", n)
+				}
+				if env != nil {
+					t.Errorf("launch Env = %v, want unset", env)
+				}
+				return
+			}
+			if n := d.startCount(); n != 1 {
+				t.Fatalf("%d displays started, want 1", n)
+			}
+			if env["DISPLAY"] != ":1" {
+				t.Errorf("launch DISPLAY = %q, want :1", env["DISPLAY"])
+			}
+			if want := "/tmp/" + displayDirPrefix + "1/" + displayAuthFile; env["XAUTHORITY"] != want {
+				t.Errorf("launch XAUTHORITY = %q, want %q", env["XAUTHORITY"], want)
+			}
+			if env["PPMCP_DISPLAY_TEST"] != "kept" {
+				t.Errorf("launch Env lacks the server's own environment: PPMCP_DISPLAY_TEST = %q", env["PPMCP_DISPLAY_TEST"])
+			}
+		})
+	}
+
+	t.Run("every headed engine gets its own", func(t *testing.T) {
+		p, _, d, r := newDisplayPool(t, false, true)
+		mustContext(t, p, BrowserChromium, alice)
+		mustContext(t, p, BrowserChromium, alice)
+		mustContext(t, p, BrowserChromium, bob)
+		mustContext(t, p, BrowserFirefox, bob)
+		if n := d.startCount(); n != 3 {
+			t.Errorf("%d displays started for three engines, want 3", n)
+		}
+		var displays []string
+		for _, opts := range r.launches() {
+			displays = append(displays, opts.Env["DISPLAY"])
+		}
+		slices.Sort(displays)
+		if want := []string{":1", ":2", ":3"}; !slices.Equal(displays, want) {
+			t.Errorf("launch displays = %q, want %q", displays, want)
+		}
+	})
+}
+
+// TestVirtualDisplayLifetime checks that an engine's virtual display is
+// stopped, once, wherever the engine's process slot is given back: when a
+// closed engine exits, when a lost engine disconnects, when its launch
+// fails, and when the pool stops.
+func TestVirtualDisplayLifetime(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("closed engine exits", func(t *testing.T) {
+		p, _, d, _ := newDisplayPool(t, false, true)
+		c := mustContext(t, p, BrowserChromium, sessionOwner("closed"))
+		if err := p.CloseContext(ctx, c); err != nil {
+			t.Fatalf("CloseContext = %v", err)
+		}
+		p.background.Wait()
+		if n := d.stops(":1"); n != 1 {
+			t.Errorf("display stopped %d times after its engine exited, want 1", n)
+		}
+		p.mu.Lock()
+		held, displays := p.processes, len(p.displays)
+		p.mu.Unlock()
+		if held != 0 || displays != 0 {
+			t.Errorf("processes = %d, displays = %d after the exit, want 0 and 0", held, displays)
+		}
+	})
+
+	t.Run("closed engine that has not exited keeps its display", func(t *testing.T) {
+		p, _, d, _ := newDisplayPool(t, false, true)
+		c := mustContext(t, p, BrowserChromium, sessionOwner("stuck"))
+		browserOf(t, c).keepConnected = true
+		if err := p.CloseContext(ctx, c); err != nil {
+			t.Fatalf("CloseContext = %v", err)
+		}
+		p.background.Wait()
+		if n := d.stops(":1"); n != 0 {
+			t.Fatalf("display stopped %d times before its engine exited, want 0", n)
+		}
+		browserOf(t, c).disconnect()
+		p.background.Wait()
+		if n := d.stops(":1"); n != 1 {
+			t.Errorf("display stopped %d times once its engine exited, want 1", n)
+		}
+	})
+
+	t.Run("lost engine", func(t *testing.T) {
+		p, _, d, _ := newDisplayPool(t, false, true)
+		c := mustContext(t, p, BrowserChromium, alice)
+		mustContext(t, p, BrowserChromium, bob)
+		browserOf(t, c).disconnect()
+		p.background.Wait()
+		if n := d.stops(":1"); n != 1 {
+			t.Errorf("lost engine's display stopped %d times, want 1", n)
+		}
+		if n := d.stops(":2"); n != 0 {
+			t.Errorf("the other owner's display stopped %d times, want 0", n)
+		}
+		p.mu.Lock()
+		held := p.processes
+		p.mu.Unlock()
+		if held != 1 {
+			t.Errorf("processes = %d after the loss, want 1", held)
+		}
+	})
+
+	t.Run("launch fails", func(t *testing.T) {
+		p, l, d, _ := newDisplayPool(t, false, true)
+		l.gate = func(n int) error {
+			if n == 1 {
+				return errors.New("browser failed to start")
+			}
+			return nil
+		}
+		if _, err := p.NewContext(ctx, BrowserChromium, ContextOptions{Owner: alice}); err == nil {
+			t.Fatal("NewContext succeeded with a failing launch")
+		}
+		if n := d.stops(":1"); n != 1 {
+			t.Errorf("display stopped %d times after its launch failed, want 1", n)
+		}
+		mustContext(t, p, BrowserChromium, alice)
+		if n := d.startCount(); n != 2 {
+			t.Errorf("%d displays started, want 2: the next launch starts a new one", n)
+		}
+	})
+
+	t.Run("stop waits for a launch in flight", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			failing bool
+		}{
+			{"launch returns a browser", false},
+			{"launch fails", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, l, d, _ := newDisplayPool(t, false, true)
+				l.started = make(chan int, 1)
+				release := make(chan struct{})
+				l.gate = func(int) error {
+					<-release
+					if tc.failing {
+						return errors.New("playwright stopped")
+					}
+					return nil
+				}
+				go func() {
+					_, _ = p.NewContext(ctx, BrowserChromium, ContextOptions{Owner: alice})
+				}()
+				<-l.started
+
+				stopped := make(chan error, 1)
+				go func() { stopped <- p.Stop(ctx) }()
+				select {
+				case err := <-stopped:
+					t.Fatalf("Stop returned (%v) while a headed launch was in flight, before its display was stopped", err)
+				case <-time.After(100 * time.Millisecond):
+				}
+				close(release)
+				select {
+				case err := <-stopped:
+					if err != nil {
+						t.Fatalf("Stop = %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("Stop did not return after the launch did")
+				}
+				if n := d.stops(":1"); n != 1 {
+					t.Errorf("the in-flight launch's display stopped %d times by the time Stop returned, want 1", n)
+				}
+				if !tc.failing && !l.browser(1).isClosed() {
+					t.Error("the browser launched after Stop was not closed")
+				}
+			})
+		}
+	})
+
+	t.Run("stop", func(t *testing.T) {
+		p, _, d, _ := newDisplayPool(t, false, true)
+		mustContext(t, p, BrowserChromium, alice)
+		mustContext(t, p, BrowserChromium, bob)
+		if err := p.Stop(ctx); err != nil {
+			t.Fatalf("Stop = %v", err)
+		}
+		for _, name := range []string{":1", ":2"} {
+			if n := d.stops(name); n != 1 {
+				t.Errorf("display %s stopped %d times by Stop, want 1", name, n)
+			}
+		}
+		p.mu.Lock()
+		displays := len(p.displays)
+		p.mu.Unlock()
+		if displays != 0 {
+			t.Errorf("%d displays tracked after Stop, want 0", displays)
+		}
+	})
+}
+
+// TestVirtualDisplayStartFailure checks that a display starter that fails
+// fails the launch without launching a browser, gives the process slot back,
+// and that the next launch tries again.
+func TestVirtualDisplayStartFailure(t *testing.T) {
+	logs := captureLogs(t)
+	p, l, d, _ := newDisplayPool(t, false, true)
+	p.maxProcesses = 1
+	d.fail = errors.New("Xvfb did not report its display within 5s")
+
+	_, err := p.NewContext(context.Background(), BrowserChromium, ContextOptions{Owner: alice})
+	if err == nil || !errors.Is(err, errVirtualDisplay) || !strings.Contains(err.Error(), "within 5s") {
+		t.Fatalf("NewContext = %v, want the display's start failure", err)
+	}
+	if n := l.count(); n != 0 {
+		t.Errorf("%d browsers launched without a display, want none", n)
+	}
+	p.mu.Lock()
+	held, launches := p.processes, len(p.launches)
+	p.mu.Unlock()
+	if held != 0 || launches != 0 {
+		t.Errorf("processes = %d, launches = %d after the failure, want 0 and 0", held, launches)
+	}
+	for _, rec := range logs.records(t, "failed to launch browser engine") {
+		if _, ok := rec["chromiumSandbox"]; ok {
+			t.Errorf("display failure logged %v, want no chromiumSandbox: the browser never launched", rec)
+		}
+	}
+
+	d.mu.Lock()
+	d.fail = nil
+	d.mu.Unlock()
+	mustContext(t, p, BrowserChromium, alice)
+	if n := d.startCount(); n != 2 {
+		t.Errorf("%d display starts, want 2: the next launch tries again", n)
+	}
+	if n := l.count(); n != 1 {
+		t.Errorf("%d browsers launched, want 1", n)
+	}
+}
+
+// TestXauthorityEntry checks the cookie file's one entry: FamilyWild, an
+// empty address and display number, so it matches whichever display Xvfb
+// picks, and the cookie under MIT-MAGIC-COOKIE-1.
+func TestXauthorityEntry(t *testing.T) {
+	cookie := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	got := xauthorityEntry(cookie)
+	want := []byte{0xff, 0xff, 0, 0, 0, 0, 0, 18}
+	want = append(want, "MIT-MAGIC-COOKIE-1"...)
+	want = append(want, 0, 16)
+	want = append(want, cookie...)
+	if !slices.Equal(got, want) {
+		t.Errorf("xauthorityEntry = %x, want %x", got, want)
+	}
+}
+
+// TestUsesVirtualDisplays checks that only Linux with DISPLAY empty gives
+// headed engines displays of their own.
+func TestUsesVirtualDisplays(t *testing.T) {
+	for _, tc := range []struct {
+		goos, display string
+		want          bool
+	}{
+		{"linux", "", true},
+		{"linux", ":0", false},
+		{"windows", "", false},
+		{"darwin", "", false},
+	} {
+		if got := UsesVirtualDisplays(tc.goos, tc.display); got != tc.want {
+			t.Errorf("UsesVirtualDisplays(%q, %q) = %v, want %v", tc.goos, tc.display, got, tc.want)
+		}
+	}
 }
 
 // TestContextIdentityDefaults checks that a context with no locale or time

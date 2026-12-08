@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -214,6 +215,133 @@ func TestContainerHardening(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestContainerHeaded replaces this checkout's deployment with one that runs
+// browsers headed, from the image's config.yaml with browser.headless false,
+// under the hardened run flags. It checks that a session navigates, that its
+// Chromium runs without --headless on a DISPLAY an Xvfb serves as mcpuser,
+// and that Chromium's sandbox holds as in TestContainerHardening; then it
+// removes the deployment.
+func TestContainerHeaded(t *testing.T) {
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Fatalf("the container tests need the docker CLI: %v", err)
+	}
+	// The image's own config with only browser.headless changed, as
+	// MCP_BROWSER_HEADLESS=false would set it.
+	shipped, err := os.ReadFile(filepath.Join(root, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	headed := regexp.MustCompile(`(?m)^(\s+headless:\s*)true\b`).ReplaceAll(shipped, []byte("${1}false"))
+	if bytes.Equal(headed, shipped) {
+		t.Fatal("config.yaml has no browser.headless: true to turn off")
+	}
+	configPath := filepath.Join(t.TempDir(), "headed.yaml")
+	if err := os.WriteFile(configPath, headed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := devdocker(root, "up", "--root", root, "--config", configPath, "--allowed-hosts", "localhost")
+	t.Cleanup(func() {
+		if out, err := devdocker(root, "down", "--root", root); err != nil {
+			t.Errorf("devdocker down: %v\n%s", err, out)
+		}
+	})
+	if err != nil {
+		t.Fatalf("devdocker up: %v\n%s", err, out)
+	}
+	name := deploymentUpLine.FindStringSubmatch(out)
+	endpoint := deploymentMCPLine.FindStringSubmatch(out)
+	if name == nil || endpoint == nil {
+		t.Fatalf("devdocker up printed no deployment name or MCP endpoint:\n%s", out)
+	}
+	dep := containerDeployment{name: name[1], image: "playwright-mcp:" + name[1], baseURL: endpoint[1]}
+
+	client, sessionID := newContainerSession(t, dep.baseURL)
+	if err := client.Navigate(context.Background(), sessionID, "data:text/html,<h1>headed</h1>"); err != nil {
+		t.Fatalf("navigate: %v", err)
+	}
+	result := callContainerTool(t, client, "extract_text", map[string]any{"sessionId": sessionID})
+	if result.IsError || len(result.Content) == 0 || !strings.Contains(result.Content[0].Text, "headed") {
+		t.Fatalf("extract_text = %+v, want the fixture's heading", result.Content)
+	}
+
+	procs := processes(t, dep.name)
+	// Playwright launches the browser process with --remote-debugging-pipe;
+	// its children carry --type.
+	var browserProcs []process
+	var renderers []process
+	for _, p := range procs {
+		if strings.Contains(p.cmdline, "--no-sandbox") {
+			t.Errorf("process %d runs with --no-sandbox: %s", p.pid, p.cmdline)
+		}
+		switch {
+		case strings.Contains(p.cmdline, "--type=renderer"):
+			renderers = append(renderers, p)
+		case strings.Contains(p.cmdline, "--remote-debugging-pipe") && !strings.Contains(p.cmdline, "--type="):
+			browserProcs = append(browserProcs, p)
+		}
+	}
+	if len(browserProcs) != 1 || len(renderers) == 0 {
+		t.Fatalf("%d Chromium browser processes and %d renderers, want one and at least one:\n%s", len(browserProcs), len(renderers), formatProcesses(procs))
+	}
+	browserProc := browserProcs[0]
+	for _, arg := range strings.Fields(browserProc.cmdline) {
+		if arg == "--headless" || strings.HasPrefix(arg, "--headless=") {
+			t.Errorf("the Chromium browser process runs with %s: %s", arg, browserProc.cmdline)
+		}
+	}
+
+	// The browser's DISPLAY names a display whose listening sockets belong to
+	// an Xvfb. With -displayfd Xvfb writes no lock file, so the sockets name
+	// it: each listening socket for display N in /proc/net/unix (flag
+	// __SO_ACCEPTCON, 00010000) is matched to the process holding its inode.
+	environ := dockerOK(t, "exec", dep.name, "cat", "/proc/"+strconv.Itoa(browserProc.pid)+"/environ")
+	var display string
+	for _, kv := range strings.Split(environ, "\x00") {
+		if v, ok := strings.CutPrefix(kv, "DISPLAY="); ok {
+			display = v
+		}
+	}
+	number, ok := strings.CutPrefix(display, ":")
+	if !ok || number == "" {
+		t.Fatalf("the Chromium browser process's DISPLAY = %q, want :<n>", display)
+	}
+	const listenersScript = `for inode in $(awk -v a="/tmp/.X11-unix/X$1" -v b="@/tmp/.X11-unix/X$1" '$4 == "00010000" && ($8 == a || $8 == b) {print $7}' /proc/net/unix); do
+  for f in /proc/[0-9]*/fd/*; do
+    [ "$(readlink "$f" 2>/dev/null)" = "socket:[$inode]" ] && echo "${f#/proc/}"
+  done
+done | cut -d/ -f1 | sort -u`
+	owners := strings.Fields(dockerOK(t, "exec", dep.name, "sh", "-c", listenersScript, "sh", number))
+	if len(owners) != 1 {
+		t.Fatalf("display %s's listening sockets are held by processes %q, want one X server", display, owners)
+	}
+	xvfbPID, err := strconv.Atoi(owners[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmdline := dockerOK(t, "exec", dep.name, "cat", "/proc/"+strconv.Itoa(xvfbPID)+"/cmdline"); !strings.HasPrefix(cmdline, "Xvfb\x00") {
+		t.Errorf("display %s is served by process %d running %q, want Xvfb", display, xvfbPID, strings.ReplaceAll(cmdline, "\x00", " "))
+	}
+	status := dockerOK(t, "exec", dep.name, "cat", "/proc/"+strconv.Itoa(xvfbPID)+"/status")
+	if uid := regexp.MustCompile(`(?m)^Uid:\s+(\d+)`).FindStringSubmatch(status); uid == nil || uid[1] != "10001" {
+		t.Errorf("Xvfb %d runs as uid %v, want 10001:\n%s", xvfbPID, uid, status)
+	}
+	t.Logf("Chromium %d on display %s, served by Xvfb %d; %d renderers", browserProc.pid, display, xvfbPID, len(renderers))
+
+	// Chromium's sandbox filter sits on top of Docker's, so a sandboxed
+	// renderer carries more filters than PID 1.
+	base := seccompFilters(t, dep.name, 1)
+	for _, r := range renderers {
+		if n := seccompFilters(t, dep.name, r.pid); n <= base {
+			t.Errorf("renderer %d carries %d seccomp filters, want more than PID 1's %d (Chromium's sandbox filter on top of Docker's)", r.pid, n, base)
+		}
+	}
 }
 
 // devdocker runs cmd/devdocker with args from the checkout root and returns

@@ -88,15 +88,17 @@ func logLaunchNotices(logger *slog.Logger, cfg *config.Config) {
 }
 
 // logProcessNotices logs, once at startup, the warnings the browser process
-// settings call for. Startup goes on in every case.
-//   - With browser.headless false, every browser process draws on the one
-//     display, whose clipboard they all share: text one session copies can
-//     be pasted in another.
+// settings call for on a host whose operating system is goos (runtime.GOOS)
+// and whose DISPLAY is display. Startup goes on in every case.
+//   - With browser.headless false and a display the browser processes share,
+//     whose clipboard they all share: text one session copies can be pasted
+//     in another. That is every host but Linux with DISPLAY unset, where each
+//     engine gets a virtual display of its own.
 //   - With auth off, every session has its own browser process, so
 //     browser.maxProcesses below session.maxTotal caps the sessions at once
 //     below maxTotal.
-func logProcessNotices(logger *slog.Logger, cfg *config.Config) {
-	if !cfg.Browser.Headless {
+func logProcessNotices(logger *slog.Logger, cfg *config.Config, goos, display string) {
+	if !cfg.Browser.Headless && !browser.UsesVirtualDisplays(goos, display) {
 		logger.Warn("browsers run headed: every browser process shares the display's clipboard, so text one session copies can be pasted in another; run headless to keep it per process",
 			"setting", "browser.headless")
 	}

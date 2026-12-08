@@ -36,15 +36,18 @@ ARG PLAYWRIGHT_BROWSERS=chromium
 ENV PLAYWRIGHT_DRIVER_PATH=/opt/playwright/driver \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright/browsers
 
-# Install ca-certificates, the Playwright driver and browsers, and the
-# browsers' system dependencies. The playwright-cli binary (built from the
-# project's pinned playwright-go version) ensures browser versions match the
-# library expectations. The driver installs node executable by its owner
-# only, so everything under /opt/playwright is made readable, and executable
-# where it already is, by every user.
+# Install ca-certificates, Xvfb and xauth, the Playwright driver and
+# browsers, and the browsers' system dependencies. With browser.headless
+# false (MCP_BROWSER_HEADLESS=false) the server starts an Xvfb display for
+# each browser process, whose socket and cookie it keeps on the /tmp
+# tmpfs; the image's default stays headless. The playwright-cli binary
+# (built from the project's pinned playwright-go version) ensures browser
+# versions match the library expectations. The driver installs node
+# executable by its owner only, so everything under /opt/playwright is made
+# readable, and executable where it already is, by every user.
 COPY --from=builder /build/playwright-cli /usr/local/bin/playwright
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl && \
+    apt-get install -y --no-install-recommends ca-certificates curl xvfb xauth && \
     playwright install --with-deps $(echo "$PLAYWRIGHT_BROWSERS" | tr ',' ' ') && \
     chmod -R a+rX /opt/playwright && \
     rm /usr/local/bin/playwright && \

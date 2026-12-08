@@ -26,5 +26,10 @@ jobs:
       - name: Install Playwright browsers
         run: task setup
 
+      # TestVirtualDisplayPerEngine starts an Xvfb per headed engine and
+      # checks with xdpyinfo that a client without its cookie is refused.
+      - name: Install Xvfb and xdpyinfo
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb x11-utils
+
       - name: Run integration tests
         run: task test:integration

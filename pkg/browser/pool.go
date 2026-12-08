@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -695,6 +696,21 @@ type browserPool struct {
 	// failures is the snapshot ProbeFailures returns, published with engines.
 	failures atomic.Pointer[map[BrowserType]ProbeFailure]
 
+	// virtualDisplays is set when each headed engine gets a virtual display
+	// of its own (UsesVirtualDisplays); tests set it.
+	virtualDisplays bool
+	// startDisplay starts a headed engine's virtual display; tests replace
+	// it.
+	startDisplay displayStarter
+	// displays holds the virtual display of each launched engine that has
+	// one, from its launch until its process slot is given back, when the
+	// display is stopped after p.mu is released.
+	displays map[playwright.Browser]*virtualDisplay
+	// displayLaunches counts the launches in flight that start a virtual
+	// display, until each has handed its display to the pool or stopped it,
+	// so Stop can wait for a display that is not yet in displays.
+	displayLaunches sync.WaitGroup
+
 	// launchBrowser launches a browser; tests replace it.
 	launchBrowser launchFunc
 	// now, afterFunc, probeTimeout, and reprobeInterval are time.Now,
@@ -753,6 +769,9 @@ func NewBrowserPoolWithOptions(opts PoolOptions) BrowserPool {
 		defaultHeadless: opts.DefaultHeadless,
 		proxy:           opts.Proxy,
 		enabledTypes:    slices.Clone(opts.EnabledTypes),
+		virtualDisplays: UsesVirtualDisplays(runtime.GOOS, os.Getenv("DISPLAY")),
+		startDisplay:    startXvfb,
+		displays:        make(map[playwright.Browser]*virtualDisplay),
 		locale:          opts.Locale,
 		timezoneID:      opts.TimezoneID,
 		launchBrowser:   playwrightLaunch,
@@ -795,8 +814,10 @@ func (p *browserPool) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop closes all browsers and the Playwright runtime. A launch still in
-// flight closes its browser when it returns.
+// Stop closes all browsers and the Playwright runtime, then stops every
+// engine's virtual display and waits for them. A launch still in flight
+// closes its browser, and stops its display, when it returns; Stop waits for
+// that too when the launch started a display.
 func (p *browserPool) Stop(ctx context.Context) error {
 	slog.Debug("browser pool stopping")
 
@@ -805,6 +826,15 @@ func (p *browserPool) Stop(ctx context.Context) error {
 		return ctx.Err()
 	default:
 	}
+
+	// Deferred first so it runs last, once the pool lock is released: the
+	// lock is never held across a display's stop. A headed launch still in
+	// flight needs the lock to finish, and then stops its own display.
+	var displays []*virtualDisplay
+	defer func() {
+		stopDisplays(displays)
+		p.displayLaunches.Wait()
+	}()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -857,6 +887,10 @@ func (p *browserPool) Stop(ctx context.Context) error {
 	p.waiting = make(map[engineKey]int)
 	p.closing = make(map[playwright.Browser]engineKey)
 	p.processes = 0
+	for _, d := range p.displays {
+		displays = append(displays, d)
+	}
+	p.displays = make(map[playwright.Browser]*virtualDisplay)
 	if p.sweep != nil {
 		p.sweep.Stop()
 		p.sweep = nil
@@ -1337,8 +1371,11 @@ func (p *browserPool) prepareContext(key engineKey, opts ContextOptions, a *crea
 
 // startLaunchLocked takes a process slot for key's engine, or returns a
 // *ProcessLimitError when none is free, and starts its launch in the
-// background. The launch's done closes once it has returned and the pool has
-// recorded its result. The caller holds p.mu.
+// background. A headed launch on a pool with virtualDisplays first starts the
+// engine's virtual display and passes it to the launch in DISPLAY and
+// XAUTHORITY; a display that fails to start fails the launch. The launch's
+// done closes once it has returned and the pool has recorded its result. The
+// caller holds p.mu.
 func (p *browserPool) startLaunchLocked(key engineKey) (*launch, error) {
 	if p.maxProcesses > 0 && p.processes >= p.maxProcesses {
 		attrs := append(key.logAttrs(), "maxProcesses", p.maxProcesses)
@@ -1354,30 +1391,60 @@ func (p *browserPool) startLaunchLocked(key engineKey) (*launch, error) {
 	p.launches[key] = l
 	pw := p.playwright
 	launchOpts := buildLaunchOptions(key.browserType, p.defaultHeadless, p.launchOptions[key.browserType], p.proxy)
+	headed := launchOpts.Headless != nil && !*launchOpts.Headless
+	var startDisplay displayStarter
+	if headed && p.virtualDisplays {
+		startDisplay = p.startDisplay
+		p.displayLaunches.Add(1)
+	}
 	slog.Info("lazy-launching browser engine", key.logAttrs()...)
 	go func() {
-		browser, err := p.launchBrowser(pw, key.browserType, launchOpts)
+		if startDisplay != nil {
+			defer p.displayLaunches.Done()
+		}
+		var display *virtualDisplay
+		var browser playwright.Browser
+		var err error
+		if startDisplay != nil {
+			if display, err = startDisplay(); err != nil {
+				err = fmt.Errorf("%w: %w", errVirtualDisplay, err)
+			} else {
+				launchOpts.Env = display.env()
+			}
+		}
+		if err == nil {
+			browser, err = p.launchBrowser(pw, key.browserType, launchOpts)
+		}
 		p.mu.Lock()
-		defer p.mu.Unlock()
-		p.finishLaunchLocked(key, l, browser, err)
+		cleanup := p.finishLaunchLocked(key, l, browser, display, err)
 		close(l.done)
+		p.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
 	}()
 	return l, nil
 }
 
-// finishLaunchLocked records the result of l, key's launch: on success the
-// engine joins the pool, on failure its process slot is given back. A launch
-// that returns after Stop closes its browser. The caller holds p.mu.
-func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playwright.Browser, err error) {
+// finishLaunchLocked records the result of l, key's launch, which ran on
+// display (nil for none): on success the engine joins the pool with its
+// display, and on failure its process slot is given back. It returns the
+// cleanup the caller runs once p.mu is released, or nil: a failed launch's
+// display is stopped, and a launch that returns after Stop closes its browser
+// and then stops its display. The caller holds p.mu.
+func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playwright.Browser, display *virtualDisplay, err error) (cleanup func()) {
 	browserType := key.browserType
 	if p.launches[key] != l {
 		// Stop ran during the launch and gave back every slot.
 		l.err = ErrPoolNotRunning
-		if err == nil {
-			slog.Warn("pool stopped while launching browser engine; closing it", key.logAttrs()...)
-			go func() { _ = browser.Close() }()
+		if err != nil {
+			return display.stop
 		}
-		return
+		slog.Warn("pool stopped while launching browser engine; closing it", key.logAttrs()...)
+		return func() {
+			_ = browser.Close()
+			display.stop()
+		}
 	}
 	delete(p.launches, key)
 	defer p.publishEnginesLocked()
@@ -1387,7 +1454,7 @@ func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playw
 	if err != nil {
 		p.processes--
 		attrs := append(key.logAttrs(), "error", err)
-		if browserType == BrowserChromium {
+		if browserType == BrowserChromium && !errors.Is(err, errVirtualDisplay) {
 			sandbox := p.launchOptions[browserType] != nil && p.launchOptions[browserType].Sandbox
 			attrs = append(attrs, "chromiumSandbox", sandbox)
 			if sandbox {
@@ -1396,9 +1463,12 @@ func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playw
 		}
 		slog.Error("failed to launch browser engine", attrs...)
 		l.err = fmt.Errorf("failed to launch %s: %w", browserType, err)
-		return
+		return display.stop
 	}
 	p.browsers[key] = browser
+	if display != nil {
+		p.displays[browser] = display
+	}
 	p.watchDisconnect(key, browser)
 
 	version := browser.Version()
@@ -1414,9 +1484,14 @@ func (p *browserPool) finishLaunchLocked(key engineKey, l *launch, browser playw
 		p.stats[browserType] = &BrowserStats{}
 	}
 	p.stats[browserType].Running = true
-	slog.Info("browser engine launched", key.logAttrs()...)
+	attrs := key.logAttrs()
+	if display != nil {
+		attrs = append(attrs, "display", display.name)
+	}
+	slog.Info("browser engine launched", attrs...)
 	// Every caller may have given up during the launch.
 	p.closeIfIdleLocked(key)
+	return nil
 }
 
 // playwrightLaunch launches a browser of browserType through pw.
@@ -1623,10 +1698,10 @@ func (p *browserPool) idleExpired(key engineKey, browser playwright.Browser, t *
 }
 
 // closeEngineLocked removes key's idle engine from the pool and closes its
-// browser in the background. The engine keeps its process slot until its
-// browser disconnects; one that has not exitWait after the close is logged
-// once. It returns a channel closed once the close has returned. The caller
-// holds p.mu.
+// browser in the background. The engine keeps its process slot, and its
+// virtual display, until its browser disconnects; one that has not exitWait
+// after the close is logged once. It returns a channel closed once the close
+// has returned. The caller holds p.mu.
 func (p *browserPool) closeEngineLocked(key engineKey, browser playwright.Browser) <-chan struct{} {
 	p.removeEngineLocked(key, browser)
 	p.closing[browser] = key
@@ -1645,8 +1720,9 @@ func (p *browserPool) closeEngineLocked(key engineKey, browser playwright.Browse
 		// reports itself disconnected gives its slot back now.
 		if !browser.IsConnected() {
 			p.mu.Lock()
-			p.exitedLocked(browser)
+			_, display := p.exitedLocked(browser)
 			p.mu.Unlock()
+			display.stop()
 		}
 	}()
 	p.afterFunc(exitWait, func() {
@@ -1672,15 +1748,25 @@ func (p *browserPool) closingLocked(key engineKey) bool {
 }
 
 // exitedLocked gives back the process slot of browser, an engine the pool
-// closed, once it has disconnected, and reports whether browser was one. The
-// caller holds p.mu.
-func (p *browserPool) exitedLocked(browser playwright.Browser) bool {
+// closed, once it has disconnected, and reports whether browser was one. It
+// returns the engine's virtual display, if any, which the caller stops once
+// p.mu is released. The caller holds p.mu.
+func (p *browserPool) exitedLocked(browser playwright.Browser) (exited bool, display *virtualDisplay) {
 	if _, ok := p.closing[browser]; !ok {
-		return false
+		return false, nil
 	}
 	delete(p.closing, browser)
+	return true, p.releaseSlotLocked(browser)
+}
+
+// releaseSlotLocked gives back the process slot of browser, an engine whose
+// browser has disconnected, and returns its virtual display, if any, which
+// the caller stops once p.mu is released. The caller holds p.mu.
+func (p *browserPool) releaseSlotLocked(browser playwright.Browser) *virtualDisplay {
 	p.processes--
-	return true
+	display := p.displays[browser]
+	delete(p.displays, browser)
+	return display
 }
 
 // chromiumProxyOnlyArgs are added after the configured args of a Chromium

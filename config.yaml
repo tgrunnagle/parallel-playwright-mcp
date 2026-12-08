@@ -64,8 +64,11 @@ browser:
   # the server refuses to start with one in any engine's args; on, it starts
   # and logs a warning listing them. No environment variable.
   allowUnsafeArgs: false
-  # Run browsers in headless mode (no visible window). Headed, every browser
-  # process shares the display's clipboard, and the server warns at startup.
+  # Run browsers in headless mode (no visible window). Headed on Linux with
+  # DISPLAY unset, as in the container, each browser process gets an Xvfb
+  # display of its own (Xvfb must be installed), so the clipboard stays per
+  # process. Headed on a shared display (Windows, macOS, or DISPLAY set),
+  # every process shares its clipboard, and the server warns at startup.
   headless: true
   slowMo: 0                # Slow down operations by specified milliseconds (useful for debugging)
   # Shut down and exit with status 1 once a browser type is reported

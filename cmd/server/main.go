@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -164,13 +166,19 @@ func run(parent context.Context, emergencyCleanup **shutdown.EmergencyCleanup) e
 	// among them, so every line passes through the rule.
 	slog.SetDefault(slog.New(newLogHandler(os.Stderr, cfg.Logging.Format, cfg.Logging.Level)))
 
+	// Headed browsers on Linux with DISPLAY unset each run on an Xvfb display
+	// of their own; without Xvfb every launch would fail.
+	if err := cfg.ValidateHeadedDisplay(runtime.GOOS, os.Getenv("DISPLAY"), exec.LookPath); err != nil {
+		return fmt.Errorf("failed to load configuration: %w", err)
+	}
+
 	if warning, ok := upstreamProxyWarning(cfg, os.Getenv); ok {
 		slog.Warn(warning, "setting", "tools.allowUpstreamProxy")
 	}
 	addr := cfg.Server.ListenAddr()
 	logStartupNotices(slog.Default(), cfg, addr)
 	logLaunchNotices(slog.Default(), cfg)
-	logProcessNotices(slog.Default(), cfg)
+	logProcessNotices(slog.Default(), cfg, runtime.GOOS, os.Getenv("DISPLAY"))
 
 	// While private network addresses are refused, every browser connection
 	// goes through the egress proxy: each launch gets its sink listener,
