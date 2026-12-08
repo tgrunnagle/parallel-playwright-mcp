@@ -76,7 +76,9 @@ func TestStartXvfbFailures(t *testing.T) {
 
 	t.Run("reports a number", func(t *testing.T) {
 		tmp := fakeXvfb(t, `echo 7 >&3; exec sleep 30`)
-		d, err := startXvfbWithin(timeout)
+		// The full start timeout: this start must succeed, even on a loaded
+		// runner.
+		d, err := startXvfbWithin(displayStartTimeout)
 		if err != nil {
 			t.Fatalf("startXvfbWithin = %v", err)
 		}
