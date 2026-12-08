@@ -92,19 +92,32 @@ browser:
   # 7.3 GiB).
   maxProcesses: 10
 
+  # The locale (MCP_BROWSER_LOCALE), such as de-DE, and IANA time zone
+  # (MCP_BROWSER_TIMEZONE_ID), such as Europe/Berlin, of every session that
+  # sets none on session_create, temporary sessions included; match them to
+  # where the server's traffic leaves from. Empty leaves the host's own
+  # (usually en-US and UTC in a container). The locale must be a language
+  # tag written as browsers write it (en-US, not en_US), and the time zone UTC
+  # or an Area/Location name; Local is refused. A well-formed zone the browser
+  # does not know fails each session that relies on it with [-32602].
+  locale: ""
+  timezoneId: ""
+
   # Browser-specific launch arguments and user agent overrides. Without a
-  # userAgent here or on session_create, Chromium and Firefox sessions use a
-  # default user agent carrying the launched browser's major version.
+  # userAgent here or on session_create, sessions use a default user agent
+  # naming the server's platform (Linux on x86_64 below, Windows, or macOS):
+  # Chromium and Firefox carry the launched browser's major version, and
+  # WebKit on Linux is WebKitGTK's (GNOME Web's).
   chromium:
     channel: "chromium"  # Use full Chromium (new headless mode) instead of headless_shell
     args: ["--disable-dev-shm-usage"]  # Required for Docker/container environments
-    # userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    # userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
   firefox:
     args: []  # Additional Firefox launch arguments
-    # userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
+    # userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
   webkit:
     args: []  # Additional WebKit launch arguments
-    # userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+    # userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15"
 
 # Session Management Configuration
 session:
@@ -257,6 +270,8 @@ tools:
 #   MCP_BROWSER_HEADLESS   - Override browser.headless (true/false, 1/0, yes/no, on/off)
 #   MCP_EXIT_WHEN_UNRESPONSIVE - Override browser.exitWhenUnresponsive (true/false, 1/0, yes/no, on/off)
 #   MCP_MAX_BROWSER_PROCESSES - Override browser.maxProcesses (at least 1, default 10)
+#   MCP_BROWSER_LOCALE     - Override browser.locale (a language tag such as de-DE)
+#   MCP_BROWSER_TIMEZONE_ID - Override browser.timezoneId (UTC or an IANA zone such as Europe/Berlin)
 #   MCP_LOG_LEVEL          - Override logging.level (debug, info, warn, error)
 #   MCP_TIMEOUT_DEFAULT    - Override session.timeout.default (milliseconds)
 #   MCP_TIMEOUT_NAVIGATION - Override session.timeout.navigation (milliseconds)
