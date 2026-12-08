@@ -1109,12 +1109,12 @@ func (c *Config) validateIdentityDefaults() []error {
 	case !validLocale(locale):
 		errs = append(errs, fmt.Errorf("invalid browser.locale %q: must be a language tag such as en-US or de-DE, written as browsers write it (MCP_BROWSER_LOCALE)", locale))
 	}
-	if zone := c.Browser.TimezoneID; zone != "" && !validTimezoneID(zone) {
-		if httpguts.ValidHeaderFieldValue(zone) {
-			errs = append(errs, fmt.Errorf("invalid browser.timezoneId %q: must be UTC or an IANA zone name such as Europe/Berlin or Etc/GMT+5 (MCP_BROWSER_TIMEZONE_ID)", zone))
-		} else {
-			errs = append(errs, errors.New("invalid browser.timezoneId: it contains a control character (MCP_BROWSER_TIMEZONE_ID)"))
-		}
+	switch zone := c.Browser.TimezoneID; {
+	case zone == "":
+	case !httpguts.ValidHeaderFieldValue(zone):
+		errs = append(errs, errors.New("invalid browser.timezoneId: it contains a control character (MCP_BROWSER_TIMEZONE_ID)"))
+	case !validTimezoneID(zone):
+		errs = append(errs, fmt.Errorf("invalid browser.timezoneId %q: must be UTC or an IANA zone name such as Europe/Berlin or Etc/GMT+5 (MCP_BROWSER_TIMEZONE_ID)", zone))
 	}
 	return errs
 }

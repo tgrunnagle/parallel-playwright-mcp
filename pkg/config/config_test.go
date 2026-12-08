@@ -642,6 +642,26 @@ func TestValidateBrowserIdentityDefaults(t *testing.T) {
 	}
 }
 
+// TestInvalidEnvVarIdentityDefaultsReturnError checks that Load validates
+// MCP_BROWSER_LOCALE and MCP_BROWSER_TIMEZONE_ID after applying them, with an
+// error naming the key and the variable.
+func TestInvalidEnvVarIdentityDefaultsReturnError(t *testing.T) {
+	for _, tt := range []struct {
+		env, value, key string
+	}{
+		{"MCP_BROWSER_LOCALE", "en_US", "browser.locale"},
+		{"MCP_BROWSER_TIMEZONE_ID", "Local", "browser.timezoneId"},
+	} {
+		t.Run(tt.env, func(t *testing.T) {
+			t.Setenv(tt.env, tt.value)
+			_, err := Load("/nonexistent/path/config.yaml")
+			if err == nil || !strings.Contains(err.Error(), tt.key) || !strings.Contains(err.Error(), tt.env) {
+				t.Errorf("Load() error = %v, want one naming %s and %s", err, tt.key, tt.env)
+			}
+		})
+	}
+}
+
 func TestInvalidEnvVarPortReturnsError(t *testing.T) {
 	t.Setenv("MCP_PORT", "not-a-number")
 

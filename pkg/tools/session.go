@@ -79,10 +79,10 @@ func SessionCreateTool() mcp.Tool {
 			mcp.AdditionalProperties(map[string]any{"type": "string"}),
 		),
 		mcp.WithString("locale",
-			mcp.Description("Browser locale, such as en-US; sets navigator.language and the Accept-Language header"),
+			mcp.Description("Browser locale, such as en-US; sets navigator.language and the Accept-Language header. Default: the server's browser.locale setting, or the host's locale when that is empty"),
 		),
 		mcp.WithString("timezoneId",
-			mcp.Description("IANA time zone for the page, such as America/New_York"),
+			mcp.Description("IANA time zone for the page, such as America/New_York. Default: the server's browser.timezoneId setting, or the host's time zone when that is empty; a server default the browser rejects returns [-32602] on this parameter, and passing a valid timezoneId avoids it"),
 		),
 		mcp.WithString("profile",
 			mcp.Description("Saved sign-in to start from: loads the cookies and storage"+errors.ToolClause("session_save_profile", " session_save_profile")+" saved under this name. "+
