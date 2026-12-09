@@ -133,6 +133,24 @@ func newPrivateFixture(t *testing.T) *hitServer {
 	})
 }
 
+// flipPolicy returns a policy refusing private addresses whose lookup of
+// flip.test fails the first time and finds 127.0.0.1 after that, so the
+// check before page.Goto cannot judge the host and the proxy's later lookup
+// finds it private, and the count of flip.test lookups. Only flip.test's
+// lookups count, and every other host's fails: full Chromium also connects
+// to hosts of its own (such as www.google.com) through the session's proxy.
+func flipPolicy() (*URLPolicy, *atomic.Int32) {
+	var lookups atomic.Int32
+	policy := NewURLPolicy(false)
+	policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host != "flip.test" || lookups.Add(1) == 1 {
+			return nil, &net.DNSError{Err: "server misbehaving", Name: host}
+		}
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	return policy, &lookups
+}
+
 // policyByPort returns a policy refusing private addresses whose address
 // test treats only privatePort as private, so a second loopback server can
 // stand for a public site.
@@ -552,17 +570,7 @@ func TestURLPolicyIntegration(t *testing.T) {
 	})
 
 	t.Run("tab_new navigation the proxy finds private", func(t *testing.T) {
-		// Only flip.test's lookups count: full Chromium also connects to
-		// hosts of its own (such as www.google.com) through the session's
-		// proxy, which this lookup refuses.
-		var lookups atomic.Int32
-		policy := NewURLPolicy(false)
-		policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
-			if host != "flip.test" || lookups.Add(1) == 1 {
-				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
-			}
-			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
-		}
+		policy, _ := flipPolicy()
 		h := newPolicyHandlers(t, pool, policy)
 		id := h.newSession(t, browser.BrowserChromium)
 		before := private.count("")
@@ -582,17 +590,7 @@ func TestURLPolicyIntegration(t *testing.T) {
 	t.Run("navigation the proxy finds private", func(t *testing.T) {
 		// The check before page.Goto cannot judge the host, so the proxy's
 		// later lookup, which finds a private address, refuses it.
-		// Only flip.test's lookups count: full Chromium also connects to
-		// hosts of its own (such as www.google.com) through the session's
-		// proxy, which this lookup refuses.
-		var lookups atomic.Int32
-		policy := NewURLPolicy(false)
-		policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
-			if host != "flip.test" || lookups.Add(1) == 1 {
-				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
-			}
-			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
-		}
+		policy, lookups := flipPolicy()
 		h := newPolicyHandlers(t, pool, policy)
 		id := h.newSession(t, browser.BrowserChromium)
 		before := private.count("")
