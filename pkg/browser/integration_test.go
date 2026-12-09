@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -620,6 +622,68 @@ func TestDefaultUserAgentMatchesVersion(t *testing.T) {
 		}))
 		if ua != configured {
 			t.Errorf("navigator.userAgent = %q, want %q", ua, configured)
+		}
+	})
+}
+
+// TestChromiumBrandsIntegration checks that a Chromium session launched with
+// no channel configured runs full Chromium, whose Client Hints brands carry
+// no HeadlessChrome brand, and that an explicit chromium-headless-shell
+// channel still launches the headless shell, whose brands do (#268).
+func TestChromiumBrandsIntegration(t *testing.T) {
+	ctx := context.Background()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, "<html><body>brands</body></html>")
+	}))
+	t.Cleanup(ts.Close)
+
+	brands := func(t *testing.T, pool BrowserPool) string {
+		t.Helper()
+		if err := pool.Start(ctx); err != nil {
+			skipIfPlaywrightNotInstalled(t, err)
+			t.Fatalf("Start failed: %v", err)
+		}
+		t.Cleanup(func() { pool.Stop(ctx) })
+		browserCtx, err := pool.NewContext(ctx, BrowserChromium, ContextOptions{})
+		if err != nil {
+			t.Fatalf("NewContext failed: %v", err)
+		}
+		page, err := browserCtx.NewPage()
+		if err != nil {
+			t.Fatalf("NewPage failed: %v", err)
+		}
+		if _, err := page.Goto(ts.URL); err != nil {
+			t.Fatalf("Goto failed: %v", err)
+		}
+		v, err := page.Evaluate("JSON.stringify(navigator.userAgentData.brands)")
+		if err != nil {
+			t.Fatalf("evaluate navigator.userAgentData.brands: %v", err)
+		}
+		s, ok := v.(string)
+		if !ok {
+			t.Fatalf("navigator.userAgentData.brands = %v, want a JSON string", v)
+		}
+		return s
+	}
+
+	t.Run("no channel", func(t *testing.T) {
+		got := brands(t, NewBrowserPool())
+		if strings.Contains(got, "HeadlessChrome") {
+			t.Errorf("navigator.userAgentData.brands = %s, want no HeadlessChrome", got)
+		}
+		if !strings.Contains(got, `"Chromium"`) {
+			t.Errorf("navigator.userAgentData.brands = %s, want the Chromium brand", got)
+		}
+	})
+
+	t.Run("explicit headless shell", func(t *testing.T) {
+		got := brands(t, NewBrowserPoolWithOptions(PoolOptions{
+			DefaultHeadless: true,
+			ChromiumOptions: &BrowserLaunchOptions{Channel: "chromium-headless-shell"},
+		}))
+		if !strings.Contains(got, "HeadlessChrome") {
+			t.Errorf("navigator.userAgentData.brands = %s, want the headless shell's HeadlessChrome brand", got)
 		}
 	})
 }

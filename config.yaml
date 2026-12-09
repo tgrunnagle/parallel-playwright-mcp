@@ -112,7 +112,10 @@ browser:
   # Chromium and Firefox carry the launched browser's major version, and
   # WebKit on Linux is WebKitGTK's (GNOME Web's).
   chromium:
-    channel: "chromium"  # Use full Chromium (new headless mode) instead of headless_shell
+    # Full Chromium (new headless mode), also the default when unset.
+    # "chromium-headless-shell" selects Playwright's headless shell, whose
+    # Client Hints brands add HeadlessChrome, a signal bot defenses read.
+    channel: "chromium"
     args: ["--disable-dev-shm-usage"]  # Required for Docker/container environments
     # userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
   firefox:

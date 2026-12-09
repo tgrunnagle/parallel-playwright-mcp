@@ -46,13 +46,20 @@ func egressFor(t *testing.T, policy *URLPolicy) session.EgressProxy {
 // the test builds.
 func startSinkPool(t *testing.T) browser.BrowserPool {
 	t.Helper()
+	return startSinkPoolWith(t, nil)
+}
+
+// startSinkPoolWith is startSinkPool with chromium as Chromium's launch
+// options.
+func startSinkPoolWith(t *testing.T, chromium *browser.BrowserLaunchOptions) browser.BrowserPool {
+	t.Helper()
 	proxy := egress.New(NewURLPolicy(false))
 	t.Cleanup(func() { proxy.Close() })
 	sink, err := proxy.ListenSink()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true, Proxy: sink.URL()})
+	pool := browser.NewBrowserPoolWithOptions(browser.PoolOptions{DefaultHeadless: true, Proxy: sink.URL(), ChromiumOptions: chromium})
 	if err := pool.Start(context.Background()); err != nil {
 		skipIfPlaywrightNotInstalled(t, err)
 		t.Fatalf("Failed to start pool: %v", err)
@@ -545,10 +552,13 @@ func TestURLPolicyIntegration(t *testing.T) {
 	})
 
 	t.Run("tab_new navigation the proxy finds private", func(t *testing.T) {
+		// Only flip.test's lookups count: full Chromium also connects to
+		// hosts of its own (such as www.google.com) through the session's
+		// proxy, which this lookup refuses.
 		var lookups atomic.Int32
 		policy := NewURLPolicy(false)
 		policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
-			if lookups.Add(1) == 1 {
+			if host != "flip.test" || lookups.Add(1) == 1 {
 				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
 			}
 			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
@@ -572,10 +582,13 @@ func TestURLPolicyIntegration(t *testing.T) {
 	t.Run("navigation the proxy finds private", func(t *testing.T) {
 		// The check before page.Goto cannot judge the host, so the proxy's
 		// later lookup, which finds a private address, refuses it.
+		// Only flip.test's lookups count: full Chromium also connects to
+		// hosts of its own (such as www.google.com) through the session's
+		// proxy, which this lookup refuses.
 		var lookups atomic.Int32
 		policy := NewURLPolicy(false)
 		policy.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
-			if lookups.Add(1) == 1 {
+			if host != "flip.test" || lookups.Add(1) == 1 {
 				return nil, &net.DNSError{Err: "server misbehaving", Name: host}
 			}
 			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
