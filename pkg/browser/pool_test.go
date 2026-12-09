@@ -1085,7 +1085,7 @@ func TestBuildLaunchOptions(t *testing.T) {
 					wantArgs = append(wantArgs, tc.opts.Args...)
 				}
 				if tc.proxy != "" && bt == BrowserChromium {
-					wantArgs = append(wantArgs, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic")
+					wantArgs = append(wantArgs, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic")
 				}
 				if !slices.Equal(got.Args, wantArgs) {
 					t.Errorf("Args = %q, want %q", got.Args, wantArgs)
@@ -1105,8 +1105,17 @@ func TestBuildLaunchOptions(t *testing.T) {
 					if got.Headless == nil || !*got.Headless {
 						t.Errorf("Headless = %v, want the pool default true", got.Headless)
 					}
-					if got.SlowMo != nil || got.ExecutablePath != nil || got.Channel != nil {
+					if got.SlowMo != nil || got.ExecutablePath != nil {
 						t.Errorf("options = %+v, want only the defaults", got)
+					}
+					// Chromium defaults to full Chromium; the others keep
+					// Playwright's default.
+					if bt == BrowserChromium {
+						if got.Channel == nil || *got.Channel != "chromium" {
+							t.Errorf("Channel = %v, want chromium", got.Channel)
+						}
+					} else if got.Channel != nil {
+						t.Errorf("Channel = %q, want none", *got.Channel)
 					}
 					return
 				}
@@ -1119,6 +1128,30 @@ func TestBuildLaunchOptions(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("chromium channel", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts *BrowserLaunchOptions
+			want string // "" for no channel
+		}{
+			{name: "no options", want: "chromium"},
+			{name: "options without a channel", opts: &BrowserLaunchOptions{Args: []string{"--disable-gpu"}}, want: "chromium"},
+			{name: "headless shell", opts: &BrowserLaunchOptions{Channel: "chromium-headless-shell"}, want: "chromium-headless-shell"},
+			{name: "another channel", opts: &BrowserLaunchOptions{Channel: "chrome"}, want: "chrome"},
+			{name: "executable path", opts: &BrowserLaunchOptions{ExecutablePath: "/opt/chromium"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := buildLaunchOptions(BrowserChromium, true, tc.opts, "")
+				switch {
+				case tc.want == "" && got.Channel != nil:
+					t.Errorf("Channel = %q, want none", *got.Channel)
+				case tc.want != "" && (got.Channel == nil || *got.Channel != tc.want):
+					t.Errorf("Channel = %v, want %q", got.Channel, tc.want)
+				}
+			})
+		}
+	})
 
 	t.Run("configured args with spare capacity are not appended to", func(t *testing.T) {
 		args := make([]string, 1, 8)
@@ -1133,6 +1166,7 @@ func TestBuildLaunchOptions(t *testing.T) {
 		sink         = "http://127.0.0.1:41000"
 		hideArg      = "--disable-blink-features=AutomationControlled"
 		webrtcSwitch = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+		webrtcPolicy = "--webrtc-ip-handling-policy=disable_non_proxied_udp"
 	)
 	for _, tc := range []struct {
 		name  string
@@ -1140,7 +1174,7 @@ func TestBuildLaunchOptions(t *testing.T) {
 		want  []string
 	}{
 		{name: "no proxy", want: []string{"--disable-gpu", hideArg}},
-		{name: "sink", proxy: sink, want: []string{"--disable-gpu", hideArg, webrtcSwitch, "--disable-quic"}},
+		{name: "sink", proxy: sink, want: []string{"--disable-gpu", hideArg, webrtcSwitch, webrtcPolicy, "--disable-quic"}},
 	} {
 		t.Run("chromium/hide automation flag, "+tc.name, func(t *testing.T) {
 			args := make([]string, 1, 8)

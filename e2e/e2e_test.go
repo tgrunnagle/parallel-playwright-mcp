@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -989,23 +990,49 @@ func TestSessionCreateWithUserAgent(t *testing.T) {
 	}
 
 	// A session with no options gets the default user agent, whose platform
-	// Chromium's Client Hints name too.
+	// Chromium's Client Hints name too. The server runs with no
+	// browser.chromium.channel, so its Chromium is full Chromium, whose
+	// brands carry no HeadlessChrome brand (#268).
 	defaultID, err := client.CreateSessionWithArgs(ctx, map[string]any{})
 	if err != nil {
 		t.Fatalf("failed to create the default session: %v", err)
 	}
 	defer client.CloseSession(ctx, defaultID)
-	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var secCHUA sync.Map // request path -> its Sec-CH-UA header
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secCHUA.Store(r.URL.Path, r.Header.Get("Sec-CH-UA"))
+		if r.URL.Path == "/worker.js" {
+			w.Header().Set("Content-Type", "text/javascript")
+			io.WriteString(w, "postMessage(navigator.userAgentData.brands.map(b => b.brand))")
+			return
+		}
 		w.Header().Set("Content-Type", "text/html")
 		io.WriteString(w, "<html><body>Hints</body></html>")
 	}))
 	defer fixture.Close()
+	checkSecCHUA := func(path string) {
+		t.Helper()
+		v, ok := secCHUA.Load(path)
+		if !ok {
+			t.Errorf("fixture saw no request for %s", path)
+			return
+		}
+		if got := v.(string); !strings.Contains(got, `"Chromium"`) || strings.Contains(got, "HeadlessChrome") {
+			t.Errorf("%s Sec-CH-UA = %q, want Chromium and no HeadlessChrome", path, got)
+		}
+	}
+	checkBrands := func(where string, brands []string) {
+		t.Helper()
+		if !slices.Contains(brands, "Chromium") || slices.Contains(brands, "HeadlessChrome") {
+			t.Errorf("%s navigator.userAgentData.brands = %q, want Chromium and no HeadlessChrome", where, brands)
+		}
+	}
 	if r, err := client.CallTool(ctx, "navigate", map[string]any{"sessionId": defaultID, "url": fixture.URL + "/hints"}); err != nil || r.IsError {
 		t.Fatalf("navigate failed: %v %v", err, r)
 	}
 	result, err = client.CallTool(ctx, "evaluate", map[string]any{
 		"sessionId":  defaultID,
-		"expression": `JSON.stringify({ua: navigator.userAgent, platform: navigator.userAgentData ? navigator.userAgentData.platform : ""})`,
+		"expression": `JSON.stringify({ua: navigator.userAgent, platform: navigator.userAgentData ? navigator.userAgentData.platform : "", brands: navigator.userAgentData ? navigator.userAgentData.brands.map(b => b.brand) : []})`,
 	})
 	if err != nil || result.IsError || len(result.Content) == 0 {
 		t.Fatalf("evaluate failed: %v %v", err, result)
@@ -1015,8 +1042,9 @@ func TestSessionCreateWithUserAgent(t *testing.T) {
 		t.Fatalf("evaluate result %q is not a JSON string: %v", result.Content[0].Text, err)
 	}
 	var hints struct {
-		UA       string `json:"ua"`
-		Platform string `json:"platform"`
+		UA       string   `json:"ua"`
+		Platform string   `json:"platform"`
+		Brands   []string `json:"brands"`
 	}
 	if err := json.Unmarshal([]byte(encoded), &hints); err != nil {
 		t.Fatalf("evaluate result %q does not decode: %v", encoded, err)
@@ -1028,6 +1056,37 @@ func TestSessionCreateWithUserAgent(t *testing.T) {
 	if strings.Contains(hints.UA, "HeadlessChrome") {
 		t.Errorf("navigator.userAgent = %q, want no HeadlessChrome", hints.UA)
 	}
+	checkBrands("page's", hints.Brands)
+	checkSecCHUA("/hints")
+
+	// A dedicated worker and a popup's first request carry the same brands.
+	result, err = client.CallTool(ctx, "evaluate", map[string]any{
+		"sessionId":  defaultID,
+		"expression": `new Promise(resolve => { const w = new Worker("/worker.js"); w.onmessage = e => resolve(JSON.stringify(e.data)); })`,
+	})
+	if err != nil || result.IsError || len(result.Content) == 0 {
+		t.Fatalf("evaluate in a worker failed: %v %v", err, result)
+	}
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &encoded); err != nil {
+		t.Fatalf("worker result %q is not a JSON string: %v", result.Content[0].Text, err)
+	}
+	var workerBrands []string
+	if err := json.Unmarshal([]byte(encoded), &workerBrands); err != nil {
+		t.Fatalf("worker result %q does not decode: %v", encoded, err)
+	}
+	checkBrands("worker's", workerBrands)
+
+	if r, err := client.CallTool(ctx, "evaluate", map[string]any{
+		"sessionId":  defaultID,
+		"expression": `(window.open("/popup-hints"), "opened")`,
+	}); err != nil || r.IsError {
+		t.Fatalf("window.open failed: %v %v", err, r)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for _, ok := secCHUA.Load("/popup-hints"); !ok && time.Now().Before(deadline); _, ok = secCHUA.Load("/popup-hints") {
+		time.Sleep(50 * time.Millisecond)
+	}
+	checkSecCHUA("/popup-hints")
 }
 
 // TestHideAutomationFlag verifies that a Chromium session on a server started

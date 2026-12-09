@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -49,7 +50,7 @@ func startHeaderEchoServer(t *testing.T) (*httptest.Server, *headerRecorder) {
 		rec.mu.Unlock()
 		if strings.HasSuffix(r.URL.Path, ".js") {
 			w.Header().Set("Content-Type", "text/javascript")
-			fmt.Fprint(w, "postMessage(navigator.userAgentData ? navigator.userAgentData.platform : null)")
+			fmt.Fprint(w, "postMessage(navigator.userAgentData ? {platform: navigator.userAgentData.platform, brands: navigator.userAgentData.brands.map(b => b.brand)} : null)")
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
@@ -90,12 +91,24 @@ func evaluateJSON(t *testing.T, evaluate server.ToolHandlerFunc, id, expression 
 
 // pageHints is what a page reports of its user agent and Client Hints.
 type pageHints struct {
-	UA       string `json:"ua"`
-	Platform string `json:"platform"`
+	UA       string   `json:"ua"`
+	Platform string   `json:"platform"`
+	Brands   []string `json:"brands"`
 }
 
-// pageHintsJS reports navigator.userAgent and navigator.userAgentData.platform.
-const pageHintsJS = `JSON.stringify({ua: navigator.userAgent, platform: navigator.userAgentData ? navigator.userAgentData.platform : ""})`
+// pageHintsJS reports navigator.userAgent and navigator.userAgentData's
+// platform and brand names.
+const pageHintsJS = `JSON.stringify({ua: navigator.userAgent, platform: navigator.userAgentData ? navigator.userAgentData.platform : "", brands: navigator.userAgentData ? navigator.userAgentData.brands.map(b => b.brand) : []})`
+
+// checkNoHeadlessBrand reports an error when brands, the brand names a
+// context reports, lack Chromium or include HeadlessChrome, the headless
+// shell's brand (#268).
+func checkNoHeadlessBrand(t *testing.T, where string, brands []string) {
+	t.Helper()
+	if !slices.Contains(brands, "Chromium") || slices.Contains(brands, "HeadlessChrome") {
+		t.Errorf("%s navigator.userAgentData.brands = %q, want Chromium and no HeadlessChrome", where, brands)
+	}
+}
 
 // uaPlatformTokens maps a Client Hints platform to the token a user agent
 // naming that platform carries.
@@ -206,9 +219,13 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 		if strings.Contains(page.UA, "HeadlessChrome") {
 			t.Errorf("navigator.userAgent = %q, want no HeadlessChrome", page.UA)
 		}
+		checkNoHeadlessBrand(t, "page's", page.Brands)
 		h := rec.get("/hints")
 		if h == nil {
 			t.Fatal("fixture saw no request for /hints")
+		}
+		if got := h.Get("Sec-CH-UA"); strings.Contains(got, "HeadlessChrome") {
+			t.Errorf("Sec-CH-UA = %q, want no HeadlessChrome", got)
 		}
 		if got, want := h.Get("Sec-CH-UA-Platform"), `"`+page.Platform+`"`; got != want {
 			t.Errorf("Sec-CH-UA-Platform = %q, want %q", got, want)
@@ -239,12 +256,19 @@ func TestSessionCreateOptionsIntegration(t *testing.T) {
 		if got := h.Get("Sec-CH-UA-Platform"); got != want {
 			t.Errorf("popup's first request Sec-CH-UA-Platform = %q, want %q", got, want)
 		}
-
-		var worker string
-		evaluateJSON(t, evaluate, id, `new Promise(resolve => { const w = new Worker("/worker.js"); w.onmessage = e => resolve(JSON.stringify(e.data)); })`, &worker)
-		if worker != page.Platform {
-			t.Errorf("worker's navigator.userAgentData.platform = %q, want the page's %q", worker, page.Platform)
+		if got := h.Get("Sec-CH-UA"); !strings.Contains(got, `"Chromium"`) || strings.Contains(got, "HeadlessChrome") {
+			t.Errorf("popup's first request Sec-CH-UA = %q, want Chromium and no HeadlessChrome", got)
 		}
+
+		var worker struct {
+			Platform string   `json:"platform"`
+			Brands   []string `json:"brands"`
+		}
+		evaluateJSON(t, evaluate, id, `new Promise(resolve => { const w = new Worker("/worker.js"); w.onmessage = e => resolve(JSON.stringify(e.data)); })`, &worker)
+		if worker.Platform != page.Platform {
+			t.Errorf("worker's navigator.userAgentData.platform = %q, want the page's %q", worker.Platform, page.Platform)
+		}
+		checkNoHeadlessBrand(t, "worker's", worker.Brands)
 	})
 
 	t.Run("locale", func(t *testing.T) {

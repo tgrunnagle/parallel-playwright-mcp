@@ -406,6 +406,19 @@ func TestBrowserUDPIntegration(t *testing.T) {
 		})
 	}
 
+	// Chromium's headless shell, which an operator can still choose, honors
+	// a different WebRTC switch from full Chromium; it sends no UDP either.
+	t.Run("webrtc sends no udp/chromium-headless-shell", func(t *testing.T) {
+		shellPool := startSinkPoolWith(t, &browser.BrowserLaunchOptions{Channel: "chromium-headless-shell"})
+		shell := newPolicyHandlersWith(t, shellPool, policy, proxy)
+		id := sessionOn(t, shell, browser.BrowserChromium, "/")
+		before := stun.n.Load()
+		got := run(t, shell, id, stunScript(local, stun.port()))
+		if n := stun.n.Load() - before; n != 0 {
+			t.Errorf("STUN listener received %d datagrams, want 0 (script: %s)", n, got)
+		}
+	})
+
 	// No realm of a WebKit page has WebRTC while the proxy runs, and on
 	// Linux, where WebKit has it, the same page has it without the proxy.
 	t.Run("webkit pages have no webrtc", func(t *testing.T) {

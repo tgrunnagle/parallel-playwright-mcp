@@ -494,8 +494,10 @@ type BrowserLaunchOptions struct {
 	SlowMo *float64
 	// ExecutablePath specifies a custom browser executable path.
 	ExecutablePath string
-	// Channel specifies the browser distribution channel.
-	// Use "chromium" to opt in to new headless mode (uses full Chromium instead of headless_shell).
+	// Channel specifies the browser distribution channel. A Chromium launch
+	// that sets neither Channel nor ExecutablePath gets defaultChromiumChannel.
+	// "chromium-headless-shell" launches Playwright's headless shell, whose
+	// Client Hints brands include HeadlessChrome.
 	Channel string
 	// Timeout specifies the maximum time to wait for browser launch in milliseconds.
 	Timeout *float64
@@ -1774,9 +1776,12 @@ func (p *browserPool) releaseSlotLocked(browser playwright.Browser) *virtualDisp
 // proxy, which an HTTP proxy cannot carry, so STUN and ICE over UDP never
 // leave the browser and TURN over TCP goes through the proxy; and QUIC
 // (HTTP/3) is off, so every HTTP request is a TCP connection the proxy
-// judges. --webrtc-ip-handling-policy alone does not stop the UDP.
+// judges. Each build honors one of the two WebRTC switches: the headless
+// shell only --force-webrtc-ip-handling-policy, full Chromium (headless or
+// headed) only --webrtc-ip-handling-policy, so both are passed.
 var chromiumProxyOnlyArgs = []string{
 	"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+	"--webrtc-ip-handling-policy=disable_non_proxied_udp",
 	"--disable-quic",
 }
 
@@ -1874,6 +1879,14 @@ const webkitNoWebRTCScript = `(() => {
 	}
 })();`
 
+// defaultChromiumChannel is the channel a Chromium launch gets when its
+// options name neither a channel nor an executable path: full Chromium, in
+// new headless mode when headless. Playwright's own default, the headless
+// shell, adds a HeadlessChrome brand to the Sec-CH-UA header and
+// navigator.userAgentData.brands of every page, popup, and worker, which
+// full Chromium does not (#268).
+const defaultChromiumChannel = "chromium"
+
 // buildLaunchOptions builds the options a browserType launch gets: the
 // pool's headless default, the configured options, and proxy, the egress
 // proxy's sink listener, with no bypass. With a proxy, a Chromium launch
@@ -1884,7 +1897,9 @@ const webkitNoWebRTCScript = `(() => {
 // these. A Chromium launch whose options set Sandbox gets ChromiumSandbox;
 // no other launch sets it. A Chromium launch whose options set
 // HideAutomationFlag gets its args from withAutomationFlagHidden, before
-// chromiumProxyOnlyArgs; no other launch changes.
+// chromiumProxyOnlyArgs; no other launch changes. A Chromium launch whose
+// options, nil included, name neither a channel nor an executable path gets
+// defaultChromiumChannel.
 func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *BrowserLaunchOptions, proxy string) playwright.BrowserTypeLaunchOptions {
 	launchOpts := playwright.BrowserTypeLaunchOptions{
 		Headless: playwright.Bool(defaultHeadless),
@@ -1920,6 +1935,9 @@ func buildLaunchOptions(browserType BrowserType, defaultHeadless bool, opts *Bro
 		if opts.Sandbox && browserType == BrowserChromium {
 			launchOpts.ChromiumSandbox = playwright.Bool(true)
 		}
+	}
+	if browserType == BrowserChromium && launchOpts.Channel == nil && launchOpts.ExecutablePath == nil {
+		launchOpts.Channel = playwright.String(defaultChromiumChannel)
 	}
 	if proxy != "" {
 		launchOpts.Proxy = &playwright.Proxy{Server: proxy}
