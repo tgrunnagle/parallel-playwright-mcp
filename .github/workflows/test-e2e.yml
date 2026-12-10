@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
 
@@ -22,16 +22,6 @@ jobs:
       # ubuntu-latest restricts through AppArmor; the tests launch it.
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      # Same cache as test-integration.yml: the driver and browsers are fixed
-      # by the playwright-go version in go.sum.
-      - name: Cache Playwright driver and browsers
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.cache/ms-playwright-go
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}
 
       - name: Install Playwright browsers
         run: task setup

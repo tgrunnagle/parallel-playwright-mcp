@@ -33,16 +33,6 @@ jobs:
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      # The Playwright driver and browsers are fixed by the playwright-go
-      # version in go.sum; playwright install skips what the cache restored.
-      - name: Cache Playwright driver and browsers
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.cache/ms-playwright-go
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}
-
       - name: Install Playwright browsers
         run: task setup
 
