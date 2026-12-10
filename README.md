@@ -8,7 +8,7 @@ Key capabilities:
 - **Full browser control** — navigate, click, type, screenshot, extract text, evaluate JavaScript, and more
 - **Streamable HTTP transport** — communicates over HTTP using the MCP Streamable HTTP protocol, no stdio piping required; see [Protocol versions](#protocol-versions)
 - **Configurable** — YAML config with environment variable overrides for host, port, timeouts, headless mode, enabled tools, and log level
-- **Docker-ready** — multi-stage Dockerfile bundles the server binary and Chromium with its dependencies (Firefox and WebKit by build argument), owned by root and meant to run read-only with the [hardened run flags](#hardened-run-flags); release images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/tgrunnagle/parallel-playwright-mcp` for each `vX.Y.Z` tag on `main`
+- **Docker-ready** — multi-stage Dockerfile bundles the server binary and Chromium with its dependencies (Firefox and WebKit by build argument), owned by root and meant to run read-only with the [hardened run flags](#hardened-run-flags); release images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/tgrunnagle/parallel-playwright-mcp` for each `vX.Y.Z` tag on `main`, signed with cosign and carrying SBOMs and build provenance, beside signed server archives for Linux, macOS, and Windows (see [Releases](#releases))
 
 ## Prerequisites
 
@@ -281,6 +281,8 @@ go build -o bin/playwright-mcp-server ./cmd/server   # add .exe to the name on W
 
 Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium launch arguments).
 
+A [release](#releases) archive holds a prebuilt server, the matching Playwright CLI, and `config.yaml`: unpack it, run `./playwright install --with-deps chromium` (drop `--with-deps` outside Linux), then `./playwright-mcp-server` from the unpacked directory.
+
 ### Updating browsers
 
 A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright driver downloads. One `playwright-go` version fixes all three, so the browser builds change only when the `playwright-go` version in `go.mod` changes, and then all at once. The current pin, `v0.6401.0` (Playwright 1.64.1), installs Chromium 156.0.8078.4, Firefox 157.0, and WebKit 27.2.
@@ -295,6 +297,53 @@ A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright 
 When a job fails, fix it in the same pull request: the bump cannot merge red, and the browsers stay at the old builds until it does.
 
 No scanner here reports CVEs in the browser builds: the security scans read Go modules, the repository files, and the image's OS packages, not Playwright's browser downloads. The weekly Dependabot pull request is the only signal that newer browsers exist. An operator who needs a browser fix sooner bumps `playwright-go` by hand (`go get github.com/mxschmitt/playwright-go@<version>`, then `task deps`) and follows the same steps.
+
+### Releases
+
+[.github/workflows/release.yml](.github/workflows/release.yml) runs when a `vX.Y.Z` tag, or a `vX.Y.Z-<pre>` prerelease tag such as `v1.2.0-rc.1`, is pushed. It refuses a tag that is not on `main`, runs lint, build, and the unit, integration, and e2e tests at the tagged commit, and only then publishes:
+
+- **Image**: `ghcr.io/tgrunnagle/parallel-playwright-mcp` for `linux/amd64` and `linux/arm64`, tagged `X.Y.Z`, `X.Y`, `X`, and `latest` (a prerelease only `X.Y.Z-<pre>`), signed keylessly with cosign, with BuildKit's SPDX SBOM per platform and max-mode SLSA provenance in the image index, and a GitHub build provenance attestation pushed to the registry. Both platforms of the published image are scanned with Trivy; a critical or high finding in either fails the run before the GitHub Release is made.
+- **GitHub Release**, with generated notes and the image digest:
+  - `playwright-mcp-server_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows) for Linux, macOS, and Windows on `amd64` and `arm64`, each holding the server, the Playwright CLI built from the `playwright-go` version in `go.mod`, `config.yaml`, `README.md`, and `LICENSE`. The archives are reproducible: built with `-trimpath`, file times set to the tagged commit's.
+  - `playwright-mcp-server_<version>_<os>_<arch>.sbom.spdx.json`, the SPDX SBOM of each server binary, and `playwright-mcp-image_<version>_linux_<arch>.sbom.spdx.json`, that of each image platform.
+  - `checksums.txt`, the SHA-256 of every asset, and `checksums.txt.sigstore.json`, its keyless cosign signature bundle. Every archive and binary SBOM also has a GitHub build provenance attestation.
+
+The server reports the tag's version, without the `v`, in the MCP `serverInfo`, on `/health`, and in its startup log; a build from source reports `dev`.
+
+To cut a release, tag a commit on `main` and push the tag:
+
+```bash
+git tag -a v1.2.3 -m v1.2.3 origin/main
+git push origin v1.2.3
+```
+
+To verify what a release published, take the image digest from the release notes, so every command checks the same image rather than resolving the mutable tag again (the notes carry these commands with the tag and digest filled in):
+
+```bash
+TAG=v1.2.3
+DIGEST=sha256:...   # from the release notes
+IMAGE=ghcr.io/tgrunnagle/parallel-playwright-mcp@$DIGEST
+REPO=tgrunnagle/parallel-playwright-mcp
+IDENTITY=https://github.com/tgrunnagle/parallel-playwright-mcp/.github/workflows/release.yml@refs/tags/$TAG
+ISSUER=https://token.actions.githubusercontent.com
+
+# Image signature and build provenance
+cosign verify "$IMAGE" \
+  --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
+gh attestation verify "oci://$IMAGE" --repo "$REPO" \
+  --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"
+
+# Release assets: the signed checksums, then the files against them
+gh release download "$TAG" --repo "$REPO"
+cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
+  --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
+sha256sum --check checksums.txt
+gh attestation verify "playwright-mcp-server_${TAG#v}_linux_amd64.tar.gz" --repo "$REPO" \
+  --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"
+
+# The image's SBOM and provenance as BuildKit attached them
+docker buildx imagetools inspect "$IMAGE" --format '{{ json .SBOM }}'
+```
 
 ## MCP Tools
 

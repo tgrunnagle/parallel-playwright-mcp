@@ -59,6 +59,8 @@ Use `task` for all final validation. Run `task --list` to see available tasks.
 
 Draft PRs run only lint, build, and unit tests in CI, so run `task test:integration` and `task test:e2e` locally or mark the PR ready for review.
 
+Pushing a `vX.Y.Z` (or `vX.Y.Z-<pre>`) tag on `main` runs [release.yml](.github/workflows/release.yml): it reruns lint, build, and the unit, integration, and e2e tests, then publishes the cosign-signed multi-arch image (BuildKit SBOM and provenance, GitHub attestation) and a GitHub Release with per-platform server archives, SPDX SBOMs, and cosign-signed `checksums.txt` (README "Releases"). Release builds set `main.serverVersion` by `-ldflags -X` (the Dockerfile's `VERSION` argument); other builds report `dev`.
+
 Dependabot ([.github/dependabot.yml](.github/dependabot.yml)) raises a pull request per outdated Go module, Docker base image digest, and GitHub Action; a `playwright-go` bump changes all three browser builds, so it needs the integration and e2e tests (see README "Updating browsers").
 
 ```bash

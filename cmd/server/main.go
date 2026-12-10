@@ -91,10 +91,13 @@ func fromLoopback(r *http.Request) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-const (
-	serverName    = "playwright-mcp"
-	serverVersion = "0.1.0"
-)
+const serverName = "playwright-mcp"
+
+// serverVersion is reported in the MCP serverInfo, on /health, and in the
+// startup log. Release builds set it to the tag without its leading "v"
+// (-ldflags "-X main.serverVersion=1.2.3"; see release.yml and the
+// Dockerfile's VERSION argument); other builds report "dev".
+var serverVersion = "dev"
 
 func main() {
 	// Exit code to use after panic cleanup
