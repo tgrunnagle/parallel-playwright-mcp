@@ -3,8 +3,10 @@
 # so a multi-arch build (linux/amd64 + linux/arm64) only emulates the runtime
 # stage, not the Go compiler.
 # Both base images are pinned by their multi-platform index digest beside the
-# tag, so a patched base arrives as a Dependabot pull request rather than
-# silently on rebuild.
+# tag, so a new base arrives as a Dependabot pull request rather than silently
+# on rebuild. The runtime stage still runs apt-get upgrade, so every build
+# takes the Ubuntu security fixes published since that base image (a fixed
+# CVE fails the release scan in release.yml until it is installed).
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS builder
 
 ARG TARGETOS
@@ -50,6 +52,7 @@ ENV PLAYWRIGHT_DRIVER_PATH=/opt/playwright/driver \
 # readable, and executable where it already is, by every user.
 COPY --from=builder /build/playwright-cli /usr/local/bin/playwright
 RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
     apt-get install -y --no-install-recommends ca-certificates curl xvfb xauth && \
     playwright install --with-deps $(echo "$PLAYWRIGHT_BROWSERS" | tr ',' ' ') && \
     chmod -R a+rX /opt/playwright && \
