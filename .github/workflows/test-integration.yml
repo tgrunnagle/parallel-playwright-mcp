@@ -4,8 +4,18 @@ on:
   workflow_call:
 
 jobs:
+  # The integration tests split across shards, each its own runner, balanced
+  # by .github/integration-timings.txt; see .github/scripts/integration-shard.sh.
+  # Only the tests in //go:build integration files run here: the unit tests
+  # beside them run in test-unit.yml. To change the shard count, change the
+  # matrix only.
   test-integration:
+    name: test-integration (${{ strategy.job-index }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -32,4 +42,4 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb x11-utils
 
       - name: Run integration tests
-        run: task test:integration
+        run: .github/scripts/integration-shard.sh run ${{ strategy.job-index }} ${{ strategy.job-total }} -v -count=1

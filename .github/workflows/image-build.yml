@@ -14,14 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
-          sudo docker image prune --all --force
-          # setup-go below installs Go into the emptied tool cache.
-          sudo mkdir -p /opt/hostedtoolcache
-          sudo chown "$(id -u):$(id -g)" /opt/hostedtoolcache
-          df -h
+      # Hosted runners start with far more free disk than the image and the
+      # container tests need, so nothing is deleted first (deleting the
+      # preinstalled toolchains took about 3 minutes).
+      - name: Show disk space
+        run: df -h /
 
       # The docker driver builds into the daemon's own image store and layer
       # cache, so the container tests' docker build below reuses every layer
@@ -80,11 +77,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
-          sudo docker image prune --all --force
-          df -h
+      - name: Show disk space
+        run: df -h /
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
