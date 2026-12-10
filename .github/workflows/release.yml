@@ -1,25 +1,46 @@
 name: Release
 
+# Pushing a vX.Y.Z tag (or a vX.Y.Z-<pre> prerelease tag) on main publishes:
+#
+# - The image ghcr.io/<owner>/<repo> for linux/amd64 and linux/arm64, signed
+#   keylessly with cosign, with BuildKit's SBOM and max-mode provenance
+#   attached to the image index, and a GitHub build provenance attestation
+#   pushed to the registry.
+# - A GitHub Release carrying server archives for Linux, macOS, and Windows
+#   (amd64 and arm64), each with the matching Playwright CLI, an SPDX SBOM per
+#   server binary and per image platform, checksums.txt signed keylessly with
+#   cosign (checksums.txt.sigstore.json), and a GitHub build provenance
+#   attestation for every archive and SBOM.
+#
+# Nothing is published until lint, build, and the unit, integration, and e2e
+# tests pass at the tagged commit. The GitHub Release is created last, so a
+# failed image scan leaves the image pushed but no release. README "Releases"
+# describes how to cut a release and verify what it publishes.
+
 on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
+
+# Never run two releases of the same tag at once; never cancel one midway.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
-    # The arm64 stage runs under QEMU; stop a hung emulated step well before
-    # GitHub's 6-hour default.
-    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,10 +48,135 @@ jobs:
 
       - name: Verify tag is on main
         run: |
-          if ! git merge-base --is-ancestor ${{ github.sha }} origin/main; then
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::Release tags must be on the main branch"
             exit 1
           fi
+
+      # The trigger's glob also admits tags such as v1.2.3-; accept only
+      # semantic versions.
+      - name: Parse version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag $TAG is not vX.Y.Z or vX.Y.Z-<prerelease>"
+            exit 1
+          fi
+          version="${TAG#v}"
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          echo "Version $version, prerelease $prerelease."
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  lint-build:
+    needs: verify
+    uses: ./.github/workflows/lint-build.yml
+
+  test-unit:
+    needs: verify
+    uses: ./.github/workflows/test-unit.yml
+
+  test-integration:
+    needs: verify
+    uses: ./.github/workflows/test-integration.yml
+
+  test-e2e:
+    needs: verify
+    uses: ./.github/workflows/test-e2e.yml
+
+  binaries:
+    needs: [verify, lint-build, test-unit, test-integration, test-e2e]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: Install syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Each archive holds the server, the Playwright CLI built from the
+      # playwright-go version go.mod pins (it installs the matching browsers:
+      # ./playwright install --with-deps chromium), LICENSE, README.md, and
+      # config.yaml. File times are the tagged commit's, and tar entries are
+      # sorted with no owner, so rebuilding the tag gives the same archives.
+      - name: Build archives and SBOMs
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          epoch=$(git log -1 --format=%ct)
+          ldflags="-s -w -X main.serverVersion=${VERSION}"
+          mkdir -p build dist
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            goos=${platform%/*}
+            goarch=${platform#*/}
+            ext=""
+            [ "$goos" = windows ] && ext=.exe
+            name="playwright-mcp-server_${VERSION}_${goos}_${goarch}"
+            stage="build/$name"
+            mkdir -p "$stage"
+            export CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch"
+            go build -trimpath -ldflags "$ldflags" -o "$stage/playwright-mcp-server$ext" ./cmd/server
+            go build -trimpath -ldflags "-s -w" -o "$stage/playwright$ext" github.com/mxschmitt/playwright-go/cmd/playwright
+            unset GOOS GOARCH
+            cp LICENSE README.md config.yaml "$stage/"
+            find "$stage" -exec touch -h -d "@$epoch" {} +
+            if [ "$goos" = windows ]; then
+              (cd build && find "$name" | LC_ALL=C sort | zip -q -X "../dist/$name.zip" -@)
+            else
+              tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+                -C build -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
+            fi
+            # Syft reads the module list Go embeds in the binary.
+            syft scan "file:$stage/playwright-mcp-server$ext" \
+              --source-name playwright-mcp-server --source-version "$VERSION" \
+              -o "spdx-json=dist/$name.sbom.spdx.json"
+          done
+          ls -l dist
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sbom.spdx.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: dist/
+          if-no-files-found: error
+
+  image:
+    needs: [verify, lint-build, test-unit, test-integration, test-e2e]
+    runs-on: ubuntu-latest
+    # The arm64 stage runs under QEMU; stop a hung emulated step well before
+    # GitHub's 6-hour default.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Two ~4 GB images (amd64 + arm64) need more room than the runner has free.
       - name: Free disk space
@@ -51,6 +197,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # A prerelease tag gets only its own version tag; vX.Y.Z also moves
+      # X.Y, X, and latest.
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -64,6 +212,11 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
+      - name: Install syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      # sbom and provenance attach BuildKit's per-platform SPDX SBOM and
+      # max-mode SLSA provenance to the pushed image index.
       - name: Build and push image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -73,6 +226,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.verify.outputs.version }}
+          sbom: true
+          provenance: mode=max
           # Reuse arm64 layers from the push-to-main build in image-build.yml,
           # so the emulated browser install is not redone every time. (Caches
           # written on a tag or a PR ref can't be read by a later release.)
@@ -80,9 +237,36 @@ jobs:
 
       - name: Sign image with cosign
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE"
+
+      - name: Attest image build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # The same per-platform SBOMs as release assets, for readers who do not
+      # pull the image.
+      - name: Generate image SBOMs
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          cosign sign --yes "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${DIGEST}"
+          set -euo pipefail
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            syft scan "registry:$IMAGE" --platform "linux/$arch" \
+              --source-name "${{ env.IMAGE_NAME }}" --source-version "$VERSION" \
+              -o "spdx-json=dist/playwright-mcp-image_${VERSION}_linux_${arch}.sbom.spdx.json"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-sboms
+          path: dist/
+          if-no-files-found: error
 
       - name: Scan published image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -92,3 +276,68 @@ jobs:
           format: 'table'
           exit-code: '1'
           severity: 'CRITICAL,HIGH'
+
+  release:
+    needs: [verify, binaries, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Write and sign checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -- * | LC_ALL=C sort -k2 > checksums.txt
+          cat checksums.txt
+          cosign sign-blob --yes --bundle checksums.txt.sigstore.json checksums.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          WORKFLOW: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          ## Image
+
+          \`\`\`
+          docker pull ${IMAGE}:${VERSION}
+          docker pull ${IMAGE}@${DIGEST}
+          \`\`\`
+
+          ## Verify
+
+          \`\`\`bash
+          # Image signature and provenance
+          cosign verify ${IMAGE}@${DIGEST} \\
+            --certificate-identity ${WORKFLOW} \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GH_REPO}
+
+          # Release assets
+          cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \\
+            --certificate-identity ${WORKFLOW} \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          sha256sum --check --ignore-missing checksums.txt
+          gh attestation verify playwright-mcp-server_${VERSION}_linux_amd64.tar.gz --repo ${GH_REPO}
+          \`\`\`
+
+          EOF
+          flags=(--verify-tag --title "$TAG" --notes-file notes.md --generate-notes)
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$TAG" "${flags[@]}" dist/*

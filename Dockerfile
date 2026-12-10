@@ -9,6 +9,9 @@ FROM --platform=$BUILDPLATFORM golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc0
 
 ARG TARGETOS
 ARG TARGETARCH
+# The version the server reports (main.serverVersion); release.yml passes the
+# tag without its leading "v".
+ARG VERSION=dev
 
 WORKDIR /build
 
@@ -17,7 +20,7 @@ RUN go mod download
 
 COPY . .
 RUN export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH && \
-    go build -o playwright-mcp-server ./cmd/server && \
+    go build -trimpath -ldflags "-s -w -X main.serverVersion=${VERSION}" -o playwright-mcp-server ./cmd/server && \
     go build -o playwright-cli github.com/mxschmitt/playwright-go/cmd/playwright
 
 # Runtime stage - minimal image with Playwright browsers
