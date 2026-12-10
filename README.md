@@ -279,9 +279,9 @@ go build -o bin/playwright-mcp-server ./cmd/server   # add .exe to the name on W
 ./bin/playwright-mcp-server
 ```
 
-A [release](#releases) archive holds a prebuilt server, the matching Playwright CLI, and `config.yaml`: unpack it, run `./playwright install --with-deps chromium` (drop `--with-deps` outside Linux), then `./playwright-mcp-server` from the unpacked directory.
-
 Run the binary from the repository root, or set `MCP_CONFIG_PATH`, so it finds `config.yaml`. Without a config file it logs `config file not found, using defaults` and runs on the built-in defaults, which differ from `config.yaml` (for example, no Chromium launch arguments).
+
+A [release](#releases) archive holds a prebuilt server, the matching Playwright CLI, and `config.yaml`: unpack it, run `./playwright install --with-deps chromium` (drop `--with-deps` outside Linux), then `./playwright-mcp-server` from the unpacked directory.
 
 ### Updating browsers
 
@@ -302,7 +302,7 @@ No scanner here reports CVEs in the browser builds: the security scans read Go m
 
 [.github/workflows/release.yml](.github/workflows/release.yml) runs when a `vX.Y.Z` tag, or a `vX.Y.Z-<pre>` prerelease tag such as `v1.2.0-rc.1`, is pushed. It refuses a tag that is not on `main`, runs lint, build, and the unit, integration, and e2e tests at the tagged commit, and only then publishes:
 
-- **Image**: `ghcr.io/tgrunnagle/parallel-playwright-mcp` for `linux/amd64` and `linux/arm64`, tagged `X.Y.Z`, `X.Y`, `X`, and `latest` (a prerelease only `X.Y.Z-<pre>`), signed keylessly with cosign, with BuildKit's SPDX SBOM per platform and max-mode SLSA provenance in the image index, and a GitHub build provenance attestation pushed to the registry. The published image is scanned with Trivy; a critical or high finding fails the run before the GitHub Release is made.
+- **Image**: `ghcr.io/tgrunnagle/parallel-playwright-mcp` for `linux/amd64` and `linux/arm64`, tagged `X.Y.Z`, `X.Y`, `X`, and `latest` (a prerelease only `X.Y.Z-<pre>`), signed keylessly with cosign, with BuildKit's SPDX SBOM per platform and max-mode SLSA provenance in the image index, and a GitHub build provenance attestation pushed to the registry. Both platforms of the published image are scanned with Trivy; a critical or high finding in either fails the run before the GitHub Release is made.
 - **GitHub Release**, with generated notes and the image digest:
   - `playwright-mcp-server_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows) for Linux, macOS, and Windows on `amd64` and `arm64`, each holding the server, the Playwright CLI built from the `playwright-go` version in `go.mod`, `config.yaml`, `README.md`, and `LICENSE`. The archives are reproducible: built with `-trimpath`, file times set to the tagged commit's.
   - `playwright-mcp-server_<version>_<os>_<arch>.sbom.spdx.json`, the SPDX SBOM of each server binary, and `playwright-mcp-image_<version>_linux_<arch>.sbom.spdx.json`, that of each image platform.
@@ -317,27 +317,32 @@ git tag -a v1.2.3 -m v1.2.3 origin/main
 git push origin v1.2.3
 ```
 
-To verify what a release published (the release notes carry the same commands with the tag and digest filled in):
+To verify what a release published, take the image digest from the release notes, so every command checks the same image rather than resolving the mutable tag again (the notes carry these commands with the tag and digest filled in):
 
 ```bash
 TAG=v1.2.3
+DIGEST=sha256:...   # from the release notes
+IMAGE=ghcr.io/tgrunnagle/parallel-playwright-mcp@$DIGEST
+REPO=tgrunnagle/parallel-playwright-mcp
 IDENTITY=https://github.com/tgrunnagle/parallel-playwright-mcp/.github/workflows/release.yml@refs/tags/$TAG
 ISSUER=https://token.actions.githubusercontent.com
 
 # Image signature and build provenance
-cosign verify ghcr.io/tgrunnagle/parallel-playwright-mcp:${TAG#v} \
+cosign verify "$IMAGE" \
   --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
-gh attestation verify oci://ghcr.io/tgrunnagle/parallel-playwright-mcp:${TAG#v} --repo tgrunnagle/parallel-playwright-mcp
+gh attestation verify "oci://$IMAGE" --repo "$REPO" \
+  --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"
 
 # Release assets: the signed checksums, then the files against them
-gh release download "$TAG" --repo tgrunnagle/parallel-playwright-mcp
+gh release download "$TAG" --repo "$REPO"
 cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
   --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
 sha256sum --check checksums.txt
-gh attestation verify playwright-mcp-server_${TAG#v}_linux_amd64.tar.gz --repo tgrunnagle/parallel-playwright-mcp
+gh attestation verify "playwright-mcp-server_${TAG#v}_linux_amd64.tar.gz" --repo "$REPO" \
+  --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"
 
 # The image's SBOM and provenance as BuildKit attached them
-docker buildx imagetools inspect ghcr.io/tgrunnagle/parallel-playwright-mcp:${TAG#v} --format '{{ json .SBOM }}'
+docker buildx imagetools inspect "$IMAGE" --format '{{ json .SBOM }}'
 ```
 
 ## MCP Tools

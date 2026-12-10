@@ -10,11 +10,11 @@ name: Release
 #   (amd64 and arm64), each with the matching Playwright CLI, an SPDX SBOM per
 #   server binary and per image platform, checksums.txt signed keylessly with
 #   cosign (checksums.txt.sigstore.json), and a GitHub build provenance
-#   attestation for every archive and SBOM.
+#   attestation for every archive and server-binary SBOM.
 #
 # Nothing is published until lint, build, and the unit, integration, and e2e
 # tests pass at the tagged commit. The GitHub Release is created last, so a
-# failed image scan leaves the image pushed but no release. README "Releases"
+# failed image scan (amd64 or arm64) leaves the image pushed but no release. README "Releases"
 # describes how to cut a release and verify what it publishes.
 
 on:
@@ -113,6 +113,8 @@ jobs:
       # ./playwright install --with-deps chromium), LICENSE, README.md, and
       # config.yaml. File times are the tagged commit's, and tar entries are
       # sorted with no owner, so rebuilding the tag gives the same archives.
+      # Everything is written under RUNNER_TEMP, outside the checkout, so
+      # each binary records vcs.modified=false.
       - name: Build archives and SBOMs
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -120,14 +122,16 @@ jobs:
           set -euo pipefail
           epoch=$(git log -1 --format=%ct)
           ldflags="-s -w -X main.serverVersion=${VERSION}"
-          mkdir -p build dist
+          build="$RUNNER_TEMP/build"
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$build" "$dist"
           for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             goos=${platform%/*}
             goarch=${platform#*/}
             ext=""
             [ "$goos" = windows ] && ext=.exe
             name="playwright-mcp-server_${VERSION}_${goos}_${goarch}"
-            stage="build/$name"
+            stage="$build/$name"
             mkdir -p "$stage"
             export CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch"
             go build -trimpath -ldflags "$ldflags" -o "$stage/playwright-mcp-server$ext" ./cmd/server
@@ -136,31 +140,33 @@ jobs:
             cp LICENSE README.md config.yaml "$stage/"
             find "$stage" -exec touch -h -d "@$epoch" {} +
             if [ "$goos" = windows ]; then
-              (cd build && find "$name" | LC_ALL=C sort | zip -q -X "../dist/$name.zip" -@)
+              (cd "$build" && find "$name" | LC_ALL=C sort | zip -q -X "$dist/$name.zip" -@)
             else
               tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
-                -C build -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
+                -C "$build" -cf - "$name" | gzip -n -9 > "$dist/$name.tar.gz"
             fi
             # Syft reads the module list Go embeds in the binary.
             syft scan "file:$stage/playwright-mcp-server$ext" \
               --source-name playwright-mcp-server --source-version "$VERSION" \
-              -o "spdx-json=dist/$name.sbom.spdx.json"
+              -o "spdx-json=$dist/$name.sbom.spdx.json"
           done
-          ls -l dist
+          ls -l "$dist"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.sbom.spdx.json
+            ${{ runner.temp }}/dist/*.tar.gz
+            ${{ runner.temp }}/dist/*.zip
+            ${{ runner.temp }}/dist/*.sbom.spdx.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries
-          path: dist/
+          path: ${{ runner.temp }}/dist/
           if-no-files-found: error
+          # A re-run of a failed job uploads again under the same name.
+          overwrite: true
 
   image:
     needs: [verify, lint-build, test-unit, test-integration, test-e2e]
@@ -220,6 +226,10 @@ jobs:
       - name: Build and push image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          # No .dockerbuild record artifact; the release job publishes the
+          # run's artifacts.
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -267,15 +277,33 @@ jobs:
           name: image-sboms
           path: dist/
           if-no-files-found: error
+          # A re-run of a failed job (such as a failed scan) uploads again
+          # under the same name.
+          overwrite: true
 
-      - name: Scan published image
+      # Trivy scans one platform of an index; scan each.
+      - name: Scan published image (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/amd64
         with:
           version: v0.76.2
           image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
           format: 'table'
           exit-code: '1'
           severity: 'CRITICAL,HIGH'
+
+      - name: Scan published image (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/arm64
+        with:
+          version: v0.76.2
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'
+          skip-setup-trivy: true
 
   release:
     needs: [verify, binaries, image]
@@ -284,8 +312,10 @@ jobs:
       contents: write
       id-token: write
     steps:
+      # Only the release assets, not other artifacts of the run.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: '{binaries,image-sboms}'
           path: dist
           merge-multiple: true
 
@@ -296,7 +326,10 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum -- * | LC_ALL=C sort -k2 > checksums.txt
+          # Written outside dist first: a redirect into dist could create
+          # checksums.txt before the glob expands and list it.
+          sha256sum -- * | LC_ALL=C sort -k2 > ../checksums.txt
+          mv ../checksums.txt .
           cat checksums.txt
           cosign sign-blob --yes --bundle checksums.txt.sigstore.json checksums.txt
 
@@ -323,18 +356,24 @@ jobs:
           ## Verify
 
           \`\`\`bash
-          # Image signature and provenance
+          # Image signature and build provenance
           cosign verify ${IMAGE}@${DIGEST} \\
             --certificate-identity ${WORKFLOW} \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GH_REPO}
+          gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GH_REPO} \\
+            --signer-workflow ${GH_REPO}/.github/workflows/release.yml --source-ref refs/tags/${TAG}
 
-          # Release assets
+          # Release assets: the signed checksums, then the files against them
+          gh release download ${TAG} --repo ${GH_REPO}
           cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \\
             --certificate-identity ${WORKFLOW} \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          sha256sum --check --ignore-missing checksums.txt
-          gh attestation verify playwright-mcp-server_${VERSION}_linux_amd64.tar.gz --repo ${GH_REPO}
+          sha256sum --check checksums.txt
+          gh attestation verify playwright-mcp-server_${VERSION}_linux_amd64.tar.gz --repo ${GH_REPO} \\
+            --signer-workflow ${GH_REPO}/.github/workflows/release.yml --source-ref refs/tags/${TAG}
+
+          # The image's SBOM and provenance as BuildKit attached them
+          docker buildx imagetools inspect ${IMAGE}@${DIGEST} --format '{{ json .SBOM }}'
           \`\`\`
 
           EOF
