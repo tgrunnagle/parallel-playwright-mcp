@@ -31,9 +31,10 @@ name: Release artifacts
 # check what they download against the build jobs' outputs, and `publish`
 # checks release-image and release-binaries against this workflow's outputs.
 #
-# The image is built without the Actions cache, which any run on main can
-# write and nothing verifies, so a release builds only from the commit and the
-# pinned base images.
+# The release jobs use no Actions cache, which any run on main can write and
+# nothing verifies: not for the image layers, the QEMU binfmt image, or the
+# Trivy binary and database. A release builds only from the commit and the
+# pinned base images, and scans with a freshly downloaded Trivy and database.
 #
 # Every job runs only when this repository calls the workflow. Inside a called
 # workflow github.repository names the caller, and the certificate identity
@@ -112,6 +113,8 @@ jobs:
 
       # QEMU runs the arm64 runtime stage; the Go build cross-compiles natively.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          cache-image: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -162,6 +165,7 @@ jobs:
           format: 'table'
           exit-code: '1'
           severity: 'CRITICAL,HIGH'
+          cache: false
 
       - name: Scan the image (linux/arm64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -173,6 +177,7 @@ jobs:
           format: 'table'
           exit-code: '1'
           severity: 'CRITICAL,HIGH'
+          cache: false
           skip-setup-trivy: true
 
   binaries:

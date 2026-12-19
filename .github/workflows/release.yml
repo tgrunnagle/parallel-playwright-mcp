@@ -80,7 +80,7 @@ jobs:
           version=${VERSION#v}
           # Pre-release identifiers are non-empty and dot-separated (semver), and
           # git refuses a tag ending .lock.
-          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \\
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
             || [[ "$version" == *.lock ]]; then
             echo "::error::'$VERSION' is not X.Y.Z or X.Y.Z-<pre>."
             exit 1
