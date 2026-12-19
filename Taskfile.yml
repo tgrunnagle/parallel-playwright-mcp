@@ -151,6 +151,20 @@ tasks:
     cmds:
       - go run ./cmd/devdocker gc {{.CLI_ARGS}}
 
+  release:verify:
+    desc: >-
+      Verify a published release (VERSION=X.Y.Z or X.Y.Z-<pre>): the gitsign tag signature, the
+      release assets' attestation, the cosign-signed checksums.txt, the archives' provenance, and
+      the image's signature, provenance, and per-platform SBOM attestations, all from the commit
+      the tag names (see .github/scripts/release-verify.sh). Needs bash, gh (logged in), cosign v3,
+      jq, curl, sha256sum, git, and gitsign 0.16.0 or later; for a private package, docker login
+      ghcr.io and gh auth refresh -s read:packages. RELEASE_REPO=<owner/repo> checks a fork.
+    vars:
+      VERSION: '{{.VERSION | default ""}}'
+      RELEASE_REPO: '{{.RELEASE_REPO | default "tgrunnagle/parallel-playwright-mcp"}}'
+    cmds:
+      - bash .github/scripts/release-verify.sh {{shellQuote .VERSION}} {{shellQuote .RELEASE_REPO}}
+
   check:
     desc: Run all checks (lint, vet, test, build)
     cmds:

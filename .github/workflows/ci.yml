@@ -12,13 +12,13 @@ name: CI
 # - Push to main: every job except secret-scan, since security-scan's Trivy
 #   scan already checks for secrets. image-build-arm64 still runs only when
 #   the push touches an image-related file; it writes the image-arm64 cache
-#   that release.yml reads.
+#   that later arm64 builds here read (the release build uses no cache).
 # - workflow_dispatch: every job except changes and secret-scan, with the
 #   image builds (both platforms) and the security scans unconditional.
 #
 # Image-related files: Dockerfile, .dockerignore, go.mod, go.sum, config.yaml,
 # docker/seccomp-chromium.json, .github/workflows/image-build.yml,
-# .github/workflows/release.yml.
+# .github/workflows/release.yml, .github/workflows/release-artifacts.yml.
 # Container-test files: cmd/devdocker/, e2e/container_test.go, e2e/helpers/,
 # Taskfile.yml.
 # Dependency files: go.mod, go.sum, Dockerfile,
@@ -87,7 +87,7 @@ jobs:
           image=false
           container=false
           deps=false
-          if grep -qE '^(Dockerfile|\.dockerignore|go\.mod|go\.sum|config\.yaml|docker/seccomp-chromium\.json|\.github/workflows/(image-build|release)\.yml)$' <<< "$files"; then
+          if grep -qE '^(Dockerfile|\.dockerignore|go\.mod|go\.sum|config\.yaml|docker/seccomp-chromium\.json|\.github/workflows/(image-build|release|release-artifacts)\.yml)$' <<< "$files"; then
             image=true
           fi
           # The container tests (task test:container) drive cmd/devdocker up
