@@ -1,0 +1,423 @@
+name: Release artifacts
+
+# Builds, signs, and attests the release image and server archives. Only
+# release.yml calls it.
+#
+# The image signature and every attestation made here name this workflow
+# (.github/workflows/release-artifacts.yml@refs/heads/main), not release.yml,
+# as their signer. A reusable workflow is what GitHub's artifact attestations
+# need for SLSA Build Level 3: the caller can pass only the commit and the
+# version, and cannot add steps to the jobs that hold the signing identity.
+#
+#   image             build and push :sha-<sha> (linux/amd64 and linux/arm64)
+#                     with no id-token, so nothing in the Dockerfile or the
+#                     build context can mint a signing identity; scan both
+#                     platforms with Trivy; record the index digest
+#   binaries          build the server archives, also with no id-token
+#   attest-image      run no code from the repository: cosign-sign the index
+#                     digest, attest its build provenance, generate an SPDX
+#                     SBOM per platform and attest each on its platform
+#                     manifest, then hand the digests and SBOMs to release.yml's
+#                     `publish` as release-image
+#   attest-binaries   run no code from the repository: generate an SPDX SBOM
+#                     of each server binary, attest the archives' build
+#                     provenance, then hand the archives and SBOMs to `publish`
+#                     as release-binaries
+#
+# Every job runs only when this repository calls the workflow. Inside a called
+# workflow github.repository names the caller, and the certificate identity
+# names this file whoever calls it, so without the guard another repository
+# could get artifacts built from its own code signed with this identity.
+#
+# No concurrency block: in a called workflow, github.workflow names the caller,
+# and release.yml already runs one release at a time.
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: The commit to build, pinned by release.yml's `plan`.
+        required: true
+        type: string
+      version:
+        description: The version the server reports (X.Y.Z or X.Y.Z-<pre>), checked by release.yml's `plan`.
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  image:
+    if: github.repository == 'tgrunnagle/parallel-playwright-mcp'
+    runs-on: ubuntu-latest
+    # The arm64 stage runs under QEMU; stop a hung emulated step well before
+    # GitHub's 6-hour default.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::'$VERSION' is not X.Y.Z or X.Y.Z-<pre>."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Name the image
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      # The two ~4 GB images (amd64 + arm64) fit in the runner's free disk
+      # (over 80 GB in CI), so nothing is deleted first.
+      - name: Show disk space
+        run: df -h /
+
+      # QEMU runs the arm64 runtime stage; the Go build cross-compiles natively.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push :sha-${{ inputs.sha }}
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          # No .dockerbuild record artifact; `publish` reads only release-*.
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.image.outputs.name }}:sha-${{ inputs.sha }}
+          # The source label links the GHCR package to this repository.
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.sha }}
+            org.opencontainers.image.version=${{ inputs.version }}
+          build-args: |
+            VERSION=${{ inputs.version }}
+          # Provenance and the SBOMs are GitHub attestations (in attest-image).
+          # BuildKit's own would add attestation manifests to the index.
+          provenance: false
+          sbom: false
+          # Reuse arm64 layers from the push-to-main build in image-build.yml,
+          # so the emulated browser install is not redone every time.
+          cache-from: type=gha,scope=image-arm64
+
+      # Trivy scans one platform of an index; scan each. A critical or high
+      # finding stops the release before anything is signed.
+      - name: Scan the image (linux/amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/amd64
+        with:
+          version: v0.76.2
+          image-ref: ${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Scan the image (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/arm64
+        with:
+          version: v0.76.2
+          image-ref: ${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'
+          skip-setup-trivy: true
+
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "$DIGEST" > image.digest
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-image
+          path: image.digest
+          if-no-files-found: error
+          retention-days: 7
+          # A re-run of a failed job uploads again under the same name.
+          overwrite: true
+
+  binaries:
+    if: github.repository == 'tgrunnagle/parallel-playwright-mcp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      # Each archive holds the server, the Playwright CLI built from the
+      # playwright-go version go.mod pins (it installs the matching browsers:
+      # ./playwright install --with-deps chromium), LICENSE, README.md, and
+      # config.yaml. File times are the commit's, and tar entries are sorted
+      # with no owner, so rebuilding the commit gives the same archives.
+      # Everything is written under RUNNER_TEMP, outside the checkout, so each
+      # binary records vcs.modified=false.
+      - name: Build archives
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::'$VERSION' is not X.Y.Z or X.Y.Z-<pre>."
+            exit 1
+          fi
+          epoch=$(git log -1 --format=%ct)
+          ldflags="-s -w -X main.serverVersion=${VERSION}"
+          build="$RUNNER_TEMP/build"
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$build" "$dist"
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            goos=${platform%/*}
+            goarch=${platform#*/}
+            ext=""
+            [ "$goos" = windows ] && ext=.exe
+            name="playwright-mcp-server_${VERSION}_${goos}_${goarch}"
+            stage="$build/$name"
+            mkdir -p "$stage"
+            export CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch"
+            go build -trimpath -ldflags "$ldflags" -o "$stage/playwright-mcp-server$ext" ./cmd/server
+            go build -trimpath -ldflags "-s -w" -o "$stage/playwright$ext" github.com/mxschmitt/playwright-go/cmd/playwright
+            unset GOOS GOARCH
+            cp LICENSE README.md config.yaml "$stage/"
+            find "$stage" -exec touch -h -d "@$epoch" {} +
+            if [ "$goos" = windows ]; then
+              (cd "$build" && find "$name" | LC_ALL=C sort | zip -q -X "$dist/$name.zip" -@)
+            else
+              tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+                -C "$build" -cf - "$name" | gzip -n -9 > "$dist/$name.tar.gz"
+            fi
+          done
+          ls -l "$dist"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-binaries
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  attest-image:
+    needs: image
+    if: github.repository == 'tgrunnagle/parallel-playwright-mcp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: built-image
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The platform digests come from the index the digest names, fetched and
+      # hashed here, never from the build job.
+      - name: Read the digests
+        id: image
+        run: |
+          set -euo pipefail
+          name="ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest=$(cat image.digest)
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::'$digest' is not a sha256 digest."
+            exit 1
+          fi
+          docker buildx imagetools inspect --raw "$name@$digest" > index.json
+          if [ "sha256:$(sha256sum < index.json | cut -d' ' -f1)" != "$digest" ]; then
+            echo "::error::The index fetched for $name@$digest does not hash to that digest."
+            exit 1
+          fi
+          digests=$(jq -c --arg image "$digest" '{image: $image, platforms: ([.manifests[]
+            | select(.platform.os == "linux" and (.platform.architecture == "amd64" or .platform.architecture == "arm64"))
+            | {key: "\(.platform.os)/\(.platform.architecture)", value: .digest}] | from_entries)}' index.json)
+          if [ "$(jq '.platforms | length' <<< "$digests")" != 2 ]; then
+            echo "::error::The index has no single linux/amd64 and linux/arm64 manifest each: $digests"
+            exit 1
+          fi
+          echo "$digests" > image-digests.json
+          jq . image-digests.json
+          {
+            echo "name=$name"
+            echo "digest=$digest"
+            echo "amd64=$(jq -r '.platforms["linux/amd64"]' <<< "$digests")"
+            echo "arm64=$(jq -r '.platforms["linux/arm64"]' <<< "$digests")"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the digest (keyless)
+        env:
+          REF: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
+        run: cosign sign --yes "$REF"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          # A storage record needs artifact-metadata: write, which this job does not take.
+          create-storage-record: false
+
+      # syft reads the server's Go module list and the Ubuntu packages from
+      # each platform's manifest.
+      - name: Generate the SBOM (linux/amd64)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.amd64 }}
+          format: spdx-json
+          output-file: playwright-mcp-image_${{ inputs.version }}_linux_amd64.sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Generate the SBOM (linux/arm64)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.arm64 }}
+          format: spdx-json
+          output-file: playwright-mcp-image_${{ inputs.version }}_linux_arm64.sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # Each SBOM is attested on the manifest it describes, the one a pull on
+      # that platform resolves the index to.
+      - name: Attest the SBOM (linux/amd64)
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.amd64 }}
+          sbom-path: playwright-mcp-image_${{ inputs.version }}_linux_amd64.sbom.spdx.json
+          push-to-registry: true
+
+      - name: Attest the SBOM (linux/arm64)
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.arm64 }}
+          sbom-path: playwright-mcp-image_${{ inputs.version }}_linux_arm64.sbom.spdx.json
+          push-to-registry: true
+
+      - name: Summarize
+        run: |
+          echo "image: \`$(jq -r .image image-digests.json)\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # Uploaded only once the digest is signed and attested: `publish` reads
+      # release-image and release-binaries and nothing else.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image
+          path: |
+            image-digests.json
+            playwright-mcp-image_*.sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  attest-binaries:
+    needs: binaries
+    if: github.repository == 'tgrunnagle/parallel-playwright-mcp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: built-binaries
+          path: dist
+
+      - name: Install syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      # Exactly the six archives, nothing else; each server binary is unpacked
+      # (not run) for syft, which reads the module list Go embeds in it.
+      - name: Generate the server SBOMs
+        run: |
+          set -euo pipefail
+          expected=()
+          for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
+            ext=.tar.gz
+            [[ "$platform" == windows_* ]] && ext=.zip
+            expected+=("playwright-mcp-server_${VERSION}_${platform}${ext}")
+          done
+          have=$(cd dist && ls | LC_ALL=C sort)
+          want=$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
+          if [ "$have" != "$want" ]; then
+            echo "::error::built-binaries holds other files than the six archives:"
+            echo "$have"
+            exit 1
+          fi
+          unpack="$RUNNER_TEMP/unpack"
+          for archive in "${expected[@]}"; do
+            name=${archive%.tar.gz}
+            name=${name%.zip}
+            ext=""
+            [[ "$archive" == *.zip ]] && ext=.exe
+            rm -rf "$unpack" && mkdir -p "$unpack"
+            if [[ "$archive" == *.zip ]]; then
+              unzip -q "dist/$archive" "$name/playwright-mcp-server$ext" -d "$unpack"
+            else
+              tar -xzf "dist/$archive" -C "$unpack" "$name/playwright-mcp-server"
+            fi
+            syft scan "file:$unpack/$name/playwright-mcp-server$ext" \
+              --source-name playwright-mcp-server --source-version "$VERSION" \
+              -o "spdx-json=dist/$name.sbom.spdx.json"
+          done
+          ls -l dist
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+          create-storage-record: false
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true

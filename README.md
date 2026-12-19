@@ -8,7 +8,7 @@ Key capabilities:
 - **Full browser control** — navigate, click, type, screenshot, extract text, evaluate JavaScript, and more
 - **Streamable HTTP transport** — communicates over HTTP using the MCP Streamable HTTP protocol, no stdio piping required; see [Protocol versions](#protocol-versions)
 - **Configurable** — YAML config with environment variable overrides for host, port, timeouts, headless mode, enabled tools, and log level
-- **Docker-ready** — multi-stage Dockerfile bundles the server binary and Chromium with its dependencies (Firefox and WebKit by build argument), owned by root and meant to run read-only with the [hardened run flags](#hardened-run-flags); release images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/tgrunnagle/parallel-playwright-mcp` for each `vX.Y.Z` tag on `main`, signed with cosign and carrying SBOMs and build provenance, beside signed server archives for Linux, macOS, and Windows (see [Releases](#releases))
+- **Docker-ready** — multi-stage Dockerfile bundles the server binary and Chromium with its dependencies (Firefox and WebKit by build argument), owned by root and meant to run read-only with the [hardened run flags](#hardened-run-flags); release images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/tgrunnagle/parallel-playwright-mcp` for each release, signed with cosign and attested with SBOMs and build provenance, beside signed server archives for Linux, macOS, and Windows (see [Releases](#releases))
 
 ## Prerequisites
 
@@ -291,7 +291,7 @@ A **browser build** is the Chromium, Firefox, or WebKit revision the Playwright 
 
 1. Review the Dependabot pull request. A new driver can change what the tools return, such as the element ref format `refPattern` pins in `pkg/tools/snapshot.go`. In the same pull request, update the pin and browser builds in the paragraph above from the new driver's `package/browsers.json` (under `ms-playwright-go/<version>/` in the user cache directory after `task playwright:install`).
 2. Wait for every job. Dependabot's pull requests are ready for review, so CI runs lint, build, and unit tests, runs the integration and e2e tests against the new browsers (those jobs install them with `task setup`), builds the image for `linux/amd64` and `linux/arm64`, and runs the security scan.
-3. Merge, tag a release (`vX.Y.Z` on `main`), and pull the new image from `ghcr.io`.
+3. Merge, [cut a release](#releases), and pull the new image from `ghcr.io`.
 4. In a local checkout, run `task playwright:install` after pulling the change.
 
 When a job fails, fix it in the same pull request: the bump cannot merge red, and the browsers stay at the old builds until it does.
@@ -300,50 +300,36 @@ No scanner here reports CVEs in the browser builds: the security scans read Go m
 
 ### Releases
 
-[.github/workflows/release.yml](.github/workflows/release.yml) runs when a `vX.Y.Z` tag, or a `vX.Y.Z-<pre>` prerelease tag such as `v1.2.0-rc.1`, is pushed. It refuses a tag that is not on `main`, runs lint, build, and the unit, integration, and e2e tests at the tagged commit, and only then publishes:
+Releases are cut by hand: run the Release workflow ([.github/workflows/release.yml](.github/workflows/release.yml)) on `main` with the version to publish, `X.Y.Z` or a pre-release such as `1.2.0-rc.1`. There is no tag to push first; the workflow makes it.
 
-- **Image**: `ghcr.io/tgrunnagle/parallel-playwright-mcp` for `linux/amd64` and `linux/arm64`, tagged `X.Y.Z`, `X.Y`, `X`, and `latest` (a prerelease only `X.Y.Z-<pre>`), signed keylessly with cosign, with BuildKit's SPDX SBOM per platform and max-mode SLSA provenance in the image index, and a GitHub build provenance attestation pushed to the registry. Both platforms of the published image are scanned with Trivy; a critical or high finding in either fails the run before the GitHub Release is made.
-- **GitHub Release**, with generated notes and the image digest:
-  - `playwright-mcp-server_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows) for Linux, macOS, and Windows on `amd64` and `arm64`, each holding the server, the Playwright CLI built from the `playwright-go` version in `go.mod`, `config.yaml`, `README.md`, and `LICENSE`. The archives are reproducible: built with `-trimpath`, file times set to the tagged commit's.
+```bash
+gh workflow run release.yml --ref main -f version=1.2.3
+```
+
+The run releases the head of `main`. It refuses a version whose `vX.Y.Z` tag already exists, runs lint, build, and the unit, integration, and e2e tests on that commit, and publishes nothing if any fails. Then it publishes:
+
+- **Image**: `ghcr.io/tgrunnagle/parallel-playwright-mcp` for `linux/amd64` and `linux/arm64`, built and pushed as `:sha-<commit>` and scanned with Trivy on both platforms (a critical or high finding stops the release before anything is signed). The image index is signed keylessly with cosign and carries a GitHub build provenance attestation, and each platform's manifest a GitHub attestation of its SPDX SBOM; BuildKit's own SBOM and provenance are off. Only once the GitHub Release exists does the image get the tag `X.Y.Z`, and `latest` unless it is a pre-release. Releases up to v0.2.0 also moved `X.Y` and `X`; those tags no longer move.
+- **Tag**: `vX.Y.Z` at the released commit, an annotated tag signed with [gitsign](https://github.com/sigstore/gitsign) (keyless; GitHub shows it as unverified, since it does not know Sigstore's certificates).
+- **GitHub Release** on that tag, with generated notes, the image digest, and verification commands (marked a pre-release when the version has a `-` suffix):
+  - `playwright-mcp-server_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows) for Linux, macOS, and Windows on `amd64` and `arm64`, each holding the server, the Playwright CLI built from the `playwright-go` version in `go.mod`, `config.yaml`, `README.md`, and `LICENSE`, each with a GitHub build provenance attestation. The archives are reproducible: built with `-trimpath`, file times set to the commit's.
   - `playwright-mcp-server_<version>_<os>_<arch>.sbom.spdx.json`, the SPDX SBOM of each server binary, and `playwright-mcp-image_<version>_linux_<arch>.sbom.spdx.json`, that of each image platform.
-  - `checksums.txt`, the SHA-256 of every asset, and `checksums.txt.sigstore.json`, its keyless cosign signature bundle. Every archive and binary SBOM also has a GitHub build provenance attestation.
+  - `digests.json`, the digests of the image index and its two platform manifests.
+  - `checksums.txt`, the SHA-256 of every asset, and `checksums.txt.sigstore.json`, its keyless cosign signature bundle.
+  - `release-assets.sigstore.json`, the bundle of one build provenance attestation covering `digests.json`, `checksums.txt`, and the SBOMs.
 
-The server reports the tag's version, without the `v`, in the MCP `serverInfo`, on `/health`, and in its startup log; a build from source reports `dev`.
+The image and archives are built, signed, and attested in [.github/workflows/release-artifacts.yml](.github/workflows/release-artifacts.yml), a reusable workflow, for SLSA Build Level 3: the jobs that build hold no signing identity, and the jobs that sign run no code from the repository. Their signatures and attestations name `release-artifacts.yml@refs/heads/main`; the tag, `checksums.txt`, and the release assets' attestation name `release.yml@refs/heads/main`. Releasing never deploys.
 
-To cut a release, tag a commit on `main` and push the tag:
+The server reports the release's version in the MCP `serverInfo`, on `/health`, and in its startup log; a build from source reports `dev`.
+
+A run that fails is recovered with **Re-run failed jobs** within 7 days (the retention of its artifacts): it reuses the built image and archives and finishes the release. **Re-run all jobs**, or a new run with the same version, stops at once if the tag exists.
+
+To check everything a release published, every signature from the commit the tag names:
 
 ```bash
-git tag -a v1.2.3 -m v1.2.3 origin/main
-git push origin v1.2.3
+task release:verify VERSION=1.2.3
 ```
 
-To verify what a release published, take the image digest from the release notes, so every command checks the same image rather than resolving the mutable tag again (the notes carry these commands with the tag and digest filled in):
-
-```bash
-TAG=v1.2.3
-DIGEST=sha256:...   # from the release notes
-IMAGE=ghcr.io/tgrunnagle/parallel-playwright-mcp@$DIGEST
-REPO=tgrunnagle/parallel-playwright-mcp
-IDENTITY=https://github.com/tgrunnagle/parallel-playwright-mcp/.github/workflows/release.yml@refs/tags/$TAG
-ISSUER=https://token.actions.githubusercontent.com
-
-# Image signature and build provenance
-cosign verify "$IMAGE" \
-  --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
-gh attestation verify "oci://$IMAGE" --repo "$REPO" \
-  --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"
-
-# Release assets: the signed checksums, then the files against them
-gh release download "$TAG" --repo "$REPO"
-cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
-  --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
-sha256sum --check checksums.txt
-gh attestation verify "playwright-mcp-server_${TAG#v}_linux_amd64.tar.gz" --repo "$REPO" \
-  --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"
-
-# The image's SBOM and provenance as BuildKit attached them
-docker buildx imagetools inspect "$IMAGE" --format '{{ json .SBOM }}'
-```
+It needs `bash`, `gh` (logged in), cosign v3, `jq`, `curl`, `git`, and gitsign 0.16.0 or later; while the package on `ghcr.io` is private, also `docker login ghcr.io` with a token that has `read:packages`. v0.2.0 was signed by `release.yml` on its tag push (`release.yml@refs/tags/v0.2.0`) and has no tag signature, `digests.json`, or asset attestation; the task knows it by version and checks what it has. v0.1.0 and v0.1.1 carry no signatures.
 
 ## MCP Tools
 

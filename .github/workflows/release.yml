@@ -1,324 +1,191 @@
 name: Release
 
-# Pushing a vX.Y.Z tag (or a vX.Y.Z-<pre> prerelease tag) on main publishes:
+# Publishes a release on manual dispatch only, with the version given as input
+# (X.Y.Z, or X.Y.Z-<pre> such as 1.2.0-rc.1, which is marked a pre-release):
 #
-# - The image ghcr.io/<owner>/<repo> for linux/amd64 and linux/arm64, signed
-#   keylessly with cosign, with BuildKit's SBOM and max-mode provenance
-#   attached to the image index, and a GitHub build provenance attestation
-#   pushed to the registry.
-# - A GitHub Release carrying server archives for Linux, macOS, and Windows
-#   (amd64 and arm64), each with the matching Playwright CLI, an SPDX SBOM per
-#   server binary and per image platform, checksums.txt signed keylessly with
-#   cosign (checksums.txt.sigstore.json), and a GitHub build provenance
-#   attestation for every archive and server-binary SBOM.
+#   gh workflow run release.yml --ref main -f version=X.Y.Z
 #
-# Nothing is published until lint, build, and the unit, integration, and e2e
-# tests pass at the tagged commit. The GitHub Release is created last, so a
-# failed image scan (amd64 or arm64) leaves the image pushed but no release. README "Releases"
-# describes how to cut a release and verify what it publishes.
-
+# It releases the head of main: the signed, attested image
+# ghcr.io/<owner>/<repo> for linux/amd64 and linux/arm64, a gitsign-signed
+# vX.Y.Z tag, and a GitHub Release with the server archives for Linux, macOS,
+# and Windows (amd64 and arm64), their SBOMs, and cosign-signed checksums.
+#
+#   plan       check the version and that its tag is free; pin the commit
+#   lint-build, test-unit, test-integration, test-e2e
+#              run those workflows on that commit
+#   artifacts  once all of them pass, call release-artifacts.yml (a reusable
+#              workflow, the signer of the image and archives): build the
+#              image as :sha-<sha> and the archives without an id-token, scan
+#              the image, then sign and attest in jobs that run no repository
+#              code; no image tag carries the version yet
+#   publish    write digests.json and checksums.txt (signed with cosign),
+#              attest the release assets, push a gitsign-signed vX.Y.Z tag,
+#              create the GitHub Release on it, then tag the image :X.Y.Z (and
+#              :latest, unless a pre-release) on the digest `artifacts` built
+#
+# `task release:verify VERSION=X.Y.Z` checks a release; README "Releases".
+#
+# A run that fails in `publish` is recovered with "Re-run failed jobs", within
+# the 7-day retention of the `artifacts` artifacts: it reuses the same digests
+# and finishes the release. A run that fails earlier is recovered the same way
+# ("Re-run failed jobs"). "Re-run all jobs" or a new dispatch with the same
+# version stops in `plan` once the tag exists.
 on:
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
-      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, without the v: X.Y.Z or X.Y.Z-<pre> (e.g. 1.2.0-rc.1)"
+        required: true
+        type: string
 
-permissions:
-  contents: read
+permissions: {}
 
-# Never run two releases of the same tag at once; never cancel one midway.
+# Releases run one at a time, and a running release is never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
-
 jobs:
-  verify:
+  plan:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      prerelease: ${{ steps.version.outputs.prerelease }}
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Verify tag is on main
-        run: |
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::Release tags must be on the main branch"
-            exit 1
-          fi
-
-      # The trigger's glob also admits tags such as v1.2.3-; accept only
-      # semantic versions.
-      - name: Parse version
-        id: version
+      - name: Check the version and pin the commit
+        id: plan
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Tag $TAG is not vX.Y.Z or vX.Y.Z-<prerelease>"
+          set -euo pipefail
+          # Signatures and attestations name refs/heads/main, which
+          # `task release:verify` requires, so only main is released.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases are cut from main; this run is on $GITHUB_REF."
             exit 1
           fi
-          version="${TAG#v}"
+          version=${VERSION#v}
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::'$VERSION' is not X.Y.Z or X.Y.Z-<pre>."
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" --silent 2>/dev/null; then
+            echo "::error::Tag v$version already exists. Pick another version."
+            exit 1
+          fi
           prerelease=false
-          [[ "$version" == *-* ]] && prerelease=true
-          echo "Version $version, prerelease $prerelease."
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          if [[ "$version" == *-* ]]; then
+            prerelease=true
+          fi
+          {
+            echo "version=$version"
+            echo "sha=$GITHUB_SHA"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing v$version (prerelease: $prerelease) at $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # The suites check out github.sha, which is the commit `plan` pins.
   lint-build:
-    needs: verify
+    needs: plan
+    permissions:
+      contents: read
     uses: ./.github/workflows/lint-build.yml
 
   test-unit:
-    needs: verify
+    needs: plan
+    permissions:
+      contents: read
     uses: ./.github/workflows/test-unit.yml
 
   test-integration:
-    needs: verify
+    needs: plan
+    permissions:
+      contents: read
     uses: ./.github/workflows/test-integration.yml
 
   test-e2e:
-    needs: verify
-    uses: ./.github/workflows/test-e2e.yml
-
-  binaries:
-    needs: [verify, lint-build, test-unit, test-integration, test-e2e]
-    runs-on: ubuntu-latest
+    needs: plan
     permissions:
       contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    uses: ./.github/workflows/test-e2e.yml
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: 'go.mod'
-          cache: false
-
-      - name: Install syft
-        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      # Each archive holds the server, the Playwright CLI built from the
-      # playwright-go version go.mod pins (it installs the matching browsers:
-      # ./playwright install --with-deps chromium), LICENSE, README.md, and
-      # config.yaml. File times are the tagged commit's, and tar entries are
-      # sorted with no owner, so rebuilding the tag gives the same archives.
-      # Everything is written under RUNNER_TEMP, outside the checkout, so
-      # each binary records vcs.modified=false.
-      - name: Build archives and SBOMs
-        env:
-          VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          set -euo pipefail
-          epoch=$(git log -1 --format=%ct)
-          ldflags="-s -w -X main.serverVersion=${VERSION}"
-          build="$RUNNER_TEMP/build"
-          dist="$RUNNER_TEMP/dist"
-          mkdir -p "$build" "$dist"
-          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
-            goos=${platform%/*}
-            goarch=${platform#*/}
-            ext=""
-            [ "$goos" = windows ] && ext=.exe
-            name="playwright-mcp-server_${VERSION}_${goos}_${goarch}"
-            stage="$build/$name"
-            mkdir -p "$stage"
-            export CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch"
-            go build -trimpath -ldflags "$ldflags" -o "$stage/playwright-mcp-server$ext" ./cmd/server
-            go build -trimpath -ldflags "-s -w" -o "$stage/playwright$ext" github.com/mxschmitt/playwright-go/cmd/playwright
-            unset GOOS GOARCH
-            cp LICENSE README.md config.yaml "$stage/"
-            find "$stage" -exec touch -h -d "@$epoch" {} +
-            if [ "$goos" = windows ]; then
-              (cd "$build" && find "$name" | LC_ALL=C sort | zip -q -X "$dist/$name.zip" -@)
-            else
-              tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
-                -C "$build" -cf - "$name" | gzip -n -9 > "$dist/$name.tar.gz"
-            fi
-            # Syft reads the module list Go embeds in the binary.
-            syft scan "file:$stage/playwright-mcp-server$ext" \
-              --source-name playwright-mcp-server --source-version "$VERSION" \
-              -o "spdx-json=$dist/$name.sbom.spdx.json"
-          done
-          ls -l "$dist"
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            ${{ runner.temp }}/dist/*.tar.gz
-            ${{ runner.temp }}/dist/*.zip
-            ${{ runner.temp }}/dist/*.sbom.spdx.json
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: binaries
-          path: ${{ runner.temp }}/dist/
-          if-no-files-found: error
-          # A re-run of a failed job uploads again under the same name.
-          overwrite: true
-
-  image:
-    needs: [verify, lint-build, test-unit, test-integration, test-e2e]
-    runs-on: ubuntu-latest
-    # The arm64 stage runs under QEMU; stop a hung emulated step well before
-    # GitHub's 6-hour default.
-    timeout-minutes: 90
+  # Builds, signs, and attests in release-artifacts.yml, a reusable workflow,
+  # which the image signature and the attestations name as their signer (SLSA
+  # Build L3).
+  artifacts:
+    needs: [plan, lint-build, test-unit, test-integration, test-e2e]
+    # Explicit because the default condition also looks at the jobs inside the
+    # called workflows.
+    if: >-
+      !cancelled()
+      && needs.plan.result == 'success'
+      && needs.lint-build.result == 'success'
+      && needs.test-unit.result == 'success'
+      && needs.test-integration.result == 'success'
+      && needs.test-e2e.result == 'success'
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    uses: ./.github/workflows/release-artifacts.yml
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      version: ${{ needs.plan.outputs.version }}
 
-      # The two ~4 GB images (amd64 + arm64) fit in the runner's free disk
-      # (over 80 GB in CI), so nothing is deleted first.
-      - name: Show disk space
-        run: df -h /
-
-      # QEMU runs the arm64 runtime stage; the Go build cross-compiles natively.
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # A prerelease tag gets only its own version tag; vX.Y.Z also moves
-      # X.Y, X, and latest.
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Install syft
-        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-
-      # sbom and provenance attach BuildKit's per-platform SPDX SBOM and
-      # max-mode SLSA provenance to the pushed image index.
-      - name: Build and push image
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        env:
-          # No .dockerbuild record artifact; the release job publishes the
-          # run's artifacts.
-          DOCKER_BUILD_RECORD_UPLOAD: false
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ needs.verify.outputs.version }}
-          sbom: true
-          provenance: mode=max
-          # Reuse arm64 layers from the push-to-main build in image-build.yml,
-          # so the emulated browser install is not redone every time. (Caches
-          # written on a tag or a PR ref can't be read by a later release.)
-          cache-from: type=gha,scope=image-arm64
-
-      - name: Sign image with cosign
-        env:
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "$IMAGE"
-
-      - name: Attest image build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
-
-      # The same per-platform SBOMs as release assets, for readers who do not
-      # pull the image.
-      - name: Generate image SBOMs
-        env:
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
-          VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          for arch in amd64 arm64; do
-            syft scan "registry:$IMAGE" --platform "linux/$arch" \
-              --source-name "${{ env.IMAGE_NAME }}" --source-version "$VERSION" \
-              -o "spdx-json=dist/playwright-mcp-image_${VERSION}_linux_${arch}.sbom.spdx.json"
-          done
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: image-sboms
-          path: dist/
-          if-no-files-found: error
-          # A re-run of a failed job (such as a failed scan) uploads again
-          # under the same name.
-          overwrite: true
-
-      # Trivy scans one platform of an index; scan each.
-      - name: Scan published image (linux/amd64)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env:
-          TRIVY_PLATFORM: linux/amd64
-        with:
-          version: v0.76.2
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
-          format: 'table'
-          exit-code: '1'
-          severity: 'CRITICAL,HIGH'
-
-      - name: Scan published image (linux/arm64)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env:
-          TRIVY_PLATFORM: linux/arm64
-        with:
-          version: v0.76.2
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
-          format: 'table'
-          exit-code: '1'
-          severity: 'CRITICAL,HIGH'
-          skip-setup-trivy: true
-
-  release:
-    needs: [verify, binaries, image]
+  publish:
+    needs: [plan, artifacts]
+    # Explicit for the same reason: the default condition looks past
+    # `artifacts` at every job before it.
+    if: >-
+      !cancelled()
+      && needs.plan.result == 'success'
+      && needs.artifacts.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
+      packages: write
+      # Keyless signing of checksums.txt (cosign) and the tag (gitsign), and
+      # the release assets' attestation.
       id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SHA: ${{ needs.plan.outputs.sha }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      # Only the release assets, not other artifacts of the run.
+      # By exact name, not `release-*`: the suites share this run's artifacts,
+      # and only what `artifacts` signed and attested may be published.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: '{binaries,image-sboms}'
-          path: dist
-          merge-multiple: true
+          name: release-image
+          path: staging
 
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-binaries
+          path: dist
+
+      # digests.json names the image index and its platform manifests, the
+      # subjects of the image's signature and attestations.
+      - name: Write digests.json
+        run: |
+          set -euo pipefail
+          jq -e '(.image | test("^sha256:[0-9a-f]{64}$"))
+            and (.platforms | keys == ["linux/amd64", "linux/arm64"])
+            and all(.platforms[]; test("^sha256:[0-9a-f]{64}$"))' staging/image-digests.json > /dev/null
+          jq . staging/image-digests.json > dist/digests.json
+          mv staging/playwright-mcp-image_*.sbom.spdx.json dist/
+          cat dist/digests.json
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Write and sign checksums
         working-directory: dist
@@ -331,50 +198,188 @@ jobs:
           cat checksums.txt
           cosign sign-blob --yes --bundle checksums.txt.sigstore.json checksums.txt
 
-      - name: Create GitHub Release
+      # One provenance attestation, signed by release.yml, covers digests.json,
+      # checksums.txt, and the SBOM files. Its bundle is a release asset too,
+      # and `task release:verify` checks those assets against it. A re-run
+      # attests the same bytes again.
+      - name: Attest the release assets
+        id: attest-assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/digests.json
+            dist/checksums.txt
+            dist/*.sbom.spdx.json
+          create-storage-record: false
+
+      - name: Keep the assets' attestation bundle
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.verify.outputs.version }}
-          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          DIGEST: ${{ needs.image.outputs.digest }}
-          WORKFLOW: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+          BUNDLE: ${{ steps.attest-assets.outputs.bundle-path }}
+        run: cp "$BUNDLE" dist/release-assets.sigstore.json
+
+      # Only to create the tag object at the pinned commit; nothing from it is run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+          path: src
+
+      # gitsign signs keylessly with this job's GitHub OIDC identity, the same
+      # Sigstore flow cosign uses. The binary is pinned by its sha256 from the
+      # release's checksums.txt.
+      - name: Install gitsign
+        env:
+          GITSIGN_VERSION: 0.18.0
+          GITSIGN_SHA256: 2bc625472a08fea3bb6a57982c7d8b4978d1032251d305ceef3bf2ded0ca4483
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/gitsign" \
+            "https://github.com/sigstore/gitsign/releases/download/v${GITSIGN_VERSION}/gitsign_${GITSIGN_VERSION}_linux_amd64"
+          echo "$GITSIGN_SHA256  $RUNNER_TEMP/bin/gitsign" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/gitsign"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # An annotated tag signed with gitsign. `plan` checked the tag was free; a
+      # re-run of this job finds the tag it pushed and keeps it only if it names
+      # $SHA and is signed by this workflow, so a tag pushed by hand in between
+      # never gets the release.
+      - name: Create the signed tag
+        working-directory: src
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
+            tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            if [ "$tagged" != "$SHA" ]; then
+              echo "::error::$tag exists at $tagged, but the artifacts were built at $SHA. Leaving it as published."
+              exit 1
+            fi
+            git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag:refs/tags/$tag"
+            if [ "$(git cat-file -t "refs/tags/$tag")" != tag ] \
+              || [ "$(git cat-file tag "refs/tags/$tag" | sed -n '/^$/q;s/^tag //p')" != "$tag" ] \
+              || ! gitsign verify-tag "$tag" \
+                --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                --certificate-github-workflow-repository "$GITHUB_REPOSITORY"; then
+              echo "::error::$tag exists at $SHA but is not a tag this workflow signed. Leaving it as published."
+              exit 1
+            fi
+            echo "$tag already exists at $SHA, signed by this workflow."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898273+github-actions[bot]@users.noreply.github.com"
+          git config gpg.format x509
+          git config gpg.x509.program gitsign
+          git tag -s -m "$tag" "$tag" "$SHA"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag"
+          echo "Signed and pushed $tag at $SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The release and its assets go up before the image gets the version tag,
+      # so a version tag never names a digest the release's digests.json does
+      # not. A re-run of this job finds the release it made and finishes it. The
+      # release is created on the signed tag, never on a tag it would make
+      # itself. The step before left the tag at $SHA or failed.
+      - name: Create the GitHub Release
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          repo="$GITHUB_REPOSITORY"
+          image="ghcr.io/${repo,,}"
+          digest=$(jq -r .image dist/digests.json)
           cat > notes.md <<EOF
           ## Image
 
           \`\`\`
-          docker pull ${IMAGE}:${VERSION}
-          docker pull ${IMAGE}@${DIGEST}
+          docker pull ${image}:${VERSION}
+          docker pull ${image}@${digest}
           \`\`\`
 
           ## Verify
 
+          With \`gh\` (logged in), cosign v3, gitsign 0.16.0 or later, \`git\`, and \`jq\`, from a checkout of this repository:
+
           \`\`\`bash
-          # Image signature and build provenance
-          cosign verify ${IMAGE}@${DIGEST} \\
-            --certificate-identity ${WORKFLOW} \\
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GH_REPO} \\
-            --signer-workflow ${GH_REPO}/.github/workflows/release.yml --source-ref refs/tags/${TAG}
-
-          # Release assets: the signed checksums, then the files against them
-          gh release download ${TAG} --repo ${GH_REPO}
-          cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \\
-            --certificate-identity ${WORKFLOW} \\
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          sha256sum --check checksums.txt
-          gh attestation verify playwright-mcp-server_${VERSION}_linux_amd64.tar.gz --repo ${GH_REPO} \\
-            --signer-workflow ${GH_REPO}/.github/workflows/release.yml --source-ref refs/tags/${TAG}
-
-          # The image's SBOM and provenance as BuildKit attached them
-          docker buildx imagetools inspect ${IMAGE}@${DIGEST} --format '{{ json .SBOM }}'
+          task release:verify VERSION=${VERSION}
           \`\`\`
 
+          Or by hand:
+
+          \`\`\`bash
+          ISSUER=https://token.actions.githubusercontent.com
+
+          # The image: signature, build provenance, and each platform's SBOM
+          cosign verify ${image}@${digest} \\
+            --certificate-identity https://github.com/${repo}/.github/workflows/release-artifacts.yml@refs/heads/main \\
+            --certificate-oidc-issuer \$ISSUER --certificate-github-workflow-repository ${repo}
+          gh attestation verify oci://${image}@${digest} --repo ${repo} \\
+            --signer-workflow ${repo}/.github/workflows/release-artifacts.yml --source-ref refs/heads/main --source-digest ${SHA}
+
+          # The release assets: the signed checksums, then the files against them
+          gh release download ${tag} --repo ${repo}
+          cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \\
+            --certificate-identity https://github.com/${repo}/.github/workflows/release.yml@refs/heads/main \\
+            --certificate-oidc-issuer \$ISSUER
+          sha256sum --check checksums.txt
+          gh attestation verify playwright-mcp-server_${VERSION}_linux_amd64.tar.gz --repo ${repo} \\
+            --signer-workflow ${repo}/.github/workflows/release-artifacts.yml --source-ref refs/heads/main --source-digest ${SHA}
+          \`\`\`
           EOF
-          flags=(--verify-tag --title "$TAG" --notes-file notes.md --generate-notes)
-          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
-          gh release create "$TAG" "${flags[@]}" dist/*
+          if gh release view "$tag" --repo "$repo" --json tagName > /dev/null 2>&1; then
+            if gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' | grep -qx digests.json; then
+              gh release download "$tag" --repo "$repo" --pattern digests.json --output published-digests.json
+              if ! jq -e --slurpfile a dist/digests.json --slurpfile b published-digests.json -n '$a == $b' > /dev/null; then
+                echo "::error::$tag already names other digests in its digests.json. Leaving it as published."
+                exit 1
+              fi
+            fi
+            gh release upload "$tag" --repo "$repo" --clobber dist/*
+          else
+            flags=(--verify-tag --title "$tag" --notes-file notes.md --generate-notes)
+            if [ "$PRERELEASE" = "true" ]; then
+              flags+=(--prerelease --latest=false)
+            fi
+            gh release create "$tag" --repo "$repo" "${flags[@]}" dist/*
+          fi
+
+      # The tag is a byte-for-byte copy of the signed index, put back under the
+      # version through the registry API, so it resolves to the same digest.
+      # (`docker buildx imagetools create` would write a new index with a
+      # different digest, which carries no signature.)
+      - name: Tag the image :${{ needs.plan.outputs.version }} (and :latest)
+        run: |
+          set -euo pipefail
+          accept="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+          # A pre-release does not move :latest.
+          tags=("$VERSION")
+          if [ "$PRERELEASE" != "true" ]; then
+            tags+=(latest)
+          fi
+          name="${GITHUB_REPOSITORY,,}"
+          digest=$(jq -r .image dist/digests.json)
+          token=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$name:pull,push" | jq -r .token)
+          echo "::add-mask::$token"
+          curl -fsS -H "Authorization: Bearer $token" -H "Accept: $accept" \
+            -D manifest.headers -o manifest.json "https://ghcr.io/v2/$name/manifests/$digest"
+          if [ "sha256:$(sha256sum manifest.json | cut -d' ' -f1)" != "$digest" ]; then
+            echo "::error::The manifest fetched for ghcr.io/$name@$digest does not hash to that digest."
+            exit 1
+          fi
+          media=$(tr -d '\r' < manifest.headers | awk 'tolower($1) == "content-type:" {print $2}' | tail -n 1)
+          for tag in "${tags[@]}"; do
+            curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $media" \
+              --data-binary @manifest.json "https://ghcr.io/v2/$name/manifests/$tag"
+            tagged=$(curl -fsS -I -H "Authorization: Bearer $token" -H "Accept: $accept" \
+              "https://ghcr.io/v2/$name/manifests/$tag" \
+              | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" {print $2}')
+            if [ "$tagged" != "$digest" ]; then
+              echo "::error::ghcr.io/$name:$tag points at $tagged, expected $digest"
+              exit 1
+            fi
+            echo "ghcr.io/$name:$tag -> $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
