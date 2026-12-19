@@ -69,8 +69,8 @@ jobs:
   # post-merge (push to main, workflow_dispatch) and on ready PRs with an
   # image-related change; ci.yml decides and sets the arm64 input. The emulated
   # build is slow, so on push to main it also needs an image-related change.
-  # That push-to-main build writes the image-arm64 cache release-artifacts.yml
-  # reads.
+  # The image-arm64 cache speeds up these builds only: the release build reads
+  # no cache, so it never signs a layer another run wrote.
   image-build-arm64:
     if: ${{ inputs.arm64 }}
     runs-on: ubuntu-latest

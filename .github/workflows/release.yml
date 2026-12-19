@@ -25,11 +25,19 @@ name: Release
 #
 # `task release:verify VERSION=X.Y.Z` checks a release; README "Releases".
 #
-# A run that fails in `publish` is recovered with "Re-run failed jobs", within
-# the 7-day retention of the `artifacts` artifacts: it reuses the same digests
-# and finishes the release. A run that fails earlier is recovered the same way
-# ("Re-run failed jobs"). "Re-run all jobs" or a new dispatch with the same
-# version stops in `plan` once the tag exists.
+# Recovering a failed run:
+#
+# - Before `publish` pushes the tag, nothing carries the version: fix the cause
+#   and dispatch the same version again (or "Re-run failed jobs" for a flaky
+#   failure).
+# - Once the tag exists, "Re-run failed jobs", within the 7-day retention of
+#   the `artifacts` artifacts, reuses the same digests and finishes the
+#   release. "Re-run all jobs" or a new dispatch with the same version stops in
+#   `plan`.
+# - When that cannot finish it (the artifacts expired, or `publish` fails the
+#   same way every time), release the next version instead. To reuse the
+#   version, first delete the GitHub Release (if any) and the vX.Y.Z tag; no
+#   image tag carries the version until the last step.
 on:
   workflow_dispatch:
     inputs:
@@ -70,7 +78,10 @@ jobs:
             exit 1
           fi
           version=${VERSION#v}
-          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+          # Pre-release identifiers are non-empty and dot-separated (semver), and
+          # git refuses a tag ending .lock.
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \\
+            || [[ "$version" == *.lock ]]; then
             echo "::error::'$VERSION' is not X.Y.Z or X.Y.Z-<pre>."
             exit 1
           fi
@@ -173,15 +184,39 @@ jobs:
           name: release-binaries
           path: dist
 
-      # digests.json names the image index and its platform manifests, the
-      # subjects of the image's signature and attestations.
+      # Any job of the run could replace an artifact, so each must hold exactly
+      # the files, and the bytes, that the attest jobs output.
+      - name: Check the artifacts
+        env:
+          IMAGE_SHA256: ${{ needs.artifacts.outputs.image-sha256 }}
+          BINARIES_SHA256: ${{ needs.artifacts.outputs.binaries-sha256 }}
+        run: |
+          set -euo pipefail
+          check() {
+            local dir=$1 sums=$2 want have
+            want=$(awk '{n = $2; sub(/^\*/, "", n); print n}' <<< "$sums" | LC_ALL=C sort)
+            have=$(cd "$dir" && ls | LC_ALL=C sort)
+            if [ -z "$want" ] || [ "$have" != "$want" ]; then
+              echo "::error::$dir holds $have; the attest job output names $want."
+              exit 1
+            fi
+            if ! (cd "$dir" && sha256sum --check --strict --quiet <<< "$sums"); then
+              echo "::error::$dir does not match the sums the attest job output."
+              exit 1
+            fi
+          }
+          check staging "$IMAGE_SHA256"
+          check dist "$BINARIES_SHA256"
+
+      # digests.json names the version and the image index and its platform
+      # manifests, the subjects of the image's signature and attestations.
       - name: Write digests.json
         run: |
           set -euo pipefail
           jq -e '(.image | test("^sha256:[0-9a-f]{64}$"))
             and (.platforms | keys == ["linux/amd64", "linux/arm64"])
             and all(.platforms[]; test("^sha256:[0-9a-f]{64}$"))' staging/image-digests.json > /dev/null
-          jq . staging/image-digests.json > dist/digests.json
+          jq --arg version "$VERSION" '{version: $version} + .' staging/image-digests.json > dist/digests.json
           mv staging/playwright-mcp-image_*.sbom.spdx.json dist/
           cat dist/digests.json
 
@@ -291,6 +326,8 @@ jobs:
           repo="$GITHUB_REPOSITORY"
           image="ghcr.io/${repo,,}"
           digest=$(jq -r .image dist/digests.json)
+          amd64=$(jq -r '.platforms["linux/amd64"]' dist/digests.json)
+          arm64=$(jq -r '.platforms["linux/arm64"]' dist/digests.json)
           cat > notes.md <<EOF
           ## Image
 
@@ -301,7 +338,7 @@ jobs:
 
           ## Verify
 
-          With \`gh\` (logged in), cosign v3, gitsign 0.16.0 or later, \`git\`, and \`jq\`, from a checkout of this repository:
+          With bash 4 or later, \`gh\` (logged in), cosign v3, gitsign 0.16.0 or later, \`git\`, \`jq\`, \`curl\`, and \`sha256sum\`, from a checkout of this repository:
 
           \`\`\`bash
           task release:verify VERSION=${VERSION}
@@ -315,22 +352,30 @@ jobs:
           # The image: signature, build provenance, and each platform's SBOM
           cosign verify ${image}@${digest} \\
             --certificate-identity https://github.com/${repo}/.github/workflows/release-artifacts.yml@refs/heads/main \\
-            --certificate-oidc-issuer \$ISSUER --certificate-github-workflow-repository ${repo}
+            --certificate-oidc-issuer \$ISSUER --certificate-github-workflow-repository ${repo} \\
+            --certificate-github-workflow-sha ${SHA}
           gh attestation verify oci://${image}@${digest} --repo ${repo} \\
+            --signer-workflow ${repo}/.github/workflows/release-artifacts.yml --source-ref refs/heads/main --source-digest ${SHA}
+          gh attestation verify oci://${image}@${amd64} --repo ${repo} --predicate-type https://spdx.dev/Document/v2.3 \\
+            --signer-workflow ${repo}/.github/workflows/release-artifacts.yml --source-ref refs/heads/main --source-digest ${SHA}
+          gh attestation verify oci://${image}@${arm64} --repo ${repo} --predicate-type https://spdx.dev/Document/v2.3 \\
             --signer-workflow ${repo}/.github/workflows/release-artifacts.yml --source-ref refs/heads/main --source-digest ${SHA}
 
           # The release assets: the signed checksums, then the files against them
           gh release download ${tag} --repo ${repo}
           cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \\
             --certificate-identity https://github.com/${repo}/.github/workflows/release.yml@refs/heads/main \\
-            --certificate-oidc-issuer \$ISSUER
+            --certificate-oidc-issuer \$ISSUER --certificate-github-workflow-sha ${SHA}
           sha256sum --check checksums.txt
           gh attestation verify playwright-mcp-server_${VERSION}_linux_amd64.tar.gz --repo ${repo} \\
             --signer-workflow ${repo}/.github/workflows/release-artifacts.yml --source-ref refs/heads/main --source-digest ${SHA}
           \`\`\`
           EOF
           if gh release view "$tag" --repo "$repo" --json tagName > /dev/null 2>&1; then
-            if gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' | grep -qx digests.json; then
+            # Read into a variable first: under pipefail a failed gh, or one cut
+            # off when grep exits early, would skip the digest check.
+            names=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name')
+            if grep -qx digests.json <<< "$names"; then
               gh release download "$tag" --repo "$repo" --pattern digests.json --output published-digests.json
               if ! jq -e --slurpfile a dist/digests.json --slurpfile b published-digests.json -n '$a == $b' > /dev/null; then
                 echo "::error::$tag already names other digests in its digests.json. Leaving it as published."
@@ -338,6 +383,15 @@ jobs:
               fi
             fi
             gh release upload "$tag" --repo "$repo" --clobber dist/*
+            # gh release create uploads to a draft and publishes it last, so a
+            # run cut off in between leaves a draft; publish it here.
+            if [ "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" = true ]; then
+              flags=(--draft=false)
+              if [ "$PRERELEASE" = "true" ]; then
+                flags+=(--prerelease --latest=false)
+              fi
+              gh release edit "$tag" --repo "$repo" "${flags[@]}"
+            fi
           else
             flags=(--verify-tag --title "$tag" --notes-file notes.md --generate-notes)
             if [ "$PRERELEASE" = "true" ]; then

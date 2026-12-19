@@ -12,17 +12,28 @@ name: Release artifacts
 #   image             build and push :sha-<sha> (linux/amd64 and linux/arm64)
 #                     with no id-token, so nothing in the Dockerfile or the
 #                     build context can mint a signing identity; scan both
-#                     platforms with Trivy; record the index digest
-#   binaries          build the server archives, also with no id-token
+#                     platforms with Trivy; output the index digest
+#   binaries          build the server archives, also with no id-token; output
+#                     their sha256 sums
 #   attest-image      run no code from the repository: cosign-sign the index
 #                     digest, attest its build provenance, generate an SPDX
 #                     SBOM per platform and attest each on its platform
 #                     manifest, then hand the digests and SBOMs to release.yml's
 #                     `publish` as release-image
-#   attest-binaries   run no code from the repository: generate an SPDX SBOM
-#                     of each server binary, attest the archives' build
-#                     provenance, then hand the archives and SBOMs to `publish`
-#                     as release-binaries
+#   attest-binaries   once the image scan has passed too, run no code from the
+#                     repository: check the archives against the sums
+#                     `binaries` output, generate an SPDX SBOM of each server
+#                     binary, attest the archives' build provenance, then hand
+#                     the archives and SBOMs to `publish` as release-binaries
+#
+# Files pass between jobs as artifacts, which any job of the run could
+# replace, so every hand-off is checked against a job output: the attest jobs
+# check what they download against the build jobs' outputs, and `publish`
+# checks release-image and release-binaries against this workflow's outputs.
+#
+# The image is built without the Actions cache, which any run on main can
+# write and nothing verifies, so a release builds only from the commit and the
+# pinned base images.
 #
 # Every job runs only when this repository calls the workflow. Inside a called
 # workflow github.repository names the caller, and the certificate identity
@@ -42,6 +53,13 @@ on:
         description: The version the server reports (X.Y.Z or X.Y.Z-<pre>), checked by release.yml's `plan`.
         required: true
         type: string
+    outputs:
+      image-sha256:
+        description: sha256sum lines of the files in release-image.
+        value: ${{ jobs.attest-image.outputs.sha256 }}
+      binaries-sha256:
+        description: sha256sum lines of the files in release-binaries.
+        value: ${{ jobs.attest-binaries.outputs.sha256 }}
 
 permissions: {}
 
@@ -49,18 +67,27 @@ jobs:
   image:
     if: github.repository == 'tgrunnagle/parallel-playwright-mcp'
     runs-on: ubuntu-latest
-    # The arm64 stage runs under QEMU; stop a hung emulated step well before
-    # GitHub's 6-hour default.
-    timeout-minutes: 90
+    # The arm64 stage runs under QEMU, uncached; stop a hung emulated step
+    # well before GitHub's 6-hour default.
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
-      - name: Check the version
+      # Certificates and provenance record the caller's github.sha, so the
+      # commit built must be that one.
+      - name: Check the commit and version
         env:
+          SHA: ${{ inputs.sha }}
           VERSION: ${{ inputs.version }}
         run: |
-          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+          if [ "$SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::inputs.sha $SHA is not the run's commit $GITHUB_SHA."
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || [[ "$VERSION" == *.lock ]]; then
             echo "::error::'$VERSION' is not X.Y.Z or X.Y.Z-<pre>."
             exit 1
           fi
@@ -72,7 +99,11 @@ jobs:
 
       - name: Name the image
         id: image
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        run: |
+          {
+            echo "name=ghcr.io/${GITHUB_REPOSITORY,,}"
+            echo "created=$(git log -1 --format=%cI)"
+          } >> "$GITHUB_OUTPUT"
 
       # The two ~4 GB images (amd64 + arm64) fit in the runner's free disk
       # (over 80 GB in CI), so nothing is deleted first.
@@ -102,8 +133,14 @@ jobs:
           push: true
           tags: ${{ steps.image.outputs.name }}:sha-${{ inputs.sha }}
           # The source label links the GHCR package to this repository.
+          # The created time is the commit's, so it does not change on a re-run.
           labels: |
+            org.opencontainers.image.title=parallel-playwright-mcp
+            org.opencontainers.image.description=A Playwright MCP server that supports parallel sessions, implemented in Go
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.created=${{ steps.image.outputs.created }}
             org.opencontainers.image.revision=${{ inputs.sha }}
             org.opencontainers.image.version=${{ inputs.version }}
           build-args: |
@@ -112,9 +149,6 @@ jobs:
           # BuildKit's own would add attestation manifests to the index.
           provenance: false
           sbom: false
-          # Reuse arm64 layers from the push-to-main build in image-build.yml,
-          # so the emulated browser install is not redone every time.
-          cache-from: type=gha,scope=image-arm64
 
       # Trivy scans one platform of an index; scan each. A critical or high
       # finding stops the release before anything is signed.
@@ -141,27 +175,24 @@ jobs:
           severity: 'CRITICAL,HIGH'
           skip-setup-trivy: true
 
-      - name: Record the digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: echo "$DIGEST" > image.digest
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: built-image
-          path: image.digest
-          if-no-files-found: error
-          retention-days: 7
-          # A re-run of a failed job uploads again under the same name.
-          overwrite: true
-
   binaries:
     if: github.repository == 'tgrunnagle/parallel-playwright-mcp'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      sha256: ${{ steps.sums.outputs.sha256 }}
     steps:
+      - name: Check the commit
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [ "$SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::inputs.sha $SHA is not the run's commit $GITHUB_SHA."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha }}
@@ -184,7 +215,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || [[ "$VERSION" == *.lock ]]; then
             echo "::error::'$VERSION' is not X.Y.Z or X.Y.Z-<pre>."
             exit 1
           fi
@@ -216,6 +247,17 @@ jobs:
           done
           ls -l "$dist"
 
+      - name: Output the sums
+        id: sums
+        working-directory: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          {
+            echo "sha256<<SUMS_EOF"
+            sha256sum -- * | LC_ALL=C sort -k2
+            echo "SUMS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: built-binaries
@@ -234,27 +276,27 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      sha256: ${{ steps.sums.outputs.sha256 }}
     env:
       VERSION: ${{ inputs.version }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: built-image
-
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The platform digests come from the index the digest names, fetched and
-      # hashed here, never from the build job.
+      # The index digest is the image job's output; the platform digests come
+      # from the index it names, fetched and hashed here.
       - name: Read the digests
         id: image
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
         run: |
           set -euo pipefail
           name="ghcr.io/${GITHUB_REPOSITORY,,}"
-          digest=$(cat image.digest)
+          digest=$DIGEST
           if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::'$digest' is not a sha256 digest."
             exit 1
@@ -334,9 +376,16 @@ jobs:
           sbom-path: playwright-mcp-image_${{ inputs.version }}_linux_arm64.sbom.spdx.json
           push-to-registry: true
 
-      - name: Summarize
+      - name: Summarize and output the sums
+        id: sums
         run: |
+          set -euo pipefail
           echo "image: \`$(jq -r .image image-digests.json)\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "sha256<<SUMS_EOF"
+            sha256sum -- image-digests.json playwright-mcp-image_*.sbom.spdx.json | LC_ALL=C sort -k2
+            echo "SUMS_EOF"
+          } >> "$GITHUB_OUTPUT"
 
       # Uploaded only once the digest is signed and attested: `publish` reads
       # release-image and release-binaries and nothing else.
@@ -350,8 +399,9 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  # Waits for `image` too, so a failed image scan leaves nothing signed.
   attest-binaries:
-    needs: binaries
+    needs: [binaries, image]
     if: github.repository == 'tgrunnagle/parallel-playwright-mcp'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -359,6 +409,8 @@ jobs:
       contents: read
       id-token: write
       attestations: write
+    outputs:
+      sha256: ${{ steps.sums.outputs.sha256 }}
     env:
       VERSION: ${{ inputs.version }}
     steps:
@@ -373,6 +425,8 @@ jobs:
       # Exactly the six archives, nothing else; each server binary is unpacked
       # (not run) for syft, which reads the module list Go embeds in it.
       - name: Generate the server SBOMs
+        env:
+          BUILT_SHA256: ${{ needs.binaries.outputs.sha256 }}
         run: |
           set -euo pipefail
           expected=()
@@ -386,6 +440,12 @@ jobs:
           if [ "$have" != "$want" ]; then
             echo "::error::built-binaries holds other files than the six archives:"
             echo "$have"
+            exit 1
+          fi
+          # The bytes must be the ones `binaries` built.
+          if [ "$(awk '{n = $2; sub(/^\*/, "", n); print n}' <<< "$BUILT_SHA256" | LC_ALL=C sort)" != "$want" ] \
+            || ! (cd dist && sha256sum --check --strict --quiet <<< "$BUILT_SHA256"); then
+            echo "::error::built-binaries does not match the sums the binaries job output."
             exit 1
           fi
           unpack="$RUNNER_TEMP/unpack"
@@ -413,6 +473,17 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
           create-storage-record: false
+
+      - name: Output the sums
+        id: sums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          {
+            echo "sha256<<SUMS_EOF"
+            sha256sum -- * | LC_ALL=C sort -k2
+            echo "SUMS_EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

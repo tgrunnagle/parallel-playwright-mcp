@@ -12,7 +12,7 @@ name: CI
 # - Push to main: every job except secret-scan, since security-scan's Trivy
 #   scan already checks for secrets. image-build-arm64 still runs only when
 #   the push touches an image-related file; it writes the image-arm64 cache
-#   that release-artifacts.yml reads.
+#   that later arm64 builds here read (the release build uses no cache).
 # - workflow_dispatch: every job except changes and secret-scan, with the
 #   image builds (both platforms) and the security scans unconditional.
 #
