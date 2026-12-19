@@ -7,7 +7,7 @@ require (
 	github.com/MicahParks/keyfunc/v3 v3.9.2
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
-	github.com/mark3labs/mcp-go v1.7.0
+	github.com/mark3labs/mcp-go v1.8.0
 	github.com/mxschmitt/playwright-go v0.6401.0 // ref format: see refPattern in pkg/tools/snapshot.go
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/net v0.63.0
