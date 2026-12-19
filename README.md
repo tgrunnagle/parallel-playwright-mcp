@@ -308,20 +308,24 @@ gh workflow run release.yml --ref main -f version=1.2.3
 
 The run releases the head of `main`. It refuses a version whose `vX.Y.Z` tag already exists, runs lint, build, and the unit, integration, and e2e tests on that commit, and publishes nothing if any fails. Then it publishes:
 
-- **Image**: `ghcr.io/tgrunnagle/parallel-playwright-mcp` for `linux/amd64` and `linux/arm64`, built and pushed as `:sha-<commit>` and scanned with Trivy on both platforms (a critical or high finding stops the release before anything is signed). The image index is signed keylessly with cosign and carries a GitHub build provenance attestation, and each platform's manifest a GitHub attestation of its SPDX SBOM; BuildKit's own SBOM and provenance are off. Only once the GitHub Release exists does the image get the tag `X.Y.Z`, and `latest` unless it is a pre-release. Releases up to v0.2.0 also moved `X.Y` and `X`; those tags no longer move.
+- **Image**: `ghcr.io/tgrunnagle/parallel-playwright-mcp` for `linux/amd64` and `linux/arm64`, built and pushed as `:sha-<commit>` and scanned with Trivy on both platforms (a critical or high finding stops the release before the image or the archives are signed). The release build uses no Actions cache, so every release builds from the commit and the pinned base images alone, with a fresh `apt-get upgrade`. The image index is signed keylessly with cosign and carries a GitHub build provenance attestation, and each platform's manifest a GitHub attestation of its SPDX SBOM; BuildKit's own SBOM and provenance are off. Only once the GitHub Release exists does the image get the tag `X.Y.Z`, and `latest` unless it is a pre-release. Releases up to v0.2.0 also moved `X.Y` and `X`; those tags no longer move.
 - **Tag**: `vX.Y.Z` at the released commit, an annotated tag signed with [gitsign](https://github.com/sigstore/gitsign) (keyless; GitHub shows it as unverified, since it does not know Sigstore's certificates).
 - **GitHub Release** on that tag, with generated notes, the image digest, and verification commands (marked a pre-release when the version has a `-` suffix):
   - `playwright-mcp-server_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows) for Linux, macOS, and Windows on `amd64` and `arm64`, each holding the server, the Playwright CLI built from the `playwright-go` version in `go.mod`, `config.yaml`, `README.md`, and `LICENSE`, each with a GitHub build provenance attestation. The archives are reproducible: built with `-trimpath`, file times set to the commit's.
   - `playwright-mcp-server_<version>_<os>_<arch>.sbom.spdx.json`, the SPDX SBOM of each server binary, and `playwright-mcp-image_<version>_linux_<arch>.sbom.spdx.json`, that of each image platform.
-  - `digests.json`, the digests of the image index and its two platform manifests.
-  - `checksums.txt`, the SHA-256 of every asset, and `checksums.txt.sigstore.json`, its keyless cosign signature bundle.
+  - `digests.json`, the version and the digests of the image index and its two platform manifests.
+  - `checksums.txt`, the SHA-256 of every asset but the two `.sigstore.json` bundles, and `checksums.txt.sigstore.json`, its keyless cosign signature bundle.
   - `release-assets.sigstore.json`, the bundle of one build provenance attestation covering `digests.json`, `checksums.txt`, and the SBOMs.
 
 The image and archives are built, signed, and attested in [.github/workflows/release-artifacts.yml](.github/workflows/release-artifacts.yml), a reusable workflow, for SLSA Build Level 3: the jobs that build hold no signing identity, and the jobs that sign run no code from the repository. Their signatures and attestations name `release-artifacts.yml@refs/heads/main`; the tag, `checksums.txt`, and the release assets' attestation name `release.yml@refs/heads/main`. Releasing never deploys.
 
 The server reports the release's version in the MCP `serverInfo`, on `/health`, and in its startup log; a build from source reports `dev`.
 
-A run that fails is recovered with **Re-run failed jobs** within 7 days (the retention of its artifacts): it reuses the built image and archives and finishes the release. **Re-run all jobs**, or a new run with the same version, stops at once if the tag exists.
+To recover a failed run:
+
+- **Before the tag exists** (anything up to the signing), nothing carries the version yet: fix the cause and run the same version again, or use **Re-run failed jobs** for a flaky failure.
+- **Once the tag exists**, use **Re-run failed jobs** within 7 days (the retention of the run's artifacts): it reuses the built image and archives and finishes the release, publishing a release left as a draft. **Re-run all jobs**, or a new run with the same version, stops at once.
+- **When re-running cannot finish it** (the artifacts expired, or the last job fails the same way every time), release the next version. To reuse the version instead, delete its GitHub Release, if any, and the `vX.Y.Z` tag first; no image tag carries the version until the run's last step.
 
 To check everything a release published, every signature from the commit the tag names:
 
@@ -329,7 +333,7 @@ To check everything a release published, every signature from the commit the tag
 task release:verify VERSION=1.2.3
 ```
 
-It needs `bash`, `gh` (logged in), cosign v3, `jq`, `curl`, `git`, and gitsign 0.16.0 or later; while the package on `ghcr.io` is private, also `docker login ghcr.io` with a token that has `read:packages`. v0.2.0 was signed by `release.yml` on its tag push (`release.yml@refs/tags/v0.2.0`) and has no tag signature, `digests.json`, or asset attestation; the task knows it by version and checks what it has. v0.1.0 and v0.1.1 carry no signatures.
+It needs `bash` (3.2 or later), `gh` (logged in), cosign v3, `jq`, `curl`, `sha256sum`, `git`, and gitsign 0.16.0 or later. While the package on `ghcr.io` is private, cosign and `gh attestation` need `docker login ghcr.io` with a token that has `read:packages`, and the task's own manifest reads need that scope on `gh`'s token too (`gh auth refresh -s read:packages`). v0.2.0 was signed by `release.yml` on its tag push (`release.yml@refs/tags/v0.2.0`) and has no tag signature, `digests.json`, or asset attestation; the task knows it by version, with its commit and image digest fixed, and checks what it has. v0.1.0 and v0.1.1 carry no signatures.
 
 ## MCP Tools
 

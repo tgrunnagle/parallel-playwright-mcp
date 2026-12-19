@@ -5,29 +5,35 @@
 #
 # For a release made by release.yml on workflow_dispatch (everything after
 # v0.2.0), every signature and attestation must come from the commit the
-# vX.Y.Z tag names, and it checks:
+# vX.Y.Z tag names (the certificates' workflow SHA, or the attestations'
+# source digest), and it checks:
 #
 #   - the tag: an annotated tag of that name, signed with gitsign by
 #     release.yml@refs/heads/main
 #   - digests.json, checksums.txt, and every SBOM against the release assets'
-#     attestation (release-assets.sigstore.json), signed by release.yml
+#     attestation (release-assets.sigstore.json), signed by release.yml, and
+#     that digests.json names this version
 #   - checksums.txt against its cosign bundle, signed by release.yml, and every
 #     other asset against checksums.txt
-#   - each server archive's build provenance attestation, by
-#     release-artifacts.yml
-#   - the image index digests.json names: that its platform manifests are the
-#     ones digests.json names, its cosign signature and build provenance
-#     attestation, and each platform's SBOM attestation, by
-#     release-artifacts.yml
+#   - the six server archives, by exact name, and each one's build provenance
+#     attestation, by release-artifacts.yml
+#   - the image index digests.json names: that :X.Y.Z resolves to it, that its
+#     platform manifests are the ones digests.json names, its cosign signature
+#     and build provenance attestation, and each platform's SBOM attestation,
+#     by release-artifacts.yml
 #
 # v0.2.0 was signed by release.yml on its tag push
 # (release.yml@refs/tags/v0.2.0): it has no tag signature, digests.json, or
-# assets' attestation, and its image digest is fixed here. v0.1.0 and v0.1.1
-# carry no signatures. The kind of release is decided by its version, never by
-# its assets or tag, which anyone with contents: write could replace.
+# assets' attestation, and its commit and image digest are fixed here, so
+# moving its tag changes nothing that is checked. v0.1.0 and v0.1.1 carry no
+# signatures. The kind of release is decided by its version, never by its
+# assets or tag, which anyone with contents: write could replace.
 #
-# Needs gh (logged in), cosign v3, jq, curl, and sha256sum, plus git and
-# gitsign 0.16.0 or later for releases after v0.2.0.
+# Needs bash 3.2 or later, gh (logged in), cosign v3, jq, curl, and sha256sum,
+# plus git and gitsign 0.16.0 or later for releases after v0.2.0. While the
+# package is private, cosign and gh read the registry with Docker's
+# credentials (docker login ghcr.io), and the manifest reads here fall back to
+# gh's token, which needs read:packages (gh auth refresh -s read:packages).
 set -euo pipefail
 
 version=${1:-}
@@ -41,9 +47,13 @@ tag="v$version"
 release_workflow=.github/workflows/release.yml
 artifacts_workflow=.github/workflows/release-artifacts.yml
 issuer=https://token.actions.githubusercontent.com
-image="ghcr.io/${repo,,}"
+# Image paths are lowercase; the certificate identity and --repo keep the
+# repository name as given. (tr, not ${repo,,}, which needs bash 4.)
+repo_lower=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
+image="ghcr.io/$repo_lower"
 
 kind=current
+legacy_commit=""
 legacy_digest=""
 case "$tag" in
   v0.1.0 | v0.1.1)
@@ -52,6 +62,7 @@ case "$tag" in
     ;;
   v0.2.0)
     kind=legacy
+    legacy_commit=3b694791b453d5af7957165847db6d8f7265ec85
     legacy_digest=sha256:1afc3fe5ccf29453334d9754189d5798cbcd55bb0871eaee8d10d1a137b5f7e9
     ;;
 esac
@@ -79,12 +90,14 @@ assets="$work/assets"
 gh release download "$tag" --repo "$repo" --dir "$assets"
 # The commit the tag names; every signature and attestation must be from it.
 # A native gh or jq on Windows can end its output with CRLF.
-commit=$(gh api "repos/$repo/commits/$tag" --jq .sha | tr -d '\r')
+tagged_commit=$(gh api "repos/$repo/commits/$tag" --jq .sha | tr -d '\r')
 
 if [ "$kind" = current ]; then
+  commit=$tagged_commit
   identity_ref=refs/heads/main
   signer=$artifacts_workflow
 else
+  commit=$legacy_commit
   identity_ref="refs/tags/$tag"
   signer=$release_workflow
 fi
@@ -104,6 +117,33 @@ check() {
     failed=1
   fi
 }
+
+# A pull token for the image: anonymous for a public package, else with gh's
+# token (read:packages), passed to curl on stdin rather than on its command
+# line, where other local users could read it.
+registry_token() {
+  local url="https://ghcr.io/token?service=ghcr.io&scope=repository:$repo_lower:pull" body login secret
+  if ! body=$(curl -fsS "$url" 2> /dev/null); then
+    login=$(gh api user --jq .login | tr -d '\r') || return 1
+    secret=$(gh auth token | tr -d '\r') || return 1
+    body=$(printf 'user = "%s:%s"\n' "$login" "$secret" | curl -fsS -K - "$url") || {
+      echo "ghcr.io gave no pull token; for a private package run gh auth refresh -s read:packages."
+      return 1
+    }
+  fi
+  jq -r .token <<< "$body" | tr -d '\r'
+}
+
+if [ "$kind" = legacy ]; then
+  echo "tag $tag"
+  verify_legacy_tag() {
+    if [ "$tagged_commit" != "$commit" ]; then
+      echo "$tag now names $tagged_commit; it was released at $commit."
+      return 1
+    fi
+  }
+  check "tag names the released commit" verify_legacy_tag
+fi
 
 if [ "$kind" = current ]; then
   echo "tag $tag"
@@ -129,7 +169,8 @@ if [ "$kind" = current ]; then
     fi
     (cd "$work/repo" && gitsign verify-tag "$tag" \
       --certificate-identity "$(identity "$release_workflow")" --certificate-oidc-issuer "$issuer" \
-      --certificate-github-workflow-repository "$repo")
+      --certificate-github-workflow-repository "$repo" \
+      --certificate-github-workflow-sha "$commit")
   }
   check "gitsign signature" verify_tag
 
@@ -162,21 +203,34 @@ if [ "$kind" = current ]; then
   }
   attested=(digests.json checksums.txt)
   for file in "$assets"/*.sbom.spdx.json; do
-    attested+=("$(basename "$file")")
+    [ -f "$file" ] && attested+=("$(basename "$file")")
   done
   for asset in "${attested[@]}"; do
     check "$asset attestation" verify_asset "$asset"
   done
+  # Assets of another version built from the same commit carry valid
+  # attestations too; digests.json says which version they are.
+  verify_version() {
+    local named
+    named=$(jq -r '.version // ""' "$assets/digests.json" | tr -d '\r') || return 1
+    if [ "$named" != "$version" ]; then
+      echo "digests.json is for version '$named', not $version."
+      return 1
+    fi
+  }
+  check "digests.json names $version" verify_version
 fi
 
 echo "checksums.txt"
 check "cosign signature" cosign verify-blob "$assets/checksums.txt" \
   --bundle "$assets/checksums.txt.sigstore.json" \
-  --certificate-identity "$(identity "$release_workflow")" --certificate-oidc-issuer "$issuer"
+  --certificate-identity "$(identity "$release_workflow")" --certificate-oidc-issuer "$issuer" \
+  --certificate-github-workflow-repository "$repo" \
+  --certificate-github-workflow-sha "$commit"
 verify_checksums() {
   local listed name
   (cd "$assets" && tr -d '\r' < checksums.txt | sha256sum --check --quiet) || return 1
-  listed=$(tr -d '\r' < "$assets/checksums.txt" | awk '{print $2}')
+  listed=$(tr -d '\r' < "$assets/checksums.txt" | awk '{n = $2; sub(/^\*/, "", n); print n}')
   for file in "$assets"/*; do
     name=$(basename "$file")
     case "$name" in
@@ -191,9 +245,16 @@ verify_checksums() {
 check "every asset matches" verify_checksums
 
 echo "server archives"
-for archive in "$assets"/playwright-mcp-server_"$version"_*.tar.gz "$assets"/playwright-mcp-server_"$version"_*.zip; do
-  [ -f "$archive" ] || continue
-  check "$(basename "$archive") provenance" gh attestation verify "$archive" \
+for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
+  ext=.tar.gz
+  case "$platform" in windows_*) ext=.zip ;; esac
+  name="playwright-mcp-server_${version}_${platform}${ext}"
+  if [ ! -f "$assets/$name" ]; then
+    echo "  FAIL  $name is missing"
+    failed=1
+    continue
+  fi
+  check "$name provenance" gh attestation verify "$assets/$name" \
     --repo "$repo" --signer-workflow "$repo/$signer" --source-ref "$identity_ref" \
     --source-digest "$commit"
 done
@@ -213,10 +274,8 @@ else
 fi
 ref="$image@$digest"
 echo "$ref"
-# cosign and gh read the registry with Docker's credentials; a private package
-# needs `docker login ghcr.io` with a token that has read:packages.
-if ! curl -fsS -o /dev/null "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo,,}:pull" 2> /dev/null; then
-  echo "  note  ghcr.io refuses an anonymous pull of $image; the image checks need docker login ghcr.io (read:packages)."
+if ! curl -fsS -o /dev/null "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo_lower:pull" 2> /dev/null; then
+  echo "  note  ghcr.io refuses an anonymous pull of $image: the image checks need docker login ghcr.io and gh auth refresh -s read:packages."
 fi
 # The repository and commit checks matter for a reusable workflow: the identity
 # names the called workflow, and the extensions name the caller's run.
@@ -228,18 +287,36 @@ check "build provenance attestation" gh attestation verify "oci://$ref" \
   --repo "$repo" --signer-workflow "$repo/$signer" --source-ref "$identity_ref" \
   --source-digest "$commit"
 
+# The release notes say docker pull <image>:X.Y.Z, so that tag must name the
+# verified digest.
+verify_image_tag() {
+  local token tagged
+  token=$(registry_token) || { echo "$token"; return 1; }
+  tagged=$(curl -fsS -I -H "Authorization: Bearer $token" \
+    -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
+    "https://ghcr.io/v2/$repo_lower/manifests/$version" \
+    | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" {print $2}') || {
+    echo "ghcr.io refused the manifest; for a private package run gh auth refresh -s read:packages."
+    return 1
+  }
+  if [ "$tagged" != "$digest" ]; then
+    echo "$image:$version names '$tagged'."
+    return 1
+  fi
+}
+check ":$version names this digest" verify_image_tag
+
 if [ "$kind" = current ]; then
   # The platform manifests digests.json names must be the index's own.
   verify_platforms() {
     local token have want
-    # Anonymous for a public package, else with gh's token (needs read:packages).
-    token=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo,,}:pull" 2> /dev/null \
-      || curl -fsS -u "$(gh api user --jq .login | tr -d '\r'):$(gh auth token | tr -d '\r')" \
-        "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo,,}:pull") || return 1
-    token=$(jq -r .token <<< "$token" | tr -d '\r')
+    token=$(registry_token) || { echo "$token"; return 1; }
     curl -fsS -H "Authorization: Bearer $token" \
       -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json" \
-      -o "$work/index.json" "https://ghcr.io/v2/${repo,,}/manifests/$digest" || return 1
+      -o "$work/index.json" "https://ghcr.io/v2/$repo_lower/manifests/$digest" || {
+      echo "ghcr.io refused the manifest; for a private package run gh auth refresh -s read:packages."
+      return 1
+    }
     if [ "sha256:$(sha256sum < "$work/index.json" | cut -d' ' -f1)" != "$digest" ]; then
       echo "The index fetched for $ref does not hash to that digest."
       return 1
