@@ -26,7 +26,7 @@ RUN export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH && \
     go build -o playwright-cli github.com/mxschmitt/playwright-go/cmd/playwright
 
 # Runtime stage - minimal image with Playwright browsers
-FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 
 # The browser engines the image installs, space- or comma-separated: chromium,
 # firefox, webkit. Only Chromium by default, the server's default
