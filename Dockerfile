@@ -7,7 +7,7 @@
 # on rebuild. The runtime stage still runs apt-get upgrade, so every build
 # takes the Ubuntu security fixes published since that base image (a fixed
 # CVE fails the release scan in release-artifacts.yml until it is installed).
-FROM --platform=$BUILDPLATFORM golang:1.26-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
